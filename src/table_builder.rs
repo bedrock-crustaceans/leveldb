@@ -229,7 +229,20 @@ impl<Dst: Write> TableBuilder<Dst> {
         compressor_id_pair: (u8, &dyn Compressor),
     ) -> Result<BlockHandle> {
         let (ctype, compressor) = compressor_id_pair;
-        let data = compressor.encode(block.to_vec())?;
+        let raw = block.to_vec();
+        let raw_len = raw.len();
+        let compressed = compressor.encode(raw.clone())?;
+
+        // Mirror C++ `TableBuilder::WriteBlock` (table/table_builder.cc): only keep the compressed
+        // form if it shrank the block by more than 12.5% (i.e. `compressed < raw - raw/8`).
+        // Otherwise store the raw bytes with the NoCompression type id, avoiding bloating
+        // incompressible blocks and paying decompression cost for no benefit. This applies to any
+        // compressor, falling back to the canonical NoCompression id (0) the reader dispatches on.
+        let (ctype, data) = if compressed.len() < raw_len - raw_len / 8 {
+            (ctype, compressed)
+        } else {
+            (compressor::NoneCompressor::ID, raw)
+        };
 
         let mut digest = crc::digest();
 
@@ -369,7 +382,10 @@ mod tests {
         assert!(b.filter_block.is_some());
 
         let actual = b.finish().unwrap();
-        assert_eq!(223, actual);
+        // The small data block does not compress by more than 12.5%, so the builder falls back to
+        // storing it uncompressed (NoCompression), producing a slightly smaller table than if the
+        // (bloated) snappy output were kept.
+        assert_eq!(221, actual);
     }
 
     #[test]

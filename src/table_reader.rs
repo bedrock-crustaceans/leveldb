@@ -482,13 +482,16 @@ mod tests {
         let table = Table::new_raw(opt, bc, wrap_buffer(src), size).unwrap();
         let mut iter = table.iter();
 
-        let expected_offsets = [0, 0, 0, 44, 44, 44, 89];
+        // These small data blocks do not compress by more than 12.5%, so the builder stores them
+        // uncompressed (NoCompression). Each block is therefore 2 bytes smaller than if the bloated
+        // snappy output were kept, shifting the later block offsets down accordingly.
+        let expected_offsets = [0, 0, 0, 42, 42, 42, 86];
         for (i, (k, _)) in LdbIteratorIter::wrap(&mut iter).enumerate() {
             assert_eq!(expected_offsets[i], table.approx_offset_of(&k));
         }
 
         // Key-past-last returns offset of metaindex block.
-        assert_eq!(137, table.approx_offset_of("{aa".as_bytes()));
+        assert_eq!(132, table.approx_offset_of("{aa".as_bytes()));
     }
 
     #[test]
@@ -863,5 +866,115 @@ mod tests {
             "with verify_checksums disabled the corrupted block must still be read: {:?}",
             res.err()
         );
+    }
+
+    /// Returns the compression-type byte (the trailer type id) of the FIRST data block in a
+    /// serialized table. The first data block starts at offset 0; its [data] length is the size
+    /// recorded in the BlockHandle stored as the first entry of the index block, and the trailer
+    /// type byte immediately follows that data.
+    #[allow(clippy::ptr_arg)]
+    fn first_data_block_type(src: &Vec<u8>) -> u8 {
+        let footer = read_footer(src as &dyn RandomAccess, src.len()).unwrap();
+        // The index block here is stored uncompressed by these tests, so read it raw via the
+        // (NoneCompression-aware) block reader.
+        let opt = options::for_test();
+        let ix_block =
+            table_block::read_table_block(opt, src as &dyn RandomAccess, &footer.index).unwrap();
+        let mut it = ix_block.iter();
+        it.advance();
+        let (_, val) = current_key_val(&it).unwrap();
+        let (data_handle, _) = BlockHandle::decode(&val).unwrap();
+        src[data_handle.offset() + data_handle.size()]
+    }
+
+    /// A table whose single data block is incompressible must fall back to storing the block
+    /// uncompressed (NoCompression, id 0), mirroring C++ `TableBuilder::WriteBlock`'s 12.5%
+    /// threshold. This avoids bloating incompressible blocks. The table must still read back.
+    #[test]
+    fn test_incompressible_block_falls_back_to_nocompression() {
+        // Pseudo-random, incompressible payload via a simple LCG (keeps the test self-contained).
+        // The LCG's low bits have poor entropy, so use the high byte of each draw, which is good
+        // enough that snappy cannot shrink the block past the 12.5% threshold.
+        let mut state: u32 = 0x1234_5678;
+        let mut next_byte = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+
+        let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for _ in 0..256 {
+            let key: Vec<u8> = (0..12).map(|_| next_byte()).collect();
+            let val: Vec<u8> = (0..64).map(|_| next_byte()).collect();
+            entries.push((key, val));
+        }
+        entries.sort();
+        entries.dedup_by(|a, b| a.0 == b.0);
+
+        let mut d = Vec::new();
+        let mut opt = options::for_test();
+        opt.compressor = compressor::SnappyCompressor::ID;
+        opt.block_size = 1 << 20; // one big data block
+        {
+            let mut b = TableBuilder::new_raw(opt.clone(), &mut d);
+            for (k, v) in &entries {
+                b.add(k, v).unwrap();
+            }
+            b.finish().unwrap();
+        }
+
+        // Fallback kicked in: the first data block's trailer type is NoCompression.
+        assert_eq!(
+            first_data_block_type(&d),
+            compressor::NoneCompressor::ID,
+            "incompressible block should be stored uncompressed"
+        );
+
+        // Reads back correctly through the full reader.
+        let size = d.len();
+        let bc = share(Cache::new(128));
+        let table = Table::new_raw(opt, bc, wrap_buffer(d), size).unwrap();
+        for (k, v) in &entries {
+            let got = table.get(k).unwrap();
+            assert_eq!(got.map(|(_, val)| val.to_vec()), Some(v.clone()));
+        }
+    }
+
+    /// Regression: a highly compressible data block compresses past the 12.5% threshold and must
+    /// stay stored with the (snappy) compressor's type id, not be downgraded to NoCompression.
+    #[test]
+    fn test_compressible_block_stays_compressed() {
+        let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let val = vec![b'a'; 200]; // very compressible
+        for i in 0..256u32 {
+            entries.push((format!("key{:08}", i).into_bytes(), val.clone()));
+        }
+
+        let mut d = Vec::new();
+        let mut opt = options::for_test();
+        opt.compressor = compressor::SnappyCompressor::ID;
+        opt.block_size = 1 << 20;
+        {
+            let mut b = TableBuilder::new_raw(opt.clone(), &mut d);
+            for (k, v) in &entries {
+                b.add(k, v).unwrap();
+            }
+            b.finish().unwrap();
+        }
+
+        let ty = first_data_block_type(&d);
+        assert_eq!(
+            ty,
+            compressor::SnappyCompressor::ID,
+            "compressible block should stay snappy-compressed"
+        );
+        assert_ne!(ty, compressor::NoneCompressor::ID);
+
+        let size = d.len();
+        let bc = share(Cache::new(128));
+        let table = Table::new_raw(opt, bc, wrap_buffer(d), size).unwrap();
+        for (k, v) in &entries {
+            let got = table.get(k).unwrap();
+            assert_eq!(got.map(|(_, val)| val.to_vec()), Some(v.clone()));
+        }
     }
 }
