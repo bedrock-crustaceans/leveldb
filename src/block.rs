@@ -140,9 +140,19 @@ impl BlockIter {
         // advances self.offset to point to the next entry
         let (shared, non_shared, _, head_len) = self.parse_entry_and_advance()?;
 
-        assert_eq!(shared, 0);
+        // A well-formed restart point begins a fresh key (shared == 0). A corrupt block could
+        // violate this; treat it as the end of valid data rather than asserting.
+        if shared != 0 {
+            self.reset();
+            return None;
+        }
         self.assemble_key(off + head_len, shared, non_shared);
-        assert!(self.valid());
+        if !self.valid() {
+            // A corrupt restart entry can assemble an empty key / zero value range; bail out
+            // safely instead of asserting.
+            self.reset();
+            return None;
+        }
         Some(())
     }
 
@@ -160,19 +170,46 @@ impl BlockIter {
     /// where 'length spec' is the length of the three values in the entry header, as described
     /// above.
     /// Advances self.offset to the beginning of the next entry.
+    ///
+    /// Entries only live in the data region `[0, restarts_off)`. All varint decodes and the
+    /// resulting key/value byte ranges are bounded against `restarts_off` so a block that passes
+    /// restart validation but carries corrupt entry data (e.g. an absurd or truncated length) can
+    /// never slice out of bounds. On corruption this returns None; callers (advance/seek/prev/
+    /// seek_to_last) treat None as end-of-iteration, mirroring the existing degraded-block path.
     fn parse_entry_and_advance(&mut self) -> Option<(usize, usize, usize, usize)> {
+        // The entry header and its key/value must all reside before the restart array. Decoding
+        // varints only within this region keeps a corrupt length from reading into (or past) the
+        // restart array.
+        let limit = self.restarts_off;
+        if self.offset >= limit {
+            return None;
+        }
+
         let mut i = 0;
-        let (shared, sharedlen) = usize::decode_var(&self.block[self.offset..])?;
+        let (shared, sharedlen) = usize::decode_var(&self.block[self.offset..limit])?;
         i += sharedlen;
 
-        let (non_shared, non_sharedlen) = usize::decode_var(&self.block[self.offset + i..])?;
+        let (non_shared, non_sharedlen) = usize::decode_var(&self.block[self.offset + i..limit])?;
         i += non_sharedlen;
 
-        let (valsize, valsizelen) = usize::decode_var(&self.block[self.offset + i..])?;
+        let (valsize, valsizelen) = usize::decode_var(&self.block[self.offset + i..limit])?;
         i += valsizelen;
 
-        self.val_offset = self.offset + i + non_shared;
-        self.offset = self.val_offset + valsize;
+        // `shared` references bytes from the previously assembled key; it cannot exceed it.
+        if shared > self.key.len() {
+            return None;
+        }
+
+        // The key (non_shared bytes) and value (valsize bytes) follow the header and must both fit
+        // within the data region. Use checked arithmetic so a huge length can't wrap around.
+        let val_offset = (self.offset + i).checked_add(non_shared)?;
+        let next_offset = val_offset.checked_add(valsize)?;
+        if next_offset > limit {
+            return None;
+        }
+
+        self.val_offset = val_offset;
+        self.offset = next_offset;
 
         Some((shared, non_shared, valsize, i))
     }
@@ -207,8 +244,14 @@ impl BlockIter {
         //
         // We're checking the position before calling advance; if a restart point points to the
         // last entry, calling advance() will directly reset the iterator.
+        //
+        // advance() returns false (and resets, setting offset to 0) both at the normal end and when
+        // it hits a corrupt entry; break in that case so a corrupt mid-block entry can't spin this
+        // loop forever.
         while self.offset < self.restarts_off {
-            self.advance();
+            if !self.advance() {
+                return None;
+            }
         }
         assert!(self.valid());
         Some(())
@@ -239,9 +282,11 @@ impl LdbIterator for BlockIter {
             }
             true
         } else {
-            #[cfg(debug_assertions)]
-            panic!("[debug mode panic] parse_entry_and_advance(): couldn't parse entry head at/after {:?}", self.key);
-            #[allow(unreachable_code)]
+            // The entry at current_off is corrupt (a length runs past the data region, a varint is
+            // truncated, or `shared` exceeds the current key). The BlockIter carries no Status, so
+            // the pragmatic safe behavior -- matching the existing degraded-block path -- is to
+            // terminate iteration: reset to an invalid state rather than panic or read OOB.
+            self.reset();
             false
         }
     }
@@ -279,10 +324,13 @@ impl LdbIterator for BlockIter {
         let mut result;
 
         // Stop if the next entry would be the original one (self.offset always points to the start
-        // of the next entry)
+        // of the next entry).
+        //
+        // advance() returns false and resets offset to 0 on a corrupt entry; break in that case so
+        // a corrupt entry between this restart point and orig_offset can't spin the loop forever.
         loop {
             result = self.advance();
-            if self.offset >= orig_offset {
+            if !result || self.offset >= orig_offset {
                 break;
             }
         }
@@ -425,6 +473,93 @@ mod tests {
         assert!(!it.valid());
         it.seek_to_last();
         assert!(!it.valid());
+    }
+
+    /// Build a single-entry block by hand from raw header bytes. `entry_header` is the
+    /// [shared, non_shared, valsize] varint header, optionally followed by key/value bytes in
+    /// `body`. A single restart points at offset 0, so the block passes restart-count validation
+    /// (it is structurally valid) even though the entry itself may be corrupt.
+    fn make_block_with_raw_entry(entry_header: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(entry_header);
+        buf.extend_from_slice(body);
+        // Restart array: one restart pointing at the (only) entry at offset 0.
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // Number of restarts.
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn test_block_corrupt_entry_non_shared_past_buffer() {
+        // The entry passes restart validation but claims a non_shared key length that runs far past
+        // the data region. Iterating must not panic and must terminate.
+        // Header: shared=0, non_shared=200, valsize=0; no actual key/value bytes follow.
+        let blockc = make_block_with_raw_entry(&[0, 200, 0], &[]);
+        let block = Block::new(options::for_test(), blockc.into());
+
+        let mut it = block.iter();
+        assert_eq!(it.next(), None);
+        assert!(!it.valid());
+
+        // seek and seek_to_last must also be safe.
+        it.seek(b"anything");
+        assert!(!it.valid());
+        it.seek_to_last();
+        assert!(!it.valid());
+        assert!(!it.prev());
+    }
+
+    #[test]
+    fn test_block_corrupt_entry_valsize_past_buffer() {
+        // shared=0, non_shared=1, valsize=200, with one key byte but no value bytes. The value
+        // length overruns the data region.
+        let blockc = make_block_with_raw_entry(&[0, 1, 200], b"k");
+        let block = Block::new(options::for_test(), blockc.into());
+
+        let mut it = block.iter();
+        assert_eq!(it.next(), None);
+        assert!(!it.valid());
+
+        it.seek(b"k");
+        assert!(!it.valid());
+        it.seek_to_last();
+        assert!(!it.valid());
+    }
+
+    #[test]
+    fn test_block_corrupt_entry_shared_exceeds_key() {
+        // The very first entry must have shared=0 (no previous key). shared=5 here exceeds the
+        // (empty) current key, which is corrupt.
+        let blockc = make_block_with_raw_entry(&[5, 1, 0], b"k");
+        let block = Block::new(options::for_test(), blockc.into());
+
+        let mut it = block.iter();
+        assert_eq!(it.next(), None);
+        assert!(!it.valid());
+
+        it.seek(b"k");
+        assert!(!it.valid());
+        it.seek_to_last();
+        assert!(!it.valid());
+    }
+
+    #[test]
+    fn test_block_corrupt_entry_truncated_varint() {
+        // A varint with the continuation bit set but no following byte before the restart array is
+        // truncated. 0x80 means "more bytes follow", but the data region ends right after it.
+        let blockc = make_block_with_raw_entry(&[0x80], &[]);
+        let block = Block::new(options::for_test(), blockc.into());
+
+        let mut it = block.iter();
+        assert_eq!(it.next(), None);
+        assert!(!it.valid());
+
+        it.seek(b"anything");
+        assert!(!it.valid());
+        it.seek_to_last();
+        assert!(!it.valid());
+        assert!(!it.prev());
     }
 
     #[test]
