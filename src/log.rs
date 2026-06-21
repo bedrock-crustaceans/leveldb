@@ -7,7 +7,7 @@ use crate::crc;
 use crate::env::WritableFile;
 use crate::error::Result;
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 use integer_encoding::FixedInt;
 use integer_encoding::FixedIntWriter;
@@ -152,6 +152,17 @@ pub struct LogReader<R: Read> {
     blocksize: usize,
     head_scratch: [u8; 7],
     checksums: bool,
+    /// The byte offset in the file from which records should be returned. Records
+    /// whose physical start is before this offset are silently skipped.
+    initial_offset: usize,
+    /// Running count of bytes consumed from the underlying reader. Used to
+    /// compute the physical offset of each record so we can skip records that
+    /// start before `initial_offset`.
+    offset_in_file: usize,
+    /// When true, the reader is resyncing after an initial seek into the middle
+    /// of a fragmented record: MIDDLE and LAST fragments without a preceding
+    /// FIRST are skipped until a FIRST or FULL record is found.
+    resyncing: bool,
 }
 
 impl<R: Read> LogReader<R> {
@@ -162,6 +173,9 @@ impl<R: Read> LogReader<R> {
             blocksize: BLOCK_SIZE,
             checksums: chksum,
             head_scratch: [0; 7],
+            initial_offset: 0,
+            offset_in_file: 0,
+            resyncing: false,
         }
     }
 
@@ -183,18 +197,49 @@ impl<R: Read> LogReader<R> {
     /// continuing, mirroring the C++ `kBadRecord` path; it never spins forever.
     pub fn read(&mut self, dst: &mut Vec<u8>) -> Result<usize> {
         let mut dst_offset: usize = 0;
+        let mut record_start: usize = 0;
 
         dst.clear();
 
         loop {
-            match self.read_physical_record(dst, &mut dst_offset)? {
-                // Full and Last terminate a logical record (its payload has
-                // already been appended to dst).
-                PhysicalRecord::Full | PhysicalRecord::Last => {
+            match self.read_physical_record(dst, &mut dst_offset, &mut record_start)? {
+                PhysicalRecord::Full => {
+                    if self.resyncing {
+                        // After an initial seek we may land in the middle of a
+                        // fragmented record. A Full record ends the resync.
+                        self.resyncing = false;
+                    }
                     return Ok(dst_offset);
                 }
-                // First and Middle fragments were appended; keep reassembling.
-                PhysicalRecord::First | PhysicalRecord::Middle => {}
+                PhysicalRecord::Last => {
+                    if self.resyncing {
+                        // LAST without a preceding FIRST: skip it and clear the
+                        // resync flag, matching C++ (log_reader.cc:84-86).
+                        self.resyncing = false;
+                        dst.clear();
+                        dst_offset = 0;
+                        continue;
+                    }
+                    return Ok(dst_offset);
+                }
+                PhysicalRecord::First => {
+                    if self.resyncing {
+                        // A FIRST record ends the resync: this is the start of
+                        // a new logical record at or after initial_offset.
+                        self.resyncing = false;
+                    }
+                    // Keep reassembling.
+                }
+                PhysicalRecord::Middle => {
+                    if self.resyncing {
+                        // MIDDLE without a preceding FIRST: skip it, matching
+                        // C++ (log_reader.cc:81-82).
+                        dst.clear();
+                        dst_offset = 0;
+                        continue;
+                    }
+                    // Keep reassembling.
+                }
                 PhysicalRecord::Eof => {
                     // A truncated record at the tail (writer crashed mid-record)
                     // is treated as a clean EOF, not corruption -- matches C++.
@@ -220,10 +265,15 @@ impl<R: Read> LogReader<R> {
     /// via the returned `PhysicalRecord` variant. On a recoverable corruption
     /// the reader resyncs to the next block boundary before returning so that
     /// forward progress is guaranteed.
+    ///
+    /// `record_start_offset` is set to the file offset at which this physical
+    /// record's header begins, so the caller can decide whether to skip records
+    /// that started before `initial_offset`.
     fn read_physical_record(
         &mut self,
         dst: &mut Vec<u8>,
         dst_offset: &mut usize,
+        record_start_offset: &mut usize,
     ) -> Result<PhysicalRecord> {
         // If the remaining bytes in the current block can't hold a header, the
         // rest of the block is trailer padding; skip to the next block.
@@ -233,8 +283,12 @@ impl<R: Read> LogReader<R> {
                 ReadOutcome::Eof => return Ok(PhysicalRecord::Eof),
                 ReadOutcome::Ok => {}
             }
+            self.offset_in_file += trailer;
             self.blk_off = 0;
         }
+
+        // Record the file offset where this physical record's header starts.
+        *record_start_offset = self.offset_in_file;
 
         // Read the 7-byte header. A zero-byte read at this boundary is a clean
         // EOF; a partial read is a truncated trailing header, which LevelDB
@@ -244,6 +298,7 @@ impl<R: Read> LogReader<R> {
             ReadOutcome::Ok => {}
         }
         self.blk_off += HEADER_SIZE;
+        self.offset_in_file += HEADER_SIZE;
 
         let checksum = u32::decode_fixed(&self.head_scratch[0..4]);
         let length = u16::decode_fixed(&self.head_scratch[4..6]) as usize;
@@ -269,6 +324,7 @@ impl<R: Read> LogReader<R> {
             ReadOutcome::Ok => {}
         }
         self.blk_off += length;
+        self.offset_in_file += length;
 
         if self.checksums
             && !self.check_integrity(typ, &dst[*dst_offset..*dst_offset + length], checksum)
@@ -277,6 +333,13 @@ impl<R: Read> LogReader<R> {
             // we can't trust the next header within this block.
             dst.resize(*dst_offset, 0);
             self.resync_to_next_block();
+            return Ok(PhysicalRecord::BadRecord);
+        }
+
+        // Skip physical records that started before initial_offset, matching
+        // C++ ReadPhysicalRecord (log_reader.cc:261-265).
+        if *record_start_offset < self.initial_offset {
+            dst.resize(*dst_offset, 0);
             return Ok(PhysicalRecord::BadRecord);
         }
 
@@ -312,7 +375,8 @@ impl<R: Read> LogReader<R> {
             let mut sink = vec![0; remaining];
             // Ignore the result: if the drain fails or short-reads, the next
             // header read will see EOF and terminate.
-            let _ = self.src.read(&mut sink);
+            let n = self.src.read(&mut sink).unwrap_or(0);
+            self.offset_in_file += n;
         }
         self.blk_off = 0;
     }
@@ -367,6 +431,42 @@ impl<R: Read> LogReader<R> {
         digest.update(&[typ]);
         digest.update(data);
         unmask_crc(expected) == digest.finalize()
+    }
+}
+
+impl<R: Read + Seek> LogReader<R> {
+    /// new_with_off creates a LogReader that seeks to `initial_offset` and only
+    /// returns records whose physical start is at or after that offset. Mirrors
+    /// the C++ `Reader(file, reporter, checksum, initial_offset)` constructor
+    /// with `SkipToInitialBlock()` semantics (db/log_reader.cc:33-53).
+    ///
+    /// The seek target is the start of the block containing `initial_offset`,
+    /// with the C++ trailer-region adjustment: if the position within the block
+    /// falls in the last 6 bytes (which can't start a new record header), the
+    /// seek advances to the next block.
+    pub fn new_with_off(mut src: R, chksum: bool, initial_offset: usize) -> Result<LogReader<R>> {
+        let offset_in_block = initial_offset % BLOCK_SIZE;
+        let mut block_start = initial_offset - offset_in_block;
+
+        // Don't search a block if we'd be in the trailer (last 6 bytes can't
+        // start a new record header of 7 bytes). Matches C++ kBlockSize - 6
+        // (log_reader.cc:38-39).
+        if offset_in_block > BLOCK_SIZE - 6 {
+            block_start += BLOCK_SIZE;
+        }
+
+        src.seek(SeekFrom::Start(block_start as u64))?;
+
+        Ok(LogReader {
+            src,
+            blk_off: 0,
+            blocksize: BLOCK_SIZE,
+            checksums: chksum,
+            head_scratch: [0; 7],
+            initial_offset,
+            offset_in_file: block_start,
+            resyncing: initial_offset > 0,
+        })
     }
 }
 
@@ -592,6 +692,177 @@ mod tests {
         let got = read_all(&buf, bs, 1000);
         // First record dropped via the length sanity check; second survives.
         assert_eq!(got, vec![b"second".to_vec()]);
+    }
+
+    #[test]
+    fn test_reader_with_offset_at_record_boundary() {
+        // Write several records with default BLOCK_SIZE, note the byte offset of
+        // each record boundary, then open a LogReader at that offset and verify
+        // it only returns records from that point onward.
+        let records: Vec<&[u8]> = vec![
+            b"first-record",
+            b"second-record",
+            b"third-record",
+            b"fourth-record",
+        ];
+        let mut lw = LogWriter::new(Vec::new());
+        let mut offsets = vec![0usize]; // offset where each record starts
+        for r in &records {
+            lw.add_record(r).unwrap();
+            offsets.push(lw.current_block_offset);
+        }
+        let buf = lw.dst;
+
+        // Skip the first two records: seek to the start of the third record.
+        let skip_to = offsets[2];
+        let mut lr = LogReader::new_with_off(Cursor::new(buf.clone()), true, skip_to).unwrap();
+        let mut dst = Vec::new();
+        let mut recovered = Vec::new();
+        loop {
+            match lr.read(&mut dst) {
+                Ok(0) => break,
+                Ok(_) => recovered.push(dst.clone()),
+                Err(e) => panic!("unexpected error: {}", e),
+            }
+        }
+        assert_eq!(
+            recovered,
+            vec![b"third-record".to_vec(), b"fourth-record".to_vec()]
+        );
+    }
+
+    #[test]
+    fn test_reader_with_offset_mid_record() {
+        // Place the initial_offset in the MIDDLE of a record: the reader should
+        // resync and return the next complete record without panicking or
+        // returning corrupt data.
+        let records: Vec<&[u8]> = vec![b"first-record", b"second-record", b"third-record"];
+        let mut lw = LogWriter::new(Vec::new());
+        let mut offsets = vec![0usize];
+        for r in &records {
+            lw.add_record(r).unwrap();
+            offsets.push(lw.current_block_offset);
+        }
+        let buf = lw.dst;
+
+        // Seek to the middle of the first record (past its header, into payload).
+        let mid_first = offsets[0] + super::HEADER_SIZE + 3;
+        let mut lr = LogReader::new_with_off(Cursor::new(buf.clone()), true, mid_first).unwrap();
+        let mut dst = Vec::new();
+        let mut recovered = Vec::new();
+        loop {
+            match lr.read(&mut dst) {
+                Ok(0) => break,
+                Ok(_) => recovered.push(dst.clone()),
+                Err(e) => panic!("unexpected error: {}", e),
+            }
+        }
+        // The first record's physical start (0) is before mid_first, so it is
+        // skipped. The second and third records should be returned.
+        assert_eq!(
+            recovered,
+            vec![b"second-record".to_vec(), b"third-record".to_vec()]
+        );
+    }
+
+    #[test]
+    fn test_reader_with_offset_zero_matches_new() {
+        // new_with_off at offset 0 must behave identically to new (regression).
+        let records: Vec<&[u8]> = vec![b"alpha", b"beta", b"gamma"];
+        let mut lw = LogWriter::new(Vec::new());
+        for r in &records {
+            lw.add_record(r).unwrap();
+        }
+        let buf = lw.dst;
+
+        let mut lr_new = LogReader::new(Cursor::new(buf.clone()), true);
+        let mut lr_off = LogReader::new_with_off(Cursor::new(buf.clone()), true, 0).unwrap();
+
+        let mut dst_new = Vec::new();
+        let mut dst_off = Vec::new();
+        let mut all_new = Vec::new();
+        let mut all_off = Vec::new();
+
+        loop {
+            match lr_new.read(&mut dst_new) {
+                Ok(0) => break,
+                Ok(_) => all_new.push(dst_new.clone()),
+                Err(e) => panic!("new reader error: {}", e),
+            }
+        }
+        loop {
+            match lr_off.read(&mut dst_off) {
+                Ok(0) => break,
+                Ok(_) => all_off.push(dst_off.clone()),
+                Err(e) => panic!("offset reader error: {}", e),
+            }
+        }
+        assert_eq!(all_new, all_off);
+        let expected: Vec<Vec<u8>> = records.iter().map(|r| r.to_vec()).collect();
+        assert_eq!(all_new, expected);
+    }
+
+    #[test]
+    fn test_reader_with_offset_mid_fragmented_record() {
+        // Write records with a small block size so that a record spans multiple
+        // blocks (fragmented into FIRST/MIDDLE/LAST). Seek to the middle of that
+        // fragmented record: the reader should skip the orphaned MIDDLE/LAST
+        // fragments (resyncing) and return the next complete record.
+        let bs = super::HEADER_SIZE + 5;
+        let records: Vec<&[u8]> = vec![
+            b"short",
+            b"this-is-a-longer-record-spanning-blocks",
+            b"after",
+        ];
+        let mut lw = LogWriter::new(Vec::new());
+        lw.block_size = bs;
+        let mut offsets = vec![0usize];
+        for r in &records {
+            lw.add_record(r).unwrap();
+            offsets.push(lw.current_block_offset);
+        }
+        let buf = lw.dst;
+
+        // Compute a file offset that lands in the middle of the second record's
+        // fragmented span: past the FIRST fragment but before the LAST.
+        let mid_second = offsets[1] + bs + 2;
+        let mut lr = LogReader::new_with_off(Cursor::new(buf.clone()), true, mid_second).unwrap();
+        lr.blocksize = bs;
+        let mut dst = Vec::new();
+        let mut recovered = Vec::new();
+        loop {
+            match lr.read(&mut dst) {
+                Ok(0) => break,
+                Ok(_) => recovered.push(dst.clone()),
+                Err(e) => panic!("unexpected error: {}", e),
+            }
+        }
+        // The fragmented second record's start is before mid_second so it is
+        // skipped. The orphaned MIDDLE/LAST fragments are handled by the
+        // resyncing flag. Only "after" should be returned.
+        assert_eq!(recovered, vec![b"after".to_vec()]);
+    }
+
+    #[test]
+    fn test_reader_with_offset_at_end() {
+        // Seeking to or past the end of the log returns no records (clean EOF).
+        let records: Vec<&[u8]> = vec![b"hello", b"world"];
+        let mut lw = LogWriter::new(Vec::new());
+        for r in &records {
+            lw.add_record(r).unwrap();
+        }
+        let buf = lw.dst;
+        let len = buf.len();
+
+        // Offset exactly at the end.
+        let mut lr = LogReader::new_with_off(Cursor::new(buf.clone()), true, len).unwrap();
+        let mut dst = Vec::new();
+        assert_eq!(lr.read(&mut dst).unwrap(), 0);
+
+        // Offset past the end (but within the same block so seek succeeds, then
+        // reads hit EOF immediately).
+        let mut lr2 = LogReader::new_with_off(Cursor::new(buf.clone()), true, len + 100).unwrap();
+        assert_eq!(lr2.read(&mut dst).unwrap(), 0);
     }
 }
 
