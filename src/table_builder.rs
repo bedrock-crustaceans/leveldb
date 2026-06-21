@@ -4,7 +4,7 @@ use crate::blockhandle::BlockHandle;
 use crate::cmp::InternalKeyCmp;
 use crate::compressor::{self, Compressor, CompressorId};
 use crate::crc;
-use crate::error::Result;
+use crate::error::{err, Result, StatusCode};
 use crate::filter::{InternalFilterPolicy, NoFilterPolicy};
 use crate::filter_block::FilterBlockBuilder;
 use crate::key_types::InternalKey;
@@ -152,8 +152,27 @@ impl<Dst: Write> TableBuilder<Dst> {
     pub fn add(&mut self, key: InternalKey<'_>, val: &[u8]) -> Result<()> {
         assert!(self.data_block.is_some());
 
-        if !self.prev_block_last_key.is_empty() {
-            assert!(self.opt.cmp.cmp(&self.prev_block_last_key, key) == Ordering::Less);
+        // Keys must be added in strictly increasing order. The DB always feeds keys in memtable
+        // iteration order, so an out-of-order key indicates a programming bug rather than corrupt
+        // external data. C++ uses an assert() here (compiled out under NDEBUG); since `add` already
+        // returns a Result, we surface this as an error instead of panicking in release builds.
+        // The last key added is the current data block's last key (if it has entries), otherwise
+        // the last key of the previous block, mirroring C++'s single `r->last_key` comparison.
+        let data_block = self.data_block.as_ref().unwrap();
+        let last_key = if data_block.entries() > 0 {
+            Some(data_block.last_key())
+        } else if !self.prev_block_last_key.is_empty() {
+            Some(self.prev_block_last_key.as_slice())
+        } else {
+            None
+        };
+        if let Some(last_key) = last_key {
+            if self.opt.cmp.cmp(last_key, key) != Ordering::Less {
+                return err(
+                    StatusCode::InvalidArgument,
+                    "TableBuilder::add: keys must be added in strictly increasing order",
+                );
+            }
         }
 
         if self.data_block.as_ref().unwrap().size_estimate() > self.opt.block_size {
@@ -354,24 +373,20 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
     fn test_bad_input() {
         let mut d = Vec::with_capacity(512);
         let mut opt = options::for_test();
         opt.block_restart_interval = 3;
         let mut b = TableBuilder::new_raw(opt, &mut d);
 
-        // Test two equal consecutive keys
-        let data = [
-            ("abc", "def"),
-            ("abc", "dee"),
-            ("bcd", "asa"),
-            ("bsr", "a00"),
-        ];
-
-        for &(k, v) in data.iter() {
-            b.add(k.as_bytes(), v.as_bytes()).unwrap();
-        }
-        b.finish().unwrap();
+        // Out-of-order keys (here, two equal consecutive keys) must return an error rather than
+        // panicking in release builds.
+        b.add(b"abc", b"def").unwrap();
+        let result = b.add(b"abc", b"dee");
+        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err().code,
+            crate::error::StatusCode::InvalidArgument
+        );
     }
 }

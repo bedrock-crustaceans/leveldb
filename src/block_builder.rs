@@ -54,7 +54,11 @@ impl BlockBuilder {
 
     pub fn add(&mut self, key: &[u8], val: &[u8]) {
         assert!(self.restart_counter <= self.opt.block_restart_interval);
-        assert!(
+        // Keys must be added in strictly increasing order. This is an internal invariant (the DB
+        // always feeds keys in sorted order); an out-of-order key is a programming bug, not corrupt
+        // external data. C++ uses an assert() here, which is compiled out under NDEBUG, so we use a
+        // debug_assert! to catch misuse in debug/test builds without panicking in release.
+        debug_assert!(
             self.buffer.is_empty()
                 || self.opt.cmp.cmp(self.last_key.as_slice(), key) == Ordering::Less
         );
@@ -179,6 +183,7 @@ mod tests {
 
     #[test]
     #[should_panic]
+    #[cfg(debug_assertions)]
     fn test_block_builder_panics() {
         let mut d = get_data();
         // Identical key as d[3].
