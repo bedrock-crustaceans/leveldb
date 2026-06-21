@@ -61,6 +61,13 @@ impl Cmp for DefaultCmp {
             diff_at += 1;
         }
 
+        // If `a` is empty, no shorter (or equal-length) separator can be constructed; return `a`
+        // unchanged, matching the C++ behavior of leaving `start` alone when nothing better is
+        // found.
+        if a.is_empty() {
+            return a.to_vec();
+        }
+
         let mut sep = Vec::with_capacity(a.len() + 1);
         sep.extend_from_slice(a);
         // Try increasing a and check if it's still smaller than b. First find the last byte
@@ -213,6 +220,12 @@ mod tests {
         );
         assert_eq!(
             DefaultCmp.find_shortest_sep("".as_bytes(), "".as_bytes()),
+            "".as_bytes()
+        );
+        // Empty `a` with non-empty `b` must not underflow; nothing shorter than the empty key
+        // exists, so `a` is returned unchanged.
+        assert_eq!(
+            DefaultCmp.find_shortest_sep("".as_bytes(), "abc".as_bytes()),
             "".as_bytes()
         );
     }
