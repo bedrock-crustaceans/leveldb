@@ -370,10 +370,20 @@ impl VersionSet {
         let current = current.borrow();
 
         let level = compaction.level;
+
+        // issue-320 fix: pull in files at `level` that share a user key with the boundary of
+        // inputs[0]. Without this, compaction can drop a newer entry of a user key while an older
+        // same-user-key entry survives in a lower level, resurfacing stale/deleted keys.
+        add_boundary_inputs(&self.cmp, &current.files[level], &mut compaction.inputs[0]);
         let (mut smallest, mut largest) = get_range(&self.cmp, compaction.inputs[0].iter());
 
         // Set up level+1 inputs.
         compaction.inputs[1] = current.overlapping_inputs(level + 1, &smallest, &largest);
+        add_boundary_inputs(
+            &self.cmp,
+            &current.files[level + 1],
+            &mut compaction.inputs[1],
+        );
 
         let (mut allstart, mut alllimit) = get_range(
             &self.cmp,
@@ -385,7 +395,8 @@ impl VersionSet {
         // Check if we can add more inputs in the current level without having to compact more
         // inputs from level+1.
         if !compaction.inputs[1].is_empty() {
-            let expanded0 = current.overlapping_inputs(level, &allstart, &alllimit);
+            let mut expanded0 = current.overlapping_inputs(level, &allstart, &alllimit);
+            add_boundary_inputs(&self.cmp, &current.files[level], &mut expanded0);
             let inputs1_size = total_size(compaction.inputs[1].iter());
             let expanded0_size = total_size(expanded0.iter());
             // ...if we picked up more files in the current level, and the total size is acceptable
@@ -393,7 +404,8 @@ impl VersionSet {
                 && (inputs1_size + expanded0_size) < 25 * self.opt.max_file_size
             {
                 let (new_start, new_limit) = get_range(&self.cmp, expanded0.iter());
-                let expanded1 = current.overlapping_inputs(level + 1, &new_start, &new_limit);
+                let mut expanded1 = current.overlapping_inputs(level + 1, &new_start, &new_limit);
+                add_boundary_inputs(&self.cmp, &current.files[level + 1], &mut expanded1);
                 if expanded1.len() == compaction.num_inputs(1) {
                     log!(
                         self.opt.log,
@@ -1009,6 +1021,74 @@ fn get_range<'a, C: Cmp, I: Iterator<Item = &'a FileMetaHandle>>(
     (smallest.unwrap(), largest.unwrap())
 }
 
+/// find_largest_key returns the largest internal key (in `icmp` order) among `files`, or None if
+/// `files` is empty. Mirrors C++ `FindLargestKey`.
+fn find_largest_key(icmp: &InternalKeyCmp, files: &[FileMetaHandle]) -> Option<Bytes> {
+    let mut largest: Option<Bytes> = None;
+    for f in files {
+        let f = f.borrow();
+        match largest {
+            None => largest = Some(f.largest.clone()),
+            Some(ref l) if icmp.cmp(&f.largest, l) == Ordering::Greater => {
+                largest = Some(f.largest.clone())
+            }
+            _ => {}
+        }
+    }
+    largest
+}
+
+/// find_smallest_boundary_file finds the file b2=(l2, u2) in `level_files` with the smallest
+/// boundary l2 such that l2 > largest_key and user_key(l2) == user_key(largest_key). Mirrors C++
+/// `FindSmallestBoundaryFile`.
+fn find_smallest_boundary_file(
+    icmp: &InternalKeyCmp,
+    level_files: &[FileMetaHandle],
+    largest_key: &[u8],
+) -> Option<FileMetaHandle> {
+    let largest_user_key = parse_internal_key(largest_key).2;
+    let mut smallest_boundary_file: Option<FileMetaHandle> = None;
+    for f in level_files {
+        let smallest = f.borrow().smallest.clone();
+        if icmp.cmp(&smallest, largest_key) == Ordering::Greater
+            && icmp.cmp_inner(parse_internal_key(&smallest).2, largest_user_key) == Ordering::Equal
+        {
+            let is_smaller = match smallest_boundary_file {
+                None => true,
+                Some(ref cur) => icmp.cmp(&smallest, &cur.borrow().smallest) == Ordering::Less,
+            };
+            if is_smaller {
+                smallest_boundary_file = Some(f.clone());
+            }
+        }
+    }
+    smallest_boundary_file
+}
+
+/// add_boundary_inputs extends `compaction_files` with "boundary" files from `level_files`: files
+/// that share a user key with the largest key of `compaction_files`. This is the issue-320
+/// correctness fix; see C++ `AddBoundaryInputs`.
+fn add_boundary_inputs(
+    icmp: &InternalKeyCmp,
+    level_files: &[FileMetaHandle],
+    compaction_files: &mut Vec<FileMetaHandle>,
+) {
+    let mut largest_key = match find_largest_key(icmp, compaction_files) {
+        None => return,
+        Some(k) => k,
+    };
+
+    loop {
+        match find_smallest_boundary_file(icmp, level_files, &largest_key) {
+            Some(boundary) => {
+                largest_key = boundary.borrow().largest.clone();
+                compaction_files.push(boundary);
+            }
+            None => break,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1049,6 +1129,86 @@ mod tests {
             ..Default::default()
         };
         vec![f1, f2, f3, f4].into_iter().map(share).collect()
+    }
+
+    // Builds a file metadata handle whose smallest/largest are internal keys for the given user
+    // keys and sequence numbers.
+    fn boundary_file(num: u64, smallest: (&[u8], u64), largest: (&[u8], u64)) -> FileMetaHandle {
+        share(FileMetaData {
+            num,
+            size: 0,
+            smallest: LookupKey::new(smallest.0, smallest.1)
+                .internal_key()
+                .to_vec()
+                .into(),
+            largest: LookupKey::new(largest.0, largest.1)
+                .internal_key()
+                .to_vec()
+                .into(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn test_add_boundary_inputs_pulls_in_matching_user_key() {
+        let icmp = InternalKeyCmp(Rc::new(DefaultCmp));
+        // Compaction set: a single file ending at user key "100".
+        let f1 = boundary_file(1, (b"100", 3), (b"100", 2));
+        // Level file b2 starts at the same user key "100" with a smaller (older) sequence number,
+        // so its smallest internal key is > f1.largest. It must be pulled in.
+        let b2 = boundary_file(2, (b"100", 1), (b"200", 3));
+        // Unrelated file, should not be pulled in.
+        let other = boundary_file(3, (b"300", 5), (b"400", 5));
+
+        let level_files = vec![b2.clone(), other];
+        let mut compaction_files = vec![f1.clone()];
+        add_boundary_inputs(&icmp, &level_files, &mut compaction_files);
+
+        assert_eq!(2, compaction_files.len());
+        assert_eq!(1, compaction_files[0].borrow().num);
+        assert_eq!(2, compaction_files[1].borrow().num);
+    }
+
+    #[test]
+    fn test_add_boundary_inputs_chains_multiple_boundary_files() {
+        let icmp = InternalKeyCmp(Rc::new(DefaultCmp));
+        let f1 = boundary_file(1, (b"100", 6), (b"100", 5));
+        let b2 = boundary_file(2, (b"100", 4), (b"100", 3));
+        let b3 = boundary_file(3, (b"100", 2), (b"100", 1));
+
+        let level_files = vec![b3.clone(), b2.clone()];
+        let mut compaction_files = vec![f1];
+        add_boundary_inputs(&icmp, &level_files, &mut compaction_files);
+
+        // Both boundary files share user key "100" and chain off each other's largest key.
+        assert_eq!(3, compaction_files.len());
+        assert_eq!(2, compaction_files[1].borrow().num);
+        assert_eq!(3, compaction_files[2].borrow().num);
+    }
+
+    #[test]
+    fn test_add_boundary_inputs_no_match_adds_nothing() {
+        let icmp = InternalKeyCmp(Rc::new(DefaultCmp));
+        let f1 = boundary_file(1, (b"100", 3), (b"100", 2));
+        // Level files share no user key with f1's largest user key.
+        let other1 = boundary_file(2, (b"200", 5), (b"300", 5));
+        let other2 = boundary_file(3, (b"400", 5), (b"500", 5));
+
+        let level_files = vec![other1, other2];
+        let mut compaction_files = vec![f1];
+        add_boundary_inputs(&icmp, &level_files, &mut compaction_files);
+
+        assert_eq!(1, compaction_files.len());
+        assert_eq!(1, compaction_files[0].borrow().num);
+    }
+
+    #[test]
+    fn test_add_boundary_inputs_empty_compaction_files() {
+        let icmp = InternalKeyCmp(Rc::new(DefaultCmp));
+        let level_files = vec![boundary_file(2, (b"100", 1), (b"200", 3))];
+        let mut compaction_files: Vec<FileMetaHandle> = vec![];
+        add_boundary_inputs(&icmp, &level_files, &mut compaction_files);
+        assert!(compaction_files.is_empty());
     }
 
     #[test]
