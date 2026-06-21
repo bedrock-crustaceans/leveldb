@@ -21,7 +21,7 @@ use crate::table_builder::TableBuilder;
 use crate::table_cache::{table_file_name, TableCache};
 use crate::types::{
     parse_file_name, share, FileMetaData, FileNum, FileType, LdbIterator, SequenceNumber, Shared,
-    MAX_SEQUENCE_NUMBER, NUM_LEVELS,
+    L0_SLOWDOWN_WRITES_TRIGGER, L0_STOP_WRITES_TRIGGER, MAX_SEQUENCE_NUMBER, NUM_LEVELS,
 };
 use crate::version::Version;
 use crate::version_edit::VersionEdit;
@@ -607,31 +607,98 @@ impl DB {
 impl DB {
     // COMPACTIONS //
 
-    /// make_room_for_write checks if the memtable has become too large, and triggers a compaction
-    /// if it's the case.
+    /// num_level_0_files returns the number of files currently in level 0 of the current version.
+    /// Used to drive L0 write throttling (slowdown/stop triggers).
+    fn num_level_0_files(&self) -> usize {
+        self.current().borrow().num_level_files(0)
+    }
+
+    /// make_room_for_write ensures there is room for a new write. It applies L0 backpressure
+    /// (mirroring C++ DBImpl::MakeRoomForWrite, db/db_impl.cc) and, if the memtable has become too
+    /// large, switches to a new memtable and triggers a compaction.
+    ///
+    /// The C++ implementation runs in a loop and waits on a background-compaction condvar at the
+    /// slowdown/stop points. rusty-leveldb has no background compaction thread (compactions run
+    /// synchronously), so instead of waiting we drive compaction synchronously to bring L0 back
+    /// under the stop trigger. Each drive step is bounded so a compaction that cannot reduce L0
+    /// (already minimal, or erroring) breaks out rather than spinning forever.
     fn make_room_for_write(&mut self, force: bool) -> Result<()> {
-        if !force && self.mem.approx_mem_usage() < self.opt.write_buffer_size || self.mem.len() == 0
-        {
-            Ok(())
-        } else {
-            // Create new memtable.
+        // allow_delay is honored at most once per call, matching the C++ "do not delay a single
+        // write more than once" comment.
+        let mut allow_delay = !force;
+
+        loop {
+            if allow_delay && self.num_level_0_files() >= L0_SLOWDOWN_WRITES_TRIGGER {
+                // We are getting close to hitting a hard limit on the number of L0 files. Rather
+                // than delaying a single write by a long time when we hit the hard limit, start
+                // delaying each individual write by 1ms to let compaction catch up.
+                self.opt.env.sleep_for(1000);
+                allow_delay = false;
+                continue;
+            }
+
+            if !force && self.mem.approx_mem_usage() < self.opt.write_buffer_size
+                || self.mem.len() == 0
+            {
+                // There is room in the current memtable (or it is empty).
+                return Ok(());
+            }
+
+            // The current memtable is full. If a previous memtable is still pending compaction, or
+            // there are too many L0 files, drive compaction synchronously to make progress. In the
+            // C++ code these are the two branches that wait on the background-work condvar; here we
+            // compact in-line instead.
+            if self.imm.is_some() {
+                log!(self.opt.log, "Current memtable full; compacting...");
+                self.maybe_do_compaction()?;
+                continue;
+            }
+
+            if self.num_level_0_files() >= L0_STOP_WRITES_TRIGGER {
+                log!(self.opt.log, "Too many L0 files; compacting...");
+                // Drive compaction until L0 drops below the stop trigger. Bound the number of
+                // iterations and bail out if a step makes no progress, to avoid an infinite loop
+                // when compaction cannot reduce L0 any further.
+                let mut iterations = 0;
+                while self.num_level_0_files() >= L0_STOP_WRITES_TRIGGER {
+                    let before = self.num_level_0_files();
+                    self.maybe_do_compaction()?;
+                    iterations += 1;
+                    if self.num_level_0_files() >= before || iterations >= L0_STOP_WRITES_TRIGGER {
+                        // No progress (or compaction can no longer help): stop driving and proceed
+                        // with the write rather than spinning forever.
+                        break;
+                    }
+                }
+                // Fall through to the memtable switch below. We must NOT `continue` here: if
+                // compaction cannot bring L0 back under the stop trigger, re-entering the outer
+                // loop would re-run this bounded drive indefinitely (its iteration counter resets
+                // every entry). Proceeding to switch the memtable guarantees forward progress and
+                // a return, mirroring the C++ behavior of making room and returning.
+            }
+
+            // Switch to a new memtable and trigger compaction of the old one.
             let logn = self.vset.borrow_mut().new_file_number();
             let logf = self
                 .opt
                 .env
                 .open_writable_file(Path::new(&log_file_name(&self.path, logn)));
 
-            if let Ok(log) = logf {
-                self.log = Some(LogWriter::new(BufWriter::new(log)));
-                self.log_num = Some(logn);
+            match logf {
+                Ok(log) => {
+                    self.log = Some(LogWriter::new(BufWriter::new(log)));
+                    self.log_num = Some(logn);
 
-                let mut imm = MemTable::new(self.opt.cmp.clone());
-                mem::swap(&mut imm, &mut self.mem);
-                self.imm = Some(imm);
-                self.maybe_do_compaction()
-            } else {
-                self.vset.borrow_mut().reuse_file_number(logn);
-                Err(logf.err().unwrap())
+                    let mut imm = MemTable::new(self.opt.cmp.clone());
+                    mem::swap(&mut imm, &mut self.mem);
+                    self.imm = Some(imm);
+                    self.maybe_do_compaction()?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    self.vset.borrow_mut().reuse_file_number(logn);
+                    return Err(e);
+                }
             }
         }
     }
@@ -1719,6 +1786,43 @@ mod tests {
             let v = db.current();
             let v = v.borrow_mut();
             assert_eq!(1, v.files[3].len());
+        }
+    }
+
+    #[test]
+    fn test_db_impl_l0_backpressure_keeps_l0_bounded() {
+        // Drive a large number of writes with a tiny write buffer so that each batch of writes
+        // flushes a new L0 file. Without L0 backpressure in make_room_for_write, L0 would grow
+        // without bound. With it, the stop trigger drives synchronous compaction and keeps L0 from
+        // exceeding the stop limit, while all writes remain readable.
+        let mut opt = options::for_test();
+        // Small enough that nearly every write rotates the memtable into a new L0 file.
+        opt.write_buffer_size = 32;
+        let mut db = DB::open("db", opt).unwrap();
+
+        let n = 200;
+        for i in 0..n {
+            let k = format!("key{:04}", i);
+            db.put(k.as_bytes(), b"value").unwrap();
+            // L0 must never blow past the stop trigger by more than a small slack (a single write
+            // can add one file before backpressure runs on the next write).
+            let l0 = db.current().borrow().num_level_files(0);
+            assert!(
+                l0 <= super::L0_STOP_WRITES_TRIGGER + 1,
+                "L0 grew unbounded: {} files",
+                l0
+            );
+        }
+
+        // All writes are still present.
+        for i in 0..n {
+            let k = format!("key{:04}", i);
+            assert_eq!(
+                db.get(k.as_bytes()).as_deref(),
+                Some(&b"value"[..]),
+                "missing key {}",
+                k
+            );
         }
     }
 
