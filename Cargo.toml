@@ -27,17 +27,20 @@ fs2 = { optional = true, version = "0.4.3" }
 
 tokio = { optional = true, features = ["rt", "sync"], version = "1.39.3" }
 async-std = { optional = true, version = "1.12.0" }
+async-channel = { optional = true, version = "2.3" }
 
 [features]
 default = ["fs"]
 async = ["asyncdb-tokio"]
 asyncdb-tokio = ["tokio"]
 asyncdb-async-std = ["async-std"]
+asyncdb-agnostic = ["async-channel"]
 fs = ["errno", "fs2"]
 
 [dev-dependencies]
 time-test = "0.3"
 bencher = "0.1"
+futures-lite = "2.3"
 
 [[bench]]
 name = "maps_bench"

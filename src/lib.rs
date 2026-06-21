@@ -40,9 +40,30 @@ extern crate time_test;
 #[macro_use]
 pub mod infolog;
 
-#[cfg(any(feature = "asyncdb-tokio", feature = "asyncdb-async-std"))]
+// Exactly one async backend may be active at a time: the shared `asyncdb` module refers to
+// per-backend items (`Message`, `send_response`, ...) by unqualified path, so two backends would
+// produce conflicting definitions. Fail with a clear message rather than a cryptic error.
+#[cfg(any(
+    all(feature = "asyncdb-tokio", feature = "asyncdb-async-std"),
+    all(feature = "asyncdb-tokio", feature = "asyncdb-agnostic"),
+    all(feature = "asyncdb-async-std", feature = "asyncdb-agnostic"),
+))]
+compile_error!(
+    "Only one async backend may be enabled at a time: choose exactly one of \
+     `asyncdb-tokio` (default `async`), `asyncdb-async-std`, or `asyncdb-agnostic`."
+);
+
+#[cfg(any(
+    feature = "asyncdb-tokio",
+    feature = "asyncdb-async-std",
+    feature = "asyncdb-agnostic"
+))]
 mod asyncdb;
-#[cfg(any(feature = "asyncdb-tokio", feature = "asyncdb-async-std"))]
+#[cfg(any(
+    feature = "asyncdb-tokio",
+    feature = "asyncdb-async-std",
+    feature = "asyncdb-agnostic"
+))]
 pub use asyncdb::AsyncIter;
 
 #[cfg(feature = "asyncdb-tokio")]
@@ -54,6 +75,11 @@ use asyncdb_tokio::{send_response, send_response_result, Message};
 mod asyncdb_async_std;
 #[cfg(feature = "asyncdb-async-std")]
 use asyncdb_async_std::{send_response, send_response_result, Message};
+
+#[cfg(feature = "asyncdb-agnostic")]
+mod asyncdb_agnostic;
+#[cfg(feature = "asyncdb-agnostic")]
+use asyncdb_agnostic::{send_response, send_response_result, Message};
 
 mod block;
 mod block_builder;
@@ -94,6 +120,8 @@ mod db_iter;
 pub mod compressor;
 pub mod env;
 
+#[cfg(feature = "asyncdb-agnostic")]
+pub use asyncdb_agnostic::AsyncDB;
 #[cfg(feature = "asyncdb-async-std")]
 pub use asyncdb_async_std::AsyncDB;
 #[cfg(feature = "asyncdb-tokio")]
