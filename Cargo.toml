@@ -24,6 +24,7 @@ snap = "1.0"
 
 errno = { optional = true, version = "0.2" }
 fs2 = { optional = true, version = "0.4.3" }
+zstd = { optional = true, version = "0.13" }
 
 tokio = { optional = true, features = ["rt", "sync"], version = "1.39.3" }
 async-std = { optional = true, version = "1.12.0" }
@@ -36,6 +37,7 @@ asyncdb-tokio = ["tokio"]
 asyncdb-async-std = ["async-std"]
 asyncdb-agnostic = ["async-channel"]
 fs = ["errno", "fs2"]
+zstd = ["dep:zstd"]
 
 [dev-dependencies]
 time-test = "0.3"

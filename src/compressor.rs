@@ -75,3 +75,86 @@ impl Compressor for SnappyCompressor {
         Ok(snap::raw::Decoder::new().decompress_vec(&block)?)
     }
 }
+
+/// A compressor that compresses data with Zstandard (zstd).
+///
+/// Matches C++ LevelDB's `kZstdCompression`. Its default id is `2`.
+///
+/// Only available when the `zstd` feature is enabled.
+#[cfg(feature = "zstd")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ZstdCompressor;
+
+#[cfg(feature = "zstd")]
+impl CompressorId for ZstdCompressor {
+    const ID: u8 = 2;
+}
+
+#[cfg(feature = "zstd")]
+impl Compressor for ZstdCompressor {
+    fn encode(&self, block: Vec<u8>) -> crate::Result<Vec<u8>> {
+        zstd::bulk::compress(&block, 3).map_err(|e| crate::Status {
+            code: crate::StatusCode::CompressionError,
+            err: e.to_string(),
+        })
+    }
+
+    fn decode(&self, block: Vec<u8>) -> crate::Result<Vec<u8>> {
+        // Use a generous capacity limit; zstd embeds the original size in the
+        // frame header so the decompressor knows the exact output length.
+        zstd::bulk::decompress(&block, 128 * 1024 * 1024).map_err(|e| crate::Status {
+            code: crate::StatusCode::Corruption,
+            err: e.to_string(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn test_zstd_compressor_id() {
+        assert_eq!(ZstdCompressor::ID, 2);
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn test_zstd_compressor_roundtrip() {
+        let compressor = ZstdCompressor;
+        let data = b"Hello, zstd compression in LevelDB! \
+                     This is a test of the round-trip encode/decode path."
+            .to_vec();
+        let encoded = compressor.encode(data.clone()).unwrap();
+        // Encoded output should differ from the input (it has a zstd frame header).
+        assert_ne!(encoded, data);
+        let decoded = compressor.decode(encoded).unwrap();
+        assert_eq!(decoded, data);
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn test_zstd_compressor_empty_input() {
+        let compressor = ZstdCompressor;
+        let data = Vec::new();
+        let encoded = compressor.encode(data.clone()).unwrap();
+        let decoded = compressor.decode(encoded).unwrap();
+        assert_eq!(decoded, data);
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn test_zstd_registered_in_default_compressor_list() {
+        let list = crate::options::CompressorList::default();
+        assert!(list.is_set(0), "NoneCompressor should be at id 0");
+        assert!(list.is_set(1), "SnappyCompressor should be at id 1");
+        assert!(list.is_set(2), "ZstdCompressor should be at id 2");
+        // Verify decode dispatch resolves for id 2.
+        let compressor = list.get(2).unwrap();
+        let data = b"test data for compressor list dispatch".to_vec();
+        let encoded = compressor.encode(data.clone()).unwrap();
+        let decoded = compressor.decode(encoded).unwrap();
+        assert_eq!(decoded, data);
+    }
+}

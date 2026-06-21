@@ -141,6 +141,8 @@ impl Default for CompressorList {
         let mut list = Self::new();
         list.set(compressor::NoneCompressor);
         list.set(compressor::SnappyCompressor);
+        #[cfg(feature = "zstd")]
+        list.set(compressor::ZstdCompressor);
         list
     }
 }
