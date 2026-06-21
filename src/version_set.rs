@@ -638,7 +638,12 @@ impl VersionSet {
             let mut last_seq = None;
 
             let mut buf = Vec::new();
-            while let Ok(size) = logreader.read(&mut buf) {
+            loop {
+                // The reader drops recoverable in-log corruption internally and
+                // returns Ok(0) at a clean EOF; an Err is a genuine read error.
+                // The MANIFEST is critical for recovery, so surface read errors
+                // rather than treating them as a clean end of input.
+                let size = logreader.read(&mut buf)?;
                 if size == 0 {
                     break;
                 }

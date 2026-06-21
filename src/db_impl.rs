@@ -254,10 +254,28 @@ impl DB {
         let mut max_seq = 0;
         let mut save_manifest = false;
 
-        while let Ok(len) = logreader.read(&mut scratch) {
-            if len == 0 {
-                break;
-            }
+        loop {
+            // read() returns Ok(0) for a clean EOF (including a writer that
+            // crashed mid-record, which LevelDB treats as a clean truncation),
+            // and Err only for a genuine read error. Recoverable in-log
+            // corruption (bad checksum/length/type) is dropped internally by the
+            // reader, which resyncs and continues. A hard error here is surfaced
+            // rather than silently swallowed as EOF: per the LevelDB recovery
+            // contract we stop replaying the (now untrustworthy) tail of the log
+            // and report it, but recovery of the preceding records proceeds.
+            let len = match logreader.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(len) => len,
+                Err(e) => {
+                    log!(
+                        self.opt.log,
+                        "error reading log file {:06}, stopping replay at first corruption: {}",
+                        log_num,
+                        e
+                    );
+                    break;
+                }
+            };
             if len < 12 {
                 log!(
                     self.opt.log,
