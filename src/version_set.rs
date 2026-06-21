@@ -501,32 +501,72 @@ impl VersionSet {
         }
         self.finalize(&mut v);
 
+        // If we create a fresh descriptor (MANIFEST) file during this call, remember its path so
+        // that we can remove it again should the write below fail. This mirrors C++ LevelDB's
+        // `new_manifest_file`, which is only non-empty when this invocation created the manifest;
+        // we must never delete a reused, still-valid manifest.
+        let mut new_manifest_file: Option<PathBuf> = None;
         if self.descriptor_log.is_none() {
             let descname = manifest_file_name(&self.dbname, self.manifest_num);
             edit.set_next_file(self.next_file_num);
-            self.descriptor_log = Some(LogWriter::new(
-                self.opt.env.open_writable_file(Path::new(&descname))?,
-            ));
-            self.write_snapshot()?;
+            // Wrap the create-and-snapshot sequence so a failure can be rolled back below instead
+            // of leaving a half-initialized descriptor_log behind.
+            let mut create = || -> Result<()> {
+                self.descriptor_log = Some(LogWriter::new(
+                    self.opt.env.open_writable_file(Path::new(&descname))?,
+                ));
+                self.write_snapshot()?;
+                Ok(())
+            };
+            if let Err(e) = create() {
+                // We may have opened the file and/or installed a descriptor_log. Tear both down and
+                // remove the file before propagating, so recovery state stays consistent.
+                self.descriptor_log = None;
+                let _ = self.opt.env.delete(Path::new(&descname));
+                return Err(e);
+            }
+            new_manifest_file = Some(descname);
         }
 
+        // Write the new record to the MANIFEST log and persist it. On any failure here (or in the
+        // CURRENT-file update below) we must roll back the state that this call created.
         let encoded = edit.encode();
-        if let Some(ref mut lw) = self.descriptor_log {
-            lw.add_record(&encoded)?;
-            lw.flush()?;
+        let mut write = || -> Result<()> {
+            if let Some(ref mut lw) = self.descriptor_log {
+                lw.add_record(&encoded)?;
+                lw.flush()?;
+            }
+            // If we just created a new descriptor file, install it by writing a new CURRENT file
+            // that points to it.
+            if new_manifest_file.is_some() {
+                set_current_file(self.opt.env.as_ref(), &self.dbname, self.manifest_num)?;
+            }
+            Ok(())
+        };
+
+        match write() {
+            Ok(()) => {
+                self.add_version(v);
+                // log_number was set above.
+                self.log_num = edit.log_number.unwrap();
+                Ok(())
+            }
+            Err(e) => {
+                // Roll back, mirroring C++ db/version_set.cc LogAndApply error handling:
+                //  - drop the staged version `v` (never installed into the version set),
+                //  - only if THIS call created the manifest, tear down the descriptor log/file
+                //    handles and remove the freshly created manifest file.
+                // `v` is dropped at the end of this scope. `next_file_num` was not advanced in this
+                // function (the manifest file number was reserved during recovery), so there is
+                // nothing to restore there, matching C++ which also leaves next_file_number_ alone.
+                drop(v);
+                if let Some(descname) = new_manifest_file {
+                    self.descriptor_log = None;
+                    let _ = self.opt.env.delete(Path::new(&descname));
+                }
+                Err(e)
+            }
         }
-        set_current_file(
-            self.opt.env.as_ref(),
-            &self.dbname,
-            self.manifest_num,
-        )?;
-
-        self.add_version(v);
-        // log_number was set above.
-        self.log_num = edit.log_number.unwrap();
-
-        // TODO: Roll back written files if something went wrong.
-        Ok(())
     }
 
     fn finalize(&self, v: &mut Version) {
@@ -1292,11 +1332,7 @@ mod tests {
             assert_eq!(2, c.inputs[0].len());
             assert_eq!(1, c.inputs[1].len());
             assert_eq!(1, c.grandparents.as_ref().unwrap().len());
-            iterator_properties(
-                vs.make_input_iterator(&c),
-                12,
-                Rc::new(vs.cmp.clone()),
-            );
+            iterator_properties(vs.make_input_iterator(&c), 12, Rc::new(vs.cmp.clone()));
 
             // Expand input range on higher level.
             let from = LookupKey::new(b"dab", 1000);
@@ -1307,11 +1343,7 @@ mod tests {
             assert_eq!(3, c.inputs[0].len());
             assert_eq!(1, c.inputs[1].len());
             assert_eq!(0, c.grandparents.as_ref().unwrap().len());
-            iterator_properties(
-                vs.make_input_iterator(&c),
-                12,
-                Rc::new(vs.cmp.clone()),
-            );
+            iterator_properties(vs.make_input_iterator(&c), 12, Rc::new(vs.cmp.clone()));
 
             // is_trivial_move
             let from = LookupKey::new(b"fab", 1000);
