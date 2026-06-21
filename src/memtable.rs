@@ -141,15 +141,6 @@ impl LdbIterator for MemtableIterator {
     }
 }
 
-/// shift_left moves s[mid..] to s[0..s.len()-mid]. The new size is s.len()-mid.
-fn shift_left(s: &mut Vec<u8>, mid: usize) {
-    for i in mid..s.len() {
-        s.swap(i, i - mid);
-    }
-    let newlen = s.len() - mid;
-    s.truncate(newlen);
-}
-
 #[cfg(test)]
 #[allow(unused_variables)]
 mod tests {
@@ -157,17 +148,6 @@ mod tests {
     use crate::key_types::{parse_tag, truncate_to_userkey};
     use crate::options;
     use crate::test_util::{test_iterator_properties, LdbIteratorIter};
-
-    #[test]
-    fn test_shift_left() {
-        let mut v = vec![1, 2, 3, 4, 5];
-        shift_left(&mut v, 1);
-        assert_eq!(v, vec![2, 3, 4, 5]);
-
-        let mut v = vec![1, 2, 3, 4, 5];
-        shift_left(&mut v, 4);
-        assert_eq!(v, vec![5]);
-    }
 
     fn get_memtable() -> MemTable {
         let mut mt = MemTable::new(options::for_test().cmp);

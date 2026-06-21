@@ -33,7 +33,7 @@ fn read_footer(f: &dyn RandomAccess, size: usize) -> Result<Footer> {
 
 #[derive(Clone)]
 pub struct Table {
-    file: Rc<Box<dyn RandomAccess>>,
+    file: Rc<dyn RandomAccess>,
     file_size: usize,
     cache_id: cache::CacheID,
 
@@ -50,17 +50,15 @@ impl Table {
     fn new_raw(
         opt: Options,
         block_cache: Shared<Cache<Block>>,
-        file: Rc<Box<dyn RandomAccess>>,
+        file: Rc<dyn RandomAccess>,
         size: usize,
     ) -> Result<Table> {
-        let footer = read_footer(file.as_ref().as_ref(), size)?;
-        let indexblock =
-            table_block::read_table_block(opt.clone(), file.as_ref().as_ref(), &footer.index)?;
+        let footer = read_footer(&*file, size)?;
+        let indexblock = table_block::read_table_block(opt.clone(), &*file, &footer.index)?;
         let metaindexblock =
-            table_block::read_table_block(opt.clone(), file.as_ref().as_ref(), &footer.meta_index)?;
+            table_block::read_table_block(opt.clone(), &*file, &footer.meta_index)?;
 
-        let filter_block_reader =
-            Table::read_filter_block(&metaindexblock, file.as_ref().as_ref(), &opt)?;
+        let filter_block_reader = Table::read_filter_block(&metaindexblock, &*file, &opt)?;
         let cache_id = block_cache.borrow_mut().new_cache_id();
 
         Ok(Table {
@@ -116,7 +114,7 @@ impl Table {
     pub fn new(
         mut opt: Options,
         block_cache: Shared<Cache<Block>>,
-        file: Rc<Box<dyn RandomAccess>>,
+        file: Rc<dyn RandomAccess>,
         size: usize,
     ) -> Result<Table> {
         opt.cmp = Rc::new(InternalKeyCmp(opt.cmp.clone()));
@@ -145,9 +143,7 @@ impl Table {
             return Ok(block.clone());
         }
 
-        // Two times as_ref(): First time to get a ref from Rc<>, then one from Box<>.
-        let b =
-            table_block::read_table_block(self.opt.clone(), self.file.as_ref().as_ref(), location)?;
+        let b = table_block::read_table_block(self.opt.clone(), &*self.file, location)?;
 
         // insert a cheap copy (Rc). Charge the block its byte size, matching C++ `block->size()`.
         let charge = b.len();
@@ -472,8 +468,8 @@ mod tests {
         (d, size)
     }
 
-    fn wrap_buffer(src: Vec<u8>) -> Rc<Box<dyn RandomAccess>> {
-        Rc::new(Box::new(src))
+    fn wrap_buffer(src: Vec<u8>) -> Rc<dyn RandomAccess> {
+        Rc::new(src)
     }
 
     #[test]

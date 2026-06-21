@@ -96,7 +96,8 @@ impl TableCache {
         if file_size == 0 {
             return err(StatusCode::InvalidData, "file is empty");
         }
-        let file = Rc::new(self.opts.env.open_random_access_file(path)?);
+        let file: Rc<dyn crate::env::RandomAccess> =
+            Rc::from(self.opts.env.open_random_access_file(path)?);
         let table = Table::new(self.opts.clone(), self.block_cache.clone(), file, file_size)?;
         // The table cache bounds the number of open table files, so each table is charged 1 and the
         // cache capacity (`entries`) acts as a max entry count.

@@ -12,8 +12,6 @@ use std::iter::FromIterator;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
-type FileDescriptor = i32;
-
 /// Process-wide table of currently-locked file paths.
 ///
 /// POSIX advisory locks (`fcntl`/`flock`, used here via `fs2`) are *per
