@@ -99,7 +99,7 @@ pub struct TableBuilder<Dst: Write> {
 
 impl<Dst: Write> TableBuilder<Dst> {
     pub fn new_no_filter(mut opt: Options, dst: Dst) -> TableBuilder<Dst> {
-        opt.filter_policy = Rc::new(Box::new(NoFilterPolicy::new()));
+        opt.filter_policy = Rc::new(NoFilterPolicy::new());
         TableBuilder::new(opt, dst)
     }
 }
@@ -112,7 +112,7 @@ impl<Dst: Write> TableBuilder<Dst> {
     /// in an InternalFilterPolicy.
     pub fn new(mut opt: Options, dst: Dst) -> TableBuilder<Dst> {
         opt.cmp = Rc::new(InternalKeyCmp(opt.cmp.clone()));
-        opt.filter_policy = Rc::new(Box::new(InternalFilterPolicy::new(opt.filter_policy)));
+        opt.filter_policy = Rc::new(InternalFilterPolicy::new(opt.filter_policy));
         TableBuilder::new_raw(opt, dst)
     }
 

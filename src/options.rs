@@ -82,7 +82,7 @@ impl Default for Options {
             reuse_manifest: true,
             compressor: 0,
             compressor_list: Rc::new(CompressorList::default()),
-            filter_policy: Rc::new(Box::new(filter::BloomPolicy::new(DEFAULT_BITS_PER_KEY))),
+            filter_policy: Rc::new(filter::BloomPolicy::new(DEFAULT_BITS_PER_KEY)),
         }
     }
 }

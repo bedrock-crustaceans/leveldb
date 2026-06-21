@@ -15,9 +15,9 @@ pub trait FilterPolicy {
     fn key_may_match(&self, key: &[u8], filter: &[u8]) -> bool;
 }
 
-/// A boxed and refcounted filter policy (reference-counted because a Box with unsized content
-/// couldn't be cloned otherwise)
-pub type BoxedFilterPolicy = Rc<Box<dyn FilterPolicy>>;
+/// A refcounted filter policy (reference-counted so it can be easily cloned and nested; `Rc`
+/// stores the unsized trait object directly).
+pub type BoxedFilterPolicy = Rc<dyn FilterPolicy>;
 
 impl FilterPolicy for BoxedFilterPolicy {
     fn name(&self) -> &'static str {
@@ -258,9 +258,7 @@ mod tests {
 
     /// Creates a filter using the keys from input_data() but converted to InternalKey format.
     fn create_internalkey_filter() -> Vec<u8> {
-        let fpol = Rc::new(Box::new(InternalFilterPolicy::new(BloomPolicy::new(
-            _BITS_PER_KEY,
-        ))));
+        let fpol = Rc::new(InternalFilterPolicy::new(BloomPolicy::new(_BITS_PER_KEY)));
         let (data, offs) = input_data();
         let (mut intdata, mut intoffs) = (vec![], vec![]);
 

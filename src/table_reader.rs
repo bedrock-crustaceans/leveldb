@@ -120,9 +120,7 @@ impl Table {
         size: usize,
     ) -> Result<Table> {
         opt.cmp = Rc::new(InternalKeyCmp(opt.cmp.clone()));
-        opt.filter_policy = Rc::new(Box::new(filter::InternalFilterPolicy::new(
-            opt.filter_policy,
-        )));
+        opt.filter_policy = Rc::new(filter::InternalFilterPolicy::new(opt.filter_policy));
         Table::new_raw(opt, block_cache, file, size)
     }
 
@@ -444,7 +442,7 @@ mod tests {
         let mut opt = options::for_test();
         opt.block_restart_interval = 1;
         opt.block_size = 32;
-        opt.filter_policy = Rc::new(Box::new(BloomPolicy::new(4)));
+        opt.filter_policy = Rc::new(BloomPolicy::new(4));
 
         let mut i = 1_u64;
         let data: Vec<(Vec<u8>, &'static str)> = build_data()

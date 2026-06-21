@@ -225,7 +225,7 @@ mod tests {
 
     fn produce_filter_block() -> Vec<u8> {
         let keys = get_keys();
-        let mut bld = FilterBlockBuilder::new(Rc::new(Box::new(BloomPolicy::new(32))));
+        let mut bld = FilterBlockBuilder::new(Rc::new(BloomPolicy::new(32)));
 
         bld.start_block(0);
 
@@ -262,7 +262,7 @@ mod tests {
     #[test]
     fn test_filter_block_build_read() {
         let result = produce_filter_block();
-        let reader = FilterBlockReader::new_owned(Rc::new(Box::new(BloomPolicy::new(32))), result);
+        let reader = FilterBlockReader::new_owned(Rc::new(BloomPolicy::new(32)), result);
 
         assert_eq!(
             reader.offset_of(get_filter_index(5121, FILTER_BASE_LOG2)),
@@ -291,8 +291,7 @@ mod tests {
         // A block shorter than the 5-byte footer must not panic and must report no filters,
         // degrading every query to "may match" (true).
         for data in vec![vec![], vec![0u8], vec![0u8; 4]].into_iter() {
-            let reader =
-                FilterBlockReader::new_owned(Rc::new(Box::new(BloomPolicy::new(32))), data);
+            let reader = FilterBlockReader::new_owned(Rc::new(BloomPolicy::new(32)), data);
             assert_eq!(reader.num(), 0);
             for off in vec![0, 1024, 5000].into_iter() {
                 assert!(reader.key_may_match(off, b"anything"));
@@ -310,7 +309,7 @@ mod tests {
         // Overwrite the 4-byte offset-array base with a huge value.
         (0xffff_ffffu32).encode_fixed(&mut data[n - 5..n - 1]);
 
-        let reader = FilterBlockReader::new_owned(Rc::new(Box::new(BloomPolicy::new(32))), data);
+        let reader = FilterBlockReader::new_owned(Rc::new(BloomPolicy::new(32)), data);
         assert_eq!(reader.num(), 0);
         for off in vec![0, 1024, 5000, 6025].into_iter() {
             for key in get_keys().iter() {
@@ -324,7 +323,7 @@ mod tests {
     fn test_filter_block_reader_index_out_of_range() {
         // A block offset whose filter index is >= num must not OOB-read; it degrades to may-match.
         let result = produce_filter_block();
-        let reader = FilterBlockReader::new_owned(Rc::new(Box::new(BloomPolicy::new(32))), result);
+        let reader = FilterBlockReader::new_owned(Rc::new(BloomPolicy::new(32)), result);
         let n = reader.num();
         assert!(n > 0);
 
