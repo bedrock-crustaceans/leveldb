@@ -42,6 +42,8 @@ pub mod infolog;
 
 #[cfg(any(feature = "asyncdb-tokio", feature = "asyncdb-async-std"))]
 mod asyncdb;
+#[cfg(any(feature = "asyncdb-tokio", feature = "asyncdb-async-std"))]
+pub use asyncdb::AsyncIter;
 
 #[cfg(feature = "asyncdb-tokio")]
 mod asyncdb_tokio;
