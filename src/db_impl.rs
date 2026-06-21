@@ -531,6 +531,34 @@ impl DB {
 }
 
 impl DB {
+    // SIZES //
+
+    /// get_approximate_sizes returns the approximate number of bytes of file system space used
+    /// by keys in each of the given ranges. The result vector has one entry per input range.
+    ///
+    /// Note that the returned sizes measure file system space usage, so if the user data
+    /// compresses by a factor of ten, the returned sizes will be one-tenth the size of the
+    /// corresponding user data size. Also, the sizes only reflect on-disk SSTable data; keys
+    /// that exist solely in the memtable will not contribute to the returned sizes.
+    pub fn get_approximate_sizes(&self, ranges: &[(&[u8], &[u8])]) -> Vec<u64> {
+        let current = self.current();
+        let vset = self.vset.borrow();
+        ranges
+            .iter()
+            .map(|(start, limit)| {
+                let start_ikey = LookupKey::new(start, MAX_SEQUENCE_NUMBER);
+                let limit_ikey = LookupKey::new(limit, MAX_SEQUENCE_NUMBER);
+                let start_offset =
+                    vset.approximate_offset(&current, start_ikey.internal_key()) as u64;
+                let limit_offset =
+                    vset.approximate_offset(&current, limit_ikey.internal_key()) as u64;
+                limit_offset.saturating_sub(start_offset)
+            })
+            .collect()
+    }
+}
+
+impl DB {
     // ITERATOR //
 
     /// new_iter returns a DBIterator over the current state of the database. The iterator will not
@@ -2005,6 +2033,59 @@ mod tests {
             );
             assert_eq!(None, db.get_at(&ss, b"xx2").unwrap());
         }
+    }
+
+    #[test]
+    fn test_db_impl_get_approximate_sizes() {
+        let (db, _opt) = build_db();
+
+        // build_db creates a DB with SSTable files spanning keys from "aaa" to "gda"
+        // across multiple levels. These are on-disk tables so approximate_offset should
+        // report non-zero sizes.
+
+        // A range covering all keys should have a non-zero approximate size.
+        let sizes = db.get_approximate_sizes(&[(b"aaa", b"zzz")]);
+        assert_eq!(sizes.len(), 1);
+        assert!(
+            sizes[0] > 0,
+            "expected non-zero size for range covering all data, got {}",
+            sizes[0]
+        );
+
+        // A range well before all data should return 0.
+        let sizes = db.get_approximate_sizes(&[(b"000", b"000")]);
+        assert_eq!(sizes.len(), 1);
+        assert_eq!(sizes[0], 0);
+
+        // Multiple expanding ranges: each successive range covers more data, so the
+        // approximate sizes should be monotonically non-decreasing.
+        let sizes = db.get_approximate_sizes(&[
+            (b"aaa" as &[u8], b"bbb" as &[u8]),
+            (b"aaa", b"eee"),
+            (b"aaa", b"zzz"),
+        ]);
+        assert_eq!(sizes.len(), 3);
+        assert!(
+            sizes[0] <= sizes[1],
+            "expected monotonic sizes: {} <= {}",
+            sizes[0],
+            sizes[1]
+        );
+        assert!(
+            sizes[1] <= sizes[2],
+            "expected monotonic sizes: {} <= {}",
+            sizes[1],
+            sizes[2]
+        );
+
+        // Empty ranges (start == limit) should return 0.
+        let sizes = db.get_approximate_sizes(&[(b"ccc", b"ccc")]);
+        assert_eq!(sizes.len(), 1);
+        assert_eq!(sizes[0], 0);
+
+        // Passing an empty slice of ranges should return an empty vector.
+        let sizes = db.get_approximate_sizes(&[]);
+        assert!(sizes.is_empty());
     }
 
     #[test]

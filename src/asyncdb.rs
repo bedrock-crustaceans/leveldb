@@ -31,6 +31,7 @@ pub(crate) enum Request {
     NewIter,
     IterNext { iter: IteratorRef },
     DropIter { iter: IteratorRef },
+    GetApproximateSizes { ranges: Vec<(Vec<u8>, Vec<u8>)> },
 }
 
 /// A response received from the database thread.
@@ -42,6 +43,8 @@ pub(crate) enum Response {
     Iterator(IteratorRef),
     /// The next key/value pair from a server-side iterator, or `None` if exhausted.
     KeyValue(Option<(Vec<u8>, Vec<u8>)>),
+    /// Approximate sizes for a set of key ranges.
+    Sizes(Vec<u64>),
 }
 
 impl AsyncDB {
@@ -155,6 +158,22 @@ impl AsyncDB {
             .await?;
         match r {
             Response::OK => Ok(()),
+            Response::Error(s) => Err(s),
+            _ => Err(Status {
+                code: StatusCode::AsyncError,
+                err: "Wrong response type in AsyncDB.".to_string(),
+            }),
+        }
+    }
+
+    /// Returns the approximate number of bytes of file system space used by keys in each of the
+    /// given ranges. Each range is a `(start_key, limit_key)` pair.
+    pub async fn get_approximate_sizes(&self, ranges: Vec<(Vec<u8>, Vec<u8>)>) -> Result<Vec<u64>> {
+        let r = self
+            .process_request(Request::GetApproximateSizes { ranges })
+            .await?;
+        match r {
+            Response::Sizes(s) => Ok(s),
             Response::Error(s) => Err(s),
             _ => Err(Status {
                 code: StatusCode::AsyncError,
@@ -309,6 +328,14 @@ impl AsyncDB {
             Request::CompactRange { from, to } => {
                 let ok = db.compact_range(&from, &to);
                 send_response_result(message.resp_channel, ok);
+            }
+            Request::GetApproximateSizes { ranges } => {
+                let range_refs: Vec<(&[u8], &[u8])> = ranges
+                    .iter()
+                    .map(|(s, l)| (s.as_slice(), l.as_slice()))
+                    .collect();
+                let sizes = db.get_approximate_sizes(&range_refs);
+                send_response(message.resp_channel, Response::Sizes(sizes));
             }
             Request::NewIter => match db.new_iter() {
                 Ok(iter) => {
