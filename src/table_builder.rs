@@ -406,3 +406,42 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Arbitrary bytes fed to Footer::decode must return Some or None, never panic.
+        #[test]
+        fn footer_arbitrary_bytes_no_panic(data in proptest::collection::vec(any::<u8>(), 0..128)) {
+            // Must not panic; result is either Some(footer) or None.
+            let _ = Footer::decode(&data);
+        }
+
+        /// A correctly encoded footer must round-trip through decode.
+        #[test]
+        fn footer_roundtrip(
+            meta_off in 0u64..1_000_000,
+            meta_sz in 0u64..1_000_000,
+            ix_off in 0u64..1_000_000,
+            ix_sz in 0u64..1_000_000,
+        ) {
+            let f = Footer::new(
+                BlockHandle::new(meta_off as usize, meta_sz as usize),
+                BlockHandle::new(ix_off as usize, ix_sz as usize),
+            );
+            let mut buf = [0u8; FULL_FOOTER_LENGTH];
+            f.encode(&mut buf);
+
+            let f2 = Footer::decode(&buf).expect("round-trip decode must succeed");
+            assert_eq!(f2.meta_index.offset(), meta_off as usize);
+            assert_eq!(f2.meta_index.size(), meta_sz as usize);
+            assert_eq!(f2.index.offset(), ix_off as usize);
+            assert_eq!(f2.index.size(), ix_sz as usize);
+        }
+    }
+}

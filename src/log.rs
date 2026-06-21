@@ -594,3 +594,87 @@ mod tests {
         assert_eq!(got, vec![b"second".to_vec()]);
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::io::Cursor;
+
+    /// Upper bound on read() calls to detect infinite loops.
+    const MAX_READ_CALLS: usize = 10_000;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Arbitrary bytes interpreted as WAL data must never cause LogReader to
+        /// panic or infinite-loop. read() must terminate within a bounded number
+        /// of calls, returning Ok(0) or Err.
+        #[test]
+        fn log_reader_arbitrary_bytes_no_panic(
+            data in proptest::collection::vec(any::<u8>(), 0..2048),
+        ) {
+            let mut lr = LogReader::new(Cursor::new(&data), true);
+            let mut dst = Vec::with_capacity(256);
+            for i in 0..MAX_READ_CALLS {
+                match lr.read(&mut dst) {
+                    Ok(0) => break,
+                    Ok(_) => {} // got a record, keep reading
+                    Err(_) => break,
+                }
+                assert!(i < MAX_READ_CALLS - 1,
+                    "LogReader did not terminate within {} read() calls", MAX_READ_CALLS);
+            }
+        }
+
+        /// Arbitrary bytes with checksums disabled: the reader must still
+        /// terminate and not panic.
+        #[test]
+        fn log_reader_arbitrary_bytes_no_checksum(
+            data in proptest::collection::vec(any::<u8>(), 0..2048),
+        ) {
+            let mut lr = LogReader::new(Cursor::new(&data), false);
+            let mut dst = Vec::with_capacity(256);
+            for i in 0..MAX_READ_CALLS {
+                match lr.read(&mut dst) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                assert!(i < MAX_READ_CALLS - 1,
+                    "LogReader did not terminate within {} read() calls", MAX_READ_CALLS);
+            }
+        }
+
+        /// Roundtrip: write arbitrary non-empty records with LogWriter, then
+        /// read them back with LogReader and verify equality.
+        /// (Empty records are excluded because read() returns Ok(0) for both EOF
+        /// and a zero-length record, making them indistinguishable by API
+        /// contract.)
+        #[test]
+        fn log_roundtrip(
+            records in proptest::collection::vec(
+                proptest::collection::vec(any::<u8>(), 1..256),
+                0..20
+            ),
+        ) {
+            let mut lw = LogWriter::new(Vec::new());
+            for r in records.iter() {
+                lw.add_record(r).expect("write must succeed");
+            }
+            let buf = lw.dst;
+
+            let mut lr = LogReader::new(Cursor::new(&buf), true);
+            let mut dst = Vec::new();
+            let mut recovered = Vec::new();
+            loop {
+                match lr.read(&mut dst) {
+                    Ok(0) => break,
+                    Ok(_) => recovered.push(dst.clone()),
+                    Err(e) => panic!("roundtrip read error: {}", e),
+                }
+            }
+            assert_eq!(recovered, records);
+        }
+    }
+}

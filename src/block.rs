@@ -712,3 +712,88 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use crate::block_builder::BlockBuilder;
+    use crate::options;
+    use crate::types::LdbIterator;
+    use proptest::prelude::*;
+
+    /// Upper bound on iterations to detect infinite loops.
+    const MAX_ITER: usize = 100_000;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Arbitrary bytes interpreted as a block must never panic, underflow, OOB, or
+        /// infinite-loop when iterated, seeked, or walked backwards.
+        #[test]
+        fn block_arbitrary_bytes_no_panic(
+            data in proptest::collection::vec(any::<u8>(), 0..1024),
+            seek_key in proptest::collection::vec(any::<u8>(), 0..64),
+        ) {
+            let block = Block::new(options::for_test(), data.into());
+            let mut it = block.iter();
+
+            // Forward iteration with bounded count.
+            let mut count = 0;
+            while it.next().is_some() {
+                count += 1;
+                assert!(count <= MAX_ITER, "forward iteration did not terminate");
+            }
+
+            // seek to arbitrary key.
+            it.seek(&seek_key);
+            count = 0;
+            while it.next().is_some() {
+                count += 1;
+                assert!(count <= MAX_ITER, "post-seek iteration did not terminate");
+            }
+
+            // seek_to_last + prev traversal.
+            it.seek_to_last();
+            count = 0;
+            while it.prev() {
+                count += 1;
+                assert!(count <= MAX_ITER, "prev traversal did not terminate");
+            }
+        }
+
+        /// Roundtrip: build a valid block from arbitrary sorted, deduplicated KV pairs,
+        /// then read back and verify equality.
+        #[test]
+        fn block_roundtrip(
+            kvs in proptest::collection::vec(
+                (proptest::collection::vec(any::<u8>(), 1..64),
+                 proptest::collection::vec(any::<u8>(), 0..64)),
+                0..50
+            ),
+        ) {
+            // Sort and deduplicate keys (BlockBuilder requires strictly increasing keys).
+            let mut sorted: Vec<(Vec<u8>, Vec<u8>)> = kvs;
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            sorted.dedup_by(|a, b| a.0 == b.0);
+
+            let opt = options::for_test();
+            let mut builder = BlockBuilder::new(opt.clone());
+            for (k, v) in sorted.iter() {
+                builder.add(k, v);
+            }
+            let contents = builder.finish();
+            let block = Block::new(opt, contents);
+            let mut it = block.iter();
+
+            let mut recovered = Vec::new();
+            while let Some((k, v)) = it.next() {
+                recovered.push((k, v));
+            }
+            assert_eq!(recovered.len(), sorted.len());
+            for (i, (k, v)) in recovered.into_iter().enumerate() {
+                assert_eq!(k, sorted[i].0);
+                assert_eq!(v, sorted[i].1);
+            }
+        }
+    }
+}

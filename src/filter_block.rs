@@ -335,3 +335,30 @@ mod tests {
         assert!(reader.key_may_match(huge_offset, b"somerandomkey"));
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use crate::filter::BloomPolicy;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Arbitrary bytes interpreted as a filter block must never panic.
+        /// key_may_match returns a bool; the only hard requirement is no panic.
+        #[test]
+        fn filter_block_arbitrary_bytes_no_panic(
+            data in proptest::collection::vec(any::<u8>(), 0..512),
+            key in proptest::collection::vec(any::<u8>(), 0..64),
+            blk_offset in 0usize..100_000,
+        ) {
+            let reader = FilterBlockReader::new_owned(
+                Rc::new(BloomPolicy::new(10)),
+                data,
+            );
+            // Must not panic; result is just a bool.
+            let _ = reader.key_may_match(blk_offset, &key);
+        }
+    }
+}

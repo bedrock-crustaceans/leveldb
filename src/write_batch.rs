@@ -391,3 +391,84 @@ mod tests {
         assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use crate::memtable::MemTable;
+    use crate::options;
+    use proptest::prelude::*;
+
+    fn memtable_for_test() -> MemTable {
+        MemTable::new(options::for_test().cmp)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Arbitrary bytes fed into a WriteBatch via set_contents must never
+        /// panic. count(), sequence(), iterate, and insert_into_memtable may
+        /// return errors but must not panic.
+        #[test]
+        fn write_batch_arbitrary_bytes_no_panic(
+            data in proptest::collection::vec(any::<u8>(), 0..512),
+        ) {
+            let mut b = WriteBatch::new();
+            b.set_contents(&data);
+
+            // These accessors must not panic on short/corrupt data.
+            let _ = b.count();
+            let _ = b.sequence();
+
+            // Iterate: each item is Ok or Err, never panics.
+            for entry in b.iter() {
+                let _ = entry;
+            }
+
+            // insert_into_memtable: Ok or Err, never panics.
+            let mut mt = memtable_for_test();
+            let _ = b.insert_into_memtable(1, &mut mt);
+        }
+
+        /// Roundtrip: build a batch from arbitrary key-value puts and deletes,
+        /// encode it, set_contents back, and verify iteration reproduces the
+        /// same entries.
+        #[test]
+        fn write_batch_roundtrip(
+            ops in proptest::collection::vec(
+                (any::<bool>(),
+                 proptest::collection::vec(any::<u8>(), 0..64),
+                 proptest::collection::vec(any::<u8>(), 0..64)),
+                0..30
+            ),
+        ) {
+            let mut b = WriteBatch::new();
+            let mut expected: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+
+            for (is_put, k, v) in ops.iter() {
+                if *is_put {
+                    b.put(k, v);
+                    expected.push((k.clone(), Some(v.clone())));
+                } else {
+                    b.delete(k);
+                    expected.push((k.clone(), None));
+                }
+            }
+
+            let encoded = b.encode(42);
+
+            let mut b2 = WriteBatch::new();
+            b2.set_contents(&encoded);
+            assert_eq!(b2.count() as usize, expected.len());
+            assert_eq!(b2.sequence(), 42);
+
+            let recovered: Vec<(Vec<u8>, Option<Vec<u8>>)> = b2.iter()
+                .map(|r| {
+                    let (k, v) = r.expect("roundtrip entry must be Ok");
+                    (k.to_vec(), v.map(|v| v.to_vec()))
+                })
+                .collect();
+            assert_eq!(recovered, expected);
+        }
+    }
+}

@@ -420,3 +420,78 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Arbitrary bytes fed to parse_memtable_key must never panic or
+        /// underflow. The result is a tuple; any values are acceptable.
+        #[test]
+        fn parse_memtable_key_arbitrary_no_panic(
+            data in proptest::collection::vec(any::<u8>(), 0..256),
+        ) {
+            let _ = parse_memtable_key(&data);
+        }
+
+        /// Arbitrary u64 fed to parse_tag must never panic.
+        #[test]
+        fn parse_tag_arbitrary_no_panic(tag in any::<u64>()) {
+            let _ = parse_tag(tag);
+        }
+
+        /// Arbitrary bytes fed to parse_internal_key must never panic or
+        /// underflow.
+        #[test]
+        fn parse_internal_key_arbitrary_no_panic(
+            data in proptest::collection::vec(any::<u8>(), 0..256),
+        ) {
+            let _ = parse_internal_key(&data);
+        }
+
+        /// Arbitrary bytes fed to cmp_memtable_key must never panic.
+        #[test]
+        fn cmp_memtable_key_arbitrary_no_panic(
+            a in proptest::collection::vec(any::<u8>(), 0..128),
+            b in proptest::collection::vec(any::<u8>(), 0..128),
+        ) {
+            use crate::cmp::DefaultCmp;
+            let cmp = DefaultCmp;
+            let _ = cmp_memtable_key(&cmp, &a, &b);
+        }
+
+        /// Arbitrary bytes fed to cmp_internal_key must never panic.
+        #[test]
+        fn cmp_internal_key_arbitrary_no_panic(
+            a in proptest::collection::vec(any::<u8>(), 0..128),
+            b in proptest::collection::vec(any::<u8>(), 0..128),
+        ) {
+            use crate::cmp::DefaultCmp;
+            let cmp = DefaultCmp;
+            let _ = cmp_internal_key(&cmp, &a, &b);
+        }
+
+        /// Roundtrip: build_memtable_key then parse_memtable_key must recover
+        /// the original user key, value, and tag.
+        #[test]
+        fn memtable_key_roundtrip(
+            key in proptest::collection::vec(any::<u8>(), 0..64),
+            value in proptest::collection::vec(any::<u8>(), 0..64),
+            seq in 0u64..MAX_SEQUENCE_NUMBER,
+            is_value in any::<bool>(),
+        ) {
+            let vt = if is_value { ValueType::TypeValue } else { ValueType::TypeDeletion };
+            let mk = build_memtable_key(&key, &value, vt, seq);
+            let (ulen, uoff, tag, vlen, voff) = parse_memtable_key(&mk);
+            assert_eq!(&mk[uoff..uoff + ulen], key.as_slice());
+            assert_eq!(&mk[voff..voff + vlen], value.as_slice());
+            let (parsed_vt, parsed_seq) = parse_tag(tag).expect("tag must round-trip");
+            assert_eq!(parsed_vt, vt);
+            assert_eq!(parsed_seq, seq);
+        }
+    }
+}
