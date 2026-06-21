@@ -188,7 +188,7 @@ mod tests {
     #[test]
     fn test_memtable_parse_tag() {
         let tag = (12345 << 8) | 1;
-        assert_eq!(parse_tag(tag), (ValueType::TypeValue, 12345));
+        assert_eq!(parse_tag(tag), Some((ValueType::TypeValue, 12345)));
     }
 
     #[test]

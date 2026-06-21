@@ -307,9 +307,10 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
-    fn test_cmp_memtablekeycmp_panics() {
+    fn test_cmp_memtablekeycmp_corrupt_keys_no_panic() {
+        // Malformed memtable keys (here a claimed key length of 1, smaller than the 8-byte tag)
+        // must not panic/underflow; cmp_memtable_key falls back to a raw byte comparison.
         let cmp = MemtableKeyCmp(Rc::new(DefaultCmp));
-        cmp.cmp(&[1, 2, 3], &[4, 5, 6]);
+        assert_eq!(Ordering::Less, cmp.cmp(&[1, 2, 3], &[4, 5, 6]));
     }
 }

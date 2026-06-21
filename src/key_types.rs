@@ -1,5 +1,5 @@
 use crate::cmp::Cmp;
-use crate::types::SequenceNumber;
+use crate::types::{SequenceNumber, MAX_SEQUENCE_NUMBER};
 
 use std::cmp::Ordering;
 use std::io::Write;
@@ -49,6 +49,12 @@ impl LookupKey {
     }
 
     pub fn new_full(k: UserKey, s: SequenceNumber, t: ValueType) -> LookupKey {
+        // The sequence number is packed into the upper 56 bits of the tag (see
+        // build_memtable_key); a value larger than MAX_SEQUENCE_NUMBER would overflow into
+        // the type byte and corrupt both fields. This is an internal invariant (sequence
+        // numbers are assigned by the DB, never by external data), so a debug_assert mirrors
+        // C++ LevelDB's PackSequenceAndType assertion without a release-mode panic.
+        debug_assert!(s <= MAX_SEQUENCE_NUMBER);
         let mut key = Vec::new();
         let internal_keylen = k.len() + U64_SPACE;
         key.resize(k.len() + internal_keylen.required_space() + U64_SPACE, 0);
@@ -86,15 +92,19 @@ impl LookupKey {
     }
 }
 
-/// Parses a tag into (type, sequence number)
-pub fn parse_tag(tag: u64) -> (ValueType, u64) {
+/// Parses a tag into (type, sequence number). Returns `None` if the type byte does not
+/// correspond to a known `ValueType`, mirroring C++ LevelDB's `ParseInternalKey`, which rejects
+/// any byte greater than `kTypeValue`. The sequence number is always recoverable from the upper
+/// 56 bits, so callers that only need the sequence (e.g. comparators) can fall back to `tag >> 8`.
+pub fn parse_tag(tag: u64) -> Option<(ValueType, u64)> {
     let seq = tag >> 8;
     let typ = tag & 0xff;
 
     match typ {
-        0 => (ValueType::TypeDeletion, seq),
-        1 => (ValueType::TypeValue, seq),
-        _ => (ValueType::TypeValue, seq),
+        0 => Some((ValueType::TypeDeletion, seq)),
+        1 => Some((ValueType::TypeValue, seq)),
+        // Any other type byte indicates corruption; do not silently treat it as a value.
+        _ => None,
     }
 }
 
@@ -109,6 +119,10 @@ pub fn build_memtable_key(key: &[u8], value: &[u8], t: ValueType, seq: SequenceN
     // The format is: [key_size: varint32, key_data: [u8], flags: u64, value_size: varint32,
     // value_data: [u8]]
 
+    // See LookupKey::new_full: seq is packed into the upper 56 bits of the tag, so a value
+    // exceeding MAX_SEQUENCE_NUMBER would overflow into the type byte. Sequence numbers are an
+    // internal, DB-assigned invariant, so a debug_assert mirrors C++ PackSequenceAndType.
+    debug_assert!(seq <= MAX_SEQUENCE_NUMBER);
     let keysize = key.len() + U64_SPACE;
     let valsize = value.len();
     let mut buf =
@@ -132,37 +146,71 @@ pub fn build_memtable_key(key: &[u8], value: &[u8], t: ValueType, seq: SequenceN
 /// If the key only contains (keylen, key, tag), the vallen and val offset return values will be
 /// meaningless.
 pub fn parse_memtable_key(mkey: MemtableKey) -> (usize, usize, u64, usize, usize) {
-    let (keylen, mut i): (usize, usize) = VarInt::decode_var(mkey).unwrap();
+    // A well-formed memtable key always carries an internal key of at least U64_SPACE (the tag),
+    // so keylen >= 8. Truncated or corrupt input could violate this; guard against varint failure
+    // and usize underflow instead of unwrapping/panicking. On corruption we return a degenerate
+    // all-zero parse, which is the least-surprising safe behavior for the infallible callers (the
+    // resulting empty user key simply won't match a lookup). C++ LevelDB's ParseInternalKey
+    // likewise returns false (skipping the entry) rather than aborting.
+    let (keylen, i): (usize, usize) = match VarInt::decode_var(mkey) {
+        Some(v) => v,
+        None => return (0, 0, 0, 0, 0),
+    };
+    // keylen counts the user key plus the 8-byte tag.
+    if keylen < U64_SPACE {
+        return (0, 0, 0, 0, 0);
+    }
+    let userkeylen = keylen - U64_SPACE;
     let keyoff = i;
-    i += keylen - 8;
+    let mut i = i + userkeylen;
 
-    if mkey.len() > i {
-        let tag = FixedInt::decode_fixed(&mkey[i..i + 8]);
-        i += 8;
-        let (vallen, j): (usize, usize) = VarInt::decode_var(&mkey[i..]).unwrap();
+    // The tag must be fully present to read a value; otherwise treat as a key-only memtable key.
+    if mkey.len() >= i + U64_SPACE {
+        let tag = FixedInt::decode_fixed(&mkey[i..i + U64_SPACE]);
+        i += U64_SPACE;
+        let (vallen, j): (usize, usize) = match VarInt::decode_var(&mkey[i..]) {
+            Some(v) => v,
+            None => return (userkeylen, keyoff, tag, 0, 0),
+        };
         i += j;
         let valoff = i;
-        (keylen - 8, keyoff, tag, vallen, valoff)
+        (userkeylen, keyoff, tag, vallen, valoff)
     } else {
-        (keylen - 8, keyoff, 0, 0, 0)
+        (userkeylen, keyoff, 0, 0, 0)
     }
 }
 
 /// cmp_memtable_key efficiently compares two memtable keys by only parsing what's actually needed.
 pub fn cmp_memtable_key(ucmp: &dyn Cmp, a: MemtableKey<'_>, b: MemtableKey<'_>) -> Ordering {
-    let (alen, aoff): (usize, usize) = VarInt::decode_var(a).unwrap();
-    let (blen, boff): (usize, usize) = VarInt::decode_var(b).unwrap();
-    let userkey_a = &a[aoff..aoff + alen - 8];
-    let userkey_b = &b[boff..boff + blen - 8];
+    // This is invoked from the comparator (which must return an Ordering), so it cannot surface a
+    // Corruption. We guard against truncated varints and usize underflow and fall back to a raw
+    // byte comparison for malformed keys rather than panicking.
+    let (alen, aoff): (usize, usize) = match VarInt::decode_var(a) {
+        Some(v) if v.0 >= U64_SPACE => v,
+        _ => return a.cmp(b),
+    };
+    let (blen, boff): (usize, usize) = match VarInt::decode_var(b) {
+        Some(v) if v.0 >= U64_SPACE => v,
+        _ => return a.cmp(b),
+    };
+    let auend = aoff + alen - U64_SPACE;
+    let buend = boff + blen - U64_SPACE;
+    if auend > a.len() || aoff + alen > a.len() || buend > b.len() || boff + blen > b.len() {
+        return a.cmp(b);
+    }
+    let userkey_a = &a[aoff..auend];
+    let userkey_b = &b[boff..buend];
 
     match ucmp.cmp(userkey_a, userkey_b) {
         Ordering::Less => Ordering::Less,
         Ordering::Greater => Ordering::Greater,
         Ordering::Equal => {
-            let atag = FixedInt::decode_fixed(&a[aoff + alen - 8..aoff + alen]);
-            let btag = FixedInt::decode_fixed(&b[boff + blen - 8..boff + blen]);
-            let (_, aseq) = parse_tag(atag);
-            let (_, bseq) = parse_tag(btag);
+            let atag: u64 = FixedInt::decode_fixed(&a[auend..aoff + alen]);
+            let btag: u64 = FixedInt::decode_fixed(&b[buend..boff + blen]);
+            // Only the sequence number matters for tie-breaking; recover it directly so a corrupt
+            // type byte doesn't affect ordering.
+            let aseq = atag >> 8;
+            let bseq = btag >> 8;
 
             // reverse!
             bseq.cmp(&aseq)
@@ -172,23 +220,38 @@ pub fn cmp_memtable_key(ucmp: &dyn Cmp, a: MemtableKey<'_>, b: MemtableKey<'_>) 
 
 /// Parse a key in InternalKey format.
 pub fn parse_internal_key(ikey: InternalKey) -> (ValueType, SequenceNumber, UserKey) {
-    if ikey.is_empty() {
+    // An internal key shorter than the 8-byte tag is corrupt/truncated. Like C++
+    // ParseInternalKey (which returns false), we can't propagate an error from this infallible
+    // signature, so we return an empty user key tagged as a deletion: the safe behavior is to
+    // treat unparseable data as a tombstone (hidden) rather than serving it as a value.
+    if ikey.len() < U64_SPACE {
         return (ValueType::TypeDeletion, 0, &ikey[0..0]);
     }
-    assert!(ikey.len() >= 8);
-    let (typ, seq) = parse_tag(FixedInt::decode_fixed(&ikey[ikey.len() - 8..]));
-    (typ, seq, &ikey[0..ikey.len() - 8])
+    let tag = FixedInt::decode_fixed(&ikey[ikey.len() - U64_SPACE..]);
+    // An unknown type byte is corruption; recover the sequence number but report the entry as a
+    // deletion so it is skipped instead of surfaced as a value.
+    let (typ, seq) = parse_tag(tag).unwrap_or((ValueType::TypeDeletion, tag >> 8));
+    (typ, seq, &ikey[0..ikey.len() - U64_SPACE])
 }
 
 /// cmp_internal_key efficiently compares keys in InternalKey format by only parsing the parts that
 /// are actually needed for a comparison.
 pub fn cmp_internal_key(ucmp: &dyn Cmp, a: InternalKey<'_>, b: InternalKey<'_>) -> Ordering {
-    match ucmp.cmp(&a[0..a.len() - 8], &b[0..b.len() - 8]) {
+    // Invoked from a comparator, so it can't surface Corruption. Guard against keys shorter than
+    // the 8-byte tag (which would underflow) by falling back to a raw byte comparison.
+    if a.len() < U64_SPACE || b.len() < U64_SPACE {
+        return a.cmp(b);
+    }
+    match ucmp.cmp(&a[0..a.len() - U64_SPACE], &b[0..b.len() - U64_SPACE]) {
         Ordering::Less => Ordering::Less,
         Ordering::Greater => Ordering::Greater,
         Ordering::Equal => {
-            let seqa = parse_tag(FixedInt::decode_fixed(&a[a.len() - 8..])).1;
-            let seqb = parse_tag(FixedInt::decode_fixed(&b[b.len() - 8..])).1;
+            // Only the sequence number is needed for tie-breaking; read it directly so a corrupt
+            // type byte doesn't matter.
+            let atag: u64 = FixedInt::decode_fixed(&a[a.len() - U64_SPACE..]);
+            let btag: u64 = FixedInt::decode_fixed(&b[b.len() - U64_SPACE..]);
+            let seqa = atag >> 8;
+            let seqb = btag >> 8;
             // reverse comparison!
             seqb.cmp(&seqa)
         }
@@ -257,6 +320,103 @@ mod tests {
                 231
             ),
             vec![11, 97, 98, 99, 0, 231, 0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    // Bug A: parse_memtable_key must not panic/underflow on truncated or corrupt input.
+    #[test]
+    fn test_parse_memtable_key_truncated() {
+        // Empty buffer: varint decode fails -> degenerate, no panic.
+        assert_eq!(parse_memtable_key(&[]), (0, 0, 0, 0, 0));
+        // A claimed keylen < 8 would underflow `keylen - 8` in the old code.
+        assert_eq!(parse_memtable_key(&[3, 1, 2, 3]), (0, 0, 0, 0, 0));
+        // keylen says 8 (user key empty + tag) but the tag bytes are missing: key-only result,
+        // no panic.
+        let (ulen, _, tag, vlen, _) = parse_memtable_key(&[8, 1, 2, 3]);
+        assert_eq!((ulen, tag, vlen), (0, 0, 0));
+    }
+
+    #[test]
+    fn test_parse_memtable_key_truncated_varint() {
+        // A varint with the continuation bit set on every byte never terminates -> decode_var
+        // returns None; old code unwrapped and panicked.
+        assert_eq!(
+            parse_memtable_key(&[0xff, 0xff, 0xff, 0xff, 0xff]),
+            (0, 0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn test_parse_memtable_key_valid_roundtrip() {
+        let mk = build_memtable_key(
+            "abc".as_bytes(),
+            "123".as_bytes(),
+            ValueType::TypeValue,
+            231,
+        );
+        let (ulen, uoff, tag, vlen, voff) = parse_memtable_key(&mk);
+        assert_eq!(&mk[uoff..uoff + ulen], "abc".as_bytes());
+        assert_eq!(&mk[voff..voff + vlen], "123".as_bytes());
+        assert_eq!(parse_tag(tag), Some((ValueType::TypeValue, 231)));
+    }
+
+    // Bug B: parse_tag must reject unknown type bytes as corruption, not coerce to TypeValue.
+    #[test]
+    fn test_parse_tag_unknown_type_is_corruption() {
+        assert_eq!(parse_tag((5 << 8) | 0), Some((ValueType::TypeDeletion, 5)));
+        assert_eq!(parse_tag((5 << 8) | 1), Some((ValueType::TypeValue, 5)));
+        // Any other type byte -> None (corruption), not a silent TypeValue.
+        assert_eq!(parse_tag((5 << 8) | 2), None);
+        assert_eq!(parse_tag((5 << 8) | 0xff), None);
+    }
+
+    #[test]
+    fn test_parse_internal_key_corrupt_tag_hidden_as_deletion() {
+        // user key "ab" + tag with bogus type byte 0x42.
+        let mut ikey = b"ab".to_vec();
+        ikey.extend_from_slice(&((7u64 << 8) | 0x42).encode_fixed_vec());
+        let (typ, seq, ukey) = parse_internal_key(&ikey);
+        assert_eq!(typ, ValueType::TypeDeletion);
+        assert_eq!(seq, 7);
+        assert_eq!(ukey, b"ab");
+    }
+
+    #[test]
+    fn test_parse_internal_key_truncated() {
+        // shorter than the 8-byte tag -> safe deletion, no panic.
+        let (typ, seq, ukey) = parse_internal_key(&[1, 2, 3]);
+        assert_eq!(typ, ValueType::TypeDeletion);
+        assert_eq!(seq, 0);
+        assert!(ukey.is_empty());
+    }
+
+    // Bug C: the maximum sequence number (2^56 - 1) packs without clobbering the type byte.
+    #[test]
+    fn test_max_sequence_number_packs_cleanly() {
+        let mk = build_memtable_key(
+            "k".as_bytes(),
+            "v".as_bytes(),
+            ValueType::TypeValue,
+            MAX_SEQUENCE_NUMBER,
+        );
+        let (_, _, tag, _, _) = parse_memtable_key(&mk);
+        // The type byte must be preserved and the sequence intact.
+        assert_eq!(
+            parse_tag(tag),
+            Some((ValueType::TypeValue, MAX_SEQUENCE_NUMBER))
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    #[cfg(debug_assertions)]
+    fn test_sequence_number_over_max_rejected() {
+        // One past the maximum would overflow into the type byte; debug_assert catches it.
+        build_memtable_key(
+            "k".as_bytes(),
+            "v".as_bytes(),
+            ValueType::TypeValue,
+            MAX_SEQUENCE_NUMBER + 1,
         );
     }
 }
