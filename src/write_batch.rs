@@ -1,3 +1,4 @@
+use crate::error::{err, Result, StatusCode};
 use crate::integer_encoding::{FixedInt, VarInt, VarIntWriter};
 use crate::key_types::ValueType;
 use crate::memtable::MemTable;
@@ -74,7 +75,15 @@ impl WriteBatch {
     }
 
     /// Returns how many operations are in a batch.
+    ///
+    /// The count lives in a fixed header slot. On a buffer too short to contain
+    /// the header (only possible for an externally-supplied, corrupt batch) this
+    /// returns 0 rather than panicking; the iterate path additionally
+    /// cross-checks this value and surfaces a `Corruption` error.
     pub fn count(&self) -> u32 {
+        if self.entries.len() < HEADER_SIZE {
+            return 0;
+        }
         u32::decode_fixed(&self.entries[COUNT_OFFSET..COUNT_OFFSET + 4])
     }
 
@@ -82,7 +91,14 @@ impl WriteBatch {
         s.encode_fixed(&mut self.entries[SEQNUM_OFFSET..SEQNUM_OFFSET + 8]);
     }
 
+    /// Returns the sequence number stored in the batch header.
+    ///
+    /// As with `count()`, a buffer too short to contain the header yields 0
+    /// instead of panicking.
     pub fn sequence(&self) -> SequenceNumber {
+        if self.entries.len() < HEADER_SIZE {
+            return 0;
+        }
         u64::decode_fixed(&self.entries[SEQNUM_OFFSET..SEQNUM_OFFSET + 8])
     }
 
@@ -93,14 +109,31 @@ impl WriteBatch {
         }
     }
 
-    pub fn insert_into_memtable(&self, mut seq: SequenceNumber, mt: &mut MemTable) {
-        for (k, v) in self.iter() {
+    /// Decodes every record in the batch and inserts it into `mt`. This is the
+    /// equivalent of C++ `WriteBatch::Iterate`: the batch may originate from
+    /// on-disk (untrusted-after-corruption) bytes during WAL replay, so any
+    /// malformed record results in a `Corruption` error rather than a panic or
+    /// a silently corrupt memtable.
+    pub fn insert_into_memtable(&self, mut seq: SequenceNumber, mt: &mut MemTable) -> Result<()> {
+        if self.entries.len() < HEADER_SIZE {
+            return err(StatusCode::Corruption, "malformed WriteBatch (too small)");
+        }
+
+        let mut found: u32 = 0;
+        for entry in self.iter() {
+            let (k, v) = entry?;
+            found += 1;
             match v {
                 Some(v_) => mt.add(seq, ValueType::TypeValue, k, v_),
                 None => mt.add(seq, ValueType::TypeDeletion, k, b""),
             }
             seq += 1;
         }
+
+        if found != self.count() {
+            return err(StatusCode::Corruption, "WriteBatch has wrong count");
+        }
+        Ok(())
     }
 
     pub fn encode(mut self, seq: SequenceNumber) -> Vec<u8> {
@@ -120,9 +153,36 @@ pub struct WriteBatchIter<'a> {
     ix: usize,
 }
 
-/// The iterator also plays the role of the decoder.
+impl<'a> WriteBatchIter<'a> {
+    /// Reads a length-prefixed slice starting at `self.ix`, advancing `ix` past
+    /// it. Returns `Corruption` (rather than panicking or underflowing) if the
+    /// varint length or the payload runs past the end of the buffer.
+    fn read_length_prefixed(&mut self) -> Result<&'a [u8]> {
+        let buf = &self.batch.entries;
+        let (len, l) = match usize::decode_var(&buf[self.ix..]) {
+            Some(x) => x,
+            None => return err(StatusCode::Corruption, "bad WriteBatch length prefix"),
+        };
+        self.ix += l;
+        // `len` is decoded from untrusted bytes and can be arbitrarily large
+        // (up to usize::MAX). Use checked arithmetic so a corrupt length prefix
+        // yields Corruption instead of overflowing (debug) or wrapping past the
+        // bounds check and panicking on the slice index (release).
+        match self.ix.checked_add(len) {
+            Some(end) if end <= buf.len() => {}
+            _ => return err(StatusCode::Corruption, "truncated WriteBatch record"),
+        }
+        let s = &buf[self.ix..self.ix + len];
+        self.ix += len;
+        Ok(s)
+    }
+}
+
+/// The iterator also plays the role of the decoder. Each item is a `Result`:
+/// decoding a malformed record yields `Err(Corruption)`. After such an error
+/// the iterator is exhausted (the byte position is no longer trustworthy).
 impl<'a> Iterator for WriteBatchIter<'a> {
-    type Item = (&'a [u8], Option<&'a [u8]>);
+    type Item = Result<(&'a [u8], Option<&'a [u8]>)>;
     fn next(&mut self) -> Option<Self::Item> {
         if self.ix >= self.batch.entries.len() {
             return None;
@@ -131,20 +191,35 @@ impl<'a> Iterator for WriteBatchIter<'a> {
         let tag = self.batch.entries[self.ix];
         self.ix += 1;
 
-        let (klen, l) = usize::decode_var(&self.batch.entries[self.ix..])?;
-        self.ix += l;
-        let k = &self.batch.entries[self.ix..self.ix + klen];
-        self.ix += klen;
-
         if tag == ValueType::TypeValue as u8 {
-            let (vlen, m) = usize::decode_var(&self.batch.entries[self.ix..])?;
-            self.ix += m;
-            let v = &self.batch.entries[self.ix..self.ix + vlen];
-            self.ix += vlen;
-
-            Some((k, Some(v)))
+            let k = match self.read_length_prefixed() {
+                Ok(k) => k,
+                Err(e) => {
+                    self.ix = self.batch.entries.len();
+                    return Some(Err(e));
+                }
+            };
+            let v = match self.read_length_prefixed() {
+                Ok(v) => v,
+                Err(e) => {
+                    self.ix = self.batch.entries.len();
+                    return Some(Err(e));
+                }
+            };
+            Some(Ok((k, Some(v))))
+        } else if tag == ValueType::TypeDeletion as u8 {
+            let k = match self.read_length_prefixed() {
+                Ok(k) => k,
+                Err(e) => {
+                    self.ix = self.batch.entries.len();
+                    return Some(Err(e));
+                }
+            };
+            Some(Ok((k, None)))
         } else {
-            Some((k, None))
+            // Any other tag is corruption; do NOT treat it as a deletion.
+            self.ix = self.batch.entries.len();
+            Some(err(StatusCode::Corruption, "unknown WriteBatch tag"))
         }
     }
 }
@@ -179,7 +254,8 @@ mod tests {
 
         let mut i = 0;
 
-        for (k, v) in b.iter() {
+        for entry in b.iter() {
+            let (k, v) = entry.unwrap();
             assert_eq!(k, entries[i].0);
 
             match v {
@@ -192,5 +268,126 @@ mod tests {
 
         assert_eq!(i, 5);
         assert_eq!(b.encode(1).len(), 49);
+    }
+
+    fn memtable_for_test() -> MemTable {
+        MemTable::new(crate::options::for_test().cmp)
+    }
+
+    /// Happy-path regression: a normal put/delete batch round-trips through the
+    /// iterator and inserts into a memtable correctly.
+    #[test]
+    fn test_insert_into_memtable_happy() {
+        let mut b = WriteBatch::new();
+        b.put(b"key1", b"val1");
+        b.delete(b"key2");
+        b.put(b"key3", b"val3");
+        assert_eq!(b.count(), 3);
+
+        let mut mt = memtable_for_test();
+        b.insert_into_memtable(10, &mut mt).unwrap();
+        // 3 entries inserted at sequence 10, 11, 12.
+        assert_eq!(mt.len(), 3);
+    }
+
+    /// (a) A too-short batch (< HEADER_SIZE bytes) reports Corruption instead of
+    /// panicking, and count()/sequence() don't panic on it either.
+    #[test]
+    fn test_short_batch_no_panic() {
+        let mut b = WriteBatch::new();
+        b.set_contents(&[0u8; 4]); // shorter than the 12-byte header
+        assert_eq!(b.count(), 0);
+        assert_eq!(b.sequence(), 0);
+
+        let mut mt = memtable_for_test();
+        let r = b.insert_into_memtable(1, &mut mt);
+        assert!(r.is_err());
+        assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
+        assert_eq!(mt.len(), 0);
+    }
+
+    /// (b) A batch with a bad tag byte reports Corruption and does NOT insert a
+    /// bogus deletion.
+    #[test]
+    fn test_bad_tag_no_silent_deletion() {
+        let mut b = WriteBatch::new();
+        b.put(b"realkey", b"realval");
+        // Append a record with an invalid tag (0xff) followed by a key.
+        {
+            let raw = b.encode(1);
+            let mut bytes = raw;
+            bytes.push(0xff); // invalid tag
+            bytes.write_varint(3usize).unwrap();
+            bytes.extend_from_slice(b"bad");
+            // count still 1 in header; raise it so we exercise the tag check, not
+            // the count check.
+            let mut b2 = WriteBatch::new();
+            b2.set_contents(&bytes);
+            b2.set_count(2);
+
+            let mut mt = memtable_for_test();
+            let r = b2.insert_into_memtable(1, &mut mt);
+            assert!(r.is_err());
+            assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
+            // Only valid records before the bad tag may have been added; the bad
+            // "deletion" must NOT be present.
+            assert!(mt
+                .get(&crate::key_types::LookupKey::new(b"bad", 100))
+                .0
+                .is_none());
+        }
+    }
+
+    /// (c) A batch whose decoded entry count != header count reports Corruption.
+    #[test]
+    fn test_wrong_count() {
+        let mut b = WriteBatch::new();
+        b.put(b"a", b"b");
+        b.put(b"c", b"d");
+        // Lie about the count.
+        b.set_count(5);
+
+        let mut mt = memtable_for_test();
+        let r = b.insert_into_memtable(1, &mut mt);
+        assert!(r.is_err());
+        assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
+    }
+
+    /// (e) A record whose varint length prefix encodes a huge value (here
+    /// usize::MAX) must report Corruption, not panic via integer overflow.
+    #[test]
+    fn test_huge_length_prefix_no_panic() {
+        let b = WriteBatch::new();
+        let mut bytes = b.encode(1);
+        bytes.push(ValueType::TypeValue as u8);
+        // varint for usize::MAX as the key length
+        bytes.write_varint(usize::MAX).unwrap();
+        bytes.extend_from_slice(b"x");
+        let mut b2 = WriteBatch::new();
+        b2.set_contents(&bytes);
+        b2.set_count(1);
+
+        let mut mt = memtable_for_test();
+        let r = b2.insert_into_memtable(1, &mut mt);
+        assert!(r.is_err());
+        assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
+    }
+
+    /// (d) A truncated length-prefixed key/value reports Corruption, no panic.
+    #[test]
+    fn test_truncated_record() {
+        let mut b = WriteBatch::new();
+        b.put(b"hello", b"world");
+        let mut bytes = b.encode(1);
+        // Chop off the trailing bytes of the value payload.
+        bytes.truncate(bytes.len() - 3);
+
+        let mut b2 = WriteBatch::new();
+        b2.set_contents(&bytes);
+
+        let mut mt = memtable_for_test();
+        let r = b2.insert_into_memtable(1, &mut mt);
+        assert!(r.is_err());
+        assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
     }
 }

@@ -286,7 +286,20 @@ impl DB {
             }
 
             batch.set_contents(&scratch);
-            batch.insert_into_memtable(batch.sequence(), &mut mem);
+            // The batch bytes come straight off disk and may be corrupt. A
+            // malformed batch surfaces a Corruption error here; per the recovery
+            // contract we stop replaying the (now untrustworthy) tail of the log
+            // and continue with what was recovered so far, rather than panicking.
+            if let Err(e) = batch.insert_into_memtable(batch.sequence(), &mut mem) {
+                log!(
+                    self.opt.log,
+                    "corruption in log file {:06}, stopping replay: {}",
+                    log_num,
+                    e
+                );
+                batch.clear();
+                break;
+            }
 
             let last_seq = batch.sequence() + batch.count() as u64 - 1;
             if last_seq > max_seq {
@@ -428,7 +441,7 @@ impl DB {
         let log = self.log.as_mut().unwrap();
         let next = self.vset.borrow().last_seq + 1;
 
-        batch.insert_into_memtable(next, &mut self.mem);
+        batch.insert_into_memtable(next, &mut self.mem)?;
         log.add_record(&batch.encode(next))?;
         if sync {
             log.flush()?;
