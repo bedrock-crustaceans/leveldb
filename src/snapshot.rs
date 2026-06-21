@@ -1,24 +1,20 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
-use crate::types::{share, SequenceNumber, Shared, MAX_SEQUENCE_NUMBER};
+use crate::types::{share, SequenceNumber, Shared};
 
 use std::rc::Rc;
-
-/// Opaque snapshot handle; Represents index to SnapshotList.map
-type SnapshotHandle = u64;
 
 /// An InnerSnapshot is shared by several Snapshots. This enables cloning snapshots, and a snapshot
 /// is released once the last instance is dropped.
 #[derive(Clone)]
 struct InnerSnapshot {
-    id: SnapshotHandle,
     seq: SequenceNumber,
     sl: Shared<InnerSnapshotList>,
 }
 
 impl Drop for InnerSnapshot {
     fn drop(&mut self) {
-        self.sl.borrow_mut().delete(self.id);
+        self.sl.borrow_mut().delete(self.seq);
     }
 }
 
@@ -33,11 +29,14 @@ impl Snapshot {
     }
 }
 
-/// A list of all snapshots is kept in the DB.
+/// A list of all live snapshots is kept in the DB.
+///
+/// Snapshots are stored in an ordered map keyed by sequence number, mirroring the ordered
+/// linked list used by upstream LevelDB (db/snapshot.h). Because several live `Snapshot`
+/// instances may share the same sequence number, each entry keeps a reference count and is
+/// only removed once the count reaches zero.
 struct InnerSnapshotList {
-    map: HashMap<SnapshotHandle, SequenceNumber>,
-    newest: SnapshotHandle,
-    oldest: SnapshotHandle,
+    snapshots: BTreeMap<SequenceNumber, usize>,
 }
 
 pub struct SnapshotList {
@@ -48,51 +47,33 @@ impl SnapshotList {
     pub fn new() -> SnapshotList {
         SnapshotList {
             inner: share(InnerSnapshotList {
-                map: HashMap::new(),
-                newest: 0,
-                oldest: 0,
+                snapshots: BTreeMap::new(),
             }),
         }
     }
 
     pub fn new_snapshot(&mut self, seq: SequenceNumber) -> Snapshot {
         let inner = self.inner.clone();
-        let mut sl = self.inner.borrow_mut();
-
-        sl.newest += 1;
-        let newest = sl.newest;
-        sl.map.insert(newest, seq);
-
-        if sl.oldest == 0 {
-            sl.oldest = sl.newest;
+        {
+            let mut sl = self.inner.borrow_mut();
+            *sl.snapshots.entry(seq).or_insert(0) += 1;
         }
 
         Snapshot {
-            inner: Rc::new(InnerSnapshot {
-                id: sl.newest,
-                seq,
-                sl: inner,
-            }),
+            inner: Rc::new(InnerSnapshot { seq, sl: inner }),
         }
     }
 
     /// oldest returns the lowest sequence number of all snapshots. It returns 0 if no snapshots
     /// are present.
     pub fn oldest(&self) -> SequenceNumber {
-        let oldest = self
-            .inner
+        self.inner
             .borrow()
-            .map
-            .iter()
-            .fold(
-                MAX_SEQUENCE_NUMBER,
-                |s, (seq, _)| if *seq < s { *seq } else { s },
-            );
-        if oldest == MAX_SEQUENCE_NUMBER {
-            0
-        } else {
-            oldest
-        }
+            .snapshots
+            .keys()
+            .next()
+            .copied()
+            .unwrap_or(0)
     }
 
     /// newest returns the newest sequence number of all snapshots. If no snapshots are present, it
@@ -100,19 +81,28 @@ impl SnapshotList {
     pub fn newest(&self) -> SequenceNumber {
         self.inner
             .borrow()
-            .map
-            .iter()
-            .fold(0, |s, (seq, _)| if *seq > s { *seq } else { s })
+            .snapshots
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn empty(&self) -> bool {
-        self.inner.borrow().oldest == 0
+        self.inner.borrow().snapshots.is_empty()
     }
 }
 
 impl InnerSnapshotList {
-    fn delete(&mut self, id: SnapshotHandle) {
-        self.map.remove(&id);
+    /// delete decrements the reference count for the given sequence number, removing the entry
+    /// entirely once no live snapshot references it.
+    fn delete(&mut self, seq: SequenceNumber) {
+        if let std::collections::btree_map::Entry::Occupied(mut e) = self.snapshots.entry(seq) {
+            *e.get_mut() -= 1;
+            if *e.get() == 0 {
+                e.remove();
+            }
+        }
     }
 }
 
@@ -147,5 +137,59 @@ mod tests {
             assert_eq!(l.oldest(), 1);
         }
         assert_eq!(l.oldest(), 0);
+    }
+
+    // Bug 1: oldest()/newest() must compare sequence numbers, not the order in which snapshots
+    // were created. Here we acquire a snapshot with a smaller sequence number *after* one with a
+    // larger sequence number, so a handle-ordered implementation would report the wrong value.
+    #[test]
+    fn test_oldest_uses_sequence_not_handle_order() {
+        let mut l = SnapshotList::new();
+
+        let high = l.new_snapshot(100);
+        let low = l.new_snapshot(5);
+
+        assert_eq!(l.oldest(), 5);
+        assert_eq!(l.newest(), 100);
+
+        // Dropping the lower snapshot must move oldest up to the remaining one.
+        drop(low);
+        assert_eq!(l.oldest(), 100);
+        assert_eq!(l.newest(), 100);
+    }
+
+    // Bug 2: empty() must report true again once the last snapshot is dropped, so compaction can
+    // resume dropping shadowed entries.
+    #[test]
+    fn test_empty_resets_after_all_dropped() {
+        let mut l = SnapshotList::new();
+        assert!(l.empty());
+
+        let a = l.new_snapshot(7);
+        assert!(!l.empty());
+        drop(a);
+
+        assert!(l.empty());
+        assert_eq!(l.oldest(), 0);
+        assert_eq!(l.newest(), 0);
+    }
+
+    // Multiple live snapshots may share a sequence number; the entry must survive until the last
+    // reference is dropped (refcount behavior).
+    #[test]
+    fn test_shared_sequence_refcount() {
+        let mut l = SnapshotList::new();
+
+        let a = l.new_snapshot(42);
+        let b = l.new_snapshot(42);
+        assert_eq!(l.oldest(), 42);
+
+        drop(a);
+        // Still referenced by `b`.
+        assert!(!l.empty());
+        assert_eq!(l.oldest(), 42);
+
+        drop(b);
+        assert!(l.empty());
     }
 }
