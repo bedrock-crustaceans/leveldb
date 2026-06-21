@@ -1548,7 +1548,12 @@ mod tests {
             let mut c = vs
                 .compact_range(2, from.internal_key(), to.internal_key())
                 .unwrap();
-            // pretend it's not manual
+            // A manual compaction must never take the trivial-move fast path, even when
+            // the inputs would otherwise qualify (single file, no overlap). Matches C++
+            // `!is_manual && c->IsTrivialMove()`.
+            assert!(c.manual);
+            assert!(!c.is_trivial_move());
+            // The same inputs DO qualify for a trivial move for an automatic compaction.
             c.manual = false;
             assert!(c.is_trivial_move());
 
