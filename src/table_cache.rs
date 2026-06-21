@@ -22,6 +22,14 @@ pub fn table_file_name<P: AsRef<Path>>(name: P, num: FileNum) -> PathBuf {
     name.as_ref().join(format!("{:06}.ldb", num))
 }
 
+/// Returns the legacy (`.sst`) table file name. Newer databases use `.ldb` (see
+/// `table_file_name`), but very old LevelDB databases used `.sst`. This is only consulted on the
+/// read path when the `.ldb` file is absent.
+pub fn sst_table_file_name<P: AsRef<Path>>(name: P, num: FileNum) -> PathBuf {
+    assert!(num > 0);
+    name.as_ref().join(format!("{:06}.sst", num))
+}
+
 fn filenum_to_key(num: FileNum) -> cache::CacheKey {
     let mut buf = [0; 16];
     (&mut buf[..]).write_fixedint(num).unwrap();
@@ -73,14 +81,22 @@ impl TableCache {
 
     /// Open a table on the file system and read it.
     fn open_table(&mut self, file_num: FileNum) -> Result<Table> {
-        let name = table_file_name(&self.dbname, file_num);
+        let mut name = table_file_name(&self.dbname, file_num);
+        // Newer databases name table files `.ldb`; fall back to the legacy `.sst` name (used by
+        // very old LevelDB databases) when the `.ldb` file is absent. New files are always written
+        // as `.ldb`. Mirrors C++ LevelDB's TableCache::FindTable.
+        if !self.opts.env.exists(Path::new(&name)).unwrap_or(false) {
+            let legacy = sst_table_file_name(&self.dbname, file_num);
+            if self.opts.env.exists(Path::new(&legacy)).unwrap_or(false) {
+                name = legacy;
+            }
+        }
         let path = Path::new(&name);
         let file_size = self.opts.env.size_of(path)?;
         if file_size == 0 {
             return err(StatusCode::InvalidData, "file is empty");
         }
         let file = Rc::new(self.opts.env.open_random_access_file(path)?);
-        // No SSTable file name compatibility.
         let table = Table::new(self.opts.clone(), self.block_cache.clone(), file, file_size)?;
         self.cache.insert(&filenum_to_key(file_num), table.clone());
         Ok(table)
@@ -173,5 +189,32 @@ mod tests {
         assert!(cache.evict(123).is_ok());
         assert!(cache.evict(123).is_err());
         assert!(cache.cache.get(&filenum_to_key(123)).is_none());
+    }
+
+    #[test]
+    fn test_table_cache_legacy_sst_fallback() {
+        // Tests that a table file written under the legacy `.sst` name (used by very old LevelDB
+        // databases) is still found and read when no `.ldb` file is present.
+        let mut opt = options::for_test();
+        opt.env = Rc::new(MemEnv::new());
+        let bc = share(Cache::new(128));
+        let dbname = Path::new("testdb_legacy");
+
+        // Write the table only under the legacy `.sst` name.
+        let legacyname = sst_table_file_name(dbname, 321);
+        let legacypath = Path::new(&legacyname);
+        write_table_to(opt.clone(), legacypath);
+        assert!(opt.env.exists(legacypath).unwrap());
+        // Ensure no `.ldb` file exists, so the fallback path is exercised.
+        assert!(!opt
+            .env
+            .exists(Path::new(&table_file_name(dbname, 321)))
+            .unwrap());
+
+        let mut cache = TableCache::new(dbname, opt.clone(), bc, 10);
+        assert_eq!(
+            LdbIteratorIter::wrap(&mut cache.get_table(321).unwrap().iter()).count(),
+            4
+        );
     }
 }
