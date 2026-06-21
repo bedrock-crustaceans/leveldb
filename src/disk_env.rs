@@ -5,12 +5,38 @@ use crate::types::{share, Shared};
 use fs2::FileExt;
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::iter::FromIterator;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 type FileDescriptor = i32;
+
+/// Process-wide table of currently-locked file paths.
+///
+/// POSIX advisory locks (`fcntl`/`flock`, used here via `fs2`) are *per
+/// process*: a second lock attempt on the same file from the SAME process
+/// succeeds even though the file is already locked. That would let one process
+/// open the same database twice and corrupt it. C++ LevelDB guards against this
+/// with a process-wide `PosixLockTable` (util/env_posix.cc:494-516) that is
+/// consulted before taking the OS lock; we mirror that here. The per-instance
+/// map below is not sufficient because `Options::default()` builds a fresh
+/// `PosixDiskEnv` (with an empty map) on every open.
+static LOCKED_FILES: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Resolve a lock path to a stable key for the process-wide lock table.
+///
+/// Canonicalizing catches the same database referenced via different path
+/// strings (e.g. `./db/LOCK` vs `db/LOCK`). The lock file is created before we
+/// reach here, so canonicalization normally succeeds; if it fails for any
+/// reason we fall back to the path as given. The same function is used on both
+/// lock and unlock so the keys always match.
+fn lock_key(p: &Path) -> PathBuf {
+    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
 
 /// DiskWritableFile wraps a std::fs::File so that `sync()` can issue a real
 /// `fsync` (via `File::sync_all`) on the underlying handle. `sync_all` syncs
@@ -44,7 +70,14 @@ impl WritableFile for DiskWritableFile {
 
 #[derive(Clone)]
 pub struct PosixDiskEnv {
-    locks: Shared<HashMap<String, File>>,
+    // Maps the raw lock path (as used for `FileLock::id`) to the held OS file
+    // handle plus the EXACT key that was inserted into the process-wide
+    // `LOCKED_FILES` table at lock time. Storing the key (rather than
+    // re-deriving it with `lock_key` at unlock) guarantees the global entry is
+    // always removed, even if the lock file no longer exists or the process cwd
+    // changed since locking, either of which would make `lock_key` fall back to
+    // a different (mismatching) path and leak the reservation forever.
+    locks: Shared<HashMap<String, (File, PathBuf)>>,
 }
 
 impl Default for PosixDiskEnv {
@@ -171,6 +204,8 @@ impl Env for PosixDiskEnv {
         if let std::collections::hash_map::Entry::Vacant(e) =
             locks.entry(p.to_str().unwrap().to_string())
         {
+            // Open (and create) the lock file before reserving it in the
+            // process-wide table, matching C++ which opens the fd first.
             let f = fs::OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -178,23 +213,44 @@ impl Env for PosixDiskEnv {
                 .open(p)
                 .map_err(|e| map_err_with_name("lock", p, e))?;
 
+            // Reserve the path in the process-wide lock table BEFORE taking the
+            // OS lock. The OS lock alone cannot detect a second lock attempt
+            // from the same process, so this in-process check must come first
+            // (mirrors C++ PosixLockTable::Insert running before fcntl).
+            let key = lock_key(p);
+            {
+                let mut globally_locked = LOCKED_FILES.lock().unwrap();
+                if !globally_locked.insert(key.clone()) {
+                    return Err(Status::new(
+                        StatusCode::LockError,
+                        "lock on database is already held by this process",
+                    ));
+                }
+            }
+
+            // Take the OS-level (cross-process) lock. On any failure we must
+            // undo the reservation above so the path isn't left stuck.
             match f.try_lock_exclusive() {
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    LOCKED_FILES.lock().unwrap().remove(&key);
                     return Err(Status::new(
                         StatusCode::LockError,
                         "lock on database is already held by different process",
-                    ))
+                    ));
                 }
                 Err(_) => {
+                    LOCKED_FILES.lock().unwrap().remove(&key);
                     return Err(Status::new(
                         StatusCode::Errno(errno::errno()),
                         &format!("unknown lock error on file {:?} (file {})", f, p.display()),
-                    ))
+                    ));
                 }
                 _ => (),
             };
 
-            e.insert(f);
+            // Remember the exact global key so unlock() removes precisely what
+            // was inserted, without re-deriving it via canonicalize().
+            e.insert((f, key));
             let lock = FileLock {
                 id: p.to_str().unwrap().to_string(),
             };
@@ -211,7 +267,12 @@ impl Env for PosixDiskEnv {
                 &format!("unlocking a file that is not locked: {}", l.id),
             )
         } else {
-            let f = locks.remove(&l.id).unwrap();
+            let (f, key) = locks.remove(&l.id).unwrap();
+            // Release the process-wide reservation as well as the OS lock. We
+            // remove the EXACT key stored at lock time rather than re-deriving
+            // it, so the entry is always found even if the lock file was
+            // removed or the cwd changed in the meantime.
+            LOCKED_FILES.lock().unwrap().remove(&key);
             if f.unlock().is_err() {
                 return err(StatusCode::LockError, &format!("unlock failed: {}", l.id));
             }
@@ -330,6 +391,45 @@ mod tests {
         }
 
         assert!(env.delete(name).is_ok());
+    }
+
+    #[test]
+    fn test_locking_same_process_two_envs() {
+        // Two fresh PosixDiskEnv instances (as Options::default() would build)
+        // must NOT both be able to lock the same path from the same process.
+        // The OS lock alone allows this; the process-wide table must reject it.
+        let dir = std::env::temp_dir().join("rusty_leveldb_lock_twoenvs");
+        let env1 = PosixDiskEnv::new();
+        let _ = env1.mkdir(&dir);
+        let path = dir.join("LOCK");
+
+        let env2 = PosixDiskEnv::new();
+
+        // First env acquires the lock.
+        let l1 = env1.lock(&path).expect("first lock should succeed");
+
+        // A second, independent env in the SAME process must fail to lock the
+        // same path (this is the bug being fixed).
+        assert!(
+            env2.lock(&path).is_err(),
+            "second env locked an already-locked path in the same process"
+        );
+
+        // After the first env releases, the second env can acquire it.
+        env1.unlock(l1).expect("unlock should succeed");
+        let l2 = env2
+            .lock(&path)
+            .expect("re-lock after unlock should succeed");
+        env2.unlock(l2).expect("unlock should succeed");
+
+        // Regression: normal lock/unlock/relock on a single env still works.
+        let l3 = env1.lock(&path).unwrap();
+        env1.unlock(l3).unwrap();
+        let l4 = env1.lock(&path).unwrap();
+        env1.unlock(l4).unwrap();
+
+        let _ = env1.delete(&path);
+        let _ = env1.rmdir(&dir);
     }
 
     #[test]
