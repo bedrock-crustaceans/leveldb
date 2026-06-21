@@ -109,7 +109,10 @@ pub struct FilterBlockReader {
     policy: BoxedFilterPolicy,
     block: Rc<BlockContents>,
 
+    // Start of the offset array (`last_word` in C++). When `num` is 0 there are no usable filters.
     offsets_offset: usize,
+    // Number of entries in the offset array.
+    num: u32,
     filter_base_lg2: u32,
 }
 
@@ -119,22 +122,50 @@ impl FilterBlockReader {
     }
 
     pub fn new(pol: BoxedFilterPolicy, data: Rc<BlockContents>) -> FilterBlockReader {
-        assert!(data.len() >= 5);
+        let n = data.len();
 
-        let fbase = data[data.len() - 1] as u32;
-        let offset = u32::decode_fixed(&data[data.len() - 5..data.len() - 1]) as usize;
+        // Mirror the C++ FilterBlockReader constructor: any short or inconsistent block puts the
+        // reader into a "no filters" state (num == 0) instead of panicking. With num == 0 every
+        // query returns "may match" (true), which is always safe for a bloom filter.
+        // 1 byte for base_lg2 and 4 for the start of the offset array.
+        if n < 5 {
+            return FilterBlockReader {
+                policy: pol,
+                block: data,
+                offsets_offset: 0,
+                num: 0,
+                filter_base_lg2: 0,
+            };
+        }
+
+        let fbase = data[n - 1] as u32;
+        let last_word = u32::decode_fixed(&data[n - 5..n - 1]) as usize;
+
+        // The offset array must start within the data region (before its own footer).
+        if last_word > n - 5 {
+            return FilterBlockReader {
+                policy: pol,
+                block: data,
+                offsets_offset: 0,
+                num: 0,
+                filter_base_lg2: fbase,
+            };
+        }
+
+        let num = ((n - 5 - last_word) / 4) as u32;
 
         FilterBlockReader {
             policy: pol,
             block: data,
             filter_base_lg2: fbase,
-            offsets_offset: offset,
+            offsets_offset: last_word,
+            num,
         }
     }
 
     /// Returns number of filters
     pub fn num(&self) -> u32 {
-        ((self.block.len() - self.offsets_offset - 5) / 4) as u32
+        self.num
     }
 
     /// Returns the offset of the offset with index i.
@@ -145,19 +176,33 @@ impl FilterBlockReader {
 
     /// blk_offset is the offset of the block containing key. Returns whether the key matches the
     /// filter for the block at blk_offset.
+    ///
+    /// Any corruption or inconsistency is treated conservatively as "may match" (true): the caller
+    /// then reads the data block and compares the key. A bloom filter may only return false when it
+    /// is certain the key is absent, so degrading to true on uncertainty is always correct.
     pub fn key_may_match(&self, blk_offset: usize, key: &[u8]) -> bool {
-        if get_filter_index(blk_offset, self.filter_base_lg2) > self.num() {
+        if self.num == 0 {
             return true;
         }
 
-        let filter_begin = self.offset_of(get_filter_index(blk_offset, self.filter_base_lg2));
-        let filter_end = self.offset_of(get_filter_index(blk_offset, self.filter_base_lg2) + 1);
+        let index = get_filter_index(blk_offset, self.filter_base_lg2);
+        if index < self.num {
+            let filter_begin = self.offset_of(index);
+            let filter_end = self.offset_of(index + 1);
 
-        assert!(filter_begin < filter_end);
-        assert!(filter_end <= self.offsets_offset);
+            if filter_begin <= filter_end && filter_end <= self.offsets_offset {
+                if filter_begin == filter_end {
+                    // Empty filter: no filter present for this block, so treat as "may match".
+                    return true;
+                }
+                return self
+                    .policy
+                    .key_may_match(key, &self.block[filter_begin..filter_end]);
+            }
+        }
 
-        self.policy
-            .key_may_match(key, &self.block[filter_begin..filter_end])
+        // Errors / out-of-range indices are treated as potential matches.
+        true
     }
 }
 
@@ -239,5 +284,55 @@ mod tests {
                 assert!(!reader.key_may_match(block_offset, key));
             }
         }
+    }
+
+    #[test]
+    fn test_filter_block_reader_empty_or_short() {
+        // A block shorter than the 5-byte footer must not panic and must report no filters,
+        // degrading every query to "may match" (true).
+        for data in vec![vec![], vec![0u8], vec![0u8; 4]].into_iter() {
+            let reader =
+                FilterBlockReader::new_owned(Rc::new(Box::new(BloomPolicy::new(32))), data);
+            assert_eq!(reader.num(), 0);
+            for off in vec![0, 1024, 5000].into_iter() {
+                assert!(reader.key_may_match(off, b"anything"));
+                assert!(reader.key_may_match(off, b""));
+            }
+        }
+    }
+
+    #[test]
+    fn test_filter_block_reader_corrupt_last_word() {
+        // last_word (offset-array base) larger than n - 5 is corrupt; reader degrades to
+        // "no filters" -> may-match, without panicking.
+        let mut data = produce_filter_block();
+        let n = data.len();
+        // Overwrite the 4-byte offset-array base with a huge value.
+        (0xffff_ffffu32).encode_fixed(&mut data[n - 5..n - 1]);
+
+        let reader = FilterBlockReader::new_owned(Rc::new(Box::new(BloomPolicy::new(32))), data);
+        assert_eq!(reader.num(), 0);
+        for off in vec![0, 1024, 5000, 6025].into_iter() {
+            for key in get_keys().iter() {
+                assert!(reader.key_may_match(off, key));
+            }
+            assert!(reader.key_may_match(off, b"somerandomkey"));
+        }
+    }
+
+    #[test]
+    fn test_filter_block_reader_index_out_of_range() {
+        // A block offset whose filter index is >= num must not OOB-read; it degrades to may-match.
+        let result = produce_filter_block();
+        let reader = FilterBlockReader::new_owned(Rc::new(Box::new(BloomPolicy::new(32))), result);
+        let n = reader.num();
+        assert!(n > 0);
+
+        // Pick an offset whose index lands well beyond `num`.
+        let huge_offset = ((n as usize) + 100) << FILTER_BASE_LOG2;
+        assert!(get_filter_index(huge_offset, FILTER_BASE_LOG2) >= n);
+        // Both known and unknown keys must come back as "may match" (no false negatives, no panic).
+        assert!(reader.key_may_match(huge_offset, b"abcd"));
+        assert!(reader.key_may_match(huge_offset, b"somerandomkey"));
     }
 }
