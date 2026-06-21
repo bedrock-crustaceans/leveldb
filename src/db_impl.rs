@@ -836,7 +836,7 @@ impl DB {
             cs.compaction.level() + 1
         );
 
-        let mut input = self.vset.borrow().make_input_iterator(&cs.compaction);
+        let mut input = self.vset.borrow().make_input_iterator(&cs.compaction)?;
         input.seek_to_first();
 
         let mut last_seq_for_key = MAX_SEQUENCE_NUMBER;

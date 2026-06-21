@@ -28,6 +28,16 @@ pub struct Options {
     pub create_if_missing: bool,
     pub error_if_exists: bool,
     pub paranoid_checks: bool,
+    /// If true, the CRC of every block read from a table is verified before the block is used.
+    ///
+    /// NOTE on default semantics: In C++ LevelDB this flag lives on `ReadOptions` and defaults to
+    /// `false`; checksum verification at open/compaction time is then driven by `paranoid_checks`
+    /// (see table/table.cc and db/version_set.cc). rusty-leveldb has a single combined `Options`
+    /// struct (no separate `ReadOptions`), and historically `read_table_block` ALWAYS verified the
+    /// block CRC. To avoid silently weakening the database's default safety, this field defaults to
+    /// `true` here, preserving the previous always-verify behavior. Set it to `false` to skip the
+    /// per-block CRC check (matching C++ `ReadBlock` when `verify_checksums == false`).
+    pub verify_checksums: bool,
     pub write_buffer_size: usize,
     pub max_open_files: usize,
     pub max_file_size: usize,
@@ -58,6 +68,10 @@ impl Default for Options {
             create_if_missing: true,
             error_if_exists: false,
             paranoid_checks: false,
+            // Defaults to true to preserve the pre-existing always-verify behavior; see the field
+            // docs on `Options::verify_checksums`. This is a deliberate divergence from the C++
+            // `ReadOptions` default (false) so that the DB is not made less safe by default.
+            verify_checksums: true,
             write_buffer_size: WRITE_BUFFER_SIZE,
             max_open_files: 1 << 10,
             max_file_size: 2 << 20,

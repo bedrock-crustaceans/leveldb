@@ -820,4 +820,50 @@ mod tests {
             panic!("Should have hit 5th record in table!");
         }
     }
+
+    // verify_checksums (true by default) must detect a corrupted block; turning it off must skip
+    // the CRC check and read the (corrupted) block without raising Corruption. See the docs on
+    // Options::verify_checksums for the default-safety rationale.
+    #[test]
+    fn test_read_table_block_verify_checksums_gate() {
+        use crate::error::StatusCode;
+
+        let (mut src, size) = build_table(build_data());
+
+        // Decode the footer so we have a real BlockHandle to a stored block (the index block).
+        let footer = read_footer(&src as &dyn RandomAccess, size).unwrap();
+        let index_handle = footer.index.clone();
+
+        // Corrupt the stored CRC trailer of the index block. The trailer sits right after the
+        // block data and its 1-byte compression flag. Corrupting only the checksum (not the data)
+        // isolates the verify_checksums gate: the block still decompresses fine, but the CRC will
+        // no longer match.
+        let cksum_off = index_handle.offset()
+            + index_handle.size()
+            + crate::table_builder::TABLE_BLOCK_COMPRESS_LEN;
+        src[cksum_off] = src[cksum_off].wrapping_add(1);
+
+        // With verify_checksums = true (the default), the corruption is detected.
+        let mut opt_verify = options::for_test();
+        assert!(opt_verify.verify_checksums);
+        opt_verify.compressor = compressor::SnappyCompressor::ID;
+        let res =
+            table_block::read_table_block(opt_verify, &src as &dyn RandomAccess, &index_handle);
+        match res {
+            Err(s) => assert_eq!(s.code, StatusCode::Corruption),
+            Ok(_) => panic!("expected Corruption with verify_checksums enabled"),
+        }
+
+        // With verify_checksums = false, the CRC check is skipped and the block is returned.
+        let mut opt_noverify = options::for_test();
+        opt_noverify.verify_checksums = false;
+        opt_noverify.compressor = compressor::SnappyCompressor::ID;
+        let res =
+            table_block::read_table_block(opt_noverify, &src as &dyn RandomAccess, &index_handle);
+        assert!(
+            res.is_ok(),
+            "with verify_checksums disabled the corrupted block must still be read: {:?}",
+            res.err()
+        );
+    }
 }

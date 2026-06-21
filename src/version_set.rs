@@ -760,7 +760,18 @@ impl VersionSet {
     }
 
     /// make_input_iterator returns an iterator over the inputs of a compaction.
-    pub fn make_input_iterator(&self, c: &Compaction) -> Box<dyn LdbIterator> {
+    ///
+    /// If one of the input tables cannot be opened at all (missing file / unreadable header), the
+    /// error is propagated unconditionally so the compaction aborts. This mirrors upstream LevelDB:
+    /// `TableCache::NewIterator` returns an error iterator whose `status()` is non-ok, and
+    /// `DoCompactionWork` checks `if (status.ok()) status = input->status();` AFTER the merge loop
+    /// and fails the compaction with that status REGARDLESS of `paranoid_checks`
+    /// (`db/db_impl.cc`, `db/version_set.cc::MakeInputIterator`). Silently dropping an input here
+    /// would delete the input file on commit with zero/partial output -> data loss.
+    ///
+    /// Note: `paranoid_checks` / `verify_checksums` govern whether *checksum mismatches* during
+    /// block reads are surfaced, not whether a hard open failure aborts; the latter is always fatal.
+    pub fn make_input_iterator(&self, c: &Compaction) -> Result<Box<dyn LdbIterator>> {
         let cap = if c.level == 0 { c.num_inputs(0) + 1 } else { 2 };
         let mut iters: Vec<Box<dyn LdbIterator>> = Vec::with_capacity(cap);
         for i in 0..2 {
@@ -772,15 +783,18 @@ impl VersionSet {
                 for fi in 0..c.num_inputs(i) {
                     let f = &c.inputs[i][fi];
                     let s = self.cache.borrow_mut().get_table(f.borrow().num);
-                    if let Ok(tbl) = s {
-                        iters.push(Box::new(tbl.iter()));
-                    } else {
-                        log!(
-                            self.opt.log,
-                            "error opening table {}: {}",
-                            f.borrow().num,
-                            s.err().unwrap()
-                        );
+                    match s {
+                        Ok(tbl) => iters.push(Box::new(tbl.iter())),
+                        // A compaction input that cannot be opened must abort the compaction
+                        // unconditionally; silently dropping it would delete the input on commit
+                        // (data loss). Upstream aborts via the merging iterator's status in
+                        // DoCompactionWork regardless of paranoid_checks.
+                        Err(e) => {
+                            return Err(e.annotate(format!(
+                                "error opening compaction input table {}",
+                                f.borrow().num
+                            )));
+                        }
                     }
                 }
             } else {
@@ -794,7 +808,7 @@ impl VersionSet {
         }
         assert!(iters.len() <= cap);
         let cmp: Rc<dyn Cmp> = Rc::new(self.cmp.clone());
-        Box::new(MergingIter::new(cmp, iters))
+        Ok(Box::new(MergingIter::new(cmp, iters)))
     }
 }
 
@@ -1100,6 +1114,7 @@ mod tests {
     use crate::cache::Cache;
     use crate::cmp::DefaultCmp;
     use crate::key_types::LookupKey;
+    use crate::options;
     use crate::test_util::LdbIteratorIter;
     use crate::types::FileMetaData;
     use crate::version::testutil::make_version;
@@ -1497,7 +1512,11 @@ mod tests {
             assert_eq!(2, c.inputs[0].len());
             assert_eq!(1, c.inputs[1].len());
             assert_eq!(1, c.grandparents.as_ref().unwrap().len());
-            iterator_properties(vs.make_input_iterator(&c), 12, Rc::new(vs.cmp.clone()));
+            iterator_properties(
+                vs.make_input_iterator(&c).unwrap(),
+                12,
+                Rc::new(vs.cmp.clone()),
+            );
 
             // Expand input range on higher level.
             let from = LookupKey::new(b"dab", 1000);
@@ -1508,7 +1527,11 @@ mod tests {
             assert_eq!(3, c.inputs[0].len());
             assert_eq!(1, c.inputs[1].len());
             assert_eq!(0, c.grandparents.as_ref().unwrap().len());
-            iterator_properties(vs.make_input_iterator(&c), 12, Rc::new(vs.cmp.clone()));
+            iterator_properties(
+                vs.make_input_iterator(&c).unwrap(),
+                12,
+                Rc::new(vs.cmp.clone()),
+            );
 
             // is_trivial_move
             let from = LookupKey::new(b"fab", 1000);
@@ -1552,6 +1575,48 @@ mod tests {
             }
             c.add_input_deletions();
             assert_eq!(23, c.edit().encode().len())
+        }
+    }
+
+    // A compaction input that cannot be opened must NEVER be silently dropped: doing so would
+    // delete the input file on commit with zero/partial output (data loss). Upstream LevelDB aborts
+    // the compaction unconditionally via the merging iterator's status in DoCompactionWork,
+    // REGARDLESS of paranoid_checks. So make_input_iterator must propagate the open error in both
+    // configurations.
+    #[test]
+    fn test_make_input_iterator_open_error_propagates() {
+        for paranoid in [true, false] {
+            // Fresh in-memory env so that the referenced L0 table file does not exist.
+            let mut opt = options::for_test();
+            opt.paranoid_checks = paranoid;
+
+            let cache = share(TableCache::new(
+                "db",
+                opt.clone(),
+                share(Cache::new(128)),
+                100,
+            ));
+            let vs = VersionSet::new("db", opt.clone(), cache);
+
+            // L0 compaction referencing a table number that has no backing file.
+            let mut c = Compaction::new(&opt, 0, None);
+            let missing = FileMetaData {
+                num: 424242,
+                size: 10,
+                smallest: LookupKey::new(b"aaa", 1).internal_key().to_vec().into(),
+                largest: LookupKey::new(b"zzz", 1).internal_key().to_vec().into(),
+                ..Default::default()
+            };
+            c.add_input(0, share(missing));
+
+            // The open failure must surface as an error rather than a partial (silently truncated)
+            // iterator, independent of paranoid_checks.
+            let res = vs.make_input_iterator(&c);
+            assert!(
+                res.is_err(),
+                "expected make_input_iterator to propagate the table-open error \
+                 (paranoid_checks = {paranoid})"
+            );
         }
     }
 }
