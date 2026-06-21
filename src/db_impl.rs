@@ -1220,6 +1220,65 @@ fn lock_file_name(db: &Path) -> PathBuf {
     db.join("LOCK")
 }
 
+/// Destroys the database at the given path, deleting all files that belong to it.
+///
+/// This mirrors C++ LevelDB's `DestroyDB`. It acquires the database lock to ensure no other
+/// process or instance is using the database, then deletes all recognized database files (log
+/// files, table files, descriptor/manifest files, the CURRENT file, temp files, and info log
+/// files). The lock file is deleted last, after unlocking. Finally, the directory itself is
+/// removed.
+///
+/// If the directory does not exist (i.e. `children()` fails), `Ok(())` is returned — there is
+/// nothing to destroy. If the lock cannot be acquired (another instance holds it), the lock
+/// error is returned and no files are deleted.
+///
+/// The first deletion error encountered is tracked and returned at the end, but deletion
+/// continues for the remaining files.
+pub fn destroy_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
+    let dir = name.as_ref();
+    let env = opt.env.as_ref();
+
+    // List directory children. If the directory doesn't exist, return Ok(()).
+    let children = match env.children(dir) {
+        Ok(c) => c,
+        Err(_) => return Ok(()),
+    };
+
+    // Acquire the DB file lock. If another process/instance holds it, return the error.
+    let lockname = lock_file_name(dir);
+    let lock = env.lock(&lockname)?;
+
+    let mut first_error: Option<crate::error::Status> = None;
+
+    // Delete all recognized DB files except the lock file.
+    for child in &children {
+        if let Ok((_num, typ)) = parse_file_name(child) {
+            if typ == FileType::DBLock {
+                // Lock file is deleted last.
+                continue;
+            }
+            let full_path = dir.join(child);
+            if let Err(e) = env.delete(&full_path) {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+        }
+        // Files that don't parse as DB files are skipped (not deleted).
+    }
+
+    // Unlock and delete the lock file, then remove the directory.
+    // Ignore errors from unlock/lock-delete/rmdir — the state is already gone.
+    let _ = env.unlock(lock);
+    let _ = env.delete(&lockname);
+    let _ = env.rmdir(dir);
+
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 /// open_info_log opens an info log file in the given database. It transparently returns a
 /// /dev/null logger in case the open fails.
 fn open_info_log<E: Env + ?Sized, P: AsRef<Path>>(env: &E, db: P) -> Logger {
@@ -2105,5 +2164,95 @@ mod tests {
             db.write(write_batch, false).unwrap();
             cnt += entries_per_batch;
         }
+    }
+
+    #[test]
+    fn test_destroy_db_after_close() {
+        // Create a DB, write data, flush to produce SST + MANIFEST + CURRENT + LOG files,
+        // close it (drop), then destroy_db and verify no DB files remain.
+        let opt = options::for_test();
+        let env = opt.env.clone();
+        let dbname = "destroy_test";
+
+        {
+            let mut db = DB::open(dbname, opt.clone()).unwrap();
+            db.put(b"key1", b"val1").unwrap();
+            db.put(b"key2", b"val2").unwrap();
+            db.put(b"key3", b"val3").unwrap();
+            db.flush().unwrap();
+            // Force a memtable compaction to produce an SST file.
+            db.compact_range(b"key1", b"key3").unwrap();
+        }
+
+        // Verify files exist before destroy.
+        let children_before = env.children(Path::new(dbname)).unwrap();
+        assert!(
+            !children_before.is_empty(),
+            "DB should have files before destroy"
+        );
+
+        // Destroy the DB.
+        destroy_db(dbname, opt.clone()).unwrap();
+
+        // After destroy, the directory should have no recognized DB files.
+        // With MemEnv, children() may return an empty list or error.
+        let children_after = env.children(Path::new(dbname));
+        match children_after {
+            Ok(c) => assert!(
+                c.is_empty(),
+                "Expected no files after destroy, got: {:?}",
+                c
+            ),
+            Err(_) => {} // directory gone, also fine
+        }
+
+        // Re-opening should create a fresh empty DB.
+        {
+            let mut db = DB::open(dbname, opt.clone()).unwrap();
+            assert!(
+                db.get(b"key1").is_none(),
+                "Expected empty DB after destroy + reopen"
+            );
+            assert!(db.get(b"key2").is_none());
+            assert!(db.get(b"key3").is_none());
+        }
+    }
+
+    #[test]
+    fn test_destroy_db_nonexistent_returns_ok() {
+        // destroy_db on a non-existent path should return Ok(()).
+        let opt = options::for_test();
+        assert!(destroy_db("nonexistent_db_path", opt).is_ok());
+    }
+
+    #[test]
+    fn test_destroy_db_while_open_returns_lock_error() {
+        // Opening a DB holds the lock. Calling destroy_db on the same path should fail
+        // with a lock error and NOT delete any files.
+        let opt = options::for_test();
+        let env = opt.env.clone();
+        let dbname = "destroy_lock_test";
+
+        let mut db = DB::open(dbname, opt.clone()).unwrap();
+        db.put(b"key1", b"val1").unwrap();
+        db.flush().unwrap();
+
+        let children_before = env.children(Path::new(dbname)).unwrap();
+
+        // destroy_db should fail because the lock is held.
+        let result = destroy_db(dbname, opt.clone());
+        assert!(result.is_err(), "Expected lock error, got Ok");
+        assert_eq!(result.err().unwrap().code, StatusCode::LockError);
+
+        // Files should still be intact.
+        let children_after = env.children(Path::new(dbname)).unwrap();
+        assert_eq!(
+            children_before.len(),
+            children_after.len(),
+            "Files should not be deleted when lock is held"
+        );
+
+        // DB should still be usable.
+        assert_eq!(b"val1", db.get(b"key1").unwrap().as_ref());
     }
 }
