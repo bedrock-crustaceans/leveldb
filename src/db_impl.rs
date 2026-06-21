@@ -1279,6 +1279,279 @@ pub fn destroy_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
     }
 }
 
+/// Repairs a LevelDB database at the given path, recovering as much data as possible.
+///
+/// This mirrors C++ LevelDB's `RepairDB` (db/repair.cc). The repair process:
+/// 1. **FindFiles**: scans the directory for log files, table files, and manifest files,
+///    tracking the maximum file number seen.
+/// 2. **ConvertLogFilesToTables**: replays each WAL log file into a memtable and writes it out
+///    as a new SSTable, then archives the log file.
+/// 3. **ExtractMetaData**: opens every table file (pre-existing + newly converted from logs),
+///    iterates it to determine smallest/largest internal keys and the maximum sequence number.
+///    Tables that cannot be read are archived (moved to a `lost/` subdirectory).
+/// 4. **WriteDescriptor**: writes a brand-new MANIFEST containing all recovered tables at
+///    level 0, sets CURRENT to point at it, and archives old manifests.
+///
+/// After `repair_db`, a subsequent `DB::open` should succeed and see the recovered data.
+/// Some data may be lost if files were irrecoverably corrupted.
+pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
+    let dbname = name.as_ref().to_owned();
+    let env = opt.env.clone();
+
+    // Ensure the directory exists.
+    let _ = env.mkdir(&dbname);
+
+    // -- Phase 1: FindFiles --
+    let filenames = env.children(&dbname)?;
+    if filenames.is_empty() {
+        return err(StatusCode::IOError, "repair found no files");
+    }
+
+    let mut log_numbers: Vec<FileNum> = Vec::new();
+    let mut table_numbers: Vec<FileNum> = Vec::new();
+    let mut manifests: Vec<PathBuf> = Vec::new();
+    let mut next_file_number: FileNum = 1;
+
+    for file in &filenames {
+        if let Ok((num, typ)) = parse_file_name(file) {
+            match typ {
+                FileType::Descriptor => {
+                    manifests.push(file.clone());
+                }
+                _ => {
+                    if num + 1 > next_file_number {
+                        next_file_number = num + 1;
+                    }
+                    match typ {
+                        FileType::Log => log_numbers.push(num),
+                        FileType::Table => table_numbers.push(num),
+                        _ => {} // Ignore other files
+                    }
+                }
+            }
+        }
+    }
+
+    // -- Phase 2: ConvertLogFilesToTables --
+    for &log_num in &log_numbers {
+        let log_path = log_file_name(&dbname, log_num);
+        match convert_log_to_table(&dbname, &opt, log_num, &mut next_file_number) {
+            Ok(Some(table_num)) => {
+                table_numbers.push(table_num);
+            }
+            Ok(None) => {
+                // Empty log, no table produced.
+            }
+            Err(e) => {
+                log!(
+                    opt.log,
+                    "Log #{}: ignoring conversion error: {}",
+                    log_num,
+                    e
+                );
+            }
+        }
+        archive_file(env.as_ref(), &dbname, &log_path);
+    }
+
+    // -- Phase 3: ExtractMetaData --
+    // For each table file, open it, scan its entries, and build FileMetaData.
+    let cache = share(TableCache::new(
+        &dbname,
+        opt.clone(),
+        share(Cache::new(opt.block_cache_capacity_bytes)),
+        10, // Small cache since we open each table once.
+    ));
+
+    let mut tables: Vec<RepairTableInfo> = Vec::new();
+    for &num in &table_numbers {
+        match scan_table(&dbname, &opt, &cache, num) {
+            Ok(info) => {
+                tables.push(info);
+            }
+            Err(e) => {
+                log!(opt.log, "Table #{}: dropped: {}", num, e);
+                archive_file(env.as_ref(), &dbname, &table_file_name(&dbname, num));
+            }
+        }
+    }
+
+    // -- Phase 4: WriteDescriptor --
+    // Compute the maximum sequence number across all tables.
+    let mut max_sequence: SequenceNumber = 0;
+    for t in &tables {
+        if t.max_sequence > max_sequence {
+            max_sequence = t.max_sequence;
+        }
+    }
+
+    // Build a VersionEdit with all recovered tables at level 0.
+    let mut edit = VersionEdit::new();
+    edit.set_comparator_name(opt.cmp.id());
+    edit.set_log_num(0);
+    edit.set_next_file(next_file_number);
+    edit.set_last_seq(max_sequence);
+
+    for t in &tables {
+        edit.add_file(0, t.meta.clone());
+    }
+
+    // Write the edit as a new MANIFEST file (descriptor number 1).
+    let tmp = dbname.join(format!("{:06}.dbtmp", 1));
+    {
+        let manifest_file = env.open_writable_file(Path::new(&tmp))?;
+        let mut lw = LogWriter::new(manifest_file);
+        lw.add_record(&edit.encode())?;
+        lw.flush()?;
+        lw.sync()?;
+    }
+
+    // Archive old manifests.
+    for manifest in &manifests {
+        archive_file(env.as_ref(), &dbname, &dbname.join(manifest));
+    }
+
+    // Install new manifest: rename temp to MANIFEST-000001.
+    let new_manifest = manifest_file_name(&dbname, 1);
+    env.rename(Path::new(&tmp), Path::new(&new_manifest))?;
+
+    // Set CURRENT to point at the new manifest.
+    set_current_file(env.as_ref(), &dbname, 1)?;
+
+    Ok(())
+}
+
+/// Replays a single WAL log file into a memtable and writes it as a new SSTable.
+/// Returns the table number of the new table, or None if the log was empty.
+fn convert_log_to_table(
+    dbname: &Path,
+    opt: &Options,
+    log_num: FileNum,
+    next_file_number: &mut FileNum,
+) -> Result<Option<FileNum>> {
+    let filename = log_file_name(dbname, log_num);
+    let logfile = opt.env.open_sequential_file(Path::new(&filename))?;
+    let cmp: Rc<dyn Cmp> = opt.cmp.clone();
+
+    let mut logreader = LogReader::new(logfile, true);
+    let mut scratch = vec![];
+    let mut mem = MemTable::new(cmp);
+    let mut batch = WriteBatch::new();
+
+    loop {
+        let len = match logreader.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(len) => len,
+            Err(e) => {
+                log!(
+                    opt.log,
+                    "Log #{}: stopping replay at corruption: {}",
+                    log_num,
+                    e
+                );
+                break;
+            }
+        };
+        if len < 12 {
+            log!(
+                opt.log,
+                "Log #{}: record shorter than 12B, skipping",
+                log_num
+            );
+            continue;
+        }
+
+        batch.set_contents(&scratch);
+        if let Err(e) = batch.insert_into_memtable(batch.sequence(), &mut mem) {
+            log!(opt.log, "Log #{}: ignoring insert error: {}", log_num, e);
+            // Keep going with rest of file (C++ sets status to OK and continues).
+        }
+        batch.clear();
+    }
+
+    if mem.len() == 0 {
+        return Ok(None);
+    }
+
+    // Write the memtable out as a new table file.
+    let table_num = *next_file_number;
+    *next_file_number += 1;
+
+    let fmd = build_table(dbname, opt, mem.iter(), table_num)?;
+    if fmd.size == 0 {
+        return Ok(None);
+    }
+
+    Ok(Some(table_num))
+}
+
+/// Metadata extracted from scanning a single table file.
+struct RepairTableInfo {
+    meta: FileMetaData,
+    max_sequence: SequenceNumber,
+}
+
+/// Opens and scans a table file to extract its metadata (smallest/largest key, max sequence).
+fn scan_table(
+    dbname: &Path,
+    opt: &Options,
+    cache: &Shared<TableCache>,
+    num: FileNum,
+) -> Result<RepairTableInfo> {
+    // Get file size.
+    let fname = table_file_name(dbname, num);
+    let file_size = opt.env.size_of(Path::new(&fname))?;
+
+    // Open the table through the cache and iterate.
+    let tbl = cache.borrow_mut().get_table(num)?;
+    let mut iter = tbl.iter();
+
+    let mut smallest: Option<Vec<u8>> = None;
+    let mut largest: Option<Vec<u8>> = None;
+    let mut max_sequence: SequenceNumber = 0;
+
+    while iter.advance() {
+        if let Some((key, _val)) = iter.current() {
+            let (_, seq, _) = parse_internal_key(&key);
+
+            if smallest.is_none() {
+                smallest = Some(key.to_vec());
+            }
+            largest = Some(key.to_vec());
+
+            if seq > max_sequence {
+                max_sequence = seq;
+            }
+        }
+    }
+
+    match (smallest, largest) {
+        (Some(s), Some(l)) => Ok(RepairTableInfo {
+            meta: FileMetaData {
+                num,
+                size: file_size,
+                smallest: s.into(),
+                largest: l.into(),
+                ..Default::default()
+            },
+            max_sequence,
+        }),
+        _ => err(StatusCode::Corruption, "table is empty"),
+    }
+}
+
+/// Archives a file by moving it into a `lost/` subdirectory within the database directory.
+/// If the move fails, the file is left in place (no data is destroyed).
+fn archive_file(env: &dyn Env, dbname: &Path, file_path: &Path) {
+    let lost_dir = dbname.join("lost");
+    let _ = env.mkdir(&lost_dir); // Ignore error (may already exist).
+    if let Some(file_name) = file_path.file_name() {
+        let new_path = lost_dir.join(file_name);
+        // Best-effort rename; if it fails the file stays in place (safe).
+        let _ = env.rename(file_path, &new_path);
+    }
+}
+
 /// open_info_log opens an info log file in the given database. It transparently returns a
 /// /dev/null logger in case the open fails.
 fn open_info_log<E: Env + ?Sized, P: AsRef<Path>>(env: &E, db: P) -> Logger {
@@ -2254,5 +2527,95 @@ mod tests {
 
         // DB should still be usable.
         assert_eq!(b"val1", db.get(b"key1").unwrap().as_ref());
+    }
+
+    #[test]
+    fn test_repair_db_recovers_sst_and_wal_data() {
+        // Create a DB, write some keys that get flushed to SST files, then write
+        // more keys that remain only in the WAL. Drop the DB, delete CURRENT and
+        // MANIFEST to simulate a lost descriptor, then repair and reopen.
+        let mut opt = options::for_test();
+        opt.reuse_logs = false;
+        opt.reuse_manifest = false;
+        let env = opt.env.clone();
+        let dbname = "repair_test";
+
+        // Keys that will be in SST files after flush.
+        let sst_keys: Vec<(&[u8], &[u8])> = vec![
+            (b"key_sst_1", b"val_sst_1"),
+            (b"key_sst_2", b"val_sst_2"),
+            (b"key_sst_3", b"val_sst_3"),
+        ];
+        // Keys that will only be in the WAL (written after flush, no subsequent flush).
+        let wal_keys: Vec<(&[u8], &[u8])> =
+            vec![(b"key_wal_1", b"val_wal_1"), (b"key_wal_2", b"val_wal_2")];
+
+        {
+            let mut db = DB::open(dbname, opt.clone()).unwrap();
+            for &(k, v) in &sst_keys {
+                db.put(k, v).unwrap();
+            }
+            // Force a compaction to flush the memtable to an SST file.
+            db.compact_range(b"key_sst_1", b"key_sst_3").unwrap();
+
+            // Write WAL-only keys (no flush after these).
+            for &(k, v) in &wal_keys {
+                db.put(k, v).unwrap();
+            }
+            db.flush().unwrap(); // Flush the WAL writer buffer, but don't compact.
+                                 // DB is dropped here; WAL data persists on disk but is not in any SST.
+        }
+
+        // Verify the DB has files before we break it.
+        let children = env.children(Path::new(dbname)).unwrap();
+        assert!(!children.is_empty());
+
+        // Delete CURRENT and MANIFEST files to simulate a lost descriptor.
+        for child in &children {
+            if let Ok((_, typ)) = parse_file_name(child) {
+                match typ {
+                    FileType::Current | FileType::Descriptor => {
+                        let _ = env.delete(&Path::new(dbname).join(child));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Verify that normal open fails now (with create_if_missing=false).
+        {
+            let mut fail_opt = opt.clone();
+            fail_opt.create_if_missing = false;
+            assert!(
+                DB::open(dbname, fail_opt).is_err(),
+                "DB::open should fail with missing CURRENT/MANIFEST"
+            );
+        }
+
+        // Repair the database.
+        repair_db(dbname, opt.clone()).unwrap();
+
+        // Reopen and verify ALL data is recovered (both SST and WAL keys).
+        {
+            let mut db = DB::open(dbname, opt.clone()).unwrap();
+
+            for &(k, v) in &sst_keys {
+                assert_eq!(
+                    db.get(k).as_deref(),
+                    Some(v),
+                    "SST key {:?} not found after repair",
+                    std::str::from_utf8(k).unwrap()
+                );
+            }
+
+            for &(k, v) in &wal_keys {
+                assert_eq!(
+                    db.get(k).as_deref(),
+                    Some(v),
+                    "WAL key {:?} not found after repair",
+                    std::str::from_utf8(k).unwrap()
+                );
+            }
+        }
     }
 }

@@ -128,7 +128,7 @@ pub use asyncdb_async_std::AsyncDB;
 pub use asyncdb_tokio::AsyncDB;
 pub use cmp::{Cmp, DefaultCmp};
 pub use compressor::{Compressor, CompressorId};
-pub use db_impl::{destroy_db, DB};
+pub use db_impl::{destroy_db, repair_db, DB};
 pub use db_iter::DBIterator;
 
 #[cfg(feature = "fs")]
