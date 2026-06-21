@@ -698,6 +698,12 @@ impl DB {
             if let Err(e) = self.do_compaction_work(&mut state) {
                 state.cleanup(self.opt.env.as_ref(), &self.path);
                 log!(self.opt.log, "Compaction work failed: {}", e);
+                // Match C++ LevelDB (db/db_impl.cc): InstallCompactionResults is
+                // only invoked when the compaction status is ok. Installing the
+                // version edit here would delete the input files while having
+                // zero or partial outputs, causing data loss. Cleanup has
+                // already run above, so propagate the error.
+                return Err(e);
             }
             self.install_compaction_results(state)?;
             log!(
