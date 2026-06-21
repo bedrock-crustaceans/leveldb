@@ -154,27 +154,39 @@ impl<T> LRUList<T> {
 
 pub type CacheKey = [u8; 16];
 pub type CacheID = u64;
-type CacheEntry<T> = (T, LRUHandle<CacheKey>);
+// Each entry stores the cached value, the LRU handle keeping it ordered, and the byte `charge`
+// accounted against the cache's capacity (mirroring C++ `LRUHandle::charge`).
+type CacheEntry<T> = (T, LRUHandle<CacheKey>, usize);
 
 /// Implementation of `ShardedLRUCache`.
 /// Based on a HashMap; the elements are linked in order to support the LRU ordering.
+///
+/// The cache capacity is a BYTE budget: each entry is inserted with a `charge` (its byte size) and
+/// the cache evicts least-recently-used entries while the summed `usage` exceeds `cap`. This
+/// matches C++ LevelDB's `LRUCache` (`util/cache.cc`), where blocks are charged `block->size()`.
 pub struct Cache<T> {
     // note: CacheKeys (Vec<u8>) are duplicated between list and map. If this turns out to be a
     // performance bottleneck, another layer of indirection™ can solve this by mapping the key
     // to a numeric handle that keys both list and map.
     list: LRUList<CacheKey>,
     map: HashMap<CacheKey, CacheEntry<T>>,
+    // Byte budget for the cache. Eviction happens while `usage > cap`.
     cap: usize,
+    // Sum of the charges of all currently-cached entries.
+    usage: usize,
     id: u64,
 }
 
 impl<T> Cache<T> {
+    /// Creates a cache with the given capacity, expressed as a BYTE budget. The cache evicts the
+    /// least-recently-used entries while the total charge of cached entries exceeds `capacity`.
     pub fn new(capacity: usize) -> Cache<T> {
         assert!(capacity > 0);
         Cache {
             list: LRUList::new(),
             map: HashMap::with_capacity(1024),
             cap: capacity,
+            usage: 0,
             id: 0,
         }
     }
@@ -186,31 +198,50 @@ impl<T> Cache<T> {
         self.id
     }
 
-    /// How many the cache currently contains
+    /// How many entries the cache currently contains.
     pub fn count(&self) -> usize {
         self.list.count()
     }
 
-    /// The capacity of this cache
+    /// The current byte usage of this cache (the sum of all entries' charges).
+    pub fn usage(&self) -> usize {
+        self.usage
+    }
+
+    /// The capacity of this cache, expressed as a BYTE budget.
     pub fn cap(&self) -> usize {
         self.cap
     }
 
-    /// Insert a new element into the cache. The returned `CacheHandle` can be used for further
-    /// operations on that element.
-    /// If the capacity has been reached, the least recently used element is removed from the
-    /// cache.
-    pub fn insert(&mut self, key: &CacheKey, elem: T) {
-        if self.list.count() >= self.cap {
+    /// Insert a new element into the cache, charged `charge` bytes against the cache's capacity.
+    ///
+    /// After insertion, the least recently used elements are evicted while the cache's total byte
+    /// usage exceeds its capacity (matching C++ `LRUCache::Insert`). Note that, as in C++, an entry
+    /// whose charge by itself exceeds the capacity is still inserted; it then gets evicted by the
+    /// next insert (it survives only as the single most-recently-used entry until then).
+    pub fn insert(&mut self, key: &CacheKey, elem: T, charge: usize) {
+        // If the key already exists, drop the old entry first so its charge is accounted correctly.
+        if let Some((_, old_handle, old_charge)) = self.map.remove(key) {
+            self.list.remove(old_handle);
+            self.usage -= old_charge;
+        }
+
+        let lru_handle = self.list.insert(*key);
+        self.map.insert(*key, (elem, lru_handle, charge));
+        self.usage += charge;
+
+        // Evict least-recently-used entries while over the byte budget. Keep at least one entry so
+        // that an oversized single entry is still cached (matching C++ `lru_.next != &lru_`).
+        while self.usage > self.cap && self.list.count() > 1 {
             if let Some(removed_key) = self.list.remove_last() {
-                assert!(self.map.remove(&removed_key).is_some());
+                match self.map.remove(&removed_key) {
+                    Some((_, _, removed_charge)) => self.usage -= removed_charge,
+                    None => panic!("evicted key missing from map; bug!"),
+                }
             } else {
                 panic!("could not remove_last(); bug!");
             }
         }
-
-        let lru_handle = self.list.insert(*key);
-        self.map.insert(*key, (elem, lru_handle));
     }
 
     /// Retrieve an element from the cache.
@@ -218,7 +249,7 @@ impl<T> Cache<T> {
     pub fn get<'a>(&'a mut self, key: &CacheKey) -> Option<&'a T> {
         match self.map.get(key) {
             None => None,
-            Some((elem, lru_handle)) => {
+            Some((elem, lru_handle, _)) => {
                 self.list.reinsert_front(lru_handle);
                 Some(elem)
             }
@@ -229,8 +260,9 @@ impl<T> Cache<T> {
     pub fn remove(&mut self, key: &CacheKey) -> Option<T> {
         match self.map.remove(key) {
             None => None,
-            Some((elem, lru_handle)) => {
+            Some((elem, lru_handle, charge)) => {
                 self.list.remove(lru_handle);
+                self.usage -= charge;
                 Some(elem)
             }
         }
@@ -248,6 +280,7 @@ mod tests {
 
     #[test]
     fn test_blockcache_cache_add_rm() {
+        // Large byte budget so nothing is evicted; each entry charged 1 byte.
         let mut cache = Cache::new(128);
 
         let h_123 = make_key(1, 2, 3);
@@ -256,13 +289,14 @@ mod tests {
         let h_332 = make_key(6, 3, 1);
         let h_899 = make_key(8, 2, 1);
 
-        cache.insert(&h_123, 123);
-        cache.insert(&h_332, 332);
-        cache.insert(&h_521, 521);
-        cache.insert(&h_372, 372);
-        cache.insert(&h_899, 899);
+        cache.insert(&h_123, 123, 1);
+        cache.insert(&h_332, 332, 1);
+        cache.insert(&h_521, 521, 1);
+        cache.insert(&h_372, 372, 1);
+        cache.insert(&h_899, 899, 1);
 
         assert_eq!(cache.count(), 5);
+        assert_eq!(cache.usage(), 5);
 
         assert_eq!(cache.get(&h_123), Some(&123));
         assert_eq!(cache.get(&h_372), Some(&372));
@@ -272,10 +306,12 @@ mod tests {
         assert_eq!(cache.remove(&h_521), None);
 
         assert_eq!(cache.count(), 4);
+        assert_eq!(cache.usage(), 4);
     }
 
     #[test]
     fn test_blockcache_cache_capacity() {
+        // Capacity of 3 bytes; each entry charged 1 byte, so 3 entries fit.
         let mut cache = Cache::new(3);
 
         let h_123 = make_key(1, 2, 3);
@@ -284,19 +320,88 @@ mod tests {
         let h_332 = make_key(6, 3, 1);
         let h_899 = make_key(8, 2, 1);
 
-        cache.insert(&h_123, 123);
-        cache.insert(&h_332, 332);
-        cache.insert(&h_521, 521);
-        cache.insert(&h_372, 372);
-        cache.insert(&h_899, 899);
+        cache.insert(&h_123, 123, 1);
+        cache.insert(&h_332, 332, 1);
+        cache.insert(&h_521, 521, 1);
+        cache.insert(&h_372, 372, 1);
+        cache.insert(&h_899, 899, 1);
 
         assert_eq!(cache.count(), 3);
+        assert!(cache.usage() <= cache.cap());
 
         assert_eq!(cache.get(&h_123), None);
         assert_eq!(cache.get(&h_332), None);
         assert_eq!(cache.get(&h_521), Some(&521));
         assert_eq!(cache.get(&h_372), Some(&372));
         assert_eq!(cache.get(&h_899), Some(&899));
+    }
+
+    #[test]
+    fn test_blockcache_cache_byte_budget() {
+        // Capacity is a BYTE budget, not an entry count. With a 100-byte budget and entries of
+        // varying charges, the cache must evict by bytes down to <= capacity.
+        let mut cache = Cache::new(100);
+
+        let h_a = make_key(1, 0, 0);
+        let h_b = make_key(2, 0, 0);
+        let h_c = make_key(3, 0, 0);
+
+        // 40 + 40 = 80 bytes, both fit.
+        cache.insert(&h_a, 1, 40);
+        cache.insert(&h_b, 2, 40);
+        assert_eq!(cache.count(), 2);
+        assert_eq!(cache.usage(), 80);
+
+        // Inserting another 40 bytes -> 120 > 100, so the LRU entry (h_a) is evicted.
+        cache.insert(&h_c, 3, 40);
+        assert!(cache.usage() <= cache.cap());
+        assert_eq!(cache.usage(), 80);
+        assert_eq!(cache.count(), 2);
+        assert_eq!(cache.get(&h_a), None); // evicted
+        assert_eq!(cache.get(&h_b), Some(&2));
+        assert_eq!(cache.get(&h_c), Some(&3));
+    }
+
+    #[test]
+    fn test_blockcache_cache_byte_budget_lru_order() {
+        // The most-recently-used entry must survive eviction.
+        let mut cache = Cache::new(100);
+
+        let h_a = make_key(1, 0, 0);
+        let h_b = make_key(2, 0, 0);
+        let h_c = make_key(3, 0, 0);
+
+        cache.insert(&h_a, 1, 40);
+        cache.insert(&h_b, 2, 40);
+        // Touch h_a so it becomes most-recently-used; h_b is now the LRU.
+        assert_eq!(cache.get(&h_a), Some(&1));
+
+        // Insert pushes usage to 120 > 100; h_b (LRU) is evicted, h_a survives.
+        cache.insert(&h_c, 3, 40);
+        assert!(cache.usage() <= cache.cap());
+        assert_eq!(cache.get(&h_b), None);
+        assert_eq!(cache.get(&h_a), Some(&1));
+        assert_eq!(cache.get(&h_c), Some(&3));
+    }
+
+    #[test]
+    fn test_blockcache_cache_oversized_entry() {
+        // A single entry larger than the whole capacity is still inserted (matching C++), and
+        // remains as the sole entry; it is evicted by the next insert.
+        let mut cache = Cache::new(50);
+
+        let h_big = make_key(1, 0, 0);
+        let h_small = make_key(2, 0, 0);
+
+        cache.insert(&h_big, 1, 200);
+        assert_eq!(cache.count(), 1);
+        assert_eq!(cache.get(&h_big), Some(&1));
+
+        // Inserting a second entry evicts the oversized LRU entry.
+        cache.insert(&h_small, 2, 10);
+        assert_eq!(cache.get(&h_big), None);
+        assert_eq!(cache.get(&h_small), Some(&2));
+        assert_eq!(cache.usage(), 10);
     }
 
     #[test]

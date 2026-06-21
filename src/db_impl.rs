@@ -79,7 +79,9 @@ impl DB {
         let cache = share(TableCache::new(
             name,
             opt.clone(),
-            share(Cache::new(opt.block_cache_capacity_bytes / opt.block_size)),
+            // The block cache capacity is a BYTE budget; pass it through directly. Blocks are
+            // charged their byte size at insert time (see table_reader::read_block).
+            share(Cache::new(opt.block_cache_capacity_bytes)),
             opt.max_open_files - 10,
         ));
         let vset = VersionSet::new(name, opt.clone(), cache.clone());

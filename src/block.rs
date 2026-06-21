@@ -87,6 +87,16 @@ impl Block {
         self.block.clone()
     }
 
+    /// Returns the size of the block's contents in bytes. Used as the cache charge for this block,
+    /// matching C++ `block->size()` (see `table/table.cc`).
+    pub fn len(&self) -> usize {
+        self.block.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.block.is_empty()
+    }
+
     pub fn new(opt: Options, contents: BlockContents) -> Block {
         Block {
             block: contents,

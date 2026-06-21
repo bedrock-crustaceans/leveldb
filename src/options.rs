@@ -14,6 +14,9 @@ const KB: usize = 1 << 10;
 const MB: usize = KB * KB;
 
 const BLOCK_MAX_SIZE: usize = 4 * KB;
+/// Default byte budget for the block cache (`Options::block_cache_capacity_bytes`). This is the
+/// single source of truth for the default block cache capacity, matching C++ LevelDB's 8 MiB
+/// default block cache.
 const BLOCK_CACHE_CAPACITY: usize = 8 * MB;
 const WRITE_BUFFER_SIZE: usize = 4 * MB;
 const DEFAULT_BITS_PER_KEY: u32 = 10; // NOTE: This may need to be optimized.
@@ -75,7 +78,7 @@ impl Default for Options {
             write_buffer_size: WRITE_BUFFER_SIZE,
             max_open_files: 1 << 10,
             max_file_size: 2 << 20,
-            block_cache_capacity_bytes: BLOCK_MAX_SIZE * 1024,
+            block_cache_capacity_bytes: BLOCK_CACHE_CAPACITY,
             block_size: BLOCK_MAX_SIZE,
             block_restart_interval: 16,
             reuse_logs: true,

@@ -149,8 +149,11 @@ impl Table {
         let b =
             table_block::read_table_block(self.opt.clone(), self.file.as_ref().as_ref(), location)?;
 
-        // insert a cheap copy (Rc).
-        self.block_cache.borrow_mut().insert(&cachekey, b.clone());
+        // insert a cheap copy (Rc). Charge the block its byte size, matching C++ `block->size()`.
+        let charge = b.len();
+        self.block_cache
+            .borrow_mut()
+            .insert(&cachekey, b.clone(), charge);
 
         Ok(b)
     }

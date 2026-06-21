@@ -98,7 +98,10 @@ impl TableCache {
         }
         let file = Rc::new(self.opts.env.open_random_access_file(path)?);
         let table = Table::new(self.opts.clone(), self.block_cache.clone(), file, file_size)?;
-        self.cache.insert(&filenum_to_key(file_num), table.clone());
+        // The table cache bounds the number of open table files, so each table is charged 1 and the
+        // cache capacity (`entries`) acts as a max entry count.
+        self.cache
+            .insert(&filenum_to_key(file_num), table.clone(), 1);
         Ok(table)
     }
 
