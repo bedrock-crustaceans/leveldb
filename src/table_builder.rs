@@ -44,9 +44,14 @@ impl Footer {
         }
     }
 
+    /// Decodes a footer from `from`. Returns None if the buffer is too short or the magic number
+    /// doesn't match (i.e. the input is not a valid sstable / is corrupt), mirroring the C++
+    /// `Footer::DecodeFrom`, which returns a Corruption status in those cases. Callers translate the
+    /// None into a `StatusCode::Corruption` error.
     pub fn decode(from: &[u8]) -> Option<Footer> {
-        assert!(from.len() >= FULL_FOOTER_LENGTH);
-        assert_eq!(&from[FOOTER_LENGTH..], &MAGIC_FOOTER_ENCODED);
+        if from.len() < FULL_FOOTER_LENGTH || from[FOOTER_LENGTH..] != MAGIC_FOOTER_ENCODED {
+            return None;
+        }
         let (meta, metalen) = BlockHandle::decode(&from[0..])?;
         let (ix, _) = BlockHandle::decode(&from[metalen..])?;
 
@@ -296,6 +301,21 @@ mod tests {
         assert_eq!(f2.meta_index.size(), 4);
         assert_eq!(f2.index.offset(), 55);
         assert_eq!(f2.index.size(), 5);
+    }
+
+    #[test]
+    fn test_footer_decode_corrupt() {
+        // Too-short buffer must not panic and must return None.
+        assert!(Footer::decode(&[]).is_none());
+        assert!(Footer::decode(&[0u8; FULL_FOOTER_LENGTH - 1]).is_none());
+
+        // Correct length but wrong magic number must return None, not panic.
+        let f = Footer::new(BlockHandle::new(44, 4), BlockHandle::new(55, 5));
+        let mut buf = [0; FULL_FOOTER_LENGTH];
+        f.encode(&mut buf[..]);
+        // Corrupt the magic.
+        buf[FULL_FOOTER_LENGTH - 1] ^= 0xff;
+        assert!(Footer::decode(&buf).is_none());
     }
 
     #[test]

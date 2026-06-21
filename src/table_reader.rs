@@ -164,8 +164,11 @@ impl Table {
         iter.seek(key);
 
         if let Some((_, val)) = current_key_val(&iter) {
-            let location = BlockHandle::decode(&val).unwrap().0;
-            return location.offset();
+            // On a corrupt index entry, fall back to the metaindex offset instead of panicking,
+            // mirroring the C++ Table::ApproximateOffsetOf (table/table.cc).
+            if let Some((location, _)) = BlockHandle::decode(&val) {
+                return location.offset();
+            }
         }
 
         self.footer.meta_index.offset()
@@ -488,6 +491,28 @@ mod tests {
 
         // Key-past-last returns offset of metaindex block.
         assert_eq!(137, table.approx_offset_of("{aa".as_bytes()));
+    }
+
+    #[test]
+    fn test_table_approx_offset_corrupt_index() {
+        use crate::block_builder::BlockBuilder;
+
+        // Build a valid table, then replace its index block with one whose only entry has a value
+        // that is NOT a decodable BlockHandle (a lone 0xff is an unterminated varint).
+        let (src, size) = build_table(build_data());
+        let bc = share(Cache::new(128));
+        let mut opt = options::for_test();
+        opt.block_size = 32;
+        let mut table = Table::new_raw(opt.clone(), bc, wrap_buffer(src), size).unwrap();
+
+        let mut bb = BlockBuilder::new(opt.clone());
+        bb.add(b"zzz", &[0xff]);
+        let corrupt_index = block::Block::new(opt, bb.finish().into());
+        table.indexblock = corrupt_index;
+
+        // Must fall back to the metaindex offset rather than panicking on the corrupt handle.
+        let fallback = table.footer.meta_index.offset();
+        assert_eq!(table.approx_offset_of(b"abc"), fallback);
     }
 
     #[test]

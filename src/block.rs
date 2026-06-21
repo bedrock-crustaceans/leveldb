@@ -40,9 +40,17 @@ impl Block {
     /// Note that the iterator isn't bound to the block's lifetime; the iterator uses the same
     /// refcounted block contents as this block, meaning that if the iterator isn't released,
     /// the memory occupied by the block isn't, either)
+    /// Return an iterator over this block.
+    ///
+    /// If the block contents are corrupt (too short to contain the restart count, or a restart
+    /// count that doesn't fit within the block), this returns an empty iterator that yields no
+    /// entries -- mirroring the C++ implementation's "size_ = 0" error marker (see
+    /// `table/block.cc`). This guarantees that reading a corrupt block can never panic.
     pub fn iter(&self) -> BlockIter {
-        let restarts = u32::decode_fixed(&self.block[self.block.len() - 4..]);
-        let restart_offset = self.block.len() - 4 - 4 * restarts as usize;
+        // A valid block has at least a 4-byte restart count at the end. If the restart count
+        // doesn't fit, or claims more restarts than the block can hold, treat the block as
+        // empty/invalid so the iterator yields nothing rather than underflowing.
+        let (restart_offset, num_restarts) = self.valid_restarts().unwrap_or((0, 0));
 
         BlockIter {
             block: self.block.clone(),
@@ -50,6 +58,7 @@ impl Block {
 
             offset: 0,
             restarts_off: restart_offset,
+            num_restarts,
             current_entry_offset: 0,
             current_restart_ix: 0,
 
@@ -58,12 +67,27 @@ impl Block {
         }
     }
 
+    /// Returns the (offset of the restarts array, number of restarts) within the block, or None if
+    /// the block is too short or its restart count is impossible (i.e. the block is corrupt).
+    fn valid_restarts(&self) -> Option<(usize, usize)> {
+        let len = self.block.len();
+        if len < 4 {
+            return None;
+        }
+        let restarts = u32::decode_fixed(&self.block[len - 4..]) as usize;
+        // The restart array is `restarts` u32s, plus the trailing u32 restart count.
+        let max_restarts = (len - 4) / 4;
+        if restarts > max_restarts {
+            return None;
+        }
+        Some((len - 4 - 4 * restarts, restarts))
+    }
+
     pub fn contents(&self) -> BlockContents {
         self.block.clone()
     }
 
     pub fn new(opt: Options, contents: BlockContents) -> Block {
-        assert!(contents.len() > 4);
         Block {
             block: contents,
             opt,
@@ -80,6 +104,9 @@ pub struct BlockIter {
     opt: Options,
     /// offset of restarts area within the block.
     restarts_off: usize,
+    /// number of restarts in the block, validated against the block length at construction time.
+    /// 0 for a corrupt/invalid block.
+    num_restarts: usize,
 
     /// start of next entry to be parsed.
     offset: usize,
@@ -95,9 +122,11 @@ pub struct BlockIter {
 }
 
 impl BlockIter {
-    /// Return the number of restarts in this block.
+    /// Return the number of restarts in this block. This is validated against the block length
+    /// when the iterator is constructed and is 0 for a corrupt/invalid block, so callers that index
+    /// the restart array via `get_restart_point()` never read out of bounds.
     fn number_restarts(&self) -> usize {
-        u32::decode_fixed(&self.block[self.block.len() - 4..]) as usize
+        self.num_restarts
     }
 
     /// Seek to restart point `ix`. After the seek, current() will return the entry at that restart
@@ -169,7 +198,9 @@ impl BlockIter {
             let num_restarts = self.number_restarts();
             self.seek_to_restart_point(num_restarts - 1)?;
         } else {
+            // No restarts means an empty or corrupt/invalid block; there is nothing to seek to.
             self.reset();
+            return None;
         }
 
         // Stop at last entry, before the iterator becomes invalid.
@@ -261,12 +292,14 @@ impl LdbIterator for BlockIter {
     fn seek(&mut self, to: &[u8]) {
         self.reset();
 
+        // No restarts means an empty or corrupt/invalid block; there's nothing to seek to and the
+        // restart array can't be indexed safely.
+        if self.number_restarts() == 0 {
+            return;
+        }
+
         let mut left = 0;
-        let mut right = if self.number_restarts() == 0 {
-            0
-        } else {
-            self.number_restarts() - 1
-        };
+        let mut right = self.number_restarts() - 1;
 
         // Do a binary search over the restart points.
         while left < right {
@@ -359,6 +392,39 @@ mod tests {
         LdbIteratorIter::wrap(&mut block.iter()).for_each(|_| {
             panic!("expected 0 iterations");
         });
+    }
+
+    #[test]
+    fn test_block_corrupt_too_short() {
+        // A block buffer shorter than the 4-byte restart count must not panic; it yields an empty
+        // iterator.
+        for bad in [vec![], vec![0u8], vec![0u8, 1], vec![0u8, 1, 2]] {
+            let block = Block::new(options::for_test(), bad.into());
+            let mut it = block.iter();
+            assert!(!it.valid());
+            assert_eq!(it.next(), None);
+            assert_eq!(it.next(), None);
+            it.seek(b"anything");
+            assert!(!it.valid());
+            it.seek_to_last();
+            assert!(!it.valid());
+            assert!(!it.prev());
+        }
+    }
+
+    #[test]
+    fn test_block_corrupt_absurd_restart_count() {
+        // A block whose trailing restart count is far larger than the block can hold must not
+        // underflow/panic; it yields an empty iterator.
+        let bad: Vec<u8> = vec![0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
+        let block = Block::new(options::for_test(), bad.into());
+        let mut it = block.iter();
+        assert!(!it.valid());
+        assert_eq!(it.next(), None);
+        it.seek(b"key");
+        assert!(!it.valid());
+        it.seek_to_last();
+        assert!(!it.valid());
     }
 
     #[test]
