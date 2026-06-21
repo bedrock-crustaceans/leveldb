@@ -59,27 +59,45 @@ impl Version {
 
     /// get returns the value for the specified key using the persistent tables contained in this
     /// Version.
-    #[allow(unused_assignments)]
+    ///
+    /// The returned GetStats records the first file that was read while at least two files were
+    /// consulted, mirroring C++ Version::Get (db/version_set.cc:420): the first matching file is
+    /// remembered, and it is only charged for a seek (via update_stats) once a second file has to
+    /// be searched. DBImpl::get_internal feeds this stat back into update_stats, which is what
+    /// drives seek-compaction.
     pub fn get(&self, key: InternalKey<'_>) -> Result<Option<(Bytes, GetStats)>> {
         let levels = self.get_overlapping(key);
         let ikey = key;
         let ukey = parse_internal_key(ikey).2;
 
-        let mut stats = GetStats {
-            file: None,
-            level: 0,
-        };
+        // first_file/first_file_level remember the first file we ever read for this key, and
+        // matches counts how many files were searched. The seek charge is only applied to the
+        // first file once at least two files were read (see the C++ "matches >= 2" check).
+        let mut first_file: Option<FileMetaHandle> = None;
+        let mut first_file_level: usize = 0;
+        let mut matches: usize = 0;
 
         for (level, files) in levels.iter().enumerate() {
-            let mut last_read = None;
-            let mut last_read_level: usize = 0;
             for f in files {
-                if last_read.is_some() && stats.file.is_none() {
-                    stats.file.clone_from(&last_read);
-                    stats.level = last_read_level;
+                matches += 1;
+                if first_file.is_none() {
+                    first_file = Some(f.clone());
+                    first_file_level = level;
                 }
-                last_read_level = level;
-                last_read = Some(f.clone());
+
+                // The stat charges the first file read, but only if more than one file had to be
+                // consulted overall.
+                let stats = if matches >= 2 {
+                    GetStats {
+                        file: first_file.clone(),
+                        level: first_file_level,
+                    }
+                } else {
+                    GetStats {
+                        file: None,
+                        level: 0,
+                    }
+                };
 
                 // We receive both key and value from the table. Because we're using InternalKey
                 // keys, we now need to check whether the found entry's user key is equal to the
@@ -196,20 +214,17 @@ impl Version {
 
     /// record_read_sample returns true if there is a new file to be compacted. It counts the
     /// number of files overlapping a key, and which level contains the first overlap.
-    #[allow(unused_assignments)]
     pub fn record_read_sample(&mut self, key: InternalKey<'_>) -> bool {
         let mut contained_in = 0;
-        let mut i = 0;
         let mut first_file = None;
         let mut first_file_level = None;
-        self.get_overlapping(key).iter().for_each(|level| {
-            if !level.is_empty() && first_file.is_none() && first_file_level.is_none() {
+        for (level_num, level) in self.get_overlapping(key).iter().enumerate() {
+            if !level.is_empty() && first_file.is_none() {
                 first_file = Some(level[0].clone());
-                first_file_level = Some(i);
+                first_file_level = Some(level_num);
             }
             contained_in += level.len();
-            i += 1;
-        });
+        }
 
         if contained_in > 1 {
             self.update_stats(GetStats {
@@ -225,12 +240,17 @@ impl Version {
     /// compaction candidates. It returns true if a compaction makes sense.
     pub fn update_stats(&mut self, stats: GetStats) -> bool {
         if let Some(file) = stats.file {
-            if file.borrow().allowed_seeks <= 1 && self.file_to_compact.is_none() {
+            // Match C++ Version::UpdateStats (db/version_set.cc:402): decrement the seek count
+            // first, then test whether the file has run out of allowed seeks. `allowed_seeks` is
+            // unsigned here, so guard the decrement against underflow (C++ uses a signed int and
+            // simply lets it go negative).
+            if file.borrow().allowed_seeks > 0 {
+                file.borrow_mut().allowed_seeks -= 1;
+            }
+            if file.borrow().allowed_seeks == 0 && self.file_to_compact.is_none() {
                 self.file_to_compact = Some(file);
                 self.file_to_compact_lvl = stats.level;
                 return true;
-            } else if file.borrow().allowed_seeks > 0 {
-                file.borrow_mut().allowed_seeks -= 1;
             }
         }
         false
@@ -934,6 +954,105 @@ mod tests {
             }
         }
         assert!(v.record_read_sample(k.internal_key()));
+    }
+
+    #[test]
+    fn test_version_update_stats_boundary() {
+        // Item A: update_stats must decrement allowed_seeks first and only mark a compaction
+        // candidate when allowed_seeks reaches exactly 0 -- never one seek early (the previous
+        // buggy code tested `<= 1` *before* decrementing). This matches C++
+        // Version::UpdateStats (db/version_set.cc:402).
+        let mut v = make_version().0;
+        let f = new_file(99, b"aaa", 1, b"zzz", 1);
+        f.borrow_mut().allowed_seeks = 3;
+
+        // First charge: 3 -> 2, no candidate yet.
+        assert!(!v.update_stats(GetStats {
+            file: Some(f.clone()),
+            level: 1
+        }));
+        assert_eq!(f.borrow().allowed_seeks, 2);
+        assert!(v.file_to_compact.is_none());
+
+        // Second charge: 2 -> 1, still no candidate (the old `<= 1`-before-decrement bug would
+        // have fired here, one seek early).
+        assert!(!v.update_stats(GetStats {
+            file: Some(f.clone()),
+            level: 1
+        }));
+        assert_eq!(f.borrow().allowed_seeks, 1);
+        assert!(v.file_to_compact.is_none());
+
+        // Third charge: 1 -> 0, now the file becomes a compaction candidate.
+        assert!(v.update_stats(GetStats {
+            file: Some(f.clone()),
+            level: 1
+        }));
+        assert_eq!(f.borrow().allowed_seeks, 0);
+        assert!(v.file_to_compact.is_some());
+        assert_eq!(v.file_to_compact.as_ref().unwrap().borrow().num, 99);
+        assert_eq!(v.file_to_compact_lvl, 1);
+    }
+
+    #[test]
+    fn test_version_get_first_file_hit_no_charge() {
+        // Item B (dead-store fix): when the value is found in the very first file searched (only
+        // one file actually read for the result), no seek is charged -- stats.file is None. This
+        // mirrors C++ Version::Get, which only calls UpdateStats once `matches >= 2`.
+        let v = make_version().0;
+        // "daa"@100 is found immediately in the first (newest) overlapping file, L1 file 4.
+        let key = LookupKey::new(b"daa", 100);
+        let (_, stats) = v
+            .get(key.internal_key())
+            .expect("get should not error")
+            .expect("daa should be found");
+        assert!(
+            stats.file.is_none(),
+            "no seek charge when the value is found in the first file read"
+        );
+    }
+
+    #[test]
+    fn test_version_record_read_sample_marks_candidate() {
+        // Item B: a read sample over a key spanning more than one file charges the first file read
+        // and, once allowed_seeks are exhausted, marks it as a compaction candidate -- the wiring
+        // that the iterator now honors. This feeds update_stats exactly like C++ RecordReadSample.
+        let mut v = make_version().0;
+        // "aab" overlaps L0 file 1 and L1 file 3 -> contained_in > 1, so the first file (L0,
+        // newest) is charged.
+        let key = LookupKey::new(b"aab", MAX_SEQUENCE_NUMBER);
+
+        let ol = v.get_overlapping(key.internal_key());
+        let charged = ol
+            .iter()
+            .find(|l| !l.is_empty())
+            .map(|l| l[0].borrow().num)
+            .unwrap();
+        let seeks = {
+            // find allowed_seeks of the charged file
+            let mut s = 0;
+            for fs in v.files.iter() {
+                for f in fs {
+                    if f.borrow().num == charged {
+                        s = f.borrow().allowed_seeks;
+                    }
+                }
+            }
+            s
+        };
+
+        let mut warranted = false;
+        for _ in 0..seeks {
+            if v.record_read_sample(key.internal_key()) {
+                warranted = true;
+            }
+        }
+        assert!(
+            warranted,
+            "repeated read samples should eventually warrant a compaction"
+        );
+        assert!(v.file_to_compact.is_some());
+        assert_eq!(v.file_to_compact.as_ref().unwrap().borrow().num, charged);
     }
 
     #[test]

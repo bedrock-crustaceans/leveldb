@@ -58,11 +58,21 @@ impl DBIterator {
 
     /// record_read_sample records a read sample using the current contents of self.keybuf, which
     /// should be an InternalKey.
+    ///
+    /// This mirrors C++ DBIter::ParseKey -> DBImpl::RecordReadSample (db/db_iter.cc:128): the
+    /// sample is charged against the current version. The charge is what does the work: when a key
+    /// overlaps more than one file, record_read_sample marks the first file as a seek-compaction
+    /// candidate (via update_stats) directly on the shared current version. In the C++ background-
+    /// threaded model the DB would additionally MaybeScheduleCompaction here; in this synchronous,
+    /// uniquely-owned model the iterator cannot drive a compaction (it does not hold a &mut DB), so
+    /// the marked candidate is left for the next DB write/compaction cycle, where needs_compaction()
+    /// (which reads the version's file_to_compact) reports true and picks it up.
     fn record_read_sample(&mut self, len: usize) {
         self.byte_count -= len as isize;
         if self.byte_count < 0 {
-            let v = self.vset.borrow().current();
-            v.borrow_mut().record_read_sample(&self.keybuf);
+            // The candidate (if any) is marked on the shared current version by this call; see the
+            // method docs for why the bool return cannot drive a compaction from here.
+            self.vset.borrow().record_read_sample(&self.keybuf);
             while self.byte_count < 0 {
                 self.byte_count += random_period();
             }

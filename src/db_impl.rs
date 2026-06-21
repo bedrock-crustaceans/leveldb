@@ -580,10 +580,16 @@ impl DB {
         self.cstats[level].add(cs);
     }
 
-    /// Trigger a compaction based on where this key is located in the different levels.
-    fn record_read_sample(&mut self, k: InternalKey<'_>) {
-        let current = self.current();
-        if current.borrow_mut().record_read_sample(k) {
+    /// record_read_sample charges a read sample for `k` and, if that marks a seek-compaction
+    /// candidate, synchronously runs the resulting compaction. This is the DB-level equivalent of
+    /// C++ DBImpl::RecordReadSample (db/db_impl.cc:1180), which calls MaybeScheduleCompaction when
+    /// RecordReadSample returns true. The detached DBIterator uses the same underlying
+    /// VersionSet::record_read_sample but cannot run a compaction itself, so it relies on the
+    /// marked candidate being picked up by the next write/compaction cycle (see
+    /// DBIterator::record_read_sample). DBImpl callers that hold &mut self honor the return here by
+    /// compacting immediately.
+    pub fn record_read_sample(&mut self, k: InternalKey<'_>) {
+        if self.vset.borrow().record_read_sample(k) {
             if let Err(e) = self.maybe_do_compaction() {
                 log!(self.opt.log, "record_read_sample: compaction failed: {}", e);
             }
@@ -1621,6 +1627,35 @@ mod tests {
         assert!(!env.exists(Path::new(&table_file_name(name, 4))).unwrap());
         assert!(!env.exists(Path::new(&table_file_name(name, 5))).unwrap());
         assert!(env.exists(Path::new(&table_file_name(name, 13))).unwrap());
+    }
+
+    #[test]
+    fn test_db_impl_record_read_sample_schedules_compaction() {
+        // Item B: DBImpl::record_read_sample is no longer dead code. When a read sample charges a
+        // file whose allowed_seeks have run out, it marks a seek-compaction candidate and
+        // synchronously runs the resulting compaction (the C++ MaybeScheduleCompaction
+        // equivalent), so the candidate file is compacted away.
+        let mut db = build_db().0;
+
+        // Exhaust allowed_seeks on every file so the first charge marks a candidate.
+        {
+            let v = db.current();
+            let v = v.borrow();
+            for l in 0..NUM_LEVELS {
+                for f in &v.files[l] {
+                    f.borrow_mut().allowed_seeks = 0;
+                }
+            }
+        }
+
+        // "aab" overlaps more than one file (L0 files 1 and 2), so record_read_sample charges the
+        // first file read and -- with allowed_seeks already 0 -- warrants a compaction.
+        let key = LookupKey::new(b"aab", MAX_SEQUENCE_NUMBER);
+        db.record_read_sample(key.internal_key());
+
+        // After the synchronous compaction the marked candidate has been consumed.
+        assert!(!db.current().borrow().file_to_compact.is_some());
+        assert!(!db.vset.borrow().needs_compaction());
     }
 
     #[test]

@@ -234,6 +234,15 @@ impl VersionSet {
         self.current = Some(share(v));
     }
 
+    /// record_read_sample charges a read sample for `key` against the current version and returns
+    /// true if that caused a file to be marked as a seek-compaction candidate. The marked
+    /// candidate is observed by `needs_compaction`, so in the synchronous-compaction model the
+    /// next write/compaction cycle will pick it up even when the caller cannot drive a compaction
+    /// itself (as is the case for a detached DBIterator).
+    pub fn record_read_sample(&self, key: InternalKey<'_>) -> bool {
+        self.current().borrow_mut().record_read_sample(key)
+    }
+
     pub fn new_file_number(&mut self) -> FileNum {
         self.next_file_num += 1;
         self.next_file_num - 1
