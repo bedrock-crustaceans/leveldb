@@ -7,7 +7,7 @@ use crate::cache::Cache;
 use crate::db_iter::DBIterator;
 
 use crate::cmp::{Cmp, InternalKeyCmp};
-use crate::env::{Env, FileLock};
+use crate::env::{Env, FileLock, WritableFile};
 use crate::error::{err, Result, StatusCode};
 use crate::filter::{BoxedFilterPolicy, InternalFilterPolicy};
 use crate::infolog::Logger;
@@ -53,7 +53,7 @@ pub struct DB {
     mem: MemTable,
     imm: Option<MemTable>,
 
-    log: Option<LogWriter<BufWriter<Box<dyn Write>>>>,
+    log: Option<LogWriter<BufWriter<Box<dyn WritableFile>>>>,
     log_num: Option<FileNum>,
     cache: Shared<TableCache>,
     vset: Shared<VersionSet>,
@@ -157,6 +157,9 @@ impl DB {
             let mut lw = LogWriter::new(manifest_file);
             lw.add_record(&ve.encode())?;
             lw.flush()?;
+            // Make the initial MANIFEST durable before CURRENT references it,
+            // mirroring the descriptor sync in log_and_apply.
+            lw.sync()?;
         }
         set_current_file(self.opt.env.as_ref(), &self.path, 1)
     }
@@ -444,7 +447,11 @@ impl DB {
         batch.insert_into_memtable(next, &mut self.mem)?;
         log.add_record(&batch.encode(next))?;
         if sync {
-            log.flush()?;
+            // A sync write must be durable before we acknowledge it: flush the
+            // buffer into the file and fsync. Mirrors C++ logfile_->Sync() on
+            // sync writes (db/db_impl.cc:1239). flush() alone only reaches the
+            // kernel page cache, not durable media.
+            log.sync()?;
         }
         self.vset.borrow_mut().last_seq += entries;
         Ok(())
@@ -1557,6 +1564,23 @@ mod tests {
         let name = &db.name;
 
         assert!(env.exists(Path::new(&log_file_name(name, 12))).unwrap());
+    }
+
+    #[test]
+    fn test_db_impl_sync_write() {
+        // A sync write must drive the WAL sync() path end to end without error.
+        // On MemEnv sync() is a no-op success, so this exercises the wiring (and
+        // the WritableFile::sync trait object dispatch) rather than real fsync.
+        let mut db = build_db().0;
+        let seq_before = db.vset.borrow().last_seq;
+
+        let mut wb = WriteBatch::new();
+        wb.put(b"sync-key", b"sync-val");
+        // sync = true takes the log.sync() branch in write().
+        db.write(wb, true).unwrap();
+
+        assert_eq!(db.vset.borrow().last_seq, seq_before + 1);
+        assert_eq!(b"sync-val", db.get(b"sync-key").unwrap().as_ref());
     }
 
     #[test]

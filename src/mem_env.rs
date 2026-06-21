@@ -1,6 +1,6 @@
 //! An in-memory implementation of Env.
 
-use crate::env::{path_to_str, path_to_string, Env, FileLock, Logger, RandomAccess};
+use crate::env::{path_to_str, path_to_string, Env, FileLock, Logger, RandomAccess, WritableFile};
 use crate::env_common::{micros, sleep_for};
 use crate::error::{err, Result, StatusCode};
 
@@ -109,6 +109,14 @@ impl Write for MemFileWriter {
     }
 }
 
+impl WritableFile for MemFileWriter {
+    /// In-memory files have nothing to flush to durable media, so `sync()` is a
+    /// no-op success. The data already lives in the shared buffer.
+    fn sync(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
 impl RandomAccess for MemFile {
     fn read_at(&self, off: usize, dst: &mut [u8]) -> Result<usize> {
         let guard = self.0.lock().unwrap();
@@ -158,7 +166,7 @@ impl MemFS {
         }
     }
     /// Open a file for writing.
-    fn open_w(&self, p: &Path, append: bool, truncate: bool) -> Result<Box<dyn Write>> {
+    fn open_w(&self, p: &Path, append: bool, truncate: bool) -> Result<Box<dyn WritableFile>> {
         let f = self.open(p, true)?;
         if truncate {
             f.0.lock().unwrap().clear();
@@ -298,10 +306,10 @@ impl Env for MemEnv {
             .open(p, false)
             .map(|m| Box::new(m) as Box<dyn RandomAccess>)
     }
-    fn open_writable_file(&self, p: &Path) -> Result<Box<dyn Write>> {
+    fn open_writable_file(&self, p: &Path) -> Result<Box<dyn WritableFile>> {
         self.0.open_w(p, true, true)
     }
-    fn open_appendable_file(&self, p: &Path) -> Result<Box<dyn Write>> {
+    fn open_appendable_file(&self, p: &Path) -> Result<Box<dyn WritableFile>> {
         self.0.open_w(p, true, false)
     }
 
@@ -508,6 +516,22 @@ mod tests {
         assert!(fs.size_of_(path).is_err());
 
         assert!(fs.rename_(nonexist, path).is_err());
+    }
+
+    #[test]
+    fn test_memenv_sync_noop() {
+        // sync() on an in-memory writable file is a no-op that always succeeds,
+        // and the directory fsync (defaulted) is likewise a no-op success.
+        let me = MemEnv::new();
+        let path = Path::new("/a/sync.txt");
+        let mut f = me.open_writable_file(path).unwrap();
+        f.write_all(b"hello").unwrap();
+        assert!(f.sync().is_ok());
+        // Repeated syncs stay successful and don't disturb the data.
+        assert!(f.sync().is_ok());
+        drop(f);
+        assert_eq!(me.size_of(path).unwrap(), 5);
+        assert!(me.sync_directory(Path::new("/a")).is_ok());
     }
 
     fn s2p(x: &str) -> PathBuf {

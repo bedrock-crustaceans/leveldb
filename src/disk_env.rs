@@ -1,4 +1,4 @@
-use crate::env::{path_to_str, Env, FileLock, Logger, RandomAccess};
+use crate::env::{path_to_str, Env, FileLock, Logger, RandomAccess, WritableFile};
 use crate::env_common::{micros, sleep_for};
 use crate::error::{err, Result, Status, StatusCode};
 use crate::types::{share, Shared};
@@ -11,6 +11,36 @@ use std::iter::FromIterator;
 use std::path::{Path, PathBuf};
 
 type FileDescriptor = i32;
+
+/// DiskWritableFile wraps a std::fs::File so that `sync()` can issue a real
+/// `fsync` (via `File::sync_all`) on the underlying handle. `sync_all` syncs
+/// both data and metadata, matching the intent of C++ `PosixWritableFile::Sync`
+/// (util/env_posix.cc:334).
+struct DiskWritableFile {
+    f: File,
+    path: PathBuf,
+}
+
+impl Write for DiskWritableFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.f.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.f.flush()
+    }
+}
+
+impl WritableFile for DiskWritableFile {
+    fn sync(&mut self) -> Result<()> {
+        // Push any buffered bytes to the kernel, then fsync to durable media.
+        self.f
+            .flush()
+            .map_err(|e| map_err_with_name("sync (flush)", &self.path, e))?;
+        self.f
+            .sync_all()
+            .map_err(|e| map_err_with_name("sync", &self.path, e))
+    }
+}
 
 #[derive(Clone)]
 pub struct PosixDiskEnv {
@@ -59,25 +89,29 @@ impl Env for PosixDiskEnv {
             })
             .map_err(|e| map_err_with_name("open (randomaccess)", p, e))
     }
-    fn open_writable_file(&self, p: &Path) -> Result<Box<dyn Write>> {
-        Ok(Box::new(
-            fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .append(false)
-                .open(p)
-                .map_err(|e| map_err_with_name("open (write)", p, e))?,
-        ))
+    fn open_writable_file(&self, p: &Path) -> Result<Box<dyn WritableFile>> {
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .append(false)
+            .open(p)
+            .map_err(|e| map_err_with_name("open (write)", p, e))?;
+        Ok(Box::new(DiskWritableFile {
+            f,
+            path: p.to_owned(),
+        }))
     }
-    fn open_appendable_file(&self, p: &Path) -> Result<Box<dyn Write>> {
-        Ok(Box::new(
-            fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(p)
-                .map_err(|e| map_err_with_name("open (append)", p, e))?,
-        ))
+    fn open_appendable_file(&self, p: &Path) -> Result<Box<dyn WritableFile>> {
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .map_err(|e| map_err_with_name("open (append)", p, e))?;
+        Ok(Box::new(DiskWritableFile {
+            f,
+            path: p.to_owned(),
+        }))
     }
 
     fn exists(&self, p: &Path) -> Result<bool> {
@@ -112,6 +146,23 @@ impl Env for PosixDiskEnv {
     }
     fn rename(&self, old: &Path, new: &Path) -> Result<()> {
         fs::rename(old, new).map_err(|e| map_err_with_name("rename", old, e))
+    }
+
+    /// fsync the directory so that a prior create/rename within it is durable.
+    /// On unix this opens the directory read-only and fsyncs the fd, matching
+    /// C++ `SyncDirIfManifest` (util/env_posix.cc:375). On non-unix platforms a
+    /// directory cannot be fsynced portably, so this degrades to a no-op.
+    #[cfg(unix)]
+    fn sync_directory(&self, p: &Path) -> Result<()> {
+        let dir =
+            fs::File::open(p).map_err(|e| map_err_with_name("sync_directory (open)", p, e))?;
+        dir.sync_all()
+            .map_err(|e| map_err_with_name("sync_directory", p, e))
+    }
+    #[cfg(not(unix))]
+    fn sync_directory(&self, _p: &Path) -> Result<()> {
+        // Directory fsync is not portable outside unix; degrade gracefully.
+        Ok(())
     }
 
     fn lock(&self, p: &Path) -> Result<FileLock> {
@@ -226,6 +277,30 @@ mod tests {
         assert!(env.open_random_access_file(name).is_ok());
 
         assert!(env.delete(name).is_ok());
+    }
+
+    #[test]
+    fn test_writable_file_sync() {
+        // sync() on a disk writable file must issue an fsync and succeed.
+        let env = PosixDiskEnv::new();
+        let dir = std::env::temp_dir().join("rusty_leveldb_sync_test");
+        let _ = env.mkdir(&dir);
+        let path = dir.join("synced.txt");
+
+        {
+            let mut f = env.open_writable_file(&path).unwrap();
+            f.write_all(b"durable data").unwrap();
+            // The real fsync path: must not error on a normal regular file.
+            assert!(f.sync().is_ok());
+        }
+        assert_eq!(env.size_of(&path).unwrap(), 12);
+
+        // Directory fsync (best-effort) must also succeed on unix.
+        #[cfg(unix)]
+        assert!(env.sync_directory(&dir).is_ok());
+
+        let _ = env.delete(&path);
+        let _ = env.rmdir(&dir);
     }
 
     #[test]

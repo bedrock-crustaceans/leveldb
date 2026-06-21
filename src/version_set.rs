@@ -1,5 +1,5 @@
 use crate::cmp::{Cmp, InternalKeyCmp};
-use crate::env::Env;
+use crate::env::{Env, WritableFile};
 use crate::error::{err, Result, StatusCode};
 use crate::key_types::{parse_internal_key, InternalKey, UserKey};
 use crate::log::{LogReader, LogWriter};
@@ -180,7 +180,7 @@ pub struct VersionSet {
     current: Option<Shared<Version>>,
     compaction_ptrs: [Bytes; NUM_LEVELS],
 
-    descriptor_log: Option<LogWriter<Box<dyn Write>>>,
+    descriptor_log: Option<LogWriter<Box<dyn WritableFile>>>,
 }
 
 impl VersionSet {
@@ -556,6 +556,9 @@ impl VersionSet {
             if let Some(ref mut lw) = self.descriptor_log {
                 lw.add_record(&encoded)?;
                 lw.flush()?;
+                // Make the MANIFEST record durable before CURRENT can reference it.
+                // Mirrors descriptor_file_->Sync() in db/version_set.cc.
+                lw.sync()?;
             }
             // If we just created a new descriptor file, install it by writing a new CURRENT file
             // that points to it.
@@ -965,6 +968,9 @@ pub fn set_current_file<P: AsRef<Path>>(
         let mut f = env.open_writable_file(Path::new(&tempfile))?;
         f.write_all(manifest_base.display().to_string().as_bytes())?;
         f.write_all(b"\n")?;
+        // Persist the temp CURRENT contents before the rename, matching
+        // WriteStringToFileSync in db/filename.cc.
+        f.sync()?;
     }
     let currentfile = current_file_name(dbname);
     if let Err(e) = env.rename(Path::new(&tempfile), Path::new(&currentfile)) {
@@ -972,6 +978,9 @@ pub fn set_current_file<P: AsRef<Path>>(
         let _ = env.delete(Path::new(&tempfile));
         return Err(e);
     }
+    // Make the rename itself durable so a crash can't leave CURRENT missing
+    // or pointing at a non-durable MANIFEST (SyncDirIfManifest in env_posix.cc).
+    env.sync_directory(dbname)?;
     Ok(())
 }
 

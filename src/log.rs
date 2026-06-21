@@ -4,6 +4,7 @@
 //! checksum is the crc32 sum of type and data; type is one of RecordType::{Full/First/Middle/Last}
 
 use crate::crc;
+use crate::env::WritableFile;
 use crate::error::Result;
 
 use std::io::{Read, Write};
@@ -130,6 +131,17 @@ impl<W: Write> LogWriter<W> {
     pub fn flush(&mut self) -> Result<()> {
         self.dst.flush()?;
         Ok(())
+    }
+}
+
+impl<W: WritableFile> LogWriter<W> {
+    /// sync flushes buffered records and fsyncs the underlying file so that all
+    /// previously appended records are durable across a crash. This is the
+    /// durability barrier used for sync writes to the WAL and for MANIFEST
+    /// commits, mirroring C++ `logfile_->Sync()` (db/db_impl.cc:1239) and
+    /// `descriptor_file_->Sync()` (db/version_set.cc:826).
+    pub fn sync(&mut self) -> Result<()> {
+        self.dst.sync()
     }
 }
 
