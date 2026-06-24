@@ -6,7 +6,7 @@
 //! bugs that deterministic unit tests might miss.
 
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use proptest::prelude::*;
 use rusty_leveldb::{LdbIterator, MemEnv, Options, DB};
@@ -49,7 +49,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
 }
 
 /// Create fresh Options backed by the given (shared) MemEnv.
-fn opts_with_env(env: Rc<MemEnv>) -> Options {
+fn opts_with_env(env: Arc<MemEnv>) -> Options {
     Options {
         env,
         // Smaller write buffer to trigger more memtable switches and exercise
@@ -66,7 +66,7 @@ proptest! {
 
     #[test]
     fn db_model_oracle(ops in prop::collection::vec(op_strategy(), 1..100)) {
-        let env = Rc::new(MemEnv::new());
+        let env = Arc::new(MemEnv::new());
         let dbname = "model_test_db";
         let mut oracle: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
 
@@ -164,7 +164,7 @@ proptest! {
             1..30
         ),
     ) {
-        let env = Rc::new(MemEnv::new());
+        let env = Arc::new(MemEnv::new());
         let dbname = "snap_test_db";
         let opt = opts_with_env(env.clone());
         let mut db = DB::open(dbname, opt).unwrap();
@@ -228,7 +228,7 @@ proptest! {
 /// search.
 #[test]
 fn regression_version_get_deletion_key_mismatch() {
-    let env = Rc::new(MemEnv::new());
+    let env = Arc::new(MemEnv::new());
     let opt = Options {
         env: env.clone(),
         write_buffer_size: 1024,

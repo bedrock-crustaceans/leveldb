@@ -16,14 +16,14 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub struct Compaction {
     level: usize,
     max_file_size: usize,
     input_version: Option<Shared<Version>>,
     level_ixs: [usize; NUM_LEVELS],
-    cmp: Rc<dyn Cmp>,
+    cmp: Arc<dyn Cmp + Send + Sync>,
     icmp: InternalKeyCmp,
 
     manual: bool,
@@ -71,7 +71,7 @@ impl Compaction {
     pub fn input(&self, parent: usize, ix: usize) -> FileMetaData {
         assert!(parent < 2);
         assert!(ix < self.inputs[parent].len());
-        self.inputs[parent][ix].borrow().clone()
+        self.inputs[parent][ix].read().unwrap().clone()
     }
 
     pub fn num_inputs(&self, parent: usize) -> usize {
@@ -91,7 +91,8 @@ impl Compaction {
     pub fn add_input_deletions(&mut self) {
         for parent in 0..2 {
             for f in &self.inputs[parent] {
-                self.edit.delete_file(self.level + parent, f.borrow().num);
+                self.edit
+                    .delete_file(self.level + parent, f.read().unwrap().num);
             }
         }
     }
@@ -102,18 +103,17 @@ impl Compaction {
     pub fn is_base_level_for(&mut self, k: UserKey<'_>) -> bool {
         assert!(self.input_version.is_some());
         let inp_version = self.input_version.as_ref().unwrap();
+        let v = inp_version.read().unwrap();
         for level in self.level + 2..NUM_LEVELS {
-            let files = &inp_version.borrow().files[level];
+            let files = &v.files[level];
             while self.level_ixs[level] < files.len() {
-                let f = files[self.level_ixs[level]].borrow();
+                let f = files[self.level_ixs[level]].read().unwrap();
                 if self.cmp.cmp(k, parse_internal_key(&f.largest).2) <= Ordering::Equal {
                     if self.cmp.cmp(k, parse_internal_key(&f.smallest).2) >= Ordering::Equal {
-                        // key is in this file's range, so this is not the base level.
                         return false;
                     }
                     break;
                 }
-                // level_ixs contains cross-call state to speed up following lookups.
                 self.level_ixs[level] += 1;
             }
         }
@@ -141,13 +141,13 @@ impl Compaction {
         }
         let grandparents = self.grandparents.as_ref().unwrap();
         while self.grandparent_ix < grandparents.len()
-            && self
-                .icmp
-                .cmp(k, &grandparents[self.grandparent_ix].borrow().largest)
-                == Ordering::Greater
+            && self.icmp.cmp(
+                k,
+                &grandparents[self.grandparent_ix].read().unwrap().largest,
+            ) == Ordering::Greater
         {
             if self.seen_key {
-                self.overlapped_bytes += grandparents[self.grandparent_ix].borrow().size;
+                self.overlapped_bytes += grandparents[self.grandparent_ix].read().unwrap().size;
             }
             self.grandparent_ix += 1;
         }
@@ -179,7 +179,7 @@ pub struct VersionSet {
     current: Option<Shared<Version>>,
     compaction_ptrs: [Vec<u8>; NUM_LEVELS],
 
-    descriptor_log: Option<LogWriter<Box<dyn WritableFile>>>,
+    descriptor_log: Option<LogWriter<Box<dyn WritableFile + Send + Sync>>>,
 }
 
 impl VersionSet {
@@ -206,16 +206,22 @@ impl VersionSet {
     }
 
     pub fn current_summary(&self) -> String {
-        self.current.as_ref().unwrap().borrow().level_summary()
+        self.current
+            .as_ref()
+            .unwrap()
+            .read()
+            .unwrap()
+            .level_summary()
     }
 
     /// live_files returns the files that are currently active.
     pub fn live_files(&self) -> HashSet<FileNum> {
         let mut files = HashSet::new();
         if let Some(ref version) = self.current {
+            let v = version.read().unwrap();
             for level in 0..NUM_LEVELS {
-                for file in &version.borrow().files[level] {
-                    files.insert(file.borrow().num);
+                for file in &v.files[level] {
+                    files.insert(file.read().unwrap().num);
                 }
             }
         }
@@ -239,7 +245,7 @@ impl VersionSet {
     /// next write/compaction cycle will pick it up even when the caller cannot drive a compaction
     /// itself (as is the case for a detached DBIterator).
     pub fn record_read_sample(&self, key: InternalKey<'_>) -> bool {
-        self.current().borrow_mut().record_read_sample(key)
+        self.current().write().unwrap().record_read_sample(key)
     }
 
     pub fn new_file_number(&mut self) -> FileNum {
@@ -263,23 +269,28 @@ impl VersionSet {
     pub fn needs_compaction(&self) -> bool {
         assert!(self.current.is_some());
         let v = self.current.as_ref().unwrap();
-        let v = v.borrow();
+        let v = v.read().unwrap();
         v.compaction_score.unwrap_or(0.0) >= 1.0 || v.file_to_compact.is_some()
     }
 
     pub(crate) fn approximate_offset(&self, v: &Shared<Version>, key: InternalKey<'_>) -> usize {
         let mut offset = 0;
+        let vg = v.read().unwrap();
         for level in 0..NUM_LEVELS {
-            for f in &v.borrow().files[level] {
-                if self.opt.cmp.cmp(&f.borrow().largest, key) <= Ordering::Equal {
-                    offset += f.borrow().size;
-                } else if self.opt.cmp.cmp(&f.borrow().smallest, key) == Ordering::Greater {
-                    // In higher levels, files are sorted; we don't need to search further.
+            for f in &vg.files[level] {
+                let fg = f.read().unwrap();
+                if self.opt.cmp.cmp(&fg.largest, key) <= Ordering::Equal {
+                    offset += fg.size;
+                } else if self.opt.cmp.cmp(&fg.smallest, key) == Ordering::Greater {
                     if level > 0 {
                         break;
                     }
-                } else if let Ok(tbl) = self.cache.borrow_mut().get_table(f.borrow().num) {
-                    offset += tbl.approx_offset_of(key);
+                } else {
+                    let f_num = fg.num;
+                    drop(fg);
+                    if let Ok(tbl) = self.cache.write().unwrap().get_table(f_num) {
+                        offset += tbl.approx_offset_of(key);
+                    }
                 }
             }
         }
@@ -288,50 +299,52 @@ impl VersionSet {
 
     pub fn pick_compaction(&mut self) -> Option<Compaction> {
         assert!(self.current.is_some());
-        let current = self.current();
-        let current = current.borrow();
 
         let mut c = Compaction::new(&self.opt, 0, self.current.clone());
         let level;
 
-        // Size compaction?
-        if current.compaction_score.unwrap_or(0.0) >= 1.0 {
-            level = current.compaction_level.unwrap();
-            assert!(level < NUM_LEVELS - 1);
+        {
+            let current = self.current();
+            let current = current.read().unwrap();
 
-            for f in &current.files[level] {
-                if self.compaction_ptrs[level].is_empty()
-                    || self
-                        .cmp
-                        .cmp(&f.borrow().largest, &self.compaction_ptrs[level])
-                        == Ordering::Greater
-                {
-                    c.add_input(0, f.clone());
-                    break;
+            // Size compaction?
+            if current.compaction_score.unwrap_or(0.0) >= 1.0 {
+                level = current.compaction_level.unwrap();
+                assert!(level < NUM_LEVELS - 1);
+
+                for f in &current.files[level] {
+                    if self.compaction_ptrs[level].is_empty()
+                        || self
+                            .cmp
+                            .cmp(&f.read().unwrap().largest, &self.compaction_ptrs[level])
+                            == Ordering::Greater
+                    {
+                        c.add_input(0, f.clone());
+                        break;
+                    }
                 }
+
+                if c.num_inputs(0) == 0 {
+                    c.add_input(0, current.files[level][0].clone());
+                }
+            } else if let Some(ref ftc) = current.file_to_compact {
+                // Seek compaction?
+                level = current.file_to_compact_lvl;
+                c.add_input(0, ftc.clone());
+            } else {
+                return None;
             }
 
-            if c.num_inputs(0) == 0 {
-                // Add first file in level. This will also reset the compaction pointers.
-                c.add_input(0, current.files[level][0].clone());
+            c.level = level;
+            c.input_version.clone_from(&self.current);
+
+            if level == 0 {
+                let (smallest, largest) = get_range(&self.cmp, c.inputs[0].iter());
+                c.inputs[0] = current.overlapping_inputs(0, &smallest, &largest);
+                assert!(!c.inputs[0].is_empty());
             }
-        } else if let Some(ref ftc) = current.file_to_compact {
-            // Seek compaction?
-            level = current.file_to_compact_lvl;
-            c.add_input(0, ftc.clone());
-        } else {
-            return None;
         }
-
-        c.level = level;
-        c.input_version.clone_from(&self.current);
-
-        if level == 0 {
-            let (smallest, largest) = get_range(&self.cmp, c.inputs[0].iter());
-            // This call intentionally overwrites the file previously put into c.inputs[0].
-            c.inputs[0] = current.overlapping_inputs(0, &smallest, &largest);
-            assert!(!c.inputs[0].is_empty());
-        }
+        // current read guard dropped here before setup_other_inputs acquires it again.
 
         self.setup_other_inputs(&mut c);
         Some(c)
@@ -348,7 +361,8 @@ impl VersionSet {
             .current
             .as_ref()
             .unwrap()
-            .borrow()
+            .read()
+            .unwrap()
             .overlapping_inputs(level, from, to);
         if inputs.is_empty() {
             return None;
@@ -357,7 +371,7 @@ impl VersionSet {
         if level > 0 {
             let mut total = 0;
             for i in 0..inputs.len() {
-                total += inputs[i].borrow().size;
+                total += inputs[i].read().unwrap().size;
                 if total > self.opt.max_file_size {
                     inputs.truncate(i + 1);
                     break;
@@ -375,7 +389,7 @@ impl VersionSet {
     fn setup_other_inputs(&mut self, compaction: &mut Compaction) {
         assert!(self.current.is_some());
         let current = self.current.as_ref().unwrap();
-        let current = current.borrow();
+        let current = current.read().unwrap();
 
         let level = compaction.level;
 
@@ -448,11 +462,7 @@ impl VersionSet {
         // Set the list of grandparent (l+2) inputs to the files overlapped by the current overall
         // range.
         if level + 2 < NUM_LEVELS {
-            let grandparents = self.current.as_ref().unwrap().borrow().overlapping_inputs(
-                level + 2,
-                &allstart,
-                &alllimit,
-            );
+            let grandparents = current.overlapping_inputs(level + 2, &allstart, &alllimit);
             compaction.grandparents = Some(grandparents);
         }
 
@@ -482,12 +492,12 @@ impl VersionSet {
             }
         }
 
-        let current = self.current.as_ref().unwrap().borrow();
+        let current = self.current.as_ref().unwrap().read().unwrap();
         // Save files.
         for level in 0..NUM_LEVELS {
             let fs = &current.files[level];
             for f in fs {
-                edit.add_file(level, f.borrow().clone());
+                edit.add_file(level, f.read().unwrap().clone());
             }
         }
         self.descriptor_log
@@ -793,17 +803,14 @@ impl VersionSet {
                 // Add individual iterators for L0 tables.
                 for fi in 0..c.num_inputs(i) {
                     let f = &c.inputs[i][fi];
-                    let s = self.cache.borrow_mut().get_table(f.borrow().num);
+                    let f_num = f.read().unwrap().num;
+                    let s = self.cache.write().unwrap().get_table(f_num);
                     match s {
                         Ok(tbl) => iters.push(Box::new(tbl.iter())),
-                        // A compaction input that cannot be opened must abort the compaction
-                        // unconditionally; silently dropping it would delete the input on commit
-                        // (data loss). Upstream aborts via the merging iterator's status in
-                        // DoCompactionWork regardless of paranoid_checks.
                         Err(e) => {
                             return Err(e.annotate(format!(
                                 "error opening compaction input table {}",
-                                f.borrow().num
+                                f_num
                             )));
                         }
                     }
@@ -818,7 +825,7 @@ impl VersionSet {
             }
         }
         assert!(iters.len() <= cap);
-        let cmp: Rc<dyn Cmp> = Rc::new(self.cmp.clone());
+        let cmp: Arc<dyn Cmp + Send + Sync> = Arc::new(self.cmp.clone());
         Ok(Box::new(MergingIter::new(cmp, iters)))
     }
 }
@@ -871,20 +878,19 @@ impl Builder {
         f: FileMetaHandle,
     ) {
         // Only add file if it's not already deleted.
-        if self.deleted[level].iter().any(|d| *d == f.borrow().num) {
+        if self.deleted[level]
+            .iter()
+            .any(|d| *d == f.read().unwrap().num)
+        {
             return;
         }
         {
             let files = &v.files[level];
             if level > 0 && !files.is_empty() {
                 // File must be after last file in level.
-                assert_eq!(
-                    cmp.cmp(
-                        &files[files.len() - 1].borrow().largest,
-                        &f.borrow().smallest
-                    ),
-                    Ordering::Less
-                );
+                let prev_largest = files[files.len() - 1].read().unwrap().largest.clone();
+                let f_smallest = f.read().unwrap().smallest.clone();
+                assert_eq!(cmp.cmp(&prev_largest, &f_smallest), Ordering::Less);
             }
         }
         v.files[level].push(f);
@@ -896,16 +902,18 @@ impl Builder {
         for level in 0..NUM_LEVELS {
             sort_files_by_smallest(cmp, &mut self.added[level]);
             // The base version should already have sorted files.
-            sort_files_by_smallest(cmp, &mut base.borrow_mut().files[level]);
+            sort_files_by_smallest(cmp, &mut base.write().unwrap().files[level]);
 
             let added = self.added[level].clone();
-            let basefiles = base.borrow().files[level].clone();
+            let basefiles = base.read().unwrap().files[level].clone();
             v.files[level].reserve(basefiles.len() + self.added[level].len());
 
             let iadded = added.into_iter();
             let ibasefiles = basefiles.into_iter();
             let merged = merge_iters(iadded, ibasefiles, |a, b| {
-                cmp.cmp(&a.borrow().smallest, &b.borrow().smallest)
+                let a_smallest = a.read().unwrap().smallest.clone();
+                let b_smallest = b.read().unwrap().smallest.clone();
+                cmp.cmp(&a_smallest, &b_smallest)
             });
             for m in merged {
                 self.maybe_add_file(cmp, v, level, m);
@@ -916,11 +924,9 @@ impl Builder {
                 continue;
             }
             for i in 1..v.files[level].len() {
-                let (prev_end, this_begin) = (
-                    &v.files[level][i - 1].borrow().largest,
-                    &v.files[level][i].borrow().smallest,
-                );
-                assert!(cmp.cmp(prev_end, this_begin) < Ordering::Equal);
+                let prev_end = v.files[level][i - 1].read().unwrap().largest.clone();
+                let this_begin = v.files[level][i].read().unwrap().smallest.clone();
+                assert!(cmp.cmp(&prev_end, &this_begin) < Ordering::Equal);
             }
         }
     }
@@ -985,7 +991,11 @@ pub fn set_current_file<P: AsRef<Path>>(
 
 /// sort_files_by_smallest sorts the list of files by the smallest keys of the files.
 fn sort_files_by_smallest<C: Cmp>(cmp: &C, files: &mut [FileMetaHandle]) {
-    files.sort_by(|a, b| cmp.cmp(&a.borrow().smallest, &b.borrow().smallest))
+    files.sort_by(|a, b| {
+        let a_smallest = a.read().unwrap().smallest.clone();
+        let b_smallest = b.read().unwrap().smallest.clone();
+        cmp.cmp(&a_smallest, &b_smallest)
+    })
 }
 
 /// merge_iters merges and collects the items from two sorted iterators.
@@ -1041,12 +1051,12 @@ fn get_range<'a, C: Cmp, I: Iterator<Item = &'a FileMetaHandle>>(
     let mut largest = None;
     for f in files {
         if smallest.is_none() {
-            smallest = Some(f.borrow().smallest.clone());
+            smallest = Some(f.read().unwrap().smallest.clone());
         }
         if largest.is_none() {
-            largest = Some(f.borrow().largest.clone());
+            largest = Some(f.read().unwrap().largest.clone());
         }
-        let f = f.borrow();
+        let f = f.read().unwrap();
         if c.cmp(&f.smallest, smallest.as_ref().unwrap()) == Ordering::Less {
             smallest = Some(f.smallest.clone());
         }
@@ -1062,7 +1072,7 @@ fn get_range<'a, C: Cmp, I: Iterator<Item = &'a FileMetaHandle>>(
 fn find_largest_key(icmp: &InternalKeyCmp, files: &[FileMetaHandle]) -> Option<Vec<u8>> {
     let mut largest: Option<Vec<u8>> = None;
     for f in files {
-        let f = f.borrow();
+        let f = f.read().unwrap();
         match largest {
             None => largest = Some(f.largest.clone()),
             Some(ref l) if icmp.cmp(&f.largest, l) == Ordering::Greater => {
@@ -1085,13 +1095,15 @@ fn find_smallest_boundary_file(
     let largest_user_key = parse_internal_key(largest_key).2;
     let mut smallest_boundary_file: Option<FileMetaHandle> = None;
     for f in level_files {
-        let smallest = f.borrow().smallest.clone();
+        let smallest = f.read().unwrap().smallest.clone();
         if icmp.cmp(&smallest, largest_key) == Ordering::Greater
             && icmp.cmp_inner(parse_internal_key(&smallest).2, largest_user_key) == Ordering::Equal
         {
             let is_smaller = match smallest_boundary_file {
                 None => true,
-                Some(ref cur) => icmp.cmp(&smallest, &cur.borrow().smallest) == Ordering::Less,
+                Some(ref cur) => {
+                    icmp.cmp(&smallest, &cur.read().unwrap().smallest) == Ordering::Less
+                }
             };
             if is_smaller {
                 smallest_boundary_file = Some(f.clone());
@@ -1117,7 +1129,7 @@ fn add_boundary_inputs(
     loop {
         match find_smallest_boundary_file(icmp, level_files, &largest_key) {
             Some(boundary) => {
-                largest_key = boundary.borrow().largest.clone();
+                largest_key = boundary.read().unwrap().largest.clone();
                 compaction_files.push(boundary);
             }
             None => break,
@@ -1188,7 +1200,7 @@ mod tests {
 
     #[test]
     fn test_add_boundary_inputs_pulls_in_matching_user_key() {
-        let icmp = InternalKeyCmp(Rc::new(DefaultCmp));
+        let icmp = InternalKeyCmp(Arc::new(DefaultCmp));
         // Compaction set: a single file ending at user key "100".
         let f1 = boundary_file(1, (b"100", 3), (b"100", 2));
         // Level file b2 starts at the same user key "100" with a smaller (older) sequence number,
@@ -1202,13 +1214,13 @@ mod tests {
         add_boundary_inputs(&icmp, &level_files, &mut compaction_files);
 
         assert_eq!(2, compaction_files.len());
-        assert_eq!(1, compaction_files[0].borrow().num);
-        assert_eq!(2, compaction_files[1].borrow().num);
+        assert_eq!(1, compaction_files[0].read().unwrap().num);
+        assert_eq!(2, compaction_files[1].read().unwrap().num);
     }
 
     #[test]
     fn test_add_boundary_inputs_chains_multiple_boundary_files() {
-        let icmp = InternalKeyCmp(Rc::new(DefaultCmp));
+        let icmp = InternalKeyCmp(Arc::new(DefaultCmp));
         let f1 = boundary_file(1, (b"100", 6), (b"100", 5));
         let b2 = boundary_file(2, (b"100", 4), (b"100", 3));
         let b3 = boundary_file(3, (b"100", 2), (b"100", 1));
@@ -1219,13 +1231,13 @@ mod tests {
 
         // Both boundary files share user key "100" and chain off each other's largest key.
         assert_eq!(3, compaction_files.len());
-        assert_eq!(2, compaction_files[1].borrow().num);
-        assert_eq!(3, compaction_files[2].borrow().num);
+        assert_eq!(2, compaction_files[1].read().unwrap().num);
+        assert_eq!(3, compaction_files[2].read().unwrap().num);
     }
 
     #[test]
     fn test_add_boundary_inputs_no_match_adds_nothing() {
-        let icmp = InternalKeyCmp(Rc::new(DefaultCmp));
+        let icmp = InternalKeyCmp(Arc::new(DefaultCmp));
         let f1 = boundary_file(1, (b"100", 3), (b"100", 2));
         // Level files share no user key with f1's largest user key.
         let other1 = boundary_file(2, (b"200", 5), (b"300", 5));
@@ -1236,12 +1248,12 @@ mod tests {
         add_boundary_inputs(&icmp, &level_files, &mut compaction_files);
 
         assert_eq!(1, compaction_files.len());
-        assert_eq!(1, compaction_files[0].borrow().num);
+        assert_eq!(1, compaction_files[0].read().unwrap().num);
     }
 
     #[test]
     fn test_add_boundary_inputs_empty_compaction_files() {
-        let icmp = InternalKeyCmp(Rc::new(DefaultCmp));
+        let icmp = InternalKeyCmp(Arc::new(DefaultCmp));
         let level_files = vec![boundary_file(2, (b"100", 1), (b"200", 3))];
         let mut compaction_files: Vec<FileMetaHandle> = vec![];
         add_boundary_inputs(&icmp, &level_files, &mut compaction_files);
@@ -1315,7 +1327,7 @@ mod tests {
         assert_eq!(1, v2.files[0].len());
         // File was added to L1.
         assert_eq!(4, v2.files[1].len());
-        assert_eq!(21, v2.files[1][3].borrow().num);
+        assert_eq!(21, v2.files[1][3].read().unwrap().num);
     }
 
     #[test]
@@ -1359,8 +1371,14 @@ mod tests {
             assert_eq!(10, vs.log_num);
             assert_eq!(21, vs.next_file_num);
             assert_eq!(30, vs.last_seq);
-            assert_eq!(0, vs.current.as_ref().unwrap().borrow().files[0].len());
-            assert_eq!(0, vs.current.as_ref().unwrap().borrow().files[1].len());
+            assert_eq!(
+                0,
+                vs.current.as_ref().unwrap().read().unwrap().files[0].len()
+            );
+            assert_eq!(
+                0,
+                vs.current.as_ref().unwrap().read().unwrap().files[1].len()
+            );
             assert_eq!(35, vs.write_snapshot().unwrap());
         }
 
@@ -1392,8 +1410,14 @@ mod tests {
 
             // The previous "compaction" should have added one file to the first level in the
             // current version.
-            assert_eq!(0, vs.current.as_ref().unwrap().borrow().files[0].len());
-            assert_eq!(1, vs.current.as_ref().unwrap().borrow().files[1].len());
+            assert_eq!(
+                0,
+                vs.current.as_ref().unwrap().read().unwrap().files[0].len()
+            );
+            assert_eq!(
+                1,
+                vs.current.as_ref().unwrap().read().unwrap().files[1].len()
+            );
             assert_eq!(63, vs.write_snapshot().unwrap());
         }
     }
@@ -1412,7 +1436,7 @@ mod tests {
         assert!(vs.live_files().contains(&3));
 
         let v = vs.current();
-        let v = v.borrow();
+        let v = v.read().unwrap();
         // num_level_bytes()
         assert_eq!(483, v.num_level_bytes(0));
         assert_eq!(651, v.num_level_bytes(1));
@@ -1450,12 +1474,12 @@ mod tests {
         // Seek compaction
         {
             let current = vs.current();
-            current.borrow_mut().compaction_score = None;
-            current.borrow_mut().compaction_level = None;
-            current.borrow_mut().file_to_compact_lvl = 1;
+            current.write().unwrap().compaction_score = None;
+            current.write().unwrap().compaction_level = None;
+            current.write().unwrap().file_to_compact_lvl = 1;
 
-            let fmd = current.borrow().files[1][0].clone();
-            current.borrow_mut().file_to_compact = Some(fmd);
+            let fmd = current.read().unwrap().files[1][0].clone();
+            current.write().unwrap().file_to_compact = Some(fmd);
 
             let c = vs.pick_compaction().unwrap();
             assert_eq!(3, c.inputs[0].len()); // inputs on l+0 are expanded.
@@ -1467,7 +1491,11 @@ mod tests {
 
     /// iterator_properties tests that it contains len elements and that they are ordered in
     /// ascending order by cmp.
-    fn iterator_properties<It: LdbIterator>(mut it: It, len: usize, cmp: Rc<dyn Cmp>) {
+    fn iterator_properties<It: LdbIterator>(
+        mut it: It,
+        len: usize,
+        cmp: Arc<dyn Cmp + Send + Sync>,
+    ) {
         let mut wr = LdbIteratorIter::wrap(&mut it);
         let first = wr.next().unwrap();
         let mut count = 1;
@@ -1532,7 +1560,7 @@ mod tests {
             iterator_properties(
                 vs.make_input_iterator(&c).unwrap(),
                 12,
-                Rc::new(vs.cmp.clone()),
+                Arc::new(vs.cmp.clone()),
             );
 
             // Expand input range on higher level.
@@ -1547,7 +1575,7 @@ mod tests {
             iterator_properties(
                 vs.make_input_iterator(&c).unwrap(),
                 12,
-                Rc::new(vs.cmp.clone()),
+                Arc::new(vs.cmp.clone()),
             );
 
             // is_trivial_move
@@ -1593,7 +1621,7 @@ mod tests {
                 .unwrap();
             for inp in &[(0, 0, 1), (0, 1, 2), (1, 0, 3)] {
                 let f = &c.inputs[inp.0][inp.1];
-                assert_eq!(inp.2, f.borrow().num);
+                assert_eq!(inp.2, f.read().unwrap().num);
             }
             c.add_input_deletions();
             assert_eq!(23, c.edit().encode().len())

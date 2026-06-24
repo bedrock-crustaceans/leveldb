@@ -8,7 +8,7 @@ use crate::Result;
 use crate::{filter, Status, StatusCode};
 
 use std::default::Default;
-use std::rc::Rc;
+use std::sync::Arc;
 
 const KB: usize = 1 << 10;
 const MB: usize = KB * KB;
@@ -25,8 +25,8 @@ const DEFAULT_BITS_PER_KEY: u32 = 10; // NOTE: This may need to be optimized.
 /// self-explanatory; the defaults are defined in the `Default` implementation.
 #[derive(Clone)]
 pub struct Options {
-    pub cmp: Rc<dyn Cmp>,
-    pub env: Rc<dyn Env>,
+    pub cmp: Arc<dyn Cmp + Send + Sync>,
+    pub env: Arc<dyn Env + Send + Sync>,
     pub log: Option<Shared<Logger>>,
     pub create_if_missing: bool,
     pub error_if_exists: bool,
@@ -50,7 +50,7 @@ pub struct Options {
     /// Compressor id in CompressorList
     pub compressor: u8,
 
-    pub compressor_list: Rc<CompressorList>,
+    pub compressor_list: Arc<CompressorList>,
     pub reuse_logs: bool,
     pub reuse_manifest: bool,
     pub filter_policy: filter::BoxedFilterPolicy,
@@ -65,8 +65,8 @@ type DefaultEnv = crate::mem_env::MemEnv;
 impl Default for Options {
     fn default() -> Options {
         Options {
-            cmp: Rc::new(DefaultCmp),
-            env: Rc::new(DefaultEnv::new()),
+            cmp: Arc::new(DefaultCmp),
+            env: Arc::new(DefaultEnv::new()),
             log: None,
             create_if_missing: true,
             error_if_exists: false,
@@ -84,8 +84,8 @@ impl Default for Options {
             reuse_logs: false,
             reuse_manifest: false,
             compressor: 0,
-            compressor_list: Rc::new(CompressorList::default()),
-            filter_policy: Rc::new(filter::BloomPolicy::new(DEFAULT_BITS_PER_KEY)),
+            compressor_list: Arc::new(CompressorList::default()),
+            filter_policy: Arc::new(filter::BloomPolicy::new(DEFAULT_BITS_PER_KEY)),
         }
     }
 }
@@ -99,25 +99,25 @@ impl Default for Options {
 /// list.set(compressor::NoneCompressor);
 /// list.set(compressor::SnappyCompressor);
 /// ```
-pub struct CompressorList([Option<Box<dyn Compressor>>; 256]);
+pub struct CompressorList([Option<Box<dyn Compressor + Send + Sync>>; 256]);
 
 impl CompressorList {
     /// Create a **Empty** compressor list
     pub fn new() -> Self {
-        const INIT: Option<Box<dyn Compressor>> = None;
+        const INIT: Option<Box<dyn Compressor + Send + Sync>> = None;
         Self([INIT; 256])
     }
 
     /// Set compressor with the id in `CompressorId` trait
     pub fn set<T>(&mut self, compressor: T)
     where
-        T: Compressor + CompressorId + 'static,
+        T: Compressor + CompressorId + Send + Sync + 'static,
     {
         self.set_with_id(T::ID, compressor)
     }
 
     /// Set compressor with id
-    pub fn set_with_id(&mut self, id: u8, compressor: impl Compressor + 'static) {
+    pub fn set_with_id(&mut self, id: u8, compressor: impl Compressor + Send + Sync + 'static) {
         self.0[id as usize] = Some(Box::new(compressor));
     }
 
@@ -125,7 +125,7 @@ impl CompressorList {
         self.0[id as usize].is_some()
     }
 
-    pub fn get(&self, id: u8) -> Result<&dyn Compressor> {
+    pub fn get(&self, id: u8) -> Result<&(dyn Compressor + Send + Sync)> {
         self.0[id as usize]
             .as_ref()
             .map(AsRef::as_ref)
@@ -151,14 +151,14 @@ impl Default for CompressorList {
 /// disk. This is useful for testing or ephemeral databases.
 pub fn in_memory() -> Options {
     Options {
-        env: Rc::new(MemEnv::new()),
+        env: Arc::new(MemEnv::new()),
         ..Options::default()
     }
 }
 
 pub fn for_test() -> Options {
     Options {
-        env: Rc::new(MemEnv::new()),
+        env: Arc::new(MemEnv::new()),
         log: Some(share(infolog::stderr())),
         ..Options::default()
     }

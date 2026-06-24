@@ -177,6 +177,15 @@ pub struct Cache<T> {
     id: u64,
 }
 
+// SAFETY: Cache's only !Send/!Sync fields are the raw `*mut LRUNode` pointers
+// inside its LRUList. These pointers form a private intrusive linked list that is
+// never shared across threads -- all access goes through `&mut Cache` (or through
+// an enclosing Mutex/RwLock when used from DB). Moving the Cache between threads
+// is safe because the pointers refer to heap-allocated Box nodes owned by the list
+// itself; they remain valid regardless of which thread holds the Cache.
+unsafe impl<T: Send> Send for Cache<T> {}
+unsafe impl<T: Send + Sync> Sync for Cache<T> {}
+
 impl<T> Cache<T> {
     /// Creates a cache with the given capacity, expressed as a BYTE budget. The cache evicts the
     /// least-recently-used entries while the total charge of cached entries exceeds `capacity`.

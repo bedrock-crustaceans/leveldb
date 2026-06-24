@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::types::{share, SequenceNumber, Shared};
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// An InnerSnapshot is shared by several Snapshots. This enables cloning snapshots, and a snapshot
 /// is released once the last instance is dropped.
@@ -14,13 +14,13 @@ struct InnerSnapshot {
 
 impl Drop for InnerSnapshot {
     fn drop(&mut self) {
-        self.sl.borrow_mut().delete(self.seq);
+        self.sl.write().unwrap().delete(self.seq);
     }
 }
 
 #[derive(Clone)]
 pub struct Snapshot {
-    inner: Rc<InnerSnapshot>,
+    inner: Arc<InnerSnapshot>,
 }
 
 impl Snapshot {
@@ -55,12 +55,12 @@ impl SnapshotList {
     pub fn new_snapshot(&mut self, seq: SequenceNumber) -> Snapshot {
         let inner = self.inner.clone();
         {
-            let mut sl = self.inner.borrow_mut();
+            let mut sl = self.inner.write().unwrap();
             *sl.snapshots.entry(seq).or_insert(0) += 1;
         }
 
         Snapshot {
-            inner: Rc::new(InnerSnapshot { seq, sl: inner }),
+            inner: Arc::new(InnerSnapshot { seq, sl: inner }),
         }
     }
 
@@ -68,7 +68,8 @@ impl SnapshotList {
     /// are present.
     pub fn oldest(&self) -> SequenceNumber {
         self.inner
-            .borrow()
+            .read()
+            .unwrap()
             .snapshots
             .keys()
             .next()
@@ -80,7 +81,8 @@ impl SnapshotList {
     /// returns 0.
     pub fn newest(&self) -> SequenceNumber {
         self.inner
-            .borrow()
+            .read()
+            .unwrap()
             .snapshots
             .keys()
             .next_back()
@@ -89,7 +91,7 @@ impl SnapshotList {
     }
 
     pub fn empty(&self) -> bool {
-        self.inner.borrow().snapshots.is_empty()
+        self.inner.read().unwrap().snapshots.is_empty()
     }
 }
 

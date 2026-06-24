@@ -51,7 +51,7 @@ pub trait WritableFile: Write {
 // (`impl<W: Write + ?Sized> Write for Box<W>`), since `WritableFile: Write`. We
 // only need to forward `sync()` so the boxed handle stays a WritableFile and can
 // be used as the inner writer of a LogWriter.
-impl WritableFile for Box<dyn WritableFile> {
+impl WritableFile for Box<dyn WritableFile + Send + Sync> {
     fn sync(&mut self) -> Result<()> {
         (**self).sync()
     }
@@ -67,10 +67,10 @@ impl<W: WritableFile> WritableFile for std::io::BufWriter<W> {
 }
 
 pub trait Env {
-    fn open_sequential_file(&self, _: &Path) -> Result<Box<dyn Read>>;
-    fn open_random_access_file(&self, _: &Path) -> Result<Box<dyn RandomAccess>>;
-    fn open_writable_file(&self, _: &Path) -> Result<Box<dyn WritableFile>>;
-    fn open_appendable_file(&self, _: &Path) -> Result<Box<dyn WritableFile>>;
+    fn open_sequential_file(&self, _: &Path) -> Result<Box<dyn Read + Send>>;
+    fn open_random_access_file(&self, _: &Path) -> Result<Box<dyn RandomAccess + Send + Sync>>;
+    fn open_writable_file(&self, _: &Path) -> Result<Box<dyn WritableFile + Send + Sync>>;
+    fn open_appendable_file(&self, _: &Path) -> Result<Box<dyn WritableFile + Send + Sync>>;
 
     fn exists(&self, _: &Path) -> Result<bool>;
     fn children(&self, _: &Path) -> Result<Vec<PathBuf>>;
@@ -100,11 +100,11 @@ pub trait Env {
 }
 
 pub struct Logger {
-    dst: Box<dyn Write>,
+    dst: Box<dyn Write + Send + Sync>,
 }
 
 impl Logger {
-    pub fn new(w: Box<dyn Write>) -> Logger {
+    pub fn new(w: Box<dyn Write + Send + Sync>) -> Logger {
         Logger { dst: w }
     }
 

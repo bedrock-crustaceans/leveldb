@@ -14,7 +14,7 @@ use integer_encoding::FixedIntWriter;
 
 use std::convert::AsRef;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub fn table_file_name<P: AsRef<Path>>(name: P, num: FileNum) -> PathBuf {
     assert!(num > 0);
@@ -95,8 +95,8 @@ impl TableCache {
         if file_size == 0 {
             return err(StatusCode::InvalidData, "file is empty");
         }
-        let file: Rc<dyn crate::env::RandomAccess> =
-            Rc::from(self.opts.env.open_random_access_file(path)?);
+        let file: Arc<dyn crate::env::RandomAccess + Send + Sync> =
+            Arc::from(self.opts.env.open_random_access_file(path)?);
         let table = Table::new(self.opts.clone(), self.block_cache.clone(), file, file_size)?;
         // The table cache bounds the number of open table files, so each table is charged 1 and the
         // cache capacity (`entries`) acts as a max entry count.
@@ -166,7 +166,7 @@ mod tests {
         // Tests that a table can be written to a MemFS file, read back by the table cache and
         // parsed/iterated by the table reader.
         let mut opt = options::for_test();
-        opt.env = Rc::new(MemEnv::new());
+        opt.env = Arc::new(MemEnv::new());
         let bc = share(Cache::new(128));
         let dbname = Path::new("testdb1");
         let tablename = table_file_name(dbname, 123);
@@ -199,7 +199,7 @@ mod tests {
         // Tests that a table file written under the legacy `.sst` name (used by very old LevelDB
         // databases) is still found and read when no `.ldb` file is present.
         let mut opt = options::for_test();
-        opt.env = Rc::new(MemEnv::new());
+        opt.env = Arc::new(MemEnv::new());
         let bc = share(Cache::new(128));
         let dbname = Path::new("testdb_legacy");
 

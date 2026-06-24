@@ -2,9 +2,8 @@
 
 use crate::error::{err, Result, StatusCode};
 
-use std::cell::RefCell;
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::{Arc, RwLock};
 
 pub const NUM_LEVELS: usize = 7;
 
@@ -23,10 +22,15 @@ pub type SequenceNumber = u64;
 pub const MAX_SEQUENCE_NUMBER: SequenceNumber = (1 << 56) - 1;
 
 /// A shared thingy with interior mutability.
-pub type Shared<T> = Rc<RefCell<T>>;
+///
+/// Phase 1 (Send+Sync): changed from `Rc<RefCell<T>>` to `Arc<RwLock<T>>` so that types
+/// containing `Shared<T>` are `Send + Sync` when `T: Send + Sync`. RwLock is chosen over Mutex
+/// because many access sites are read-only and RwLock allows concurrent readers, mirroring
+/// RefCell's multi-immutable-borrow semantics.
+pub type Shared<T> = Arc<RwLock<T>>;
 
-pub fn share<T>(t: T) -> Rc<RefCell<T>> {
-    Rc::new(RefCell::new(t))
+pub fn share<T>(t: T) -> Arc<RwLock<T>> {
+    Arc::new(RwLock::new(t))
 }
 
 #[derive(PartialEq)]

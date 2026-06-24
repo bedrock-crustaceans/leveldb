@@ -10,7 +10,7 @@ use crate::options::Options;
 use crate::table_builder;
 
 use integer_encoding::FixedInt;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Reads the data for the specified block handle from a file.
 fn read_bytes_from_file(f: &dyn RandomAccess, offset: usize, size: usize) -> Result<Vec<u8>> {
@@ -93,7 +93,7 @@ pub fn read_table_block(
         .get(compress_type)?
         .decode(block_data_slice.to_vec())?;
 
-    Ok(Block::new(opt, Rc::new(decoded_data)))
+    Ok(Block::new(opt, Arc::new(decoded_data)))
 }
 
 /// Verify checksum of block

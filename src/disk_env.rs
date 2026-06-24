@@ -102,7 +102,7 @@ fn map_err_with_name(method: &'static str, f: &Path, e: io::Error) -> Status {
 // Note: We're using Ok(f()?) in several locations below in order to benefit from the automatic
 // error conversion using std::convert::From.
 impl Env for PosixDiskEnv {
-    fn open_sequential_file(&self, p: &Path) -> Result<Box<dyn Read>> {
+    fn open_sequential_file(&self, p: &Path) -> Result<Box<dyn Read + Send>> {
         Ok(Box::new(
             fs::OpenOptions::new()
                 .read(true)
@@ -110,17 +110,17 @@ impl Env for PosixDiskEnv {
                 .map_err(|e| map_err_with_name("open (seq)", p, e))?,
         ))
     }
-    fn open_random_access_file(&self, p: &Path) -> Result<Box<dyn RandomAccess>> {
+    fn open_random_access_file(&self, p: &Path) -> Result<Box<dyn RandomAccess + Send + Sync>> {
         fs::OpenOptions::new()
             .read(true)
             .open(p)
             .map(|f| {
-                let b: Box<dyn RandomAccess> = Box::new(f);
+                let b: Box<dyn RandomAccess + Send + Sync> = Box::new(f);
                 b
             })
             .map_err(|e| map_err_with_name("open (randomaccess)", p, e))
     }
-    fn open_writable_file(&self, p: &Path) -> Result<Box<dyn WritableFile>> {
+    fn open_writable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
         let f = fs::OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -133,7 +133,7 @@ impl Env for PosixDiskEnv {
             path: p.to_owned(),
         }))
     }
-    fn open_appendable_file(&self, p: &Path) -> Result<Box<dyn WritableFile>> {
+    fn open_appendable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
         let f = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -197,7 +197,7 @@ impl Env for PosixDiskEnv {
     }
 
     fn lock(&self, p: &Path) -> Result<FileLock> {
-        let mut locks = self.locks.borrow_mut();
+        let mut locks = self.locks.write().unwrap();
 
         if let std::collections::hash_map::Entry::Vacant(e) =
             locks.entry(p.to_str().unwrap().to_string())
@@ -258,7 +258,7 @@ impl Env for PosixDiskEnv {
         }
     }
     fn unlock(&self, l: FileLock) -> Result<()> {
-        let mut locks = self.locks.borrow_mut();
+        let mut locks = self.locks.write().unwrap();
         if !locks.contains_key(&l.id) {
             err(
                 StatusCode::LockError,

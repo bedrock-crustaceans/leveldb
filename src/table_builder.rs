@@ -13,7 +13,7 @@ use crate::options::Options;
 
 use std::cmp::Ordering;
 use std::io::Write;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use integer_encoding::FixedIntWriter;
 
@@ -99,7 +99,7 @@ pub struct TableBuilder<Dst: Write> {
 
 impl<Dst: Write> TableBuilder<Dst> {
     pub fn new_no_filter(mut opt: Options, dst: Dst) -> TableBuilder<Dst> {
-        opt.filter_policy = Rc::new(NoFilterPolicy::new());
+        opt.filter_policy = Arc::new(NoFilterPolicy::new());
         TableBuilder::new(opt, dst)
     }
 }
@@ -111,8 +111,8 @@ impl<Dst: Write> TableBuilder<Dst> {
     /// The comparator in opt will be wrapped in a InternalKeyCmp, and the filter policy
     /// in an InternalFilterPolicy.
     pub fn new(mut opt: Options, dst: Dst) -> TableBuilder<Dst> {
-        opt.cmp = Rc::new(InternalKeyCmp(opt.cmp.clone()));
-        opt.filter_policy = Rc::new(InternalFilterPolicy::new(opt.filter_policy));
+        opt.cmp = Arc::new(InternalKeyCmp(opt.cmp.clone()));
+        opt.filter_policy = Arc::new(InternalFilterPolicy::new(opt.filter_policy));
         TableBuilder::new_raw(opt, dst)
     }
 
@@ -226,7 +226,7 @@ impl<Dst: Write> TableBuilder<Dst> {
     fn write_block(
         &mut self,
         block: BlockContents,
-        compressor_id_pair: (u8, &dyn Compressor),
+        compressor_id_pair: (u8, &(dyn Compressor + Send + Sync)),
     ) -> Result<BlockHandle> {
         let (ctype, compressor) = compressor_id_pair;
         let raw = block.to_vec();

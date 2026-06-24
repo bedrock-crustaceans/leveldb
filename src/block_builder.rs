@@ -4,7 +4,7 @@ use crate::block::BlockContents;
 use crate::options::Options;
 
 use integer_encoding::{FixedIntWriter, VarIntWriter};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// BlockBuilder contains functionality for building a block consisting of consecutive key-value
 /// entries.
@@ -120,7 +120,7 @@ impl BlockBuilder {
             .expect("write to buffer failed");
 
         // done
-        Rc::new(self.buffer)
+        Arc::new(self.buffer)
     }
 }
 

@@ -7,14 +7,14 @@ use crate::version_set::VersionSet;
 
 use std::cmp::Ordering;
 use std::mem;
-use std::rc::Rc;
+use std::sync::Arc;
 
 const READ_BYTES_PERIOD: isize = 1048576;
 
 /// DBIterator is an iterator over the contents of a database.
 pub struct DBIterator {
     // A user comparator.
-    cmp: Rc<dyn Cmp>,
+    cmp: Arc<dyn Cmp + Send + Sync>,
     vset: Shared<VersionSet>,
     iter: MergingIter,
     // By holding onto a snapshot, we make sure that the iterator iterates over the state at the
@@ -34,7 +34,7 @@ pub struct DBIterator {
 
 impl DBIterator {
     pub fn new(
-        cmp: Rc<dyn Cmp>,
+        cmp: Arc<dyn Cmp + Send + Sync>,
         vset: Shared<VersionSet>,
         iter: MergingIter,
         ss: Snapshot,
@@ -71,7 +71,7 @@ impl DBIterator {
         if self.byte_count < 0 {
             // The candidate (if any) is marked on the shared current version by this call; see the
             // method docs for why the bool return cannot drive a compaction from here.
-            self.vset.borrow().record_read_sample(&self.keybuf);
+            self.vset.read().unwrap().record_read_sample(&self.keybuf);
             while self.byte_count < 0 {
                 self.byte_count += random_period();
             }

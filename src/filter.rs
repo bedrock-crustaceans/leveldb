@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::sync::Arc;
 
 use integer_encoding::FixedInt;
 
@@ -15,9 +15,9 @@ pub trait FilterPolicy {
     fn key_may_match(&self, key: &[u8], filter: &[u8]) -> bool;
 }
 
-/// A refcounted filter policy (reference-counted so it can be easily cloned and nested; `Rc`
+/// A refcounted filter policy (reference-counted so it can be easily cloned and nested; `Arc`
 /// stores the unsized trait object directly).
-pub type BoxedFilterPolicy = Rc<dyn FilterPolicy>;
+pub type BoxedFilterPolicy = Arc<dyn FilterPolicy + Send + Sync>;
 
 impl FilterPolicy for BoxedFilterPolicy {
     fn name(&self) -> &'static str {
@@ -258,7 +258,7 @@ mod tests {
 
     /// Creates a filter using the keys from input_data() but converted to InternalKey format.
     fn create_internalkey_filter() -> Vec<u8> {
-        let fpol = Rc::new(InternalFilterPolicy::new(BloomPolicy::new(_BITS_PER_KEY)));
+        let fpol = Arc::new(InternalFilterPolicy::new(BloomPolicy::new(_BITS_PER_KEY)));
         let (data, offs) = input_data();
         let (mut intdata, mut intoffs) = (vec![], vec![]);
 
