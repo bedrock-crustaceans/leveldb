@@ -1644,17 +1644,23 @@ mod tests {
     #[test]
     fn test_db_impl_open_info_log() {
         let e = MemEnv::new();
+        let first_log_size;
         {
             let l = Some(share(open_info_log(&e, "abc")));
             assert!(e.exists(&Path::new("abc").join("LOG")).unwrap());
             log!(l, "hello {}", "world");
-            assert_eq!(12, e.size_of(&Path::new("abc").join("LOG")).unwrap());
+            first_log_size = e.size_of(&Path::new("abc").join("LOG")).unwrap();
+            // "hello world" + newline + timestamp prefix
+            assert!(first_log_size > 12);
         }
         {
             let l = Some(share(open_info_log(&e, "abc")));
             assert!(e.exists(&Path::new("abc").join("LOG.old")).unwrap());
             assert!(e.exists(&Path::new("abc").join("LOG")).unwrap());
-            assert_eq!(12, e.size_of(&Path::new("abc").join("LOG.old")).unwrap());
+            assert_eq!(
+                first_log_size,
+                e.size_of(&Path::new("abc").join("LOG.old")).unwrap()
+            );
             assert_eq!(0, e.size_of(&Path::new("abc").join("LOG")).unwrap());
             log!(l, "something else");
             log!(l, "and another {}", 1);
@@ -1664,7 +1670,11 @@ mod tests {
                 .open_sequential_file(&Path::new("abc").join("LOG"))
                 .unwrap();
             r.read_to_string(&mut s).unwrap();
-            assert_eq!("something else\nand another 1\n", &s);
+            // Each line is prefixed with a timestamp like "YYYY/MM/DD-HH:MM:SS.ffffff "
+            assert!(s.contains("something else\n"));
+            assert!(s.contains("and another 1\n"));
+            // Verify timestamp prefix format (digits, slashes, colons, dot)
+            assert!(s.starts_with("20"));
         }
     }
 
@@ -2617,5 +2627,131 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_log_rotation_on_db_open() {
+        // Opening a DB creates a LOG file. Closing and re-opening should rotate
+        // LOG -> LOG.old and create a fresh LOG.
+        let env = Rc::new(MemEnv::new());
+        let dbname = "rotation_test_db";
+        let log_path = Path::new(dbname).join("LOG");
+        let old_log_path = Path::new(dbname).join("LOG.old");
+
+        // First open: LOG is created, no LOG.old yet.
+        {
+            let opt = Options {
+                env: env.clone(),
+                create_if_missing: true,
+                ..Options::default()
+            };
+            let mut db = DB::open(dbname, opt).unwrap();
+            db.put(b"k1", b"v1").unwrap();
+            assert!(env.exists(&log_path).unwrap());
+            // LOG.old should not exist on first open (nothing to rotate).
+            assert!(!env.exists(&old_log_path).unwrap_or(false));
+            db.close().unwrap();
+        }
+
+        let first_log_size = env.size_of(&log_path).unwrap();
+        assert!(
+            first_log_size > 0,
+            "LOG should have content after first open"
+        );
+
+        // Second open: LOG should be rotated to LOG.old, fresh LOG created.
+        {
+            let opt = Options {
+                env: env.clone(),
+                create_if_missing: false,
+                ..Options::default()
+            };
+            let mut db = DB::open(dbname, opt).unwrap();
+            assert!(
+                env.exists(&old_log_path).unwrap(),
+                "LOG.old should exist after second open"
+            );
+            assert!(env.exists(&log_path).unwrap(), "Fresh LOG should exist");
+            db.close().unwrap();
+        }
+
+        // Third open: LOG.old should be overwritten (rotated again).
+        {
+            let second_log_size = env.size_of(&log_path).unwrap();
+            let opt = Options {
+                env: env.clone(),
+                create_if_missing: false,
+                ..Options::default()
+            };
+            let mut db = DB::open(dbname, opt).unwrap();
+            assert!(env.exists(&old_log_path).unwrap());
+            // LOG.old now contains the second open's LOG, not the first.
+            let old_size = env.size_of(&old_log_path).unwrap();
+            assert_eq!(
+                old_size, second_log_size,
+                "LOG.old should match the previous LOG"
+            );
+            db.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_log_rotation_new_db_no_rename_error() {
+        // Opening a brand-new DB (no existing LOG) should not fail due to
+        // a missing rename source.
+        let env = Rc::new(MemEnv::new());
+        let dbname = "new_db_no_rename";
+        let log_path = Path::new(dbname).join("LOG");
+
+        let opt = Options {
+            env: env.clone(),
+            create_if_missing: true,
+            ..Options::default()
+        };
+        let mut db = DB::open(dbname, opt).unwrap();
+        assert!(env.exists(&log_path).unwrap());
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn test_log_timestamp_prefix() {
+        // Log lines should be prefixed with a timestamp in
+        // "YYYY/MM/DD-HH:MM:SS.ffffff" format.
+        let e = MemEnv::new();
+        let l = Some(share(open_info_log(&e, "ts_test")));
+        log!(l, "test message");
+
+        let mut s = String::new();
+        let mut r = e
+            .open_sequential_file(&Path::new("ts_test").join("LOG"))
+            .unwrap();
+        r.read_to_string(&mut s).unwrap();
+
+        // The line should start with a 4-digit year (20xx).
+        assert!(
+            s.starts_with("20"),
+            "Log line should start with year prefix, got: {}",
+            &s[..std::cmp::min(30, s.len())]
+        );
+        // Check the timestamp format: YYYY/MM/DD-HH:MM:SS.ffffff
+        assert!(
+            s.len() > 27,
+            "Line too short to contain timestamp + message"
+        );
+        let ts = &s[..27];
+        // Verify structural characters.
+        assert_eq!(&ts[4..5], "/");
+        assert_eq!(&ts[7..8], "/");
+        assert_eq!(&ts[10..11], "-");
+        assert_eq!(&ts[13..14], ":");
+        assert_eq!(&ts[16..17], ":");
+        assert_eq!(&ts[19..20], ".");
+        assert_eq!(&ts[26..27], " ");
+        // The message itself should follow the timestamp.
+        assert!(
+            s.contains("test message"),
+            "Message not found in log output: {}",
+            s
+        );
     }
 }
