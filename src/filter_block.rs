@@ -107,7 +107,7 @@ impl FilterBlockBuilder {
 #[derive(Clone)]
 pub struct FilterBlockReader {
     policy: BoxedFilterPolicy,
-    block: Rc<BlockContents>,
+    block: BlockContents,
 
     // Start of the offset array (`last_word` in C++). When `num` is 0 there are no usable filters.
     offsets_offset: usize,
@@ -118,10 +118,10 @@ pub struct FilterBlockReader {
 
 impl FilterBlockReader {
     pub fn new_owned(pol: BoxedFilterPolicy, data: Vec<u8>) -> FilterBlockReader {
-        FilterBlockReader::new(pol, Rc::new(data.into()))
+        FilterBlockReader::new(pol, Rc::new(data))
     }
 
-    pub fn new(pol: BoxedFilterPolicy, data: Rc<BlockContents>) -> FilterBlockReader {
+    pub fn new(pol: BoxedFilterPolicy, data: BlockContents) -> FilterBlockReader {
         let n = data.len();
 
         // Mirror the C++ FilterBlockReader constructor: any short or inconsistent block puts the

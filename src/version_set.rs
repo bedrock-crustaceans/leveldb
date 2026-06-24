@@ -12,7 +12,6 @@ use crate::types::{
 use crate::version::{new_version_iter, total_size, FileMetaHandle, Version};
 use crate::version_edit::VersionEdit;
 
-use bytes::Bytes;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::io::Write;
@@ -178,7 +177,7 @@ pub struct VersionSet {
     pub prev_log_num: u64,
 
     current: Option<Shared<Version>>,
-    compaction_ptrs: [Bytes; NUM_LEVELS],
+    compaction_ptrs: [Vec<u8>; NUM_LEVELS],
 
     descriptor_log: Option<LogWriter<Box<dyn WritableFile>>>,
 }
@@ -840,7 +839,7 @@ impl Builder {
 
     /// apply applies the edits recorded in edit to the builder state. compaction pointers are
     /// copied to the supplied compaction_ptrs array.
-    fn apply(&mut self, edit: &VersionEdit, compaction_ptrs: &mut [Bytes; NUM_LEVELS]) {
+    fn apply(&mut self, edit: &VersionEdit, compaction_ptrs: &mut [Vec<u8>; NUM_LEVELS]) {
         for c in edit.compaction_ptrs.iter() {
             compaction_ptrs[c.level].clone_from(&c.key);
         }
@@ -1037,7 +1036,7 @@ fn merge_iters<
 fn get_range<'a, C: Cmp, I: Iterator<Item = &'a FileMetaHandle>>(
     c: &C,
     files: I,
-) -> (Bytes, Bytes) {
+) -> (Vec<u8>, Vec<u8>) {
     let mut smallest = None;
     let mut largest = None;
     for f in files {
@@ -1060,8 +1059,8 @@ fn get_range<'a, C: Cmp, I: Iterator<Item = &'a FileMetaHandle>>(
 
 /// find_largest_key returns the largest internal key (in `icmp` order) among `files`, or None if
 /// `files` is empty. Mirrors C++ `FindLargestKey`.
-fn find_largest_key(icmp: &InternalKeyCmp, files: &[FileMetaHandle]) -> Option<Bytes> {
-    let mut largest: Option<Bytes> = None;
+fn find_largest_key(icmp: &InternalKeyCmp, files: &[FileMetaHandle]) -> Option<Vec<u8>> {
+    let mut largest: Option<Vec<u8>> = None;
     for f in files {
         let f = f.borrow();
         match largest {
@@ -1141,29 +1140,29 @@ mod tests {
         let f1 = FileMetaData {
             num: 1,
             size: 10,
-            smallest: b"f".to_vec().into(),
-            largest: b"g".to_vec().into(),
+            smallest: b"f".to_vec(),
+            largest: b"g".to_vec(),
             ..Default::default()
         };
         let f2 = FileMetaData {
             num: 2,
             size: 20,
-            smallest: b"e".to_vec().into(),
-            largest: b"f".to_vec().into(),
+            smallest: b"e".to_vec(),
+            largest: b"f".to_vec(),
             ..Default::default()
         };
         let f3 = FileMetaData {
             num: 3,
             size: 30,
-            smallest: b"a".to_vec().into(),
-            largest: b"b".to_vec().into(),
+            smallest: b"a".to_vec(),
+            largest: b"b".to_vec(),
             ..Default::default()
         };
         let f4 = FileMetaData {
             num: 4,
             size: 40,
-            smallest: b"q".to_vec().into(),
-            largest: b"z".to_vec().into(),
+            smallest: b"q".to_vec(),
+            largest: b"z".to_vec(),
             ..Default::default()
         };
         vec![f1, f2, f3, f4].into_iter().map(share).collect()
@@ -1268,10 +1267,7 @@ mod tests {
     fn test_version_set_get_range() {
         let cmp = DefaultCmp;
         let fs = example_files();
-        assert_eq!(
-            (b"a".to_vec().into(), b"z".to_vec().into()),
-            get_range(&cmp, fs.iter())
-        );
+        assert_eq!((b"a".to_vec(), b"z".to_vec()), get_range(&cmp, fs.iter()));
     }
 
     #[test]
@@ -1282,8 +1278,8 @@ mod tests {
         let fmd = FileMetaData {
             num: 21,
             size: 123,
-            smallest: LookupKey::new(b"klm", 777).internal_key().to_vec().into(),
-            largest: LookupKey::new(b"kop", 700).internal_key().to_vec().into(),
+            smallest: LookupKey::new(b"klm", 777).internal_key().to_vec(),
+            largest: LookupKey::new(b"kop", 700).internal_key().to_vec(),
             ..Default::default()
         };
 
@@ -1295,12 +1291,12 @@ mod tests {
         ve.set_compact_pointer(2, LookupKey::new(b"xxx", 123).internal_key());
 
         let mut b = Builder::new();
-        let mut ptrs: [Bytes; NUM_LEVELS] = Default::default();
+        let mut ptrs: [Vec<u8>; NUM_LEVELS] = Default::default();
         b.apply(&ve, &mut ptrs);
 
         assert_eq!(
             &[120_u8, 120, 120, 1, 123, 0, 0, 0, 0, 0, 0],
-            ptrs[2].as_ref()
+            ptrs[2].as_slice()
         );
         assert_eq!(2, b.deleted[0][0]);
         assert_eq!(1, b.added[1].len());
@@ -1375,8 +1371,8 @@ mod tests {
             let fmd = FileMetaData {
                 num: 21,
                 size: 123,
-                smallest: LookupKey::new(b"abc", 777).internal_key().to_vec().into(),
-                largest: LookupKey::new(b"def", 700).internal_key().to_vec().into(),
+                smallest: LookupKey::new(b"abc", 777).internal_key().to_vec(),
+                largest: LookupKey::new(b"def", 700).internal_key().to_vec(),
                 ..Default::default()
             };
             ve.add_file(1, fmd);
@@ -1629,8 +1625,8 @@ mod tests {
             let missing = FileMetaData {
                 num: 424242,
                 size: 10,
-                smallest: LookupKey::new(b"aaa", 1).internal_key().to_vec().into(),
-                largest: LookupKey::new(b"zzz", 1).internal_key().to_vec().into(),
+                smallest: LookupKey::new(b"aaa", 1).internal_key().to_vec(),
+                largest: LookupKey::new(b"zzz", 1).internal_key().to_vec(),
                 ..Default::default()
             };
             c.add_input(0, share(missing));

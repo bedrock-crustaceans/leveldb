@@ -3,11 +3,12 @@ use std::cmp::Ordering;
 use crate::options::Options;
 use crate::types::LdbIterator;
 
-use bytes::{Bytes, BytesMut};
 use integer_encoding::FixedInt;
 use integer_encoding::VarInt;
 
-pub type BlockContents = Bytes;
+use std::rc::Rc;
+
+pub type BlockContents = Rc<Vec<u8>>;
 
 /// A Block is an immutable ordered set of key/value entries.
 ///
@@ -62,7 +63,7 @@ impl Block {
             current_entry_offset: 0,
             current_restart_ix: 0,
 
-            key: BytesMut::new(),
+            key: Vec::new(),
             val_offset: 0,
         }
     }
@@ -126,7 +127,7 @@ pub struct BlockIter {
     current_restart_ix: usize,
 
     /// We assemble the key from two parts usually, so we keep the current full key here.
-    key: BytesMut,
+    key: Vec<u8>,
     /// Offset of the current value within the block.
     val_offset: usize,
 }
@@ -389,11 +390,11 @@ impl LdbIterator for BlockIter {
         !self.key.is_empty() && self.val_offset > 0 && self.val_offset <= self.restarts_off
     }
 
-    fn current(&self) -> Option<(Bytes, Bytes)> {
+    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
         if self.valid() {
             Some((
-                self.key.clone().freeze(),
-                self.block.slice(self.val_offset..self.offset),
+                self.key.clone(),
+                self.block[self.val_offset..self.offset].to_vec(),
             ))
         } else {
             None
@@ -443,7 +444,7 @@ mod tests {
 
         let blockc = builder.finish();
         assert_eq!(blockc.len(), 8);
-        assert_eq!(blockc, vec![0, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(*blockc, vec![0, 0, 0, 0, 1, 0, 0, 0]);
 
         let block = Block::new(options::for_test(), blockc);
 
@@ -457,7 +458,7 @@ mod tests {
         // A block buffer shorter than the 4-byte restart count must not panic; it yields an empty
         // iterator.
         for bad in [vec![], vec![0u8], vec![0u8, 1], vec![0u8, 1, 2]] {
-            let block = Block::new(options::for_test(), bad.into());
+            let block = Block::new(options::for_test(), Rc::new(bad));
             let mut it = block.iter();
             assert!(!it.valid());
             assert_eq!(it.next(), None);
@@ -475,7 +476,7 @@ mod tests {
         // A block whose trailing restart count is far larger than the block can hold must not
         // underflow/panic; it yields an empty iterator.
         let bad: Vec<u8> = vec![0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
-        let block = Block::new(options::for_test(), bad.into());
+        let block = Block::new(options::for_test(), Rc::new(bad));
         let mut it = block.iter();
         assert!(!it.valid());
         assert_eq!(it.next(), None);
@@ -506,7 +507,7 @@ mod tests {
         // the data region. Iterating must not panic and must terminate.
         // Header: shared=0, non_shared=200, valsize=0; no actual key/value bytes follow.
         let blockc = make_block_with_raw_entry(&[0, 200, 0], &[]);
-        let block = Block::new(options::for_test(), blockc.into());
+        let block = Block::new(options::for_test(), Rc::new(blockc));
 
         let mut it = block.iter();
         assert_eq!(it.next(), None);
@@ -525,7 +526,7 @@ mod tests {
         // shared=0, non_shared=1, valsize=200, with one key byte but no value bytes. The value
         // length overruns the data region.
         let blockc = make_block_with_raw_entry(&[0, 1, 200], b"k");
-        let block = Block::new(options::for_test(), blockc.into());
+        let block = Block::new(options::for_test(), Rc::new(blockc));
 
         let mut it = block.iter();
         assert_eq!(it.next(), None);
@@ -542,7 +543,7 @@ mod tests {
         // The very first entry must have shared=0 (no previous key). shared=5 here exceeds the
         // (empty) current key, which is corrupt.
         let blockc = make_block_with_raw_entry(&[5, 1, 0], b"k");
-        let block = Block::new(options::for_test(), blockc.into());
+        let block = Block::new(options::for_test(), Rc::new(blockc));
 
         let mut it = block.iter();
         assert_eq!(it.next(), None);
@@ -559,7 +560,7 @@ mod tests {
         // A varint with the continuation bit set but no following byte before the restart array is
         // truncated. 0x80 means "more bytes follow", but the data region ends right after it.
         let blockc = make_block_with_raw_entry(&[0x80], &[]);
-        let block = Block::new(options::for_test(), blockc.into());
+        let block = Block::new(options::for_test(), Rc::new(blockc));
 
         let mut it = block.iter();
         assert_eq!(it.next(), None);
@@ -734,7 +735,7 @@ mod proptests {
             data in proptest::collection::vec(any::<u8>(), 0..1024),
             seek_key in proptest::collection::vec(any::<u8>(), 0..64),
         ) {
-            let block = Block::new(options::for_test(), data.into());
+            let block = Block::new(options::for_test(), Rc::new(data));
             let mut it = block.iter();
 
             // Forward iteration with bounded count.

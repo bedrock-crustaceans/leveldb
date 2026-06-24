@@ -5,7 +5,6 @@ use crate::snapshot::Snapshot;
 use crate::types::{Direction, LdbIterator, Shared};
 use crate::version_set::VersionSet;
 
-use bytes::Bytes;
 use std::cmp::Ordering;
 use std::mem;
 use std::rc::Rc;
@@ -86,8 +85,8 @@ impl DBIterator {
 
         while self.iter.valid() {
             if let Some((key_bytes, val_bytes)) = self.iter.current() {
-                self.keybuf = key_bytes.to_vec();
-                self.savedval = val_bytes.to_vec();
+                self.keybuf = key_bytes;
+                self.savedval = val_bytes;
                 let len = self.keybuf.len() + self.savedval.len();
                 self.record_read_sample(len);
                 let (typ, seq, ukey) = parse_internal_key(&self.keybuf);
@@ -137,8 +136,8 @@ impl DBIterator {
         // in the previous iteration to savedkey and savedval.
         while self.iter.valid() {
             if let Some((key_bytes, val_bytes)) = self.iter.current() {
-                self.keybuf = key_bytes.to_vec();
-                self.valbuf = val_bytes.to_vec();
+                self.keybuf = key_bytes;
+                self.valbuf = val_bytes;
                 let len = self.keybuf.len() + self.valbuf.len();
                 self.record_read_sample(len);
                 let (typ, seq, ukey) = parse_internal_key(&self.keybuf);
@@ -199,8 +198,8 @@ impl LdbIterator for DBIterator {
         } else {
             // Save current user key.
             if let Some((key_bytes, val_bytes)) = self.iter.current() {
-                self.savedkey = key_bytes.to_vec();
-                self.savedval = val_bytes.to_vec();
+                self.savedkey = key_bytes;
+                self.savedval = val_bytes;
                 truncate_to_userkey(&mut self.savedkey);
             } else {
                 panic!("Iterator should be valid here");
@@ -211,24 +210,21 @@ impl LdbIterator for DBIterator {
             true,
         )
     }
-    fn current(&self) -> Option<(Bytes, Bytes)> {
+    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
         if !self.valid() {
             return None;
         }
         // If direction is forward, savedkey and savedval are not used.
         if self.dir == Direction::Forward {
             if let Some((key_bytes, val_bytes)) = self.iter.current() {
-                let mut key = key_bytes.to_vec();
+                let mut key = key_bytes;
                 truncate_to_userkey(&mut key);
-                Some((Bytes::from(key), val_bytes))
+                Some((key, val_bytes))
             } else {
                 None
             }
         } else {
-            Some((
-                Bytes::copy_from_slice(&self.savedkey),
-                Bytes::copy_from_slice(&self.savedval),
-            ))
+            Some((self.savedkey.clone(), self.savedval.clone()))
         }
     }
     fn prev(&mut self) -> bool {
@@ -242,8 +238,8 @@ impl LdbIterator for DBIterator {
             // be left in savedkey/savedval, which is why we have to go to the previous entry before
             // calling it.
             if let Some((key_bytes, val_bytes)) = self.iter.current() {
-                self.savedkey = key_bytes.to_vec();
-                self.savedval = val_bytes.to_vec();
+                self.savedkey = key_bytes;
+                self.savedval = val_bytes;
                 truncate_to_userkey(&mut self.savedkey);
             }
             loop {
@@ -256,7 +252,7 @@ impl LdbIterator for DBIterator {
                 }
                 // Scan until we hit the next-smaller key.
                 if let Some((key_bytes, _val_bytes)) = self.iter.current() {
-                    self.keybuf = key_bytes.to_vec();
+                    self.keybuf = key_bytes;
                     truncate_to_userkey(&mut self.keybuf);
                 }
                 if self.cmp.cmp(&self.keybuf, &self.savedkey) == Ordering::Less {

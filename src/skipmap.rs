@@ -3,7 +3,6 @@ use crate::rand::rngs::StdRng;
 use crate::rand::{RngCore, SeedableRng};
 use crate::types::LdbIterator;
 
-use bytes::Bytes;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::mem::size_of;
@@ -17,8 +16,8 @@ const BRANCHING_FACTOR: u32 = 4;
 struct Node {
     skips: Vec<Option<*mut Node>>,
     next: Option<Box<Node>>,
-    key: Bytes,
-    value: Bytes,
+    key: Box<[u8]>,
+    value: Box<[u8]>,
 }
 
 /// Implements the backing store for a `MemTable`. The important methods are `insert()` and
@@ -64,8 +63,8 @@ impl SkipMap {
                 head: Box::new(Node {
                     skips: s,
                     next: None,
-                    key: Bytes::new(),
-                    value: Bytes::new(),
+                    key: Box::default(),
+                    value: Box::default(),
                 }),
                 rand: StdRng::seed_from_u64(0xdeadbeef),
                 len: 0,
@@ -136,7 +135,7 @@ impl InnerSkipMap {
             let current_node = unsafe { &*current };
             if let Some(next) = current_node.skips[level] {
                 let next = unsafe { &*next };
-                let ord = self.cmp.cmp(next.key.iter().as_slice(), key);
+                let ord = self.cmp.cmp(&next.key, key);
 
                 match ord {
                     Ordering::Less => {
@@ -179,7 +178,7 @@ impl InnerSkipMap {
             let current_node = unsafe { &*current };
             if let Some(next) = current_node.skips[level] {
                 let next = unsafe { &*next };
-                let ord = self.cmp.cmp(next.key.iter().as_slice(), key);
+                let ord = self.cmp.cmp(&next.key, key);
 
                 if let Ordering::Less = ord {
                     current = next;
@@ -227,7 +226,7 @@ impl InnerSkipMap {
             if let Some(next) = current_node.skips[level] {
                 let next = unsafe { &mut *next };
                 // If the wanted position is after the current node
-                let ord = self.cmp.cmp(next.key.iter().as_slice(), &key);
+                let ord = self.cmp.cmp(&next.key, &key);
 
                 assert!(ord != Ordering::Equal, "No duplicates allowed");
 
@@ -254,8 +253,8 @@ impl InnerSkipMap {
         let mut new = Box::new(Node {
             skips: new_skips,
             next: None,
-            key: key.into(),
-            value: val.into(),
+            key: key.into_boxed_slice(),
+            value: val.into_boxed_slice(),
         });
         let newp = new.as_mut() as *mut Node;
 
@@ -336,14 +335,9 @@ impl LdbIterator for SkipMapIter {
     fn valid(&self) -> bool {
         self.current != self.map.borrow().head.as_ref()
     }
-    fn current(&self) -> Option<(Bytes, Bytes)> {
+    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
         if self.valid() {
-            unsafe {
-                Some((
-                    Bytes::copy_from_slice(&(*self.current).key),
-                    Bytes::copy_from_slice(&(*self.current).value),
-                ))
-            }
+            unsafe { Some(((*self.current).key.to_vec(), (*self.current).value.to_vec())) }
         } else {
             None
         }

@@ -5,7 +5,6 @@ use crate::table_cache::TableCache;
 use crate::table_reader::TableIterator;
 use crate::types::{FileMetaData, FileNum, LdbIterator, Shared, MAX_SEQUENCE_NUMBER, NUM_LEVELS};
 
-use bytes::Bytes;
 use std::cmp::Ordering;
 use std::default::Default;
 use std::rc::Rc;
@@ -65,7 +64,7 @@ impl Version {
     /// remembered, and it is only charged for a seek (via update_stats) once a second file has to
     /// be searched. DBImpl::get_internal feeds this stat back into update_stats, which is what
     /// drives seek-compaction.
-    pub fn get(&self, key: InternalKey<'_>) -> Result<Option<(Bytes, GetStats)>> {
+    pub fn get(&self, key: InternalKey<'_>) -> Result<Option<(Vec<u8>, GetStats)>> {
         let levels = self.get_overlapping(key);
         let ikey = key;
         let ukey = parse_internal_key(ikey).2;
@@ -464,7 +463,7 @@ impl LdbIterator for VersionIter {
         }
         self.advance()
     }
-    fn current(&self) -> Option<(Bytes, Bytes)> {
+    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
         if let Some(ref t) = self.current {
             t.current()
         } else {
@@ -619,14 +618,8 @@ pub mod testutil {
             allowed_seeks: 10,
             size: 163840,
             num,
-            smallest: LookupKey::new(smallest, smallestix)
-                .internal_key()
-                .to_vec()
-                .into(),
-            largest: LookupKey::new(largest, largestix)
-                .internal_key()
-                .to_vec()
-                .into(),
+            smallest: LookupKey::new(smallest, smallestix).internal_key().to_vec(),
+            largest: LookupKey::new(largest, largestix).internal_key().to_vec(),
         })
     }
 

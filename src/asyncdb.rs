@@ -284,8 +284,7 @@ impl AsyncDB {
                             send_response(message.resp_channel, Response::Error(e));
                         }
                         Ok(v) => {
-                            let v_vec = v.map(|bytes| bytes.to_vec());
-                            send_response(message.resp_channel, Response::Value(v_vec));
+                            send_response(message.resp_channel, Response::Value(v));
                         }
                     };
                 } else {
@@ -305,8 +304,7 @@ impl AsyncDB {
                 let snapshot = db.get_snapshot();
                 match db.get_at(&snapshot, &key) {
                     Ok(v) => {
-                        let v_vec = v.map(|bytes| bytes.to_vec());
-                        send_response(message.resp_channel, Response::Value(v_vec));
+                        send_response(message.resp_channel, Response::Value(v));
                     }
                     Err(e) => {
                         send_response(message.resp_channel, Response::Error(e));

@@ -6,8 +6,6 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
-use bytes::Bytes;
-
 pub const NUM_LEVELS: usize = 7;
 
 /// Level-0 compaction is started when we hit this many files.
@@ -55,7 +53,7 @@ pub trait LdbIterator {
     /// becomes invalid (i.e. as if reset() had been called).
     fn advance(&mut self) -> bool;
     /// Return the current item (i.e. the item most recently returned by `next()`).
-    fn current(&self) -> Option<(Bytes, Bytes)>;
+    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)>;
     /// Seek the iterator to `key` or the next bigger key. If the seek is invalid (past last
     /// element, or before first element), the iterator is `reset()` and not valid.
     fn seek(&mut self, key: &[u8]);
@@ -78,11 +76,7 @@ pub trait LdbIterator {
         if !self.advance() {
             return None;
         }
-        if let Some((key, val)) = self.current() {
-            Some((key.to_vec(), val.to_vec()))
-        } else {
-            None
-        }
+        self.current()
     }
 
     /// seek_to_first seeks to the first element.
@@ -95,18 +89,14 @@ pub trait LdbIterator {
 /// current_key_val is a helper allocating two vectors and filling them with the current key/value
 /// of the specified iterator.
 pub fn current_key_val<It: LdbIterator + ?Sized>(it: &It) -> Option<(Vec<u8>, Vec<u8>)> {
-    if let Some((k, v)) = it.current() {
-        Some((k.to_vec(), v.to_vec()))
-    } else {
-        None
-    }
+    it.current()
 }
 
 impl LdbIterator for Box<dyn LdbIterator> {
     fn advance(&mut self) -> bool {
         self.as_mut().advance()
     }
-    fn current(&self) -> Option<(Bytes, Bytes)> {
+    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
         self.as_ref().current()
     }
     fn seek(&mut self, key: &[u8]) {
@@ -134,8 +124,8 @@ pub struct FileMetaData {
     pub num: FileNum,
     pub size: usize,
     // these are in InternalKey format:
-    pub smallest: Bytes,
-    pub largest: Bytes,
+    pub smallest: Vec<u8>,
+    pub largest: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

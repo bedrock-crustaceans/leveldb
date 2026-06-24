@@ -1,7 +1,6 @@
 use crate::cmp::Cmp;
 use crate::types::{current_key_val, Direction, LdbIterator};
 
-use bytes::Bytes;
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -165,7 +164,7 @@ impl LdbIterator for MergingIter {
         }
         self.current = None;
     }
-    fn current(&self) -> Option<(Bytes, Bytes)> {
+    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
         if let Some(ix) = self.current {
             self.iters[ix].current()
         } else {
@@ -221,10 +220,8 @@ mod tests {
         let iter = skm.iter();
         let iter2 = skm.iter();
 
-        let mut miter = MergingIter::new(
-            Rc::new(DefaultCmp),
-            vec![Box::new(iter), Box::new(iter2)],
-        );
+        let mut miter =
+            MergingIter::new(Rc::new(DefaultCmp), vec![Box::new(iter), Box::new(iter2)]);
 
         while let Some((k, v)) = miter.next() {
             if let Some((k2, v2)) = miter.next() {
@@ -247,10 +244,7 @@ mod tests {
         let val = b"def";
         let iter = TestLdbIter::new(vec![(b("aba"), val), (b("abc"), val)]);
         let iter2 = TestLdbIter::new(vec![(b("abb"), val), (b("abd"), val)]);
-        let miter = MergingIter::new(
-            Rc::new(DefaultCmp),
-            vec![Box::new(iter), Box::new(iter2)],
-        );
+        let miter = MergingIter::new(Rc::new(DefaultCmp), vec![Box::new(iter), Box::new(iter2)]);
         test_iterator_properties(miter);
     }
 
@@ -260,10 +254,8 @@ mod tests {
         let iter = TestLdbIter::new(vec![(b("aba"), val), (b("abc"), val), (b("abe"), val)]);
         let iter2 = TestLdbIter::new(vec![(b("abb"), val), (b("abd"), val)]);
 
-        let mut miter = MergingIter::new(
-            Rc::new(DefaultCmp),
-            vec![Box::new(iter), Box::new(iter2)],
-        );
+        let mut miter =
+            MergingIter::new(Rc::new(DefaultCmp), vec![Box::new(iter), Box::new(iter2)]);
 
         // miter should return the following sequence: [aba, abb, abc, abd, abe]
 
@@ -308,10 +300,7 @@ mod tests {
         let it2 = TestLdbIter::new(vec![(b("abb"), val), (b("abd"), val)]);
         let expected = [b("aba"), b("abb"), b("abc"), b("abd"), b("abe")];
 
-        let mut iter = MergingIter::new(
-            Rc::new(DefaultCmp),
-            vec![Box::new(it1), Box::new(it2)],
-        );
+        let mut iter = MergingIter::new(Rc::new(DefaultCmp), vec![Box::new(it1), Box::new(it2)]);
 
         for (i, (k, _)) in LdbIteratorIter::wrap(&mut iter).enumerate() {
             assert_eq!(k, expected[i]);
@@ -325,10 +314,7 @@ mod tests {
         let it1 = TestLdbIter::new(vec![(b("aba"), val), (b("abc"), val), (b("abe"), val)]);
         let it2 = TestLdbIter::new(vec![(b("abb"), val), (b("abd"), val)]);
 
-        let mut iter = MergingIter::new(
-            Rc::new(DefaultCmp),
-            vec![Box::new(it1), Box::new(it2)],
-        );
+        let mut iter = MergingIter::new(Rc::new(DefaultCmp), vec![Box::new(it1), Box::new(it2)]);
 
         assert!(!iter.valid());
         iter.advance();

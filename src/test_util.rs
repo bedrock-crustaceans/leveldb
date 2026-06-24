@@ -1,7 +1,6 @@
 use crate::cmp::{Cmp, DefaultCmp};
 use crate::types::{current_key_val, LdbIterator};
 
-use bytes::Bytes;
 use std::cmp::Ordering;
 
 /// TestLdbIter is an LdbIterator over a vector, to be used for testing purposes.
@@ -38,12 +37,9 @@ impl LdbIterator for TestLdbIter<'_> {
         self.ix = 0;
         self.init = false;
     }
-    fn current(&self) -> Option<(Bytes, Bytes)> {
+    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
         if self.init && self.ix < self.v.len() {
-            Some((
-                Bytes::copy_from_slice(self.v[self.ix].0),
-                Bytes::copy_from_slice(self.v[self.ix].1),
-            ))
+            Some((self.v[self.ix].0.to_vec(), self.v[self.ix].1.to_vec()))
         } else {
             None
         }

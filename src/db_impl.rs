@@ -30,7 +30,6 @@ use crate::version_set::{
 };
 use crate::write_batch::WriteBatch;
 
-use bytes::Bytes;
 use std::cmp::Ordering;
 use std::io::{self, BufWriter, Write};
 use std::mem;
@@ -471,7 +470,7 @@ impl DB {
 impl DB {
     // READ //
 
-    fn get_internal(&mut self, seq: SequenceNumber, key: &[u8]) -> Result<Option<Bytes>> {
+    fn get_internal(&mut self, seq: SequenceNumber, key: &[u8]) -> Result<Option<Vec<u8>>> {
         // Using this lookup key will skip all entries with higher sequence numbers, because they
         // will compare "Lesser" using the InternalKeyCmp
         let lkey = LookupKey::new(key, seq);
@@ -519,14 +518,30 @@ impl DB {
 
     /// get_at reads the value for a given key at or before snapshot. It returns Ok(None) if the
     /// entry wasn't found, and Err(_) if an error occurred.
-    pub fn get_at(&mut self, snapshot: &Snapshot, key: &[u8]) -> Result<Option<Bytes>> {
+    pub fn get_at(&mut self, snapshot: &Snapshot, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.get_internal(snapshot.sequence(), key)
     }
 
     /// get is a simplified version of get_at(), translating errors to None.
-    pub fn get(&mut self, key: &[u8]) -> Option<Bytes> {
+    pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
         let seq = self.vset.borrow().last_seq;
         self.get_internal(seq, key).unwrap_or_default()
+    }
+
+    /// get_into reads the value for a given key into the provided buffer, returning Ok(true) if
+    /// found, Ok(false) if not found, and Err(_) on I/O or corruption errors. It reuses the
+    /// caller's buffer (clearing it and keeping its capacity) instead of returning a freshly
+    /// allocated Vec; the lookup itself still allocates internally for now.
+    pub fn get_into(&mut self, key: &[u8], buf: &mut Vec<u8>) -> Result<bool> {
+        let seq = self.vset.borrow().last_seq;
+        match self.get_internal(seq, key)? {
+            Some(v) => {
+                buf.clear();
+                buf.extend_from_slice(&v);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 }
 
@@ -786,7 +801,7 @@ impl DB {
                 if let Some(c) = c_ {
                     // Update ifrom to the largest key of the last file in this compaction.
                     let ix = c.num_inputs(0) - 1;
-                    ifrom.clone_from(&c.input(0, ix).largest.into());
+                    ifrom.clone_from(&c.input(0, ix).largest);
                     self.start_compaction(c)?;
                 } else {
                     break;
@@ -1178,8 +1193,8 @@ pub fn build_table<I: LdbIterator, P: AsRef<Path>>(
         let mut builder = TableBuilder::new(opt.clone(), f);
         while from.advance() {
             if let Some((key_bytes, val_bytes)) = from.current() {
-                kbuf = key_bytes.to_vec();
-                vbuf = val_bytes.to_vec();
+                kbuf = key_bytes;
+                vbuf = val_bytes;
                 if firstkey.is_none() {
                     firstkey = Some(kbuf.clone());
                 }
@@ -1205,8 +1220,8 @@ pub fn build_table<I: LdbIterator, P: AsRef<Path>>(
         Some(key) => {
             md.num = num;
             md.size = opt.env.size_of(Path::new(&filename))?;
-            md.smallest = key.into();
-            md.largest = kbuf.into();
+            md.smallest = key;
+            md.largest = kbuf;
         }
     }
     Ok(md)
@@ -1515,9 +1530,9 @@ fn scan_table(
             let (_, seq, _) = parse_internal_key(&key);
 
             if smallest.is_none() {
-                smallest = Some(key.to_vec());
+                smallest = Some(key.clone());
             }
-            largest = Some(key.to_vec());
+            largest = Some(key);
 
             if seq > max_sequence {
                 max_sequence = seq;
@@ -1530,8 +1545,8 @@ fn scan_table(
             meta: FileMetaData {
                 num,
                 size: file_size,
-                smallest: s.into(),
-                largest: l.into(),
+                smallest: s,
+                largest: l,
                 ..Default::default()
             },
             max_sequence,
@@ -1722,15 +1737,15 @@ mod tests {
         }
         {
             let mut db = DB::open(dbname, opt.clone()).unwrap();
-            assert_eq!(b"v1", db.get(b"k1").unwrap().as_ref());
-            assert_eq!(b"v2", db.get(b"k2").unwrap().as_ref());
+            assert_eq!(b"v1", db.get(b"k1").unwrap().as_slice());
+            assert_eq!(b"v2", db.get(b"k2").unwrap().as_slice());
             db.put(b"k3", b"v3").unwrap();
         }
         {
             let mut db = DB::open(dbname, opt).unwrap();
-            assert_eq!(b"v1", db.get(b"k1").unwrap().as_ref());
-            assert_eq!(b"v2", db.get(b"k2").unwrap().as_ref());
-            assert_eq!(b"v3", db.get(b"k3").unwrap().as_ref());
+            assert_eq!(b"v1", db.get(b"k1").unwrap().as_slice());
+            assert_eq!(b"v2", db.get(b"k2").unwrap().as_slice());
+            assert_eq!(b"v3", db.get(b"k3").unwrap().as_slice());
         }
     }
 
@@ -1824,7 +1839,7 @@ mod tests {
                     .unwrap()
                     .unwrap()
                     .0
-                    .as_ref()
+                    .as_slice()
             );
             db.put(b"abe", b"def").unwrap();
         }
@@ -2066,7 +2081,7 @@ mod tests {
         db.write(wb, true).unwrap();
 
         assert_eq!(db.vset.borrow().last_seq, seq_before + 1);
-        assert_eq!(b"sync-val", db.get(b"sync-key").unwrap().as_ref());
+        assert_eq!(b"sync-val", db.get(b"sync-key").unwrap().as_slice());
     }
 
     #[test]
@@ -2085,7 +2100,7 @@ mod tests {
         assert!(db.get_at(&old_ss, b"xyz").unwrap().is_none());
 
         // memtable get
-        assert_eq!(b"123", db.get(b"xyz").unwrap().as_ref());
+        assert_eq!(b"123", db.get(b"xyz").unwrap().as_slice());
         assert!(db.get_internal(31, b"xyy").unwrap().is_some());
         assert!(db.get_internal(32, b"xyy").unwrap().is_some());
 
@@ -2093,17 +2108,17 @@ mod tests {
         assert!(db.get_internal(32, b"xyz").unwrap().is_some());
 
         // table get
-        assert_eq!(b"val2", db.get(b"eab").unwrap().as_ref());
+        assert_eq!(b"val2", db.get(b"eab").unwrap().as_slice());
         assert!(db.get_internal(3, b"eab").unwrap().is_none());
         assert!(db.get_internal(32, b"eab").unwrap().is_some());
 
         {
             let ss = db.get_snapshot();
-            assert_eq!(b"val2", db.get_at(&ss, b"eab").unwrap().unwrap().as_ref());
+            assert_eq!(b"val2", db.get_at(&ss, b"eab").unwrap().unwrap().as_slice());
         }
 
         // from table.
-        assert_eq!(b"val2", db.get(b"cab").unwrap().as_ref());
+        assert_eq!(b"val2", db.get(b"cab").unwrap().as_slice());
     }
 
     #[test]
@@ -2583,7 +2598,7 @@ mod tests {
         );
 
         // DB should still be usable.
-        assert_eq!(b"val1", db.get(b"key1").unwrap().as_ref());
+        assert_eq!(b"val1", db.get(b"key1").unwrap().as_slice());
     }
 
     #[test]

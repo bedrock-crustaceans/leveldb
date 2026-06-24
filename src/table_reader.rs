@@ -15,7 +15,6 @@ use crate::types::{current_key_val, LdbIterator, Shared};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
-use bytes::Bytes;
 use integer_encoding::FixedIntWriter;
 
 /// Reads the table footer.
@@ -192,7 +191,7 @@ impl Table {
     /// This is done this way because some key types, like internal keys, will not result in an
     /// exact match; it depends on other comparators than the one that the table reader knows
     /// whether a match is acceptable.
-    pub fn get(&self, key: InternalKey<'_>) -> Result<Option<(Bytes, Bytes)>> {
+    pub fn get(&self, key: InternalKey<'_>) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let mut index_iter = self.indexblock.iter();
         index_iter.seek(key);
 
@@ -224,7 +223,7 @@ impl Table {
         iter.seek(key);
         if let Some((k, v)) = current_key_val(&iter) {
             if self.opt.cmp.cmp(&k, key) >= Ordering::Equal {
-                return Ok(Some((k.into(), v.into())));
+                return Ok(Some((k, v)));
             }
         }
         Ok(None)
@@ -373,7 +372,7 @@ impl LdbIterator for TableIterator {
         self.current_block.is_some() && (self.current_block.as_ref().unwrap().valid())
     }
 
-    fn current(&self) -> Option<(Bytes, Bytes)> {
+    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
         if let Some(ref cb) = self.current_block {
             cb.current()
         } else {
@@ -730,7 +729,7 @@ mod tests {
         // Test that all of the table's entries are reachable via get()
         for (k, v) in LdbIteratorIter::wrap(&mut _iter) {
             let r = table2.get(&k);
-            assert_eq!(Ok(Some((k.into(), v.into()))), r);
+            assert_eq!(Ok(Some((k, v))), r);
         }
 
         assert_eq!(bc.borrow().count(), 3);

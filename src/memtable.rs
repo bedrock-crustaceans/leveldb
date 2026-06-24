@@ -6,7 +6,6 @@ use crate::types::{current_key_val, LdbIterator, SequenceNumber};
 
 use std::rc::Rc;
 
-use bytes::Bytes;
 use integer_encoding::FixedInt;
 
 /// Provides Insert/Get/Iterate, based on the SkipMap implementation.
@@ -45,7 +44,7 @@ impl MemTable {
     /// get returns the value for the given entry and whether the entry is marked as deleted. This
     /// is to distinguish between not-found and found-deleted.
     #[allow(unused_variables)]
-    pub fn get(&self, key: &LookupKey) -> (Option<Bytes>, bool) {
+    pub fn get(&self, key: &LookupKey) -> (Option<Vec<u8>>, bool) {
         let mut iter = self.map.iter();
         iter.seek(key.memtable_key());
 
@@ -56,10 +55,7 @@ impl MemTable {
             // We only care about user key equality here
             if key.user_key() == &foundkey[fkeyoff..fkeyoff + fkeylen] {
                 if tag & 0xff == ValueType::TypeValue as u64 {
-                    return (
-                        Some(foundkey[valoff..valoff + vallen].to_vec().into()),
-                        false,
-                    );
+                    return (Some(foundkey[valoff..valoff + vallen].to_vec()), false);
                 } else {
                     return (None, true);
                 }
@@ -117,16 +113,15 @@ impl LdbIterator for MemtableIterator {
         self.skipmapiter.valid()
     }
     /// current returns the current key (in InternalKey format) and value.
-    fn current(&self) -> Option<(Bytes, Bytes)> {
+    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
         if !self.valid() {
             return None;
         }
 
         if let Some((key_bytes, _val_bytes)) = self.skipmapiter.current() {
             let (keylen, keyoff, _, vallen, valoff) = parse_memtable_key(&key_bytes);
-            let internal_key =
-                Bytes::copy_from_slice(&key_bytes[keyoff..keyoff + keylen + u64::required_space()]);
-            let value = Bytes::copy_from_slice(&key_bytes[valoff..valoff + vallen]);
+            let internal_key = key_bytes[keyoff..keyoff + keylen + u64::required_space()].to_vec();
+            let value = key_bytes[valoff..valoff + vallen].to_vec();
             Some((internal_key, value))
         } else {
             None
