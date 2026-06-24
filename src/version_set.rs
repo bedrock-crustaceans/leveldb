@@ -1324,7 +1324,10 @@ mod tests {
 
     #[test]
     fn test_version_set_log_and_apply() {
-        let (_, opt) = make_version();
+        let (_, mut opt) = make_version();
+        // This test exercises write_snapshot() directly after recover(), which requires the
+        // manifest to be reused (so that descriptor_log is set by recover). Opt in explicitly.
+        opt.reuse_manifest = true;
         let mut vs = VersionSet::new(
             "db",
             opt.clone(),

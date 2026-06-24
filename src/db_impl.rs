@@ -1689,6 +1689,52 @@ mod tests {
     }
 
     #[test]
+    fn test_options_default_reuse_is_false() {
+        // Documents that the public default matches upstream C++ LevelDB: reuse is opt-in.
+        let opt = Options::default();
+        assert!(!opt.reuse_logs, "reuse_logs should default to false");
+        assert!(
+            !opt.reuse_manifest,
+            "reuse_manifest should default to false"
+        );
+
+        // for_test() and in_memory() inherit from Options::default().
+        let opt = options::for_test();
+        assert!(!opt.reuse_logs);
+        assert!(!opt.reuse_manifest);
+        let opt = options::in_memory();
+        assert!(!opt.reuse_logs);
+        assert!(!opt.reuse_manifest);
+    }
+
+    #[test]
+    fn test_db_nonreuse_recovery() {
+        // Verify that the default (non-reuse) recovery path works: open, write, close, reopen.
+        let opt = options::for_test();
+        assert!(!opt.reuse_logs);
+        assert!(!opt.reuse_manifest);
+
+        let dbname = "nonreuse_recovery";
+        {
+            let mut db = DB::open(dbname, opt.clone()).unwrap();
+            db.put(b"k1", b"v1").unwrap();
+            db.put(b"k2", b"v2").unwrap();
+        }
+        {
+            let mut db = DB::open(dbname, opt.clone()).unwrap();
+            assert_eq!(b"v1", db.get(b"k1").unwrap().as_ref());
+            assert_eq!(b"v2", db.get(b"k2").unwrap().as_ref());
+            db.put(b"k3", b"v3").unwrap();
+        }
+        {
+            let mut db = DB::open(dbname, opt).unwrap();
+            assert_eq!(b"v1", db.get(b"k1").unwrap().as_ref());
+            assert_eq!(b"v2", db.get(b"k2").unwrap().as_ref());
+            assert_eq!(b"v3", db.get(b"k3").unwrap().as_ref());
+        }
+    }
+
+    #[test]
     fn test_db_impl_init() {
         // A sanity check for recovery and basic persistence.
         let opt = options::for_test();
@@ -1792,6 +1838,7 @@ mod tests {
             // manifest is written. CURRENT becomes stale.
             let mut opt = opt.clone();
             opt.reuse_logs = true;
+            opt.reuse_manifest = true;
             let db = DB::open("db", opt).unwrap();
 
             eprintln!(
