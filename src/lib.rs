@@ -40,9 +40,10 @@ extern crate time_test;
 #[macro_use]
 pub mod infolog;
 
-// Exactly one async backend may be active at a time: the shared `asyncdb` module refers to
-// per-backend items (`Message`, `send_response`, ...) by unqualified path, so two backends would
-// produce conflicting definitions. Fail with a clear message rather than a cryptic error.
+// Exactly one async backend may be active at a time: the shared `asyncdb` module refers to the
+// per-backend `AsyncDB` type (with its `offload`/`db_handle` primitives) by unqualified path, so
+// two backends would produce conflicting definitions. Fail with a clear message rather than a
+// cryptic error.
 #[cfg(any(
     all(feature = "asyncdb-tokio", feature = "asyncdb-async-std"),
     all(feature = "asyncdb-tokio", feature = "asyncdb-agnostic"),
@@ -64,22 +65,16 @@ mod asyncdb;
     feature = "asyncdb-async-std",
     feature = "asyncdb-agnostic"
 ))]
-pub use asyncdb::AsyncIter;
+pub use asyncdb::{AsyncIter, SnapshotRef};
 
 #[cfg(feature = "asyncdb-tokio")]
 mod asyncdb_tokio;
-#[cfg(feature = "asyncdb-tokio")]
-use asyncdb_tokio::{send_response, send_response_result, Message};
 
 #[cfg(feature = "asyncdb-async-std")]
 mod asyncdb_async_std;
-#[cfg(feature = "asyncdb-async-std")]
-use asyncdb_async_std::{send_response, send_response_result, Message};
 
 #[cfg(feature = "asyncdb-agnostic")]
 mod asyncdb_agnostic;
-#[cfg(feature = "asyncdb-agnostic")]
-use asyncdb_agnostic::{send_response, send_response_result, Message};
 
 mod block;
 mod block_builder;

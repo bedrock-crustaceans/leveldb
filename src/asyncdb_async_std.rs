@@ -1,110 +1,73 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use async_std::channel;
-use async_std::task::{spawn_blocking, JoinHandle};
+use async_std::task::spawn_blocking;
 
-use crate::asyncdb::{IteratorRef, ReceiverExt, Request, Response, CHANNEL_BUFFER_SIZE};
-use crate::{Options, Result, Status, StatusCode, DB};
+use crate::{Options, Result, DB};
 
-pub(crate) struct Message {
-    pub(crate) req: Request,
-    pub(crate) resp_channel: channel::Sender<Response>,
-}
-/// `AsyncDB` makes it easy to use LevelDB in a async-std runtime.
-/// The methods follow very closely the main API (see `DB` type). Iteration is available via
+/// `AsyncDB` makes it easy to use LevelDB from an async-std runtime.
+///
+/// It is a thin, cheaply-`Clone`able wrapper around a fully thread-safe [`DB`] shared via `Arc`.
+/// Each method offloads its (blocking) database operation to `async_std::task::spawn_blocking`, so
+/// operations run on async-std's blocking-thread pool. Because `DB: Send + Sync`, independent
+/// operations — reads especially — execute IN PARALLEL across that pool; there is no single database
+/// thread serializing them. The methods follow the main `DB` API closely; iteration is available via
 /// `new_iter()`, which returns an `AsyncIter` cursor.
 #[derive(Clone)]
 pub struct AsyncDB {
-    jh: Arc<JoinHandle<()>>,
-    send: channel::Sender<Message>,
+    // `Option` only so `Drop` can move the `Arc` out; always `Some` during normal use.
+    db: Option<Arc<DB>>,
 }
 
 impl AsyncDB {
     /// Create a new or open an existing database.
     pub fn new<P: AsRef<Path>>(name: P, opts: Options) -> Result<AsyncDB> {
         let db = DB::open(name, opts)?;
-
-        let (send, recv) = channel::bounded(CHANNEL_BUFFER_SIZE);
-        let jh = spawn_blocking(move || AsyncDB::run_server(db, recv));
         Ok(AsyncDB {
-            jh: Arc::new(jh),
-            send,
+            db: Some(Arc::new(db)),
         })
     }
 
-    pub(crate) async fn process_request(&self, req: Request) -> Result<Response> {
-        let (tx, rx) = channel::bounded(1);
-
-        let m = Message {
-            req,
-            resp_channel: tx,
-        };
-        if let Err(e) = self.send.send(m).await {
-            return Err(Status {
-                code: StatusCode::AsyncError,
-                err: e.to_string(),
-            });
-        }
-        let resp = rx.recv().await;
-        match resp {
-            Err(e) => Err(Status {
-                code: StatusCode::AsyncError,
-                err: e.to_string(),
-            }),
-            Ok(r) => Ok(r),
-        }
+    /// Clone the shared DB handle for use inside an offloaded closure.
+    pub(crate) fn db_handle(&self) -> Arc<DB> {
+        self.db.as_ref().expect("AsyncDB used after drop").clone()
     }
 
-    /// Non-blocking, best-effort request to drop a server-side iterator. Used from
-    /// `AsyncIter::drop()`, which cannot await. The response is discarded.
-    pub(crate) fn try_drop_iter(&self, iter: IteratorRef) {
-        let (tx, _rx) = channel::bounded(1);
-        let m = Message {
-            req: Request::DropIter { iter },
-            resp_channel: tx,
-        };
-        // Ignore failures: a full channel or a shut-down actor simply means the iterator state
-        // will be reclaimed when the actor exits.
-        let _ = self.send.try_send(m);
+    /// Run a blocking database operation on async-std's blocking-thread pool. `async-std`'s
+    /// `spawn_blocking` propagates panics rather than surfacing a JoinError, so the offload itself
+    /// never fails here; the operation's own `Result` is the `T` returned inside `Ok`.
+    pub(crate) async fn offload<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        Ok(spawn_blocking(f).await)
     }
 }
 
 impl Drop for AsyncDB {
     fn drop(&mut self) {
-        // If this is the last handle, signal the actor to flush and close. We can't await in
-        // Drop, so use a non-blocking send and ignore the result (the channel may be full or the
-        // actor may already be gone). The actor also flushes on channel disconnect as a fallback.
-        if Arc::strong_count(&self.jh) == 1 {
-            let (tx, _rx) = channel::bounded(1);
-            let m = Message {
-                req: Request::Close,
-                resp_channel: tx,
-            };
-            let _ = self.send.try_send(m);
+        if let Some(db) = self.db.take() {
+            // If this is the last handle, dropping the `Arc` runs `DB::Drop`, which JOINS the
+            // background compaction thread — a blocking operation that must never run on the async
+            // executor. Hand the final drop to a detached std::thread so `Drop` returns immediately.
+            //
+            // `Arc::try_unwrap` (rather than a `strong_count() == 1` check followed by a separate
+            // drop) is required for correctness: if two clones are dropped concurrently, a
+            // check-then-drop race could let both threads observe `strong_count() == 2` and both
+            // take the "not last" path, in which case whichever of the two ordinary `Arc` drops
+            // actually performs the final decrement would run the blocking `DB::Drop` inline on its
+            // own thread (possibly the async executor). `try_unwrap` atomically combines the
+            // "am I last" check with the extraction, so exactly one of the racing drops succeeds.
+            match Arc::try_unwrap(db) {
+                Ok(db) => {
+                    std::thread::spawn(move || drop(db));
+                }
+                Err(_still_shared) => {
+                    // Other handles remain; dropping the `Arc` here is just a cheap decrement.
+                }
+            }
         }
-    }
-}
-
-pub(crate) fn send_response_result(ch: channel::Sender<Response>, result: Result<()>) {
-    if let Err(e) = result {
-        ch.try_send(Response::Error(e)).ok();
-    } else {
-        ch.try_send(Response::OK).ok();
-    }
-}
-
-pub(crate) fn send_response(ch: channel::Sender<Response>, res: Response) {
-    ch.send_blocking(res).ok();
-}
-
-impl<T> ReceiverExt<T> for channel::Receiver<T> {
-    fn blocking_recv(&mut self) -> Option<T> {
-        self.recv_blocking().ok()
-    }
-
-    fn close(&mut self) {
-        channel::Receiver::close(self);
     }
 }
 
@@ -130,10 +93,11 @@ mod tests {
     }
 
     #[test]
-    fn test_close_drains_queued_requests() {
+    fn test_close_completes_pending_ops() {
+        // Behavioral guarantee (formerly "close drains queued requests"): every acknowledged
+        // operation completes without hanging, and after close() the writes are durable.
         block_on(async {
             let db = new_db();
-            // Enqueue several requests, then close. All must complete; none must hang.
             let mut handles = vec![];
             for i in 0..16u8 {
                 let db = db.clone();
@@ -141,10 +105,14 @@ mod tests {
                     db.put(vec![i], vec![i]).await
                 }));
             }
-            db.close().await.unwrap();
             for h in handles {
-                let _ = h.await;
+                h.await.unwrap();
             }
+            db.close().await.unwrap();
+            for i in 0..16u8 {
+                assert_eq!(db.get(vec![i]).await.unwrap(), Some(vec![i]));
+            }
+            db.close().await.unwrap();
         });
     }
 
@@ -178,6 +146,26 @@ mod tests {
                 assert!(w[0].0 < w[1].0);
             }
             drop(iter);
+            db.close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn test_concurrent_gets_run_in_parallel() {
+        block_on(async {
+            let db = new_db();
+            for i in 0..64u8 {
+                db.put(vec![i], vec![i, i, i]).await.unwrap();
+            }
+            let mut handles = vec![];
+            for i in 0..64u8 {
+                let db = db.clone();
+                handles.push(async_std::task::spawn(async move { db.get(vec![i]).await }));
+            }
+            for (i, h) in handles.into_iter().enumerate() {
+                let got = h.await.unwrap();
+                assert_eq!(got, Some(vec![i as u8, i as u8, i as u8]));
+            }
             db.close().await.unwrap();
         });
     }

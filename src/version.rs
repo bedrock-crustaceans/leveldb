@@ -401,8 +401,8 @@ impl Version {
 
     /// new_iters returns a set of iterators that can be merged to yield all entries in this
     /// version.
-    pub fn new_iters(&self) -> Result<Vec<Box<dyn LdbIterator>>> {
-        let mut iters: Vec<Box<dyn LdbIterator>> = vec![];
+    pub fn new_iters(&self) -> Result<Vec<Box<dyn LdbIterator + Send>>> {
+        let mut iters: Vec<Box<dyn LdbIterator + Send>> = vec![];
         for f in &self.files[0] {
             let f_num = f.read().unwrap().num;
             iters.push(Box::new(

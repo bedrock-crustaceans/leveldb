@@ -17,7 +17,7 @@ enum SL {
 }
 
 pub struct MergingIter {
-    iters: Vec<Box<dyn LdbIterator>>,
+    iters: Vec<Box<dyn LdbIterator + Send>>,
     current: Option<usize>,
     direction: Direction,
     cmp: Arc<dyn Cmp + Send + Sync>,
@@ -25,7 +25,10 @@ pub struct MergingIter {
 
 impl MergingIter {
     /// Construct a new merging iterator.
-    pub fn new(cmp: Arc<dyn Cmp + Send + Sync>, iters: Vec<Box<dyn LdbIterator>>) -> MergingIter {
+    pub fn new(
+        cmp: Arc<dyn Cmp + Send + Sync>,
+        iters: Vec<Box<dyn LdbIterator + Send>>,
+    ) -> MergingIter {
         MergingIter {
             iters,
             current: None,

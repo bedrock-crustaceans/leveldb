@@ -792,9 +792,9 @@ impl VersionSet {
     ///
     /// Note: `paranoid_checks` / `verify_checksums` govern whether *checksum mismatches* during
     /// block reads are surfaced, not whether a hard open failure aborts; the latter is always fatal.
-    pub fn make_input_iterator(&self, c: &Compaction) -> Result<Box<dyn LdbIterator>> {
+    pub fn make_input_iterator(&self, c: &Compaction) -> Result<Box<dyn LdbIterator + Send>> {
         let cap = if c.level == 0 { c.num_inputs(0) + 1 } else { 2 };
-        let mut iters: Vec<Box<dyn LdbIterator>> = Vec::with_capacity(cap);
+        let mut iters: Vec<Box<dyn LdbIterator + Send>> = Vec::with_capacity(cap);
         for i in 0..2 {
             if c.num_inputs(i) == 0 {
                 continue;

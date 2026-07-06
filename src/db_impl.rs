@@ -1086,7 +1086,7 @@ impl DBInner {
     /// memtable, and table files from all levels. Called with the core lock held so the captured set
     /// is consistent.
     fn merge_iterators(&self, core: &DbCore) -> Result<MergingIter> {
-        let mut iters: Vec<Box<dyn LdbIterator>> = vec![];
+        let mut iters: Vec<Box<dyn LdbIterator + Send>> = vec![];
         if core.mem.len() > 0 {
             iters.push(Box::new(core.mem.iter()));
         }

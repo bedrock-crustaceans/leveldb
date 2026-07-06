@@ -97,7 +97,7 @@ pub fn current_key_val<It: LdbIterator + ?Sized>(it: &It) -> Option<(Vec<u8>, Ve
     it.current()
 }
 
-impl LdbIterator for Box<dyn LdbIterator> {
+impl LdbIterator for Box<dyn LdbIterator + Send> {
     fn advance(&mut self) -> bool {
         self.as_mut().advance()
     }
