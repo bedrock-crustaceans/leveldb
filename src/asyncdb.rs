@@ -55,15 +55,20 @@ fn _static_assertions() {
 pub struct SnapshotRef(pub(crate) Snapshot);
 
 impl AsyncDB {
-    /// Flush pending changes and wait for in-flight operations submitted through this handle-family
-    /// to finish.
+    /// Perform a strong flush: drain the memtable to a durable L0 table so every write acknowledged
+    /// before this call is guaranteed to survive a crash, without closing the database.
     ///
     /// Unlike the old actor, there is no queue to "drain": every op already runs to completion on a
-    /// pool thread and its future resolves independently. `close()` therefore simply flushes the DB
-    /// (making all acknowledged writes durable in an L0 table) on a blocking thread. The database
-    /// itself is closed — its background compaction thread joined — when the last `AsyncDB`/`AsyncIter`
-    /// handle is dropped; that join is a BLOCKING operation and is deliberately handed off to a
-    /// std::thread by `Drop` (never run on the async executor). See the per-backend `Drop` impls.
+    /// pool thread and its future resolves independently, so `close()` need not wait for anything
+    /// but the flush itself. All `AsyncDB` clones (and any open `AsyncIter`s) remain fully usable
+    /// after `close()` returns — it does not close or invalidate the underlying database, only makes
+    /// its current contents durable. Calling `close()` again (on this handle or any clone) is a
+    /// no-op beyond repeating the flush.
+    ///
+    /// The database is actually closed — its background compaction thread joined and its resources
+    /// released — only when the *last* `AsyncDB`/`AsyncIter` handle across all clones is dropped, and
+    /// that teardown is handed off to a detached thread rather than run here; see that `Drop` impl
+    /// (per backend) for what that means for durability at process exit.
     pub async fn close(&self) -> Result<()> {
         let db = self.db_handle();
         self.offload(move || db.flush()).await?
@@ -149,16 +154,28 @@ impl AsyncDB {
         Ok(AsyncIter {
             db: self.clone(),
             iter: Some(iter),
+            buf: std::collections::VecDeque::new(),
+            exhausted: false,
         })
     }
 }
 
+/// Number of entries fetched per offload round-trip by `AsyncIter::next()`. Advancing an iterator
+/// one entry at a time would pay a full blocking-pool round-trip (queue submission + context
+/// switch to a pool thread + result channel round-trip) per entry, which dominates cost for cheap
+/// in-memory steps. Instead each offload advances the underlying iterator up to this many entries
+/// in one pool-thread visit and hands the whole batch back; `next()` then serves entries out of
+/// that local buffer until it runs dry.
+const ITER_BATCH_SIZE: usize = 32;
+
 /// An asynchronous cursor over the database. Obtain one via `AsyncDB::new_iter()`.
 ///
-/// The cursor owns a real [`DBIterator`] (which is `Send`). Each call to `next()` moves the iterator
-/// onto a blocking-pool thread, advances it by one element there, and moves it back — so iteration
-/// never blocks the async executor, while the public `next()` signature stays
-/// `async fn next() -> Result<Option<(k, v)>>`.
+/// The cursor owns a real [`DBIterator`] (which is `Send`). Each time its local buffer runs dry,
+/// `next()` moves the iterator onto a blocking-pool thread, advances it by up to
+/// `ITER_BATCH_SIZE` elements there in one round-trip, and moves it back along with the batch —
+/// so iteration never blocks the async executor, while the public `next()` signature stays
+/// `async fn next() -> Result<Option<(k, v)>>` and yields entries one at a time, in order,
+/// identical to calling the underlying `DBIterator` directly.
 ///
 /// Holding an `AsyncIter` keeps the database open (it holds an `AsyncDB` clone). Dropping it is
 /// non-blocking: the `DBIterator` merely releases its snapshot and shared version/table handles.
@@ -168,26 +185,51 @@ pub struct AsyncIter {
     // always restored before `next()` returns, so it is only `None` if a previous `next()` was
     // dropped mid-flight (in which case the AsyncIter is being torn down anyway).
     iter: Option<DBIterator>,
+    // Entries fetched by the last offloaded batch that haven't been handed out yet, oldest first.
+    buf: std::collections::VecDeque<(Vec<u8>, Vec<u8>)>,
+    // Set once a batch comes back shorter than `ITER_BATCH_SIZE`, which can only happen when the
+    // underlying iterator ran out of entries mid-batch. Once set, `next()` never offloads again
+    // (there is nothing more to fetch and doing so would be a wasted round-trip); it just drains
+    // `buf` and then returns `Ok(None)` forever, matching a terminal iterator's contract.
+    exhausted: bool,
 }
 
 impl AsyncIter {
     /// Returns the next key/value pair in order, or `Ok(None)` when the iterator is exhausted.
     /// Returns `Err(_)` if the blocking-offload machinery fails (e.g. the pool has shut down).
     pub async fn next(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        if let Some(kv) = self.buf.pop_front() {
+            return Ok(Some(kv));
+        }
+        if self.exhausted {
+            return Ok(None);
+        }
         let mut iter = match self.iter.take() {
             Some(it) => it,
             None => return Err(async_err("iterator is no longer usable")),
         };
-        // Move the iterator onto a pool thread, advance one step, and move it back together with the
-        // yielded pair. `DBIterator: Send` makes this sound.
-        let (iter, kv) = self
+        // Move the iterator onto a pool thread, advance up to ITER_BATCH_SIZE steps, and move it
+        // back together with the batch of yielded pairs. `DBIterator: Send` makes this sound.
+        let (iter, batch) = self
             .db
             .offload(move || {
-                let kv = LdbIterator::next(&mut iter);
-                (iter, kv)
+                let mut batch = Vec::with_capacity(ITER_BATCH_SIZE);
+                for _ in 0..ITER_BATCH_SIZE {
+                    match LdbIterator::next(&mut iter) {
+                        Some(kv) => batch.push(kv),
+                        None => break,
+                    }
+                }
+                (iter, batch)
             })
             .await?;
         self.iter = Some(iter);
-        Ok(kv)
+        if batch.len() < ITER_BATCH_SIZE {
+            // Short batch: the underlying iterator ran out partway through. Remember this so we
+            // never issue another (pointless) offload once `buf` is drained again.
+            self.exhausted = true;
+        }
+        self.buf = batch.into();
+        Ok(self.buf.pop_front())
     }
 }

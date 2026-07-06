@@ -70,7 +70,19 @@ impl BlockingPool {
             .name("rusty-leveldb-asyncdb".to_string())
             .spawn(move || {
                 while let Ok(job) = recv.recv_blocking() {
-                    job();
+                    // Contain a panicking job to itself. A job that panics has, by construction,
+                    // already dropped its per-op response sender mid-execution (the sender lives
+                    // inside the closure), so the caller's `offload()` sees `rx.recv()` fail and
+                    // surfaces an `AsyncError` instead of hanging. Without `catch_unwind` here, the
+                    // panic would unwind and kill THIS worker thread instead, and nothing ever
+                    // respawns it (`spawned` only counts threads ever created, not live ones) — so
+                    // repeated job panics would degrade the pool one worker at a time down to zero,
+                    // at which point every subsequently submitted job would sit in the queue
+                    // forever and the caller's future would hang. Catching the unwind here makes
+                    // that degradation impossible by construction: every worker that is spawned
+                    // stays alive for the lifetime of the pool, so `spawned` doubles as an accurate
+                    // live-worker count and needs no separate repair/respawn bookkeeping.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                 }
             });
         if spawn_result.is_err() {
@@ -144,15 +156,16 @@ impl AsyncDB {
 }
 
 impl Drop for AsyncDB {
+    // Dropping a non-last clone is just a cheap `Arc` decrement (handled below). Dropping the
+    // LAST handle across all clones hands the blocking teardown (WAL buffer flush, lock release,
+    // background compaction thread join) off to a detached `std::thread` so `Drop` itself never
+    // blocks the async executor. This is best-effort: if the process exits immediately afterwards,
+    // that detached teardown may not get to run to completion. Call `close()` beforehand for a
+    // durability guarantee that doesn't depend on the process staying alive long enough. The pool
+    // itself shuts down automatically once the last handle drops its `Arc<BlockingPool>`: the job
+    // channel closes and workers exit on their own (see `BlockingPool`'s doc comment).
     fn drop(&mut self) {
         if let Some(db) = self.db.take() {
-            // If this is the last handle, dropping the `Arc` runs `DB::Drop`, which JOINS the
-            // background compaction thread — a blocking operation that must never run inside an
-            // async task's destructor. Hand the final drop to a detached std::thread so `Drop`
-            // returns immediately (best-effort, documented). When other handles remain, the `Arc`
-            // drop is cheap and stays here. The pool itself shuts down automatically once the last
-            // handle drops its `Arc<BlockingPool>`: the job channel closes and workers exit.
-            //
             // `Arc::try_unwrap` (rather than a `strong_count() == 1` check followed by a separate
             // drop) is required for correctness: if two clones are dropped concurrently, a
             // check-then-drop race could let both threads observe `strong_count() == 2` and both
@@ -245,6 +258,40 @@ mod tests {
             for w in got.windows(2) {
                 assert!(w[0].0 < w[1].0);
             }
+            // Exactly `ITER_BATCH_SIZE` (32) entries: the last offloaded batch is full, so `next()`
+            // must issue one further (empty) offload before it can conclude the iterator is
+            // exhausted. Confirm the terminal state is reached and stays terminal.
+            assert_eq!(iter.next().await.unwrap(), None);
+            assert_eq!(iter.next().await.unwrap(), None);
+            drop(iter);
+            db.close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn test_async_iteration_batch_boundary_not_multiple() {
+        // Entry count that is NOT a multiple of the internal batch size (32): exercises a full
+        // first batch plus a short final batch, which must set the iterator's `exhausted` flag so
+        // no further (pointless) offload happens once the buffer drains.
+        block_on(async {
+            let db = new_db();
+            for i in 0..45u8 {
+                db.put(vec![i], vec![i, i]).await.unwrap();
+            }
+            let mut iter = db.new_iter().await.unwrap();
+            let mut got = vec![];
+            while let Some((k, v)) = iter.next().await.unwrap() {
+                got.push((k, v));
+            }
+            assert_eq!(got.len(), 45);
+            for (i, (k, v)) in got.iter().enumerate() {
+                assert_eq!(k, &vec![i as u8]);
+                assert_eq!(v, &vec![i as u8, i as u8]);
+            }
+            for w in got.windows(2) {
+                assert!(w[0].0 < w[1].0);
+            }
+            assert_eq!(iter.next().await.unwrap(), None);
             drop(iter);
             db.close().await.unwrap();
         });
@@ -264,6 +311,36 @@ mod tests {
             .boxed();
         }
         all.await
+    }
+
+    #[test]
+    fn test_worker_survives_panicking_job() {
+        // Regression test for pool attrition: a job that panics must not kill its worker thread.
+        // `offload` is `pub(crate)`, so this test can submit an arbitrary closure directly — no
+        // separate injection API is needed. Submitting more panicking + normal jobs than
+        // `max_threads` (capped at 4) proves the pool doesn't degrade towards zero live workers.
+        block_on(async {
+            let db = new_db();
+
+            // Inject several panicking jobs. Each must surface as an `Err` to its caller (the
+            // panic drops the per-op response sender mid-job) rather than hanging.
+            for _ in 0..8 {
+                let res: Result<()> = db.offload(|| panic!("injected panic for test")).await;
+                assert!(res.is_err());
+            }
+
+            // Now drive many more ops than the worker cap through the same pool. If panics had
+            // killed workers (old behavior: `spawned` never decremented, so no replacement was
+            // ever spawned), remaining jobs would eventually queue up forever with no worker left
+            // to dequeue them. Success here proves every worker survived.
+            for i in 0..50u8 {
+                db.put(vec![i], vec![i, i]).await.unwrap();
+            }
+            for i in 0..50u8 {
+                assert_eq!(db.get(vec![i]).await.unwrap(), Some(vec![i, i]));
+            }
+            db.close().await.unwrap();
+        });
     }
 
     #[test]
