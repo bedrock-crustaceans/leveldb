@@ -1,142 +1,122 @@
 use std::collections::HashMap;
-use std::mem::swap;
+use std::marker::PhantomData;
 
-// No clone, no copy! That asserts that an LRUHandle exists only once.
-struct LRUHandle<T>(*mut LRUNode<T>);
+// No clone, no copy! That asserts that an LRUHandle exists only once. It is an index into the
+// list's backing slab; a handle must only be used with the list it was obtained from, and only
+// until the corresponding node is removed (after which the slot may be reused).
+struct LRUHandle<T>(usize, PhantomData<T>);
 
-struct LRUNode<T> {
-    next: Option<Box<LRUNode<T>>>, // None in the list's last node
-    prev: Option<*mut LRUNode<T>>,
-    data: Option<T>, // if None, then we have reached the head node
+/// A slot in the slab backing an `LRUList`. When part of the free list, `data` is `None` and the
+/// links are irrelevant. `prev` points toward the front (most-recently-used) end, `next` toward the
+/// back (least-recently-used) end.
+struct LRUSlot<T> {
+    data: Option<T>,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
+/// A safe doubly-linked LRU list backed by a slab (`Vec` of slots) with a free list of indices.
+/// The front (`head`) is the most-recently-used end; the back (`tail`) is the least-recently-used
+/// end that is evicted first. This replaces the previous raw-pointer intrusive list; it contains
+/// no `unsafe` and no raw pointers, so `Cache` gets its `Send`/`Sync` for free.
 struct LRUList<T> {
-    head: LRUNode<T>,
+    slots: Vec<LRUSlot<T>>,
+    // Indices of free (reusable) slots.
+    free: Vec<usize>,
+    // Front = most recently used, back = least recently used.
+    head: Option<usize>,
+    tail: Option<usize>,
     count: usize,
 }
 
-/// This is likely unstable; more investigation is needed into correct behavior!
 impl<T> LRUList<T> {
     fn new() -> LRUList<T> {
         LRUList {
-            head: LRUNode {
-                data: None,
-                next: None,
-                prev: None,
-            },
+            slots: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
             count: 0,
         }
     }
 
-    /// Inserts new element at front (least recently used element)
-    fn insert(&mut self, elem: T) -> LRUHandle<T> {
-        self.count += 1;
-        // Not first element
-        if self.head.next.is_some() {
-            let mut new = Box::new(LRUNode {
-                data: Some(elem),
-                next: None,
-                prev: Some(&mut self.head as *mut LRUNode<T>),
-            });
-            let newp = new.as_mut() as *mut LRUNode<T>;
-
-            // Set up the node after the new one
-            self.head.next.as_mut().unwrap().prev = Some(newp);
-            // Replace head.next with None and set the new node's next to that
-            new.next = self.head.next.take();
-            self.head.next = Some(new);
-
-            LRUHandle(newp)
+    /// Allocates a slot (reusing a free one if available) holding `data`, with null links.
+    fn alloc(&mut self, data: T) -> usize {
+        let slot = LRUSlot {
+            data: Some(data),
+            prev: None,
+            next: None,
+        };
+        if let Some(i) = self.free.pop() {
+            self.slots[i] = slot;
+            i
         } else {
-            // First node; the only node right now is an empty head node
-            let mut new = Box::new(LRUNode {
-                data: Some(elem),
-                next: None,
-                prev: Some(&mut self.head as *mut LRUNode<T>),
-            });
-            let newp = new.as_mut() as *mut LRUNode<T>;
-
-            // Set tail
-            self.head.prev = Some(newp);
-            // Set first node
-            self.head.next = Some(new);
-
-            LRUHandle(newp)
+            self.slots.push(slot);
+            self.slots.len() - 1
         }
     }
 
-    fn remove_last(&mut self) -> Option<T> {
-        if self.count() == 0 {
-            return None;
+    /// Unlinks the node at index `i` from the list without freeing its slot or touching `count`.
+    fn unlink(&mut self, i: usize) {
+        let prev = self.slots[i].prev;
+        let next = self.slots[i].next;
+        match prev {
+            Some(p) => self.slots[p].next = next,
+            None => self.head = next,
         }
-        let mut lasto = unsafe { (*((*self.head.prev.unwrap()).prev.unwrap())).next.take() };
+        match next {
+            Some(n) => self.slots[n].prev = prev,
+            None => self.tail = prev,
+        }
+    }
 
-        assert!(lasto.is_some());
-        if let Some(ref mut last) = lasto {
-            assert!(last.prev.is_some());
-            assert!(self.head.prev.is_some());
-            self.head.prev = last.prev;
-            self.count -= 1;
-            last.data.take()
-        } else {
-            None
+    /// Links the (already-allocated, currently-unlinked) node at index `i` at the front.
+    fn link_front(&mut self, i: usize) {
+        self.slots[i].prev = None;
+        self.slots[i].next = self.head;
+        match self.head {
+            Some(h) => self.slots[h].prev = Some(i),
+            None => self.tail = Some(i),
         }
+        self.head = Some(i);
+    }
+
+    /// Inserts a new element at the front (most-recently-used end).
+    fn insert(&mut self, elem: T) -> LRUHandle<T> {
+        let i = self.alloc(elem);
+        self.link_front(i);
+        self.count += 1;
+        LRUHandle(i, PhantomData)
+    }
+
+    /// Removes and returns the least-recently-used element (the back of the list).
+    fn remove_last(&mut self) -> Option<T> {
+        let i = self.tail?;
+        self.unlink(i);
+        let data = self.slots[i].data.take();
+        self.free.push(i);
+        self.count -= 1;
+        data
     }
 
     fn remove(&mut self, node_handle: LRUHandle<T>) -> T {
-        unsafe {
-            let d = (*node_handle.0).data.take().unwrap();
-            // Take ownership of node to be removed.
-            let mut current = (*(*node_handle.0).prev.unwrap()).next.take().unwrap();
-            let prev = current.prev.unwrap();
-            // Update previous node's successor.
-            if current.next.is_some() {
-                // Update next node's predecessor.
-                current.next.as_mut().unwrap().prev = current.prev.take();
-            } else {
-                // Removing the tail: update head.prev to reflect the new tail.
-                // When removing the only element (count == 1), set head.prev to None.
-                self.head.prev = if self.count > 1 { Some(prev) } else { None };
-            }
-            (*prev).next = current.next.take();
-
-            self.count -= 1;
-
-            d
-        }
+        let i = node_handle.0;
+        self.unlink(i);
+        let d = self.slots[i].data.take().unwrap();
+        self.free.push(i);
+        self.count -= 1;
+        d
     }
 
-    /// Reinserts the referenced node at the front.
+    /// Reinserts the referenced node at the front (marks it most-recently-used).
     fn reinsert_front(&mut self, node_handle: &LRUHandle<T>) {
-        unsafe {
-            let prevp = (*node_handle.0).prev.unwrap();
-
-            // If not last node, update following node's prev
-            if let Some(next) = (*node_handle.0).next.as_mut() {
-                next.prev = Some(prevp);
-            } else {
-                // If last node, update head
-                self.head.prev = Some(prevp);
-            }
-
-            // Swap this.next with prev.next. After that, this.next refers to this (!)
-            swap(&mut (*prevp).next, &mut (*node_handle.0).next);
-            // To reinsert at head, swap head's next with this.next
-            swap(&mut (*node_handle.0).next, &mut self.head.next);
-            // Update this' prev reference to point to head.
-
-            // Update the second node's prev reference.
-            if let Some(ref mut newnext) = (*node_handle.0).next {
-                (*node_handle.0).prev = newnext.prev;
-                newnext.prev = Some(node_handle.0);
-            } else {
-                // Only one node, being the last one; avoid head.prev pointing to head
-                self.head.prev = Some(node_handle.0);
-            }
-
-            assert!(self.head.next.is_some());
-            assert!(self.head.prev.is_some());
+        let i = node_handle.0;
+        // Already at the front: nothing to do.
+        if self.head == Some(i) {
+            return;
         }
+        self.unlink(i);
+        self.link_front(i);
     }
 
     fn count(&self) -> usize {
@@ -144,11 +124,7 @@ impl<T> LRUList<T> {
     }
 
     fn _testing_head_ref(&self) -> Option<&T> {
-        if let Some(ref first) = self.head.next {
-            first.data.as_ref()
-        } else {
-            None
-        }
+        self.head.and_then(|i| self.slots[i].data.as_ref())
     }
 }
 
@@ -177,14 +153,9 @@ pub struct Cache<T> {
     id: u64,
 }
 
-// SAFETY: Cache's only !Send/!Sync fields are the raw `*mut LRUNode` pointers
-// inside its LRUList. These pointers form a private intrusive linked list that is
-// never shared across threads -- all access goes through `&mut Cache` (or through
-// an enclosing Mutex/RwLock when used from DB). Moving the Cache between threads
-// is safe because the pointers refer to heap-allocated Box nodes owned by the list
-// itself; they remain valid regardless of which thread holds the Cache.
-unsafe impl<T: Send> Send for Cache<T> {}
-unsafe impl<T: Send + Sync> Sync for Cache<T> {}
+// The LRU list is now a safe slab-backed structure (no raw pointers), so `Cache<T>` derives its
+// `Send`/`Sync` automatically from its fields (a `HashMap` and a `Vec`-backed list). No `unsafe`
+// impls are needed.
 
 impl<T> Cache<T> {
     /// Creates a cache with the given capacity, expressed as a BYTE budget. The cache evicts the
