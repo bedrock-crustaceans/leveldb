@@ -290,15 +290,20 @@ impl Version {
         largest: UserKey<'a>,
     ) -> bool {
         assert!(level < NUM_LEVELS);
+        // Mirrors C++ `SomeFileOverlapsRange(icmp_, level > 0, ...)` (db/version_set.cc): level-0
+        // files may overlap each other and are not sorted by key, so EVERY file must be checked;
+        // the binary-search variant is only valid for the disjoint, sorted levels > 0. (These two
+        // used to be swapped, which let a fresh memtable flush be placed BELOW an L0 file holding
+        // an older version of the same key, making the stale version win reads after compaction.)
         if level == 0 {
-            some_file_overlaps_range_disjoint(
+            some_file_overlaps_range(
                 &InternalKeyCmp(self.user_cmp.clone()),
                 &self.files[level],
                 smallest,
                 largest,
             )
         } else {
-            some_file_overlaps_range(
+            some_file_overlaps_range_disjoint(
                 &InternalKeyCmp(self.user_cmp.clone()),
                 &self.files[level],
                 smallest,
