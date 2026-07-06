@@ -10,6 +10,13 @@ use integer_encoding::FixedInt;
 
 /// Provides Insert/Get/Iterate, based on the SkipMap implementation.
 /// MemTable uses MemtableKeys internally, that is, it stores key and value in the [Skipmap] key.
+///
+/// `MemTable` is a cheap-to-clone handle: cloning shares the underlying `SkipMap` storage (an
+/// `Arc`). This is what lets the writer-queue leader clone the live memtable handle under the core
+/// lock, release the lock, and insert into it while readers concurrently read the same storage
+/// lock-free (the `SkipMap` supports one writer + many readers -- see skipmap.rs). Because inserts
+/// go through the `SkipMap`'s internal single-writer mutex, `add` takes `&self`.
+#[derive(Clone)]
 pub struct MemTable {
     map: SkipMap,
 }
@@ -36,7 +43,7 @@ impl MemTable {
         self.map.approx_memory()
     }
 
-    pub fn add(&mut self, seq: SequenceNumber, t: ValueType, key: UserKey<'_>, value: &[u8]) {
+    pub fn add(&self, seq: SequenceNumber, t: ValueType, key: UserKey<'_>, value: &[u8]) {
         self.map
             .insert(build_memtable_key(key, value, t, seq), Vec::new())
     }
@@ -145,7 +152,7 @@ mod tests {
     use crate::test_util::{test_iterator_properties, LdbIteratorIter};
 
     fn get_memtable() -> MemTable {
-        let mut mt = MemTable::new(options::for_test().cmp);
+        let mt = MemTable::new(options::for_test().cmp);
         let entries = vec![
             (ValueType::TypeValue, 115, "abc", "122"),
             (ValueType::TypeValue, 120, "abc", "123"),
@@ -168,7 +175,7 @@ mod tests {
 
     #[test]
     fn test_memtable_add() {
-        let mut mt = MemTable::new(options::for_test().cmp);
+        let mt = MemTable::new(options::for_test().cmp);
         mt.add(
             123,
             ValueType::TypeValue,
@@ -349,7 +356,7 @@ mod tests {
 
     #[test]
     fn test_memtable_iterator_behavior() {
-        let mut mt = MemTable::new(options::for_test().cmp);
+        let mt = MemTable::new(options::for_test().cmp);
         let entries = [
             (115, "abc", "122"),
             (120, "abd", "123"),

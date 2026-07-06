@@ -66,7 +66,7 @@ impl WriteBatch {
         self.entries.clear()
     }
 
-    fn byte_size(&self) -> usize {
+    pub(crate) fn byte_size(&self) -> usize {
         self.entries.len()
     }
 
@@ -114,7 +114,7 @@ impl WriteBatch {
     /// on-disk (untrusted-after-corruption) bytes during WAL replay, so any
     /// malformed record results in a `Corruption` error rather than a panic or
     /// a silently corrupt memtable.
-    pub fn insert_into_memtable(&self, mut seq: SequenceNumber, mt: &mut MemTable) -> Result<()> {
+    pub fn insert_into_memtable(&self, mut seq: SequenceNumber, mt: &MemTable) -> Result<()> {
         if self.entries.len() < HEADER_SIZE {
             return err(StatusCode::Corruption, "malformed WriteBatch (too small)");
         }
@@ -139,6 +139,27 @@ impl WriteBatch {
     pub fn encode(mut self, seq: SequenceNumber) -> Vec<u8> {
         self.set_sequence(seq);
         self.entries
+    }
+
+    /// Returns the serialized batch bytes with `seq` written into the header, WITHOUT consuming the
+    /// batch. Used by the group-commit path, which must both append these bytes to the WAL and
+    /// insert the batch into the memtable from a shared `&WriteBatch`.
+    pub(crate) fn encode_with_seq(&self, seq: SequenceNumber) -> Vec<u8> {
+        let mut bytes = self.entries.clone();
+        seq.encode_fixed(&mut bytes[SEQNUM_OFFSET..SEQNUM_OFFSET + 8]);
+        bytes
+    }
+
+    /// Appends all records from `src` into this batch, preserving order, and bumps this batch's
+    /// entry count by `src`'s count. This is the equivalent of C++ `WriteBatchInternal::Append`,
+    /// used by `BuildBatchGroup` to merge several queued writers' batches into a single group batch.
+    /// The resulting header count equals the sum of both batches' counts, so a subsequent
+    /// `insert_into_memtable` / WAL append sees the correct number of entries.
+    pub(crate) fn append_batch(&mut self, src: &WriteBatch) {
+        debug_assert!(src.entries.len() >= HEADER_SIZE);
+        let total = self.count() + src.count();
+        self.entries.extend_from_slice(&src.entries[HEADER_SIZE..]);
+        self.set_count(total);
     }
 }
 
@@ -284,8 +305,8 @@ mod tests {
         b.put(b"key3", b"val3");
         assert_eq!(b.count(), 3);
 
-        let mut mt = memtable_for_test();
-        b.insert_into_memtable(10, &mut mt).unwrap();
+        let mt = memtable_for_test();
+        b.insert_into_memtable(10, &mt).unwrap();
         // 3 entries inserted at sequence 10, 11, 12.
         assert_eq!(mt.len(), 3);
     }
@@ -299,8 +320,8 @@ mod tests {
         assert_eq!(b.count(), 0);
         assert_eq!(b.sequence(), 0);
 
-        let mut mt = memtable_for_test();
-        let r = b.insert_into_memtable(1, &mut mt);
+        let mt = memtable_for_test();
+        let r = b.insert_into_memtable(1, &mt);
         assert!(r.is_err());
         assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
         assert_eq!(mt.len(), 0);
@@ -325,8 +346,8 @@ mod tests {
             b2.set_contents(&bytes);
             b2.set_count(2);
 
-            let mut mt = memtable_for_test();
-            let r = b2.insert_into_memtable(1, &mut mt);
+            let mt = memtable_for_test();
+            let r = b2.insert_into_memtable(1, &mt);
             assert!(r.is_err());
             assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
             // Only valid records before the bad tag may have been added; the bad
@@ -347,8 +368,8 @@ mod tests {
         // Lie about the count.
         b.set_count(5);
 
-        let mut mt = memtable_for_test();
-        let r = b.insert_into_memtable(1, &mut mt);
+        let mt = memtable_for_test();
+        let r = b.insert_into_memtable(1, &mt);
         assert!(r.is_err());
         assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
     }
@@ -367,8 +388,8 @@ mod tests {
         b2.set_contents(&bytes);
         b2.set_count(1);
 
-        let mut mt = memtable_for_test();
-        let r = b2.insert_into_memtable(1, &mut mt);
+        let mt = memtable_for_test();
+        let r = b2.insert_into_memtable(1, &mt);
         assert!(r.is_err());
         assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
     }
@@ -385,8 +406,8 @@ mod tests {
         let mut b2 = WriteBatch::new();
         b2.set_contents(&bytes);
 
-        let mut mt = memtable_for_test();
-        let r = b2.insert_into_memtable(1, &mut mt);
+        let mt = memtable_for_test();
+        let r = b2.insert_into_memtable(1, &mt);
         assert!(r.is_err());
         assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
     }
@@ -426,8 +447,8 @@ mod proptests {
             }
 
             // insert_into_memtable: Ok or Err, never panics.
-            let mut mt = memtable_for_test();
-            let _ = b.insert_into_memtable(1, &mut mt);
+            let mt = memtable_for_test();
+            let _ = b.insert_into_memtable(1, &mt);
         }
 
         /// Roundtrip: build a batch from arbitrary key-value puts and deletes,

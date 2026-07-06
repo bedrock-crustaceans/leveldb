@@ -148,7 +148,7 @@ mod tests {
     fn test_oldest_uses_sequence_not_handle_order() {
         let mut l = SnapshotList::new();
 
-        let high = l.new_snapshot(100);
+        let _high = l.new_snapshot(100);
         let low = l.new_snapshot(5);
 
         assert_eq!(l.oldest(), 5);

@@ -31,34 +31,100 @@ use crate::version_set::{
 use crate::write_batch::WriteBatch;
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::io::{self, BufWriter, Write};
 use std::mem;
 use std::ops::Drop;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-/// DB contains the actual database implemenation. As opposed to the original, this implementation
-/// is not concurrent (yet).
+type WalWriter = LogWriter<BufWriter<Box<dyn WritableFile + Send + Sync>>>;
+
+/// LogState is the write-ahead log plus its file number. It is guarded by its own `Mutex` and is,
+/// by convention, only touched by whichever writer is currently at the FRONT of the writer queue
+/// (see `DbCore::writers`) or by the single-threaded open/recovery/close paths. This mirrors C++
+/// LevelDB, where `log_`/`logfile_` are "protected by being the front writer": during a group
+/// commit the front writer appends to the WAL with the core lock RELEASED, and the log mutex --
+/// which is effectively uncontended, since only one writer is ever the front writer -- provides the
+/// exclusion that `&mut` used to.
+struct LogState {
+    log: Option<WalWriter>,
+    log_num: Option<FileNum>,
+}
+
+/// A single queued writer, in the style of C++ `struct DBImpl::Writer`. Each caller of `write()`
+/// creates one, pushes it onto `DbCore::writers`, and waits (on the shared `write_cv`) until it is
+/// either finished by the group leader (`done == true`) or becomes the front of the queue and
+/// therefore itself the leader. The mutable slot (`WriterInner`) is only ever accessed while the
+/// core lock is held (lock order: core -> writer.inner), so it never deadlocks against the core.
+struct Writer {
+    sync: bool,
+    /// A barrier writer carries no batch: it takes a turn as the FRONT of the queue solely to run a
+    /// forced memtable compaction (`compact_range`), serialized against group leaders exactly like
+    /// C++ `Write(options, nullptr)` from TEST_CompactMemTable. `build_batch_group` never absorbs a
+    /// barrier into a group.
+    barrier: bool,
+    inner: Mutex<WriterInner>,
+}
+
+struct WriterInner {
+    /// The caller's batch. Read (not moved) by the leader during `build_batch_group`.
+    batch: WriteBatch,
+    /// Set true by the leader once this writer's batch has been committed (or failed).
+    done: bool,
+    /// The commit result, valid once `done` is true. Fanned out from the leader to every writer in
+    /// the group, exactly like C++ where the shared status is copied into each finished `Writer`.
+    status: Result<()>,
+}
+
+/// DbCore is the mutable heart of the database. Every concurrent writer serializes on the single
+/// `DB::core` mutex that wraps it (the analog of C++ `DBImpl::mutex_`); readers take that same lock
+/// only *briefly* to capture a consistent snapshot of `(mem, imm, current version, last_seq)` before
+/// doing their lookups lock-free.
+///
+/// Lock-order invariant (acquire in this order, never the reverse):
+///   `DB::core`  ->  `DB::log`  ->  `VersionSet`/`Version`/`TableCache`  ->  `Writer::inner`
+/// `DB::log` is additionally acquired *alone* (without `core`) by the front writer during the WAL
+/// append phase; that is safe because only one writer is ever the front writer, so `log` never
+/// contends. `last_seq` lives in the `VersionSet`, but is only ever advanced or read-for-snapshot
+/// while `core` is held, which is what makes writer/reader visibility consistent.
+struct DbCore {
+    mem: MemTable,
+    imm: Option<MemTable>,
+    snaps: SnapshotList,
+    cstats: [CompactionStats; NUM_LEVELS],
+    /// The database file lock; held for the DB's lifetime, released on close/drop.
+    file_lock: Option<FileLock>,
+    /// The writer queue with group commit (C++ `DBImpl::writers_`).
+    writers: VecDeque<Arc<Writer>>,
+    /// Count of group commits that actually merged >1 writer's batch. Exposed for tests to confirm
+    /// that grouping occurs under contention.
+    grouped_commits: u64,
+}
+
+/// DB contains the actual database implementation.
+///
+/// Writes go through `write()`, which is `&self`: callers serialize internally via the writer queue
+/// (`DbCore::writers`) with group commit, so an `Arc<DB>` supports concurrent readers AND writers.
 pub struct DB {
     name: PathBuf,
     path: PathBuf,
-    lock: Option<FileLock>,
 
     internal_cmp: Arc<dyn Cmp + Send + Sync>,
     fpol: InternalFilterPolicy<BoxedFilterPolicy>,
     opt: Options,
 
-    mem: MemTable,
-    imm: Option<MemTable>,
-
-    log: Option<LogWriter<BufWriter<Box<dyn WritableFile + Send + Sync>>>>,
-    log_num: Option<FileNum>,
+    /// The WAL, owned by the front writer (see `LogState`).
+    log: Mutex<LogState>,
     cache: Shared<TableCache>,
     vset: Shared<VersionSet>,
-    snaps: SnapshotList,
 
-    cstats: [CompactionStats; NUM_LEVELS],
+    /// The serialized mutable core; paired with `write_cv` for the writer queue.
+    core: Mutex<DbCore>,
+    /// Condvar for the writer queue. A single shared condvar (C++ uses a per-writer cv; a shared one
+    /// with `notify_all` is simpler and equivalent at this scale). Paired with `core`.
+    write_cv: Condvar,
 }
 
 impl DB {
@@ -83,25 +149,33 @@ impl DB {
         ));
         let vset = VersionSet::new(name, opt.clone(), cache.clone());
 
+        let mem = MemTable::new(opt.cmp.clone());
+
         DB {
             name: name.to_owned(),
             path,
-            lock: None,
             internal_cmp: Arc::new(InternalKeyCmp(opt.cmp.clone())),
             fpol: InternalFilterPolicy::new(opt.filter_policy.clone()),
 
-            mem: MemTable::new(opt.cmp.clone()),
-            imm: None,
-
             opt,
 
-            log: None,
-            log_num: None,
+            log: Mutex::new(LogState {
+                log: None,
+                log_num: None,
+            }),
             cache,
             vset: share(vset),
-            snaps: SnapshotList::new(),
 
-            cstats: Default::default(),
+            core: Mutex::new(DbCore {
+                mem,
+                imm: None,
+                snaps: SnapshotList::new(),
+                cstats: Default::default(),
+                file_lock: None,
+                writers: VecDeque::new(),
+                grouped_commits: 0,
+            }),
+            write_cv: Condvar::new(),
         }
     }
 
@@ -121,19 +195,21 @@ impl DB {
         let save_manifest = db.recover(&mut ve)?;
 
         // Create log file if an old one is not being reused.
-        if db.log.is_none() {
+        if db.log.lock().unwrap().log.is_none() {
             let lognum = db.vset.write().unwrap().new_file_number();
             let logfile = db
                 .opt
                 .env
                 .open_writable_file(Path::new(&log_file_name(&db.name, lognum)))?;
             ve.set_log_num(lognum);
-            db.log = Some(LogWriter::new(BufWriter::new(logfile)));
-            db.log_num = Some(lognum);
+            let mut ls = db.log.lock().unwrap();
+            ls.log = Some(LogWriter::new(BufWriter::new(logfile)));
+            ls.log_num = Some(lognum);
         }
 
         if save_manifest {
-            ve.set_log_num(db.log_num.unwrap_or(0));
+            let logn = db.log.lock().unwrap().log_num.unwrap_or(0);
+            ve.set_log_num(logn);
             db.vset.write().unwrap().log_and_apply(ve)?;
         }
 
@@ -296,7 +372,7 @@ impl DB {
             // malformed batch surfaces a Corruption error here; per the recovery
             // contract we stop replaying the (now untrustworthy) tail of the log
             // and continue with what was recovered so far, rather than panicking.
-            if let Err(e) = batch.insert_into_memtable(batch.sequence(), &mut mem) {
+            if let Err(e) = batch.insert_into_memtable(batch.sequence(), &mem) {
                 log!(
                     self.opt.log,
                     "corruption in log file {:06}, stopping replay: {}",
@@ -313,7 +389,10 @@ impl DB {
             }
             if mem.approx_mem_usage() > self.opt.write_buffer_size {
                 compactions += 1;
-                self.write_l0_table(&mem, ve, None)?;
+                {
+                    let mut core = self.core.lock().unwrap();
+                    self.write_l0_table(&mut core, &mem, ve, None)?;
+                }
                 save_manifest = true;
                 mem = MemTable::new(cmp.clone());
             }
@@ -322,25 +401,29 @@ impl DB {
 
         // Check if we can reuse the last log file.
         if self.opt.reuse_logs && is_last && compactions == 0 {
-            assert!(self.log.is_none());
             log!(self.opt.log, "reusing log file {:?}", filename);
             let oldsize = self.opt.env.size_of(Path::new(&filename))?;
             let oldfile = self.opt.env.open_appendable_file(Path::new(&filename))?;
             let lw = LogWriter::new_with_off(BufWriter::new(oldfile), oldsize);
-            self.log = Some(lw);
-            self.log_num = Some(log_num);
-            self.mem = mem;
+            {
+                let mut ls = self.log.lock().unwrap();
+                assert!(ls.log.is_none());
+                ls.log = Some(lw);
+                ls.log_num = Some(log_num);
+            }
+            self.core.lock().unwrap().mem = mem;
         } else if mem.len() > 0 {
             // Log is not reused, so write out the accumulated memtable.
             save_manifest = true;
-            self.write_l0_table(&mem, ve, None)?;
+            let mut core = self.core.lock().unwrap();
+            self.write_l0_table(&mut core, &mem, ve, None)?;
         }
 
         Ok((save_manifest, max_seq))
     }
 
     /// delete_obsolete_files removes files that are no longer needed from the file system.
-    fn delete_obsolete_files(&mut self) -> Result<()> {
+    fn delete_obsolete_files(&self) -> Result<()> {
         let files = self.vset.read().unwrap().live_files();
         let filenames = self.opt.env.children(Path::new(&self.path))?;
         for name in filenames {
@@ -389,7 +472,7 @@ impl DB {
         let lock_r = self.opt.env.lock(Path::new(&lock_file_name(&self.path)));
         match lock_r {
             Ok(lockfile) => {
-                self.lock = Some(lockfile);
+                self.core.lock().unwrap().file_lock = Some(lockfile);
                 Ok(())
             }
             Err(ref e) if e.code == StatusCode::LockError => err(
@@ -402,7 +485,8 @@ impl DB {
 
     /// release_lock releases the lock file, if it's currently held.
     fn release_lock(&mut self) -> Result<()> {
-        if let Some(l) = self.lock.take() {
+        let l = self.core.lock().unwrap().file_lock.take();
+        if let Some(l) = l {
             self.opt.env.unlock(l)
         } else {
             Ok(())
@@ -422,7 +506,10 @@ impl DB {
 
     /// Adds a single entry. It's a short, non-synchronous, form of `write()`; in order to make
     /// sure that the written entry is on disk, call `flush()` afterwards.
-    pub fn put(&mut self, k: &[u8], v: &[u8]) -> Result<()> {
+    ///
+    /// Takes `&self`: writes are serialized internally by the writer queue, so an `Arc<DB>` can be
+    /// written from several threads concurrently.
+    pub fn put(&self, k: &[u8], v: &[u8]) -> Result<()> {
         let mut wb = WriteBatch::new();
         wb.put(k, v);
         self.write(wb, false)
@@ -430,39 +517,223 @@ impl DB {
 
     /// Deletes a single entry. Like with `put()`, you can call `flush()` to guarantee that
     /// the operation made it to disk.
-    pub fn delete(&mut self, k: &[u8]) -> Result<()> {
+    pub fn delete(&self, k: &[u8]) -> Result<()> {
         let mut wb = WriteBatch::new();
         wb.delete(k);
         self.write(wb, false)
     }
 
-    /// Writes an entire WriteBatch. `sync` determines whether the write should be flushed to
-    /// disk.
-    pub fn write(&mut self, batch: WriteBatch, sync: bool) -> Result<()> {
-        assert!(self.log.is_some());
+    /// Writes an entire WriteBatch. `sync` determines whether the write should be flushed to disk.
+    ///
+    /// This is the group-commit path, ported from C++ `DBImpl::Write` (db/db_impl.cc). Every caller
+    /// enqueues a `Writer` and waits until it is either finished by an earlier leader or becomes the
+    /// front of the queue. The front writer runs `make_room_for_write`, merges the batches of the
+    /// writers behind it (`build_batch_group`), assigns consecutive sequence numbers, appends to the
+    /// WAL and inserts into the memtable with the core lock RELEASED (safe because it alone owns the
+    /// log while it is the front writer), then re-locks, advances `last_seq`, and wakes every writer
+    /// in the group with the shared result.
+    pub fn write(&self, batch: WriteBatch, sync: bool) -> Result<()> {
+        let w = Arc::new(Writer {
+            sync,
+            barrier: false,
+            inner: Mutex::new(WriterInner {
+                batch,
+                done: false,
+                status: Ok(()),
+            }),
+        });
 
-        self.make_room_for_write(false)?;
+        let mut core = self.core.lock().unwrap();
+        core.writers.push_back(w.clone());
 
-        let entries = batch.count() as u64;
-        let log = self.log.as_mut().unwrap();
-        let next = self.vset.read().unwrap().last_seq + 1;
+        // Wait until this writer is finished by a leader, or reaches the front of the queue.
+        while !w.inner.lock().unwrap().done && !Self::is_front(&core, &w) {
+            core = self.write_cv.wait(core).unwrap();
+        }
+        if w.inner.lock().unwrap().done {
+            // Finished as part of an earlier leader's group.
+            return w.inner.lock().unwrap().status.clone();
+        }
 
-        batch.insert_into_memtable(next, &mut self.mem)?;
-        log.add_record(&batch.encode(next))?;
+        // This writer is now the front of the queue -- it is the group leader.
+        // MakeRoomForWrite may temporarily release the core lock (for the 1ms slowdown sleep).
+        let (mut core, room) = self.make_room_for_write(core, false);
+
+        let mut status: Result<()>;
+        // The last writer included in this leader's group; defaults to just the leader.
+        let mut last_writer = w.clone();
+
+        if let Err(e) = room {
+            status = Err(e);
+        } else {
+            // Build the merged group batch, assign sequence numbers.
+            let seq_start = self.vset.read().unwrap().last_seq + 1;
+            let (group, last_w, grouped) = self.build_batch_group(&core, &w);
+            last_writer = last_w;
+            let count = group.count() as u64;
+            if grouped {
+                core.grouped_commits += 1;
+            }
+
+            // Clone the live memtable handle, then RELEASE the core lock for the WAL append + fsync +
+            // memtable insert. This is safe because &w is the sole front writer and therefore the
+            // sole owner of the log and the sole writer into `mem` right now (C++: "&w is currently
+            // responsible for logging and protects against concurrent loggers and concurrent writes
+            // into mem_").
+            let mem = core.mem.clone();
+            drop(core);
+
+            let wal_bytes = group.encode_with_seq(seq_start);
+            status = self.append_to_log(&wal_bytes, sync);
+            if status.is_ok() {
+                // WAL-before-memtable, matching C++ order (and fixing the old memtable-first quirk):
+                // the record is durable (or at least buffered/fsynced) before it becomes visible.
+                status = group.insert_into_memtable(seq_start, &mem);
+            }
+
+            core = self.core.lock().unwrap();
+            if status.is_ok() {
+                // Advance last_seq ONLY after the whole group is in the memtable, and under the core
+                // lock, so a concurrent reader capturing last_seq never observes half a group
+                // (C++: versions_->SetLastSequence after InsertInto).
+                self.vset.write().unwrap().last_seq += count;
+            }
+        }
+
+        // Pop every writer in this group (front .. last_writer), fan the shared status out to each
+        // follower and wake it. Then signal the new front, if any.
+        loop {
+            let ready = core.writers.pop_front().expect("writer queue underflow");
+            if !Arc::ptr_eq(&ready, &w) {
+                let mut ri = ready.inner.lock().unwrap();
+                ri.done = true;
+                ri.status = status.clone();
+            }
+            if Arc::ptr_eq(&ready, &last_writer) {
+                break;
+            }
+        }
+        drop(core);
+        // A single shared condvar: wake all waiters so the new front (and any newly-finished
+        // followers) re-check their predicate.
+        self.write_cv.notify_all();
+
+        status
+    }
+
+    /// Returns true if `w` is the front of the writer queue.
+    fn is_front(core: &DbCore, w: &Arc<Writer>) -> bool {
+        core.writers
+            .front()
+            .map(|f| Arc::ptr_eq(f, w))
+            .unwrap_or(false)
+    }
+
+    /// build_batch_group merges the batches of the leader (`leader`, which must be the front of the
+    /// queue) and the writers immediately behind it into a single group batch, respecting the C++
+    /// `BuildBatchGroup` limits:
+    ///   * total size capped at 1 MiB, or `size + 128 KiB` when the leader's batch is <= 128 KiB
+    ///     (so a small leader is not slowed down too much);
+    ///   * a sync follower is never merged into a non-sync leader's group.
+    /// Returns the group batch, the last writer included, and whether more than just the leader was
+    /// merged (for the grouping stat).
+    fn build_batch_group(
+        &self,
+        core: &DbCore,
+        leader: &Arc<Writer>,
+    ) -> (WriteBatch, Arc<Writer>, bool) {
+        let mut group = WriteBatch::new();
+        let leader_inner = leader.inner.lock().unwrap();
+        let mut size = leader_inner.batch.byte_size();
+        group.append_batch(&leader_inner.batch);
+        drop(leader_inner);
+
+        let mut max_size = 1 << 20;
+        if size <= (128 << 10) {
+            max_size = size + (128 << 10);
+        }
+
+        let mut last_writer = leader.clone();
+        let mut grouped = false;
+        // Iterate writers after the leader.
+        for w in core.writers.iter().skip(1) {
+            if w.barrier {
+                // A forced-compaction barrier (compact_range) has no batch and must take its own
+                // turn as the front writer; never absorb it into a group.
+                break;
+            }
+            if w.sync && !leader.sync {
+                // Do not include a sync write into a batch handled by a non-sync write.
+                break;
+            }
+            let wi = w.inner.lock().unwrap();
+            size += wi.batch.byte_size();
+            if size > max_size {
+                // Do not make the batch too big.
+                break;
+            }
+            group.append_batch(&wi.batch);
+            drop(wi);
+            last_writer = w.clone();
+            grouped = true;
+        }
+        (group, last_writer, grouped)
+    }
+
+    /// append_to_log writes `bytes` to the WAL and, when `sync` is set, fsyncs it. Called by the
+    /// front writer with the CORE lock released; the log's own mutex (uncontended, since only the
+    /// front writer touches the log) provides exclusion.
+    fn append_to_log(&self, bytes: &[u8], sync: bool) -> Result<()> {
+        let mut ls = self.log.lock().unwrap();
+        let log = ls.log.as_mut().expect("write() without an open log");
+        log.add_record(bytes)?;
         if sync {
-            // A sync write must be durable before we acknowledge it: flush the
-            // buffer into the file and fsync. Mirrors C++ logfile_->Sync() on
-            // sync writes (db/db_impl.cc:1239). flush() alone only reaches the
-            // kernel page cache, not durable media.
+            // A sync write must be durable before we acknowledge it: flush the buffer into the file
+            // and fsync. Mirrors C++ logfile_->Sync() on sync writes (db/db_impl.cc).
             log.sync()?;
         }
-        self.vset.write().unwrap().last_seq += entries;
         Ok(())
     }
 
+    /// force_memtable_compaction rotates the current memtable and compacts it, taking a turn as
+    /// the FRONT of the writer queue so the rotation can never race a group leader that is
+    /// inserting into `mem` with the core lock released. This is the analog of C++
+    /// `Write(options, nullptr)` (used by TEST_CompactMemTable / CompactRange): the barrier writer
+    /// carries no batch, is never absorbed into a group (see `build_batch_group`), and once it is
+    /// the front writer it alone owns `mem`/the log, making the forced rotation safe.
+    fn force_memtable_compaction(&self) -> Result<()> {
+        let w = Arc::new(Writer {
+            sync: false,
+            barrier: true,
+            inner: Mutex::new(WriterInner {
+                batch: WriteBatch::new(),
+                done: false,
+                status: Ok(()),
+            }),
+        });
+
+        let mut core = self.core.lock().unwrap();
+        core.writers.push_back(w.clone());
+        while !w.inner.lock().unwrap().done && !Self::is_front(&core, &w) {
+            core = self.write_cv.wait(core).unwrap();
+        }
+        // Barriers are never marked done by a leader (build_batch_group breaks at them), so at this
+        // point we are the front writer.
+        debug_assert!(!w.inner.lock().unwrap().done);
+
+        let (mut core, r) = self.make_room_for_write(core, true);
+
+        let front = core.writers.pop_front().expect("writer queue underflow");
+        debug_assert!(Arc::ptr_eq(&front, &w));
+        drop(core);
+        self.write_cv.notify_all();
+        r
+    }
+
     /// flush makes sure that all pending changes (e.g. from put()) are stored on disk.
-    pub fn flush(&mut self) -> Result<()> {
-        if let Some(ref mut log) = self.log.as_mut() {
+    pub fn flush(&self) -> Result<()> {
+        let mut ls = self.log.lock().unwrap();
+        if let Some(ref mut log) = ls.log.as_mut() {
             log.flush()?;
         }
         Ok(())
@@ -472,24 +743,42 @@ impl DB {
 impl DB {
     // READ //
 
+    /// Captures a consistent read snapshot -- the memtable handle, the immutable-memtable handle,
+    /// and the current version -- under one brief hold of the core lock. Now that writers run
+    /// concurrently through `&self`, this is what prevents torn reads: the front writer only mutates
+    /// `mem`/`imm`/current-version and advances `last_seq` while holding this same lock, so a reader
+    /// that captures here sees a coherent set. The seq is supplied by the caller (a snapshot seq, or
+    /// `last_seq` captured under this lock for a "latest" read).
+    fn capture(&self, core: &DbCore) -> (MemTable, Option<MemTable>, Shared<Version>) {
+        (
+            core.mem.clone(),
+            core.imm.clone(),
+            self.vset.read().unwrap().current(),
+        )
+    }
+
     /// get_internal performs a lookup without holding any DB-wide lock across I/O, modelled on C++
-    /// DBImpl::Get (db/db_impl.cc:1130). It takes `&self` so that, once callers can share an
-    /// `Arc<DB>` (Phase 4/5), several gets can run concurrently.
+    /// DBImpl::Get (db/db_impl.cc:1130). It is `&self` so several gets (and concurrent writers) may
+    /// run at once.
     ///
-    /// Concurrency model for THIS phase: writes still take `&mut self`, so `&mut` exclusivity at
-    /// the outer layer serializes writes against reads -- a get can only race with other gets,
-    /// which are all read-only and therefore trivially consistent. The `mem`/`imm` fields are read
-    /// through a shared borrow (SkipMap reads are `&self` and lock-free), which is sound precisely
-    /// because no writer can run concurrently yet. Phase 4 will place `mem`/`imm` behind interior
-    /// synchronization and have this path clone the cheap skipmap handles under one brief lock; the
-    /// deliverable here is that the lookup path is `&self` and holds no INTERNAL lock across I/O.
-    fn get_internal(&self, seq: SequenceNumber, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    /// Concurrency model: the `(mem, imm, current)` handles are captured together under one brief
+    /// core lock (see `capture`) and are cheap clones sharing storage. The SkipMap supports one
+    /// writer + many lock-free readers, which is exactly what group commit produces (only the front
+    /// writer inserts). The table-cache/disk I/O below runs holding NO internal DB lock.
+    fn do_get(
+        &self,
+        seq: SequenceNumber,
+        key: &[u8],
+        mem: &MemTable,
+        imm: &Option<MemTable>,
+        current: &Shared<Version>,
+    ) -> Result<Option<Vec<u8>>> {
         // Using this lookup key will skip all entries with higher sequence numbers, because they
         // will compare "Lesser" using the InternalKeyCmp
         let lkey = LookupKey::new(key, seq);
 
         // Lock-free memtable / immutable-memtable lookups (SkipMap readers need no lock).
-        match self.mem.get(&lkey) {
+        match mem.get(&lkey) {
             (Some(v), _) => return Ok(Some(v)),
             // deleted entry
             (None, true) => return Ok(None),
@@ -497,7 +786,7 @@ impl DB {
             (None, false) => {}
         }
 
-        if let Some(imm) = self.imm.as_ref() {
+        if let Some(imm) = imm.as_ref() {
             match imm.get(&lkey) {
                 (Some(v), _) => return Ok(Some(v)),
                 // deleted entry
@@ -506,12 +795,6 @@ impl DB {
                 (None, false) => {}
             }
         }
-
-        // Capture the current version handle under a brief VersionSet read lock, then release that
-        // lock (self.current() returns the Arc and drops the vset guard). The table-cache/disk I/O
-        // below therefore runs WITHOUT holding the DB-wide VersionSet lock -- mirroring C++
-        // DBImpl::Get, which Ref()s `current` under the mutex, unlocks, then does Version::Get.
-        let current = self.current();
 
         // Do the version lookup holding only this Version's *read* lock (shared): multiple
         // concurrent readers may search it at once. The seek charge is atomic (charge_seek), so no
@@ -539,6 +822,16 @@ impl DB {
         Ok(result)
     }
 
+    /// get_internal captures a consistent read snapshot (mem/imm/current under one brief core lock)
+    /// and performs the lookup at sequence `seq`.
+    fn get_internal(&self, seq: SequenceNumber, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let (mem, imm, current) = {
+            let core = self.core.lock().unwrap();
+            self.capture(&core)
+        };
+        self.do_get(seq, key, &mem, &imm, &current)
+    }
+
     /// get_at reads the value for a given key at or before snapshot. It returns Ok(None) if the
     /// entry wasn't found, and Err(_) if an error occurred.
     pub fn get_at(&self, snapshot: &Snapshot, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -547,8 +840,15 @@ impl DB {
 
     /// get is a simplified version of get_at(), translating errors to None.
     pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let seq = self.vset.read().unwrap().last_seq;
-        self.get_internal(seq, key).unwrap_or_default()
+        let (seq, mem, imm, current) = {
+            let core = self.core.lock().unwrap();
+            // last_seq is read under the core lock so it is consistent with the captured mem/imm.
+            let seq = self.vset.read().unwrap().last_seq;
+            let (mem, imm, current) = self.capture(&core);
+            (seq, mem, imm, current)
+        };
+        self.do_get(seq, key, &mem, &imm, &current)
+            .unwrap_or_default()
     }
 
     /// get_into reads the value for a given key into the provided buffer, returning Ok(true) if
@@ -556,8 +856,13 @@ impl DB {
     /// caller's buffer (clearing it and keeping its capacity) instead of returning a freshly
     /// allocated Vec; the lookup itself still allocates internally for now.
     pub fn get_into(&self, key: &[u8], buf: &mut Vec<u8>) -> Result<bool> {
-        let seq = self.vset.read().unwrap().last_seq;
-        match self.get_internal(seq, key)? {
+        let (seq, mem, imm, current) = {
+            let core = self.core.lock().unwrap();
+            let seq = self.vset.read().unwrap().last_seq;
+            let (mem, imm, current) = self.capture(&core);
+            (seq, mem, imm, current)
+        };
+        match self.do_get(seq, key, &mem, &imm, &current)? {
             Some(v) => {
                 buf.clear();
                 buf.extend_from_slice(&v);
@@ -601,29 +906,37 @@ impl DB {
 
     /// new_iter returns a DBIterator over the current state of the database. The iterator will not
     /// return elements added to the database after its creation.
-    pub fn new_iter(&mut self) -> Result<DBIterator> {
+    pub fn new_iter(&self) -> Result<DBIterator> {
         let snapshot = self.get_snapshot();
         self.new_iter_at(snapshot)
     }
 
-    /// new_iter_at returns a DBIterator at the supplied snapshot.
-    pub fn new_iter_at(&mut self, ss: Snapshot) -> Result<DBIterator> {
+    /// new_iter_at returns a DBIterator at the supplied snapshot. The memtable/immutable-memtable
+    /// iterators and the current version are captured together under one brief core lock, so the
+    /// iterator sees a coherent view even while writers run concurrently (newly-inserted keys may or
+    /// may not appear, matching LevelDB's live-memtable iterator semantics).
+    pub fn new_iter_at(&self, ss: Snapshot) -> Result<DBIterator> {
+        let merge = {
+            let core = self.core.lock().unwrap();
+            self.merge_iterators(&core)?
+        };
         Ok(DBIterator::new(
             self.opt.cmp.clone(),
             self.vset.clone(),
-            self.merge_iterators()?,
+            merge,
             ss,
         ))
     }
 
     /// merge_iterators produces a MergingIter merging the entries in the memtable, the immutable
-    /// memtable, and table files from all levels.
-    fn merge_iterators(&mut self) -> Result<MergingIter> {
+    /// memtable, and table files from all levels. Called with the core lock held so the captured set
+    /// is consistent.
+    fn merge_iterators(&self, core: &DbCore) -> Result<MergingIter> {
         let mut iters: Vec<Box<dyn LdbIterator>> = vec![];
-        if self.mem.len() > 0 {
-            iters.push(Box::new(self.mem.iter()));
+        if core.mem.len() > 0 {
+            iters.push(Box::new(core.mem.iter()));
         }
-        if let Some(ref imm) = self.imm {
+        if let Some(ref imm) = core.imm {
             if imm.len() > 0 {
                 iters.push(Box::new(imm.iter()));
             }
@@ -643,16 +956,19 @@ impl DB {
 
     /// Returns a snapshot at the current state. It can be used to retrieve entries from the
     /// database as they were at an earlier point in time.
-    pub fn get_snapshot(&mut self) -> Snapshot {
-        self.snaps.new_snapshot(self.vset.read().unwrap().last_seq)
+    pub fn get_snapshot(&self) -> Snapshot {
+        let mut core = self.core.lock().unwrap();
+        // last_seq under the core lock is consistent with concurrent writers' visibility.
+        let seq = self.vset.read().unwrap().last_seq;
+        core.snaps.new_snapshot(seq)
     }
 }
 
 impl DB {
     // STATISTICS //
-    fn add_stats(&mut self, level: usize, cs: CompactionStats) {
+    fn add_stats(core: &mut DbCore, level: usize, cs: CompactionStats) {
         assert!(level < NUM_LEVELS);
-        self.cstats[level].add(cs);
+        core.cstats[level].add(cs);
     }
 
     /// record_read_sample charges a read sample for `k` and, if that marks a seek-compaction
@@ -661,11 +977,11 @@ impl DB {
     /// RecordReadSample returns true. The detached DBIterator uses the same underlying
     /// VersionSet::record_read_sample but cannot run a compaction itself, so it relies on the
     /// marked candidate being picked up by the next write/compaction cycle (see
-    /// DBIterator::record_read_sample). DBImpl callers that hold &mut self honor the return here by
-    /// compacting immediately.
-    pub fn record_read_sample(&mut self, k: InternalKey<'_>) {
+    /// DBIterator::record_read_sample).
+    pub fn record_read_sample(&self, k: InternalKey<'_>) {
         if self.vset.read().unwrap().record_read_sample(k) {
-            if let Err(e) = self.maybe_do_compaction() {
+            let mut core = self.core.lock().unwrap();
+            if let Err(e) = self.maybe_do_compaction_locked(&mut core) {
                 log!(self.opt.log, "record_read_sample: compaction failed: {}", e);
             }
         }
@@ -690,7 +1006,17 @@ impl DB {
     /// synchronously), so instead of waiting we drive compaction synchronously to bring L0 back
     /// under the stop trigger. Each drive step is bounded so a compaction that cannot reduce L0
     /// (already minimal, or erroring) breaks out rather than spinning forever.
-    fn make_room_for_write(&mut self, force: bool) -> Result<()> {
+    ///
+    /// This runs on the FRONT writer while it holds the core lock (passed in as `core`). It returns
+    /// the guard back so the caller keeps the lock. The only point where the lock is released is the
+    /// 1ms slowdown sleep -- sleeping while holding the core lock would block every reader's snapshot
+    /// capture and every other writer, so we drop the guard around the sleep and re-acquire it,
+    /// mirroring C++ MakeRoomForWrite, which unlocks mutex_ around SleepForMicroseconds.
+    fn make_room_for_write<'a>(
+        &'a self,
+        mut core: MutexGuard<'a, DbCore>,
+        force: bool,
+    ) -> (MutexGuard<'a, DbCore>, Result<()>) {
         // allow_delay is honored at most once per call, matching the C++ "do not delay a single
         // write more than once" comment.
         let mut allow_delay = !force;
@@ -699,26 +1025,31 @@ impl DB {
             if allow_delay && self.num_level_0_files() >= L0_SLOWDOWN_WRITES_TRIGGER {
                 // We are getting close to hitting a hard limit on the number of L0 files. Rather
                 // than delaying a single write by a long time when we hit the hard limit, start
-                // delaying each individual write by 1ms to let compaction catch up.
+                // delaying each individual write by 1ms to let compaction catch up. Release the core
+                // lock around the sleep.
+                drop(core);
                 self.opt.env.sleep_for(1000);
+                core = self.core.lock().unwrap();
                 allow_delay = false;
                 continue;
             }
 
-            if !force && self.mem.approx_mem_usage() < self.opt.write_buffer_size
-                || self.mem.len() == 0
+            if !force && core.mem.approx_mem_usage() < self.opt.write_buffer_size
+                || core.mem.len() == 0
             {
                 // There is room in the current memtable (or it is empty).
-                return Ok(());
+                return (core, Ok(()));
             }
 
             // The current memtable is full. If a previous memtable is still pending compaction, or
             // there are too many L0 files, drive compaction synchronously to make progress. In the
             // C++ code these are the two branches that wait on the background-work condvar; here we
             // compact in-line instead.
-            if self.imm.is_some() {
+            if core.imm.is_some() {
                 log!(self.opt.log, "Current memtable full; compacting...");
-                self.maybe_do_compaction()?;
+                if let Err(e) = self.maybe_do_compaction_locked(&mut core) {
+                    return (core, Err(e));
+                }
                 continue;
             }
 
@@ -730,7 +1061,9 @@ impl DB {
                 let mut iterations = 0;
                 while self.num_level_0_files() >= L0_STOP_WRITES_TRIGGER {
                     let before = self.num_level_0_files();
-                    self.maybe_do_compaction()?;
+                    if let Err(e) = self.maybe_do_compaction_locked(&mut core) {
+                        return (core, Err(e));
+                    }
                     iterations += 1;
                     if self.num_level_0_files() >= before || iterations >= L0_STOP_WRITES_TRIGGER {
                         // No progress (or compaction can no longer help): stop driving and proceed
@@ -754,34 +1087,43 @@ impl DB {
 
             match logf {
                 Ok(log) => {
-                    self.log = Some(LogWriter::new(BufWriter::new(log)));
-                    self.log_num = Some(logn);
+                    {
+                        let mut ls = self.log.lock().unwrap();
+                        ls.log = Some(LogWriter::new(BufWriter::new(log)));
+                        ls.log_num = Some(logn);
+                    }
 
-                    let mut imm = MemTable::new(self.opt.cmp.clone());
-                    mem::swap(&mut imm, &mut self.mem);
-                    self.imm = Some(imm);
-                    self.maybe_do_compaction()?;
-                    return Ok(());
+                    let imm = mem::replace(&mut core.mem, MemTable::new(self.opt.cmp.clone()));
+                    core.imm = Some(imm);
+                    let r = self.maybe_do_compaction_locked(&mut core);
+                    return (core, r);
                 }
                 Err(e) => {
                     self.vset.write().unwrap().reuse_file_number(logn);
-                    return Err(e);
+                    return (core, Err(e));
                 }
             }
         }
     }
 
-    /// maybe_do_compaction starts a blocking compaction if it makes sense.
-    fn maybe_do_compaction(&mut self) -> Result<()> {
-        if self.imm.is_some() {
-            self.compact_memtable()?;
+    /// maybe_do_compaction starts a blocking compaction if it makes sense. `&self` entry point used
+    /// by open/recovery and tests; locks the core and delegates.
+    fn maybe_do_compaction(&self) -> Result<()> {
+        let mut core = self.core.lock().unwrap();
+        self.maybe_do_compaction_locked(&mut core)
+    }
+
+    /// maybe_do_compaction_locked is the compaction driver; runs with the core lock held.
+    fn maybe_do_compaction_locked(&self, core: &mut DbCore) -> Result<()> {
+        if core.imm.is_some() {
+            self.compact_memtable(core)?;
         }
         // Issue #34 PR #36: after compacting a memtable into an L0 file, it is possible that the
         // L0 files need to be merged and promoted.
         if self.vset.read().unwrap().needs_compaction() {
             let c = self.vset.write().unwrap().pick_compaction();
             if let Some(c) = c {
-                self.start_compaction(c)
+                self.start_compaction(core, c)
             } else {
                 Ok(())
             }
@@ -795,7 +1137,7 @@ impl DB {
     ///
     /// Compactions in general will cause the database to find entries more quickly, and take up
     /// less space on disk.
-    pub fn compact_range(&mut self, from: &[u8], to: &[u8]) -> Result<()> {
+    pub fn compact_range(&self, from: &[u8], to: &[u8]) -> Result<()> {
         let mut max_level = 1;
         {
             let v = self.vset.read().unwrap().current();
@@ -807,8 +1149,16 @@ impl DB {
             }
         }
 
-        // Compact memtable.
-        self.make_room_for_write(true)?;
+        // Compact the memtable first, serialized through the writer queue: a group leader inserts
+        // into `mem` with the core lock RELEASED, so rotating `mem` out from under it here (by just
+        // taking the core lock) would lose its acknowledged writes. Taking a turn as the front
+        // writer is what makes the forced rotation safe (C++: CompactRange ->
+        // TEST_CompactMemTable -> Write(nullptr) goes through the same queue).
+        self.force_memtable_compaction()?;
+
+        // Hold the core lock for the table compactions below (they never touch `mem`, so they can
+        // run alongside a concurrent group leader's unlocked WAL/memtable phase).
+        let mut core = self.core.lock().unwrap();
 
         let mut ifrom = LookupKey::new(from, MAX_SEQUENCE_NUMBER)
             .internal_key()
@@ -826,7 +1176,7 @@ impl DB {
                     // Update ifrom to the largest key of the last file in this compaction.
                     let ix = c.num_inputs(0) - 1;
                     ifrom.clone_from(&c.input(0, ix).largest);
-                    self.start_compaction(c)?;
+                    self.start_compaction(&mut core, c)?;
                 } else {
                     break;
                 }
@@ -836,8 +1186,8 @@ impl DB {
     }
 
     /// start_compaction dispatches the different kinds of compactions depending on the current
-    /// state of the database.
-    fn start_compaction(&mut self, mut compaction: Compaction) -> Result<()> {
+    /// state of the database. Runs with the core lock held.
+    fn start_compaction(&self, core: &mut DbCore, mut compaction: Compaction) -> Result<()> {
         if compaction.is_trivial_move() {
             assert_eq!(1, compaction.num_inputs(0));
             let f = compaction.input(0, 0);
@@ -873,13 +1223,13 @@ impl DB {
                 Ok(())
             }
         } else {
-            let smallest = if self.snaps.empty() {
+            let smallest = if core.snaps.empty() {
                 self.vset.read().unwrap().last_seq
             } else {
-                self.snaps.oldest()
+                core.snaps.oldest()
             };
             let mut state = CompactionState::new(compaction, smallest);
-            if let Err(e) = self.do_compaction_work(&mut state) {
+            if let Err(e) = self.do_compaction_work(core, &mut state) {
                 state.cleanup(self.opt.env.as_ref(), &self.path);
                 log!(self.opt.log, "Compaction work failed: {}", e);
                 // Match C++ LevelDB (db/db_impl.cc): InstallCompactionResults is
@@ -900,18 +1250,19 @@ impl DB {
         }
     }
 
-    fn compact_memtable(&mut self) -> Result<()> {
-        assert!(self.imm.is_some());
+    fn compact_memtable(&self, core: &mut DbCore) -> Result<()> {
+        assert!(core.imm.is_some());
 
         let mut ve = VersionEdit::new();
         let base = self.current();
 
-        let imm = self.imm.take().unwrap();
-        if let Err(e) = self.write_l0_table(&imm, &mut ve, Some(&base.read().unwrap())) {
-            self.imm = Some(imm);
+        let imm = core.imm.take().unwrap();
+        if let Err(e) = self.write_l0_table(core, &imm, &mut ve, Some(&base.read().unwrap())) {
+            core.imm = Some(imm);
             return Err(e);
         }
-        ve.set_log_num(self.log_num.unwrap_or(0));
+        let logn = self.log.lock().unwrap().log_num.unwrap_or(0);
+        ve.set_log_num(logn);
         self.vset.write().unwrap().log_and_apply(ve)?;
         if let Err(e) = self.delete_obsolete_files() {
             log!(self.opt.log, "Error deleting obsolete files: {}", e);
@@ -921,7 +1272,8 @@ impl DB {
 
     /// write_l0_table writes the given memtable to a table file.
     fn write_l0_table(
-        &mut self,
+        &self,
+        core: &mut DbCore,
         memt: &MemTable,
         ve: &mut VersionEdit,
         base: Option<&Version>,
@@ -967,13 +1319,13 @@ impl DB {
             );
         }
 
-        self.add_stats(level, stats);
+        Self::add_stats(core, level, stats);
         ve.add_file(level, fmd);
 
         Ok(())
     }
 
-    fn do_compaction_work(&mut self, cs: &mut CompactionState) -> Result<()> {
+    fn do_compaction_work(&self, core: &mut DbCore, cs: &mut CompactionState) -> Result<()> {
         {
             let current = self.vset.read().unwrap().current();
             assert!(
@@ -1095,11 +1447,11 @@ impl DB {
         for output in &cs.outputs {
             stats.written += output.size;
         }
-        self.cstats[cs.compaction.level()].add(stats);
+        core.cstats[cs.compaction.level()].add(stats);
         Ok(())
     }
 
-    fn finish_compaction_output(&mut self, cs: &mut CompactionState) -> Result<()> {
+    fn finish_compaction_output(&self, cs: &mut CompactionState) -> Result<()> {
         assert!(cs.builder.is_some());
         let output_num = cs.current_output().num;
         assert!(output_num > 0);
@@ -1133,7 +1485,7 @@ impl DB {
         Ok(())
     }
 
-    fn install_compaction_results(&mut self, mut cs: CompactionState) -> Result<()> {
+    fn install_compaction_results(&self, mut cs: CompactionState) -> Result<()> {
         log!(
             self.opt.log,
             "Compacted {} L{} files + {} L{} files => {}B",
@@ -1489,7 +1841,7 @@ fn convert_log_to_table(
 
     let mut logreader = LogReader::new(logfile, true);
     let mut scratch = vec![];
-    let mut mem = MemTable::new(cmp);
+    let mem = MemTable::new(cmp);
     let mut batch = WriteBatch::new();
 
     loop {
@@ -1516,7 +1868,7 @@ fn convert_log_to_table(
         }
 
         batch.set_contents(&scratch);
-        if let Err(e) = batch.insert_into_memtable(batch.sequence(), &mut mem) {
+        if let Err(e) = batch.insert_into_memtable(batch.sequence(), &mem) {
             log!(opt.log, "Log #{}: ignoring insert error: {}", log_num, e);
             // Keep going with rest of file (C++ sets status to OK and continues).
         }
@@ -1733,7 +2085,7 @@ mod tests {
     }
 
     fn build_memtable() -> MemTable {
-        let mut mt = MemTable::new(options::for_test().cmp);
+        let mt = MemTable::new(options::for_test().cmp);
         let mut i = 1;
         for k in ["abc", "def", "ghi", "jkl", "mno", "aabc", "test123"].iter() {
             mt.add(i, ValueType::TypeValue, k.as_bytes(), b"looooongval");
@@ -1770,18 +2122,18 @@ mod tests {
 
         let dbname = "nonreuse_recovery";
         {
-            let mut db = DB::open(dbname, opt.clone()).unwrap();
+            let db = DB::open(dbname, opt.clone()).unwrap();
             db.put(b"k1", b"v1").unwrap();
             db.put(b"k2", b"v2").unwrap();
         }
         {
-            let mut db = DB::open(dbname, opt.clone()).unwrap();
+            let db = DB::open(dbname, opt.clone()).unwrap();
             assert_eq!(b"v1", db.get(b"k1").unwrap().as_slice());
             assert_eq!(b"v2", db.get(b"k2").unwrap().as_slice());
             db.put(b"k3", b"v3").unwrap();
         }
         {
-            let mut db = DB::open(dbname, opt).unwrap();
+            let db = DB::open(dbname, opt).unwrap();
             assert_eq!(b"v1", db.get(b"k1").unwrap().as_slice());
             assert_eq!(b"v2", db.get(b"k2").unwrap().as_slice());
             assert_eq!(b"v3", db.get(b"k3").unwrap().as_slice());
@@ -1822,7 +2174,7 @@ mod tests {
         {
             let mut opt = opt.clone();
             opt.reuse_manifest = true;
-            let mut db = DB::open("db", opt.clone()).unwrap();
+            let db = DB::open("db", opt.clone()).unwrap();
 
             eprintln!(
                 "children after: {:?}",
@@ -1848,7 +2200,7 @@ mod tests {
             let mut opt = opt.clone();
             opt.reuse_manifest = false;
             opt.reuse_logs = false;
-            let mut db = DB::open("db", opt.clone()).unwrap();
+            let db = DB::open("db", opt.clone()).unwrap();
 
             eprintln!(
                 "children after: {:?}",
@@ -1913,14 +2265,18 @@ mod tests {
             // 000004 should be reused, no new log file should be created.
             assert!(!env.exists(&Path::new("db").join("000006.log")).unwrap());
             // Log is reused, so memtable should contain last written entry from above.
-            assert_eq!(1, db.mem.len());
-            assert_eq!(b"def", &*db.mem.get(&LookupKey::new(b"abe", 3)).0.unwrap());
+            let core = db.core.lock().unwrap();
+            assert_eq!(1, core.mem.len());
+            assert_eq!(
+                b"def",
+                &*core.mem.get(&LookupKey::new(b"abe", 3)).0.unwrap()
+            );
         }
     }
 
     #[test]
     fn test_db_impl_compact_range() {
-        let (mut db, opt) = build_db();
+        let (db, opt) = build_db();
         let env = &opt.env;
 
         eprintln!(
@@ -1974,7 +2330,7 @@ mod tests {
 
     #[test]
     fn test_db_impl_compact_range_memtable() {
-        let (mut db, opt) = build_db();
+        let (db, opt) = build_db();
         let env = &opt.env;
 
         db.put(b"xxx", b"123").unwrap();
@@ -2112,7 +2468,7 @@ mod tests {
         // A sync write must drive the WAL sync() path end to end without error.
         // On MemEnv sync() is a no-op success, so this exercises the wiring (and
         // the WritableFile::sync trait object dispatch) rather than real fsync.
-        let mut db = build_db().0;
+        let db = build_db().0;
         let seq_before = db.vset.read().unwrap().last_seq;
 
         let mut wb = WriteBatch::new();
@@ -2126,7 +2482,7 @@ mod tests {
 
     #[test]
     fn test_db_impl_get_from_table_with_snapshot() {
-        let mut db = build_db().0;
+        let db = build_db().0;
 
         assert_eq!(30, db.vset.read().unwrap().last_seq);
 
@@ -2163,7 +2519,7 @@ mod tests {
 
     #[test]
     fn test_db_impl_delete() {
-        let mut db = build_db().0;
+        let db = build_db().0;
 
         db.put(b"xyy", b"123").unwrap();
         db.put(b"xyz", b"123").unwrap();
@@ -2200,7 +2556,7 @@ mod tests {
         // file whose allowed_seeks have run out, it marks a seek-compaction candidate and
         // synchronously runs the resulting compaction (the C++ MaybeScheduleCompaction
         // equivalent), so the candidate file is compacted away.
-        let mut db = build_db().0;
+        let db = build_db().0;
 
         // Exhaust allowed_seeks on every file so the first charge marks a candidate.
         {
@@ -2228,17 +2584,19 @@ mod tests {
 
     #[test]
     fn test_db_impl_compaction_trivial_move() {
-        let mut db = DB::open("db", options::for_test()).unwrap();
+        let db = DB::open("db", options::for_test()).unwrap();
 
         db.put(b"abc", b"xyz").unwrap();
         db.put(b"ab3", b"xyz").unwrap();
         db.put(b"ab0", b"xyz").unwrap();
         db.put(b"abz", b"xyz").unwrap();
-        assert_eq!(4, db.mem.len());
-        let mut imm = MemTable::new(db.opt.cmp.clone());
-        mem::swap(&mut imm, &mut db.mem);
-        db.imm = Some(imm);
-        db.compact_memtable().unwrap();
+        {
+            let mut core = db.core.lock().unwrap();
+            assert_eq!(4, core.mem.len());
+            let imm = mem::replace(&mut core.mem, MemTable::new(db.opt.cmp.clone()));
+            core.imm = Some(imm);
+            db.compact_memtable(&mut core).unwrap();
+        }
 
         eprintln!(
             "children after: {:?}",
@@ -2275,7 +2633,7 @@ mod tests {
         let mut opt = options::for_test();
         // Small enough that nearly every write rotates the memtable into a new L0 file.
         opt.write_buffer_size = 32;
-        let mut db = DB::open("db", opt).unwrap();
+        let db = DB::open("db", opt).unwrap();
 
         let n = 200;
         for i in 0..n {
@@ -2307,14 +2665,18 @@ mod tests {
     fn test_db_impl_memtable_compaction() {
         let mut opt = options::for_test();
         opt.write_buffer_size = 25;
-        let mut db = DB::new("db", opt);
+        let db = DB::new("db", opt);
 
         // Fill up memtable.
-        db.mem = build_memtable();
+        db.core.lock().unwrap().mem = build_memtable();
 
         // Trigger memtable compaction.
-        db.make_room_for_write(true).unwrap();
-        assert_eq!(0, db.mem.len());
+        {
+            let core = db.core.lock().unwrap();
+            let (_core, r) = db.make_room_for_write(core, true);
+            r.unwrap();
+        }
+        assert_eq!(0, db.core.lock().unwrap().mem.len());
         assert!(db
             .opt
             .env
@@ -2341,7 +2703,7 @@ mod tests {
 
     #[test]
     fn test_db_impl_compaction() {
-        let mut db = build_db().0;
+        let db = build_db().0;
         let v = db.current();
         v.write().unwrap().compaction_score = Some(2.0);
         v.write().unwrap().compaction_level = Some(1);
@@ -2380,7 +2742,7 @@ mod tests {
         v.file_to_compact = Some(to_compact);
         v.file_to_compact_lvl = 2;
 
-        let mut db = DB::new("db", opt.clone());
+        let db = DB::new("db", opt.clone());
         db.vset.write().unwrap().add_version(v);
         db.vset.write().unwrap().next_file_num = 10;
 
@@ -2426,7 +2788,7 @@ mod tests {
     fn test_db_impl_open_close_reopen() {
         let opt;
         {
-            let mut db = build_db().0;
+            let db = build_db().0;
             opt = db.opt.clone();
             db.put(b"xx1", b"111").unwrap();
             db.put(b"xx2", b"112").unwrap();
@@ -2437,12 +2799,12 @@ mod tests {
         }
 
         {
-            let mut db = DB::open("db", opt.clone()).unwrap();
+            let db = DB::open("db", opt.clone()).unwrap();
             db.delete(b"xx5").unwrap();
         }
 
         {
-            let mut db = DB::open("db", opt.clone()).unwrap();
+            let db = DB::open("db", opt.clone()).unwrap();
 
             assert_eq!(None, db.get(b"xx5"));
 
@@ -2468,7 +2830,7 @@ mod tests {
         }
 
         {
-            let mut db = DB::open("db", opt).unwrap();
+            let db = DB::open("db", opt).unwrap();
 
             let ss = db.get_snapshot();
             assert_eq!(
@@ -2538,7 +2900,7 @@ mod tests {
 
     #[test]
     fn test_drop_memtable() {
-        let mut db = DB::open("db", options::for_test()).unwrap();
+        let db = DB::open("db", options::for_test()).unwrap();
         let mut cnt = 0;
         let mut buf: Vec<u8> = Vec::with_capacity(8);
         let entries_per_batch = 1;
@@ -2564,7 +2926,7 @@ mod tests {
         let dbname = "destroy_test";
 
         {
-            let mut db = DB::open(dbname, opt.clone()).unwrap();
+            let db = DB::open(dbname, opt.clone()).unwrap();
             db.put(b"key1", b"val1").unwrap();
             db.put(b"key2", b"val2").unwrap();
             db.put(b"key3", b"val3").unwrap();
@@ -2597,7 +2959,7 @@ mod tests {
 
         // Re-opening should create a fresh empty DB.
         {
-            let mut db = DB::open(dbname, opt.clone()).unwrap();
+            let db = DB::open(dbname, opt.clone()).unwrap();
             assert!(
                 db.get(b"key1").is_none(),
                 "Expected empty DB after destroy + reopen"
@@ -2622,7 +2984,7 @@ mod tests {
         let env = opt.env.clone();
         let dbname = "destroy_lock_test";
 
-        let mut db = DB::open(dbname, opt.clone()).unwrap();
+        let db = DB::open(dbname, opt.clone()).unwrap();
         db.put(b"key1", b"val1").unwrap();
         db.flush().unwrap();
 
@@ -2667,7 +3029,7 @@ mod tests {
             vec![(b"key_wal_1", b"val_wal_1"), (b"key_wal_2", b"val_wal_2")];
 
         {
-            let mut db = DB::open(dbname, opt.clone()).unwrap();
+            let db = DB::open(dbname, opt.clone()).unwrap();
             for &(k, v) in &sst_keys {
                 db.put(k, v).unwrap();
             }
@@ -2713,7 +3075,7 @@ mod tests {
 
         // Reopen and verify ALL data is recovered (both SST and WAL keys).
         {
-            let mut db = DB::open(dbname, opt.clone()).unwrap();
+            let db = DB::open(dbname, opt.clone()).unwrap();
 
             for &(k, v) in &sst_keys {
                 assert_eq!(
@@ -2879,7 +3241,7 @@ mod tests {
     fn test_db_impl_concurrent_readers() {
         use std::thread;
 
-        let mut db = DB::open("concurrent_readers", options::for_test()).unwrap();
+        let db = DB::open("concurrent_readers", options::for_test()).unwrap();
         let n = 100;
         for i in 0..n {
             let k = format!("key{:04}", i);
@@ -2944,10 +3306,216 @@ mod tests {
             h.join().expect("worker thread panicked");
         }
         // Verify from the main thread.
-        let mut db = db.lock().unwrap();
+        let db = db.lock().unwrap();
         for t in 0..4u8 {
             for i in 0..50u8 {
                 assert!(db.get(&vec![t, i]).is_some());
+            }
+        }
+    }
+
+    // Phase 4a: concurrent writers through &self. Four threads each write N disjoint keys through a
+    // shared bare Arc<DB> (NO outer Mutex) at the same time; the internal writer queue + group
+    // commit serializes them. Afterwards every key must be present and last_seq must equal the total
+    // number of entries written (each put is one entry), proving no writes were lost or double-
+    // counted by the group-commit sequence assignment.
+    #[test]
+    fn test_db_impl_concurrent_writers() {
+        use std::thread;
+
+        let db = Arc::new(DB::open("concurrent_writers", options::for_test()).unwrap());
+        let threads = 4u64;
+        let per_thread = 200u64;
+
+        let mut handles = Vec::new();
+        for t in 0..threads {
+            let db = Arc::clone(&db);
+            handles.push(thread::spawn(move || {
+                for i in 0..per_thread {
+                    let k = format!("t{}-k{:05}", t, i);
+                    let v = format!("t{}-v{:05}", t, i);
+                    // &self write: no lock held by the caller.
+                    db.put(k.as_bytes(), v.as_bytes()).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread panicked");
+        }
+
+        // Every key is present with the right value.
+        for t in 0..threads {
+            for i in 0..per_thread {
+                let k = format!("t{}-k{:05}", t, i);
+                let v = format!("t{}-v{:05}", t, i);
+                assert_eq!(
+                    db.get(k.as_bytes()).as_deref(),
+                    Some(v.as_bytes()),
+                    "missing key {}",
+                    k
+                );
+            }
+        }
+
+        // last_seq accounts for exactly one entry per put -- no gaps, no double counts.
+        let total = threads * per_thread;
+        assert_eq!(db.vset.read().unwrap().last_seq, total);
+    }
+
+    // Phase 4a: mixed concurrent readers and writers on a shared Arc<DB>. Two writer threads and two
+    // reader threads run simultaneously for a bounded number of iterations. The test asserts there
+    // is no panic or deadlock (it must finish well within the harness timeout) and that, at the end,
+    // all written keys are readable (final consistency). Readers during the run may or may not see a
+    // given key depending on timing, which is fine; they must never crash or observe torn data.
+    #[test]
+    fn test_db_impl_mixed_readers_writers() {
+        use std::thread;
+
+        let db = Arc::new(DB::open("mixed_rw", options::for_test()).unwrap());
+        let per_writer = 300u64;
+
+        let mut handles = Vec::new();
+        // Writers.
+        for t in 0..2u64 {
+            let db = Arc::clone(&db);
+            handles.push(thread::spawn(move || {
+                for i in 0..per_writer {
+                    let k = format!("w{}-{:05}", t, i);
+                    db.put(k.as_bytes(), b"v").unwrap();
+                }
+            }));
+        }
+        // Readers: hammer gets concurrently; must never panic or see a malformed value.
+        for _ in 0..2 {
+            let db = Arc::clone(&db);
+            handles.push(thread::spawn(move || {
+                for _ in 0..2000 {
+                    for t in 0..2u64 {
+                        let k = format!("w{}-{:05}", t, 0);
+                        if let Some(v) = db.get(k.as_bytes()) {
+                            assert_eq!(v.as_slice(), b"v");
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join()
+                .expect("thread panicked (possible deadlock/torn read)");
+        }
+
+        // Final consistency: every written key is readable.
+        for t in 0..2u64 {
+            for i in 0..per_writer {
+                let k = format!("w{}-{:05}", t, i);
+                assert_eq!(
+                    db.get(k.as_bytes()).as_deref(),
+                    Some(&b"v"[..]),
+                    "missing {}",
+                    k
+                );
+            }
+        }
+    }
+
+    // Phase 4a: group-commit smoke test. Many threads are released simultaneously (via a Barrier) so
+    // that several writers pile into the queue at once, which is exactly the condition under which
+    // the front writer merges followers' batches via build_batch_group. We assert every write landed
+    // AND that at least one commit actually grouped >1 writer (the `grouped_commits` stat), proving
+    // the group-commit path is exercised, not just the single-writer fast path.
+    #[test]
+    fn test_db_impl_group_commit_merges() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let db = Arc::new(DB::open("group_commit", options::for_test()).unwrap());
+        let threads = 8u64;
+        let per_thread = 250u64;
+        let barrier = Arc::new(Barrier::new(threads as usize));
+
+        let mut handles = Vec::new();
+        for t in 0..threads {
+            let db = Arc::clone(&db);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for i in 0..per_thread {
+                    let k = format!("g{}-{:05}", t, i);
+                    db.put(k.as_bytes(), b"x").unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread panicked");
+        }
+
+        // All entries accounted for.
+        assert_eq!(db.vset.read().unwrap().last_seq, threads * per_thread);
+        // Grouping actually happened under contention.
+        let grouped = db.core.lock().unwrap().grouped_commits;
+        assert!(
+            grouped > 0,
+            "expected at least one grouped commit, got {}",
+            grouped
+        );
+    }
+
+    // Phase 4a: a sync write interleaved with concurrent non-sync writes must still succeed and be
+    // durable-ordered. build_batch_group must never fold a sync follower into a non-sync leader's
+    // group; here we simply assert correctness and completion under that mix.
+    #[test]
+    fn test_db_impl_sync_write_among_async() {
+        use std::thread;
+
+        let db = Arc::new(DB::open("sync_among_async", options::for_test()).unwrap());
+
+        let mut handles = Vec::new();
+        // Non-sync writers.
+        for t in 0..3u64 {
+            let db = Arc::clone(&db);
+            handles.push(thread::spawn(move || {
+                for i in 0..150u64 {
+                    let mut wb = WriteBatch::new();
+                    let k = format!("a{}-{:05}", t, i);
+                    wb.put(k.as_bytes(), b"async");
+                    db.write(wb, false).unwrap();
+                }
+            }));
+        }
+        // A sync writer running concurrently.
+        {
+            let db = Arc::clone(&db);
+            handles.push(thread::spawn(move || {
+                for i in 0..150u64 {
+                    let mut wb = WriteBatch::new();
+                    let k = format!("s-{:05}", i);
+                    wb.put(k.as_bytes(), b"sync");
+                    db.write(wb, true).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread panicked");
+        }
+
+        for i in 0..150u64 {
+            let k = format!("s-{:05}", i);
+            assert_eq!(
+                db.get(k.as_bytes()).as_deref(),
+                Some(&b"sync"[..]),
+                "missing {}",
+                k
+            );
+        }
+        for t in 0..3u64 {
+            for i in 0..150u64 {
+                let k = format!("a{}-{:05}", t, i);
+                assert_eq!(
+                    db.get(k.as_bytes()).as_deref(),
+                    Some(&b"async"[..]),
+                    "missing {}",
+                    k
+                );
             }
         }
     }

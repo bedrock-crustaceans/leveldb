@@ -167,7 +167,7 @@ proptest! {
         let env = Arc::new(MemEnv::new());
         let dbname = "snap_test_db";
         let opt = opts_with_env(env.clone());
-        let mut db = DB::open(dbname, opt).unwrap();
+        let db = DB::open(dbname, opt).unwrap();
 
         let mut oracle_at_snapshot: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
 
@@ -236,7 +236,7 @@ fn regression_version_get_deletion_key_mismatch() {
         reuse_manifest: false,
         ..Options::default()
     };
-    let mut db = DB::open("regression_del", opt).unwrap();
+    let db = DB::open("regression_del", opt).unwrap();
 
     let keys: &[&[u8]] = &[
         b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h", b"i", b"j", b"k", b"l", b"m", b"n", b"o",

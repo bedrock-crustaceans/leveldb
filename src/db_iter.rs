@@ -323,7 +323,7 @@ mod tests {
 
     #[test]
     fn db_iter_basic_test() {
-        let mut db = build_db().0;
+        let db = build_db().0;
         let mut iter = db.new_iter().unwrap();
 
         // keys and values come from make_version(); they are each the latest entry.
@@ -348,7 +348,7 @@ mod tests {
 
     #[test]
     fn db_iter_reset() {
-        let mut db = build_db().0;
+        let db = build_db().0;
         let mut iter = db.new_iter().unwrap();
 
         assert!(iter.advance());
@@ -361,7 +361,7 @@ mod tests {
 
     #[test]
     fn db_iter_test_fwd_backwd() {
-        let mut db = build_db().0;
+        let db = build_db().0;
         let mut iter = db.new_iter().unwrap();
 
         // keys and values come from make_version(); they are each the latest entry.
@@ -412,7 +412,7 @@ mod tests {
 
     #[test]
     fn db_iter_test_seek() {
-        let mut db = build_db().0;
+        let db = build_db().0;
         let mut iter = db.new_iter().unwrap();
 
         // gca is the deleted entry.
@@ -444,7 +444,7 @@ mod tests {
 
     #[test]
     fn db_iter_deleted_entry_not_returned() {
-        let mut db = build_db().0;
+        let db = build_db().0;
         let mut iter = db.new_iter().unwrap();
         let must_not_appear = b"gca";
 
@@ -455,7 +455,7 @@ mod tests {
 
     #[test]
     fn db_iter_deleted_entry_not_returned_memtable() {
-        let mut db = build_db().0;
+        let db = build_db().0;
 
         db.put(b"xyz", b"123").unwrap();
         db.delete(b"xyz").unwrap();
@@ -472,7 +472,7 @@ mod tests {
     fn db_iter_repeated_open_close() {
         let opt;
         {
-            let (mut db, opt_) = build_db();
+            let (db, opt_) = build_db();
             opt = opt_;
 
             db.put(b"xx1", b"111").unwrap();
@@ -483,12 +483,12 @@ mod tests {
         }
 
         {
-            let mut db = DB::open("db", opt.clone()).unwrap();
+            let db = DB::open("db", opt.clone()).unwrap();
             db.put(b"xx4", b"222").unwrap();
         }
 
         {
-            let mut db = DB::open("db", opt).unwrap();
+            let db = DB::open("db", opt).unwrap();
 
             let ss = db.get_snapshot();
             // xx5 should not be visible.
@@ -516,7 +516,7 @@ mod tests {
     #[test]
     fn db_iter_allow_empty_key() {
         let opt = options::for_test();
-        let mut db = DB::open("db", opt).unwrap();
+        let db = DB::open("db", opt).unwrap();
         assert!(db.new_iter().unwrap().next().is_none());
         db.put(&[], &[]).unwrap();
         assert!(db.new_iter().unwrap().next().is_some());

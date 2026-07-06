@@ -111,7 +111,6 @@ impl Compressor for ZstdCompressor {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
     #[cfg(feature = "zstd")]
     #[test]
