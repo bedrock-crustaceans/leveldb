@@ -267,7 +267,7 @@ impl VersionEdit {
                                             size,
                                             smallest,
                                             largest,
-                                            allowed_seeks: 0,
+                                            allowed_seeks: std::sync::atomic::AtomicUsize::new(0),
                                         },
                                     ))
                                 } else {
@@ -320,7 +320,7 @@ mod tests {
         ve.add_file(
             0,
             FileMetaData {
-                allowed_seeks: 12345,
+                allowed_seeks: std::sync::atomic::AtomicUsize::new(12345),
                 num: 901,
                 size: 234,
                 smallest: vec![5, 6, 7],
@@ -364,7 +364,7 @@ mod tests {
             (
                 0,
                 FileMetaData {
-                    allowed_seeks: 0,
+                    allowed_seeks: std::sync::atomic::AtomicUsize::new(0),
                     num: 901,
                     size: 234,
                     smallest: vec![5, 6, 7],

@@ -7,6 +7,7 @@ use crate::types::{FileMetaData, FileNum, LdbIterator, Shared, MAX_SEQUENCE_NUMB
 
 use std::cmp::Ordering;
 use std::default::Default;
+use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::Arc;
 
 /// FileMetaHandle is a reference-counted FileMetaData object with interior mutability. This is
@@ -243,23 +244,28 @@ impl Version {
 
     /// update_stats updates the number of seeks, and remembers files with too many seeks as
     /// compaction candidates. It returns true if a compaction makes sense.
+    ///
+    /// This is the `&mut self` convenience path (used by record_read_sample and tests). The
+    /// concurrent-read path in DBImpl::get_internal instead calls the free `charge_seek` under a
+    /// Version *read* lock (the atomic decrement needs no write lock) and only escalates to
+    /// `note_seek_compaction` under a write lock when a candidate actually appears.
     pub fn update_stats(&mut self, stats: GetStats) -> bool {
-        if let Some(file) = stats.file {
-            // Match C++ Version::UpdateStats (db/version_set.cc:402): decrement the seek count
-            // first, then test whether the file has run out of allowed seeks. `allowed_seeks` is
-            // unsigned here, so guard the decrement against underflow (C++ uses a signed int and
-            // simply lets it go negative).
-            {
-                let mut fg = file.write().unwrap();
-                if fg.allowed_seeks > 0 {
-                    fg.allowed_seeks -= 1;
-                }
-            }
-            if file.read().unwrap().allowed_seeks == 0 && self.file_to_compact.is_none() {
-                self.file_to_compact = Some(file);
-                self.file_to_compact_lvl = stats.level;
-                return true;
-            }
+        if let Some((file, level)) = charge_seek(stats) {
+            return self.note_seek_compaction(file, level);
+        }
+        false
+    }
+
+    /// note_seek_compaction records `file` (at `level`) as the next seek-compaction candidate,
+    /// unless one is already pending. Requires a write lock on the Version. Returns true if the
+    /// file was newly marked (i.e. a compaction is now warranted). Separated out so the lock-free
+    /// read path can take the Version write lock only in the rare case a file's seek budget hits
+    /// zero, mirroring C++ DBImpl::Get which relocks the mutex only to run UpdateStats.
+    pub fn note_seek_compaction(&mut self, file: FileMetaHandle, level: usize) -> bool {
+        if self.file_to_compact.is_none() {
+            self.file_to_compact = Some(file);
+            self.file_to_compact_lvl = level;
+            return true;
         }
         false
     }
@@ -412,6 +418,41 @@ impl Version {
 
         Ok(iters)
     }
+}
+
+/// charge_seek atomically charges the seek recorded in `stats` against the file it points at,
+/// mirroring C++ Version::UpdateStats (db/version_set.cc:402): it decrements the file's seek budget
+/// first, then tests whether the budget has hit zero. The decrement is done through a shared
+/// reference (the FileMetaHandle read lock + the `AtomicUsize`), so it can run while a concurrent
+/// reader holds only the Version's *read* lock during table-cache/disk I/O -- no Version write lock
+/// is taken here.
+///
+/// The decrement is guarded to fire only while the budget is `> 0`, preserving the previous
+/// no-underflow guarantee (`allowed_seeks` is unsigned; C++ uses a signed int and lets it go
+/// negative, but the `== 0` boundary test is identical). `fetch_update` returns Err when the
+/// closure yields None (budget already 0); that is expected and ignored.
+///
+/// Returns `Some((file, level))` when the file just exhausted its allowed seeks and should be
+/// marked as a compaction candidate by the caller (via `Version::note_seek_compaction` under a
+/// write lock); `None` otherwise.
+pub(crate) fn charge_seek(stats: GetStats) -> Option<(FileMetaHandle, usize)> {
+    let file = stats.file?;
+    {
+        let fg = file.read().unwrap();
+        let _ =
+            fg.allowed_seeks
+                .fetch_update(AtomicOrdering::SeqCst, AtomicOrdering::SeqCst, |s| {
+                    if s > 0 {
+                        Some(s - 1)
+                    } else {
+                        None
+                    }
+                });
+        if fg.allowed_seeks.load(AtomicOrdering::SeqCst) != 0 {
+            return None;
+        }
+    }
+    Some((file, stats.level))
 }
 
 /// new_version_iter returns an iterator over the entries in the specified ordered list of table
@@ -612,6 +653,7 @@ pub mod testutil {
     use crate::types::{share, FileMetaData, FileNum};
 
     use std::path::Path;
+    use std::sync::atomic::AtomicUsize;
 
     pub fn new_file(
         num: u64,
@@ -621,7 +663,7 @@ pub mod testutil {
         largestix: u64,
     ) -> FileMetaHandle {
         share(FileMetaData {
-            allowed_seeks: 10,
+            allowed_seeks: AtomicUsize::new(10),
             size: 163840,
             num,
             smallest: LookupKey::new(smallest, smallestix).internal_key().to_vec(),
@@ -951,7 +993,10 @@ mod tests {
 
         for fs in v.files.iter() {
             for f in fs {
-                f.write().unwrap().allowed_seeks = 0;
+                f.read()
+                    .unwrap()
+                    .allowed_seeks
+                    .store(0, AtomicOrdering::SeqCst);
             }
         }
         assert!(v.record_read_sample(k.internal_key()));
@@ -965,14 +1010,20 @@ mod tests {
         // Version::UpdateStats (db/version_set.cc:402).
         let mut v = make_version().0;
         let f = new_file(99, b"aaa", 1, b"zzz", 1);
-        f.write().unwrap().allowed_seeks = 3;
+        f.read()
+            .unwrap()
+            .allowed_seeks
+            .store(3, AtomicOrdering::SeqCst);
 
         // First charge: 3 -> 2, no candidate yet.
         assert!(!v.update_stats(GetStats {
             file: Some(f.clone()),
             level: 1
         }));
-        assert_eq!(f.read().unwrap().allowed_seeks, 2);
+        assert_eq!(
+            f.read().unwrap().allowed_seeks.load(AtomicOrdering::SeqCst),
+            2
+        );
         assert!(v.file_to_compact.is_none());
 
         // Second charge: 2 -> 1, still no candidate (the old `<= 1`-before-decrement bug would
@@ -981,7 +1032,10 @@ mod tests {
             file: Some(f.clone()),
             level: 1
         }));
-        assert_eq!(f.read().unwrap().allowed_seeks, 1);
+        assert_eq!(
+            f.read().unwrap().allowed_seeks.load(AtomicOrdering::SeqCst),
+            1
+        );
         assert!(v.file_to_compact.is_none());
 
         // Third charge: 1 -> 0, now the file becomes a compaction candidate.
@@ -989,7 +1043,10 @@ mod tests {
             file: Some(f.clone()),
             level: 1
         }));
-        assert_eq!(f.read().unwrap().allowed_seeks, 0);
+        assert_eq!(
+            f.read().unwrap().allowed_seeks.load(AtomicOrdering::SeqCst),
+            0
+        );
         assert!(v.file_to_compact.is_some());
         assert_eq!(v.file_to_compact.as_ref().unwrap().read().unwrap().num, 99);
         assert_eq!(v.file_to_compact_lvl, 1);
@@ -1035,7 +1092,7 @@ mod tests {
             for fs in v.files.iter() {
                 for f in fs {
                     if f.read().unwrap().num == charged {
-                        s = f.read().unwrap().allowed_seeks;
+                        s = f.read().unwrap().allowed_seeks.load(AtomicOrdering::SeqCst);
                     }
                 }
             }

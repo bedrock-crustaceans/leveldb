@@ -3,6 +3,7 @@
 use crate::error::{err, Result, StatusCode};
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub const NUM_LEVELS: usize = 7;
@@ -121,15 +122,43 @@ impl LdbIterator for Box<dyn LdbIterator> {
 pub type FileNum = u64;
 
 /// Describes a file on disk.
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// `allowed_seeks` is an `AtomicUsize` (Phase 3): a seek can be charged against a file through a
+/// shared reference (`FileMetaHandle` read lock + the atomic) during a lock-free concurrent read,
+/// so a lookup never needs a Version write lock across its table-cache/disk I/O just to record a
+/// read sample. Clone and PartialEq are hand-written because `AtomicUsize` is neither `Clone` nor
+/// `PartialEq`; Debug and Default are still derived (`AtomicUsize` implements both).
+#[derive(Debug, Default)]
 pub struct FileMetaData {
     // default: size / 16384.
-    pub allowed_seeks: usize,
+    pub allowed_seeks: AtomicUsize,
     pub num: FileNum,
     pub size: usize,
     // these are in InternalKey format:
     pub smallest: Vec<u8>,
     pub largest: Vec<u8>,
+}
+
+impl Clone for FileMetaData {
+    fn clone(&self) -> Self {
+        FileMetaData {
+            allowed_seeks: AtomicUsize::new(self.allowed_seeks.load(Ordering::SeqCst)),
+            num: self.num,
+            size: self.size,
+            smallest: self.smallest.clone(),
+            largest: self.largest.clone(),
+        }
+    }
+}
+
+impl PartialEq for FileMetaData {
+    fn eq(&self, other: &Self) -> bool {
+        self.allowed_seeks.load(Ordering::SeqCst) == other.allowed_seeks.load(Ordering::SeqCst)
+            && self.num == other.num
+            && self.size == other.size
+            && self.smallest == other.smallest
+            && self.largest == other.largest
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

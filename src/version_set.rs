@@ -854,11 +854,11 @@ impl Builder {
             self.deleted[level].push(num);
         }
         for &(level, ref f) in edit.new_files.iter() {
-            let mut f = f.clone();
-            f.allowed_seeks = f.size / 16384;
-            if f.allowed_seeks < 100 {
-                f.allowed_seeks = 100;
-            }
+            let f = f.clone();
+            let seeks = std::cmp::max(f.size / 16384, 100);
+            // `f` is freshly owned here, so this atomic store just initializes its seek budget.
+            f.allowed_seeks
+                .store(seeks, std::sync::atomic::Ordering::SeqCst);
             // Remove this file from the list of deleted files.
             self.deleted[level] = self.deleted[level]
                 .iter()

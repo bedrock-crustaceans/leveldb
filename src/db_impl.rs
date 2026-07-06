@@ -472,11 +472,23 @@ impl DB {
 impl DB {
     // READ //
 
-    fn get_internal(&mut self, seq: SequenceNumber, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    /// get_internal performs a lookup without holding any DB-wide lock across I/O, modelled on C++
+    /// DBImpl::Get (db/db_impl.cc:1130). It takes `&self` so that, once callers can share an
+    /// `Arc<DB>` (Phase 4/5), several gets can run concurrently.
+    ///
+    /// Concurrency model for THIS phase: writes still take `&mut self`, so `&mut` exclusivity at
+    /// the outer layer serializes writes against reads -- a get can only race with other gets,
+    /// which are all read-only and therefore trivially consistent. The `mem`/`imm` fields are read
+    /// through a shared borrow (SkipMap reads are `&self` and lock-free), which is sound precisely
+    /// because no writer can run concurrently yet. Phase 4 will place `mem`/`imm` behind interior
+    /// synchronization and have this path clone the cheap skipmap handles under one brief lock; the
+    /// deliverable here is that the lookup path is `&self` and holds no INTERNAL lock across I/O.
+    fn get_internal(&self, seq: SequenceNumber, key: &[u8]) -> Result<Option<Vec<u8>>> {
         // Using this lookup key will skip all entries with higher sequence numbers, because they
         // will compare "Lesser" using the InternalKeyCmp
         let lkey = LookupKey::new(key, seq);
 
+        // Lock-free memtable / immutable-memtable lookups (SkipMap readers need no lock).
         match self.mem.get(&lkey) {
             (Some(v), _) => return Ok(Some(v)),
             // deleted entry
@@ -495,37 +507,46 @@ impl DB {
             }
         }
 
-        let mut do_compaction = false;
-        let mut result = None;
+        // Capture the current version handle under a brief VersionSet read lock, then release that
+        // lock (self.current() returns the Arc and drops the vset guard). The table-cache/disk I/O
+        // below therefore runs WITHOUT holding the DB-wide VersionSet lock -- mirroring C++
+        // DBImpl::Get, which Ref()s `current` under the mutex, unlocks, then does Version::Get.
+        let current = self.current();
 
-        // Limiting the borrow scope of self.current.
+        // Do the version lookup holding only this Version's *read* lock (shared): multiple
+        // concurrent readers may search it at once. The seek charge is atomic (charge_seek), so no
+        // Version write lock is taken across the I/O.
+        let mut result = None;
+        let mut candidate = None;
         {
-            let current = self.current();
-            let mut current = current.write().unwrap();
-            if let Ok(Some((v, st))) = current.get(lkey.internal_key()) {
-                if current.update_stats(st) {
-                    do_compaction = true;
-                }
-                result = Some(v)
+            let v = current.read().unwrap();
+            if let Ok(Some((value, stats))) = v.get(lkey.internal_key()) {
+                result = Some(value);
+                candidate = crate::version::charge_seek(stats);
             }
         }
 
-        if do_compaction {
-            if let Err(e) = self.maybe_do_compaction() {
-                log!(self.opt.log, "error while doing compaction in get: {}", e);
-            }
+        // Rare path: a file's seek budget hit zero. Escalate to a brief Version *write* lock only to
+        // record the seek-compaction candidate. We do NOT run the compaction here -- get is `&self`
+        // and cannot mutate the DB. Instead, exactly like the detached DBIterator read-sampler (see
+        // DBIterator::record_read_sample), the marked candidate is left for the next mutating op
+        // (put/write/flush/compact_range -> make_room_for_write/maybe_do_compaction) to pick up via
+        // VersionSet::needs_compaction(). This is the synchronous-model adaptation of C++'s
+        // MaybeScheduleCompaction (which schedules a background compaction).
+        if let Some((file, level)) = candidate {
+            current.write().unwrap().note_seek_compaction(file, level);
         }
         Ok(result)
     }
 
     /// get_at reads the value for a given key at or before snapshot. It returns Ok(None) if the
     /// entry wasn't found, and Err(_) if an error occurred.
-    pub fn get_at(&mut self, snapshot: &Snapshot, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    pub fn get_at(&self, snapshot: &Snapshot, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.get_internal(snapshot.sequence(), key)
     }
 
     /// get is a simplified version of get_at(), translating errors to None.
-    pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+    pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         let seq = self.vset.read().unwrap().last_seq;
         self.get_internal(seq, key).unwrap_or_default()
     }
@@ -534,7 +555,7 @@ impl DB {
     /// found, Ok(false) if not found, and Err(_) on I/O or corruption errors. It reuses the
     /// caller's buffer (clearing it and keeping its capacity) instead of returning a freshly
     /// allocated Vec; the lookup itself still allocates internally for now.
-    pub fn get_into(&mut self, key: &[u8], buf: &mut Vec<u8>) -> Result<bool> {
+    pub fn get_into(&self, key: &[u8], buf: &mut Vec<u8>) -> Result<bool> {
         let seq = self.vset.read().unwrap().last_seq;
         match self.get_internal(seq, key)? {
             Some(v) => {
@@ -2187,7 +2208,10 @@ mod tests {
             let v = v.read().unwrap();
             for l in 0..NUM_LEVELS {
                 for f in &v.files[l] {
-                    f.write().unwrap().allowed_seeks = 0;
+                    f.read()
+                        .unwrap()
+                        .allowed_seeks
+                        .store(0, std::sync::atomic::Ordering::SeqCst);
                 }
             }
         }
@@ -2845,6 +2869,50 @@ mod tests {
             assert_send_sync::<Options>();
         }
     };
+
+    /// Phase 3 proof test: because get() is now `&self` and holds no DB-wide lock across the
+    /// table-cache/disk I/O, a populated DB can be shared via a bare `Arc<DB>` (no Mutex!) and read
+    /// concurrently from several threads. The data is first compacted into on-disk tables so the
+    /// reads exercise the Version::get / table-cache path -- the part that used to require a write
+    /// lock on the current Version -- not just the lock-free memtable.
+    #[test]
+    fn test_db_impl_concurrent_readers() {
+        use std::thread;
+
+        let mut db = DB::open("concurrent_readers", options::for_test()).unwrap();
+        let n = 100;
+        for i in 0..n {
+            let k = format!("key{:04}", i);
+            let v = format!("value{:04}", i);
+            db.put(k.as_bytes(), v.as_bytes()).unwrap();
+        }
+        // Push the data down into SSTables so gets go through the version/table-cache I/O path.
+        db.compact_range(b"key0000", b"key0099").unwrap();
+
+        let db = Arc::new(db);
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let db = Arc::clone(&db);
+            handles.push(thread::spawn(move || {
+                for _ in 0..5 {
+                    for i in 0..n {
+                        let k = format!("key{:04}", i);
+                        let want = format!("value{:04}", i);
+                        let got = db.get(k.as_bytes());
+                        assert_eq!(
+                            got.as_deref(),
+                            Some(want.as_bytes()),
+                            "concurrent read mismatch for {}",
+                            k
+                        );
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("reader thread panicked");
+        }
+    }
 
     /// Proof test: DB wrapped in Arc<Mutex<DB>> can be used from multiple threads.
     #[test]
