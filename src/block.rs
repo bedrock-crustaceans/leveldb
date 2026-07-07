@@ -241,32 +241,6 @@ impl BlockIter {
         }
     }
 
-    pub fn seek_to_last(&mut self) -> Option<()> {
-        if self.number_restarts() > 0 {
-            let num_restarts = self.number_restarts();
-            self.seek_to_restart_point(num_restarts - 1)?;
-        } else {
-            // No restarts means an empty or corrupt/invalid block; there is nothing to seek to.
-            self.reset();
-            return None;
-        }
-
-        // Stop at last entry, before the iterator becomes invalid.
-        //
-        // We're checking the position before calling advance; if a restart point points to the
-        // last entry, calling advance() will directly reset the iterator.
-        //
-        // advance() returns false (and resets, setting offset to 0) both at the normal end and when
-        // it hits a corrupt entry; break in that case so a corrupt mid-block entry can't spin this
-        // loop forever.
-        while self.offset < self.restarts_off {
-            if !self.advance() {
-                return None;
-            }
-        }
-        assert!(self.valid());
-        Some(())
-    }
 }
 
 impl LdbIterator for BlockIter {
@@ -399,6 +373,38 @@ impl LdbIterator for BlockIter {
         } else {
             None
         }
+    }
+
+    // Mirrors C++ Block::Iter::SeekToLast (table/block.cc): seek to the last restart point, then
+    // linearly advance to the final entry of the block.
+    fn seek_to_last(&mut self) {
+        if self.number_restarts() == 0 {
+            // No restarts means an empty or corrupt/invalid block; there is nothing to seek to and
+            // the restart array can't be indexed safely.
+            self.reset();
+            return;
+        }
+
+        let num_restarts = self.number_restarts();
+        if self.seek_to_restart_point(num_restarts - 1).is_none() {
+            self.reset();
+            return;
+        }
+
+        // Stop at last entry, before the iterator becomes invalid.
+        //
+        // We're checking the position before calling advance; if a restart point points to the
+        // last entry, calling advance() will directly reset the iterator.
+        //
+        // advance() returns false (and resets, setting offset to 0) both at the normal end and when
+        // it hits a corrupt entry; return in that case so a corrupt mid-block entry can't spin this
+        // loop forever (and leaves the iterator invalid, as for an empty source).
+        while self.offset < self.restarts_off {
+            if !self.advance() {
+                return;
+            }
+        }
+        debug_assert!(self.valid());
     }
 }
 

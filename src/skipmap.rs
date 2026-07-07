@@ -272,6 +272,26 @@ impl InnerSkipMap {
         }
     }
 
+    /// Reader-side search: returns the last (greatest) node in the list, or the head node if the
+    /// list is empty (C++ `SkipList::FindLast`). Traverses the max-level links, dropping a level
+    /// whenever the next pointer is null.
+    fn find_last(&self) -> *mut Node {
+        let mut x = self.head;
+        let mut level = self.max_height.load(atomic::Ordering::Relaxed) - 1;
+        loop {
+            // SAFETY: `x` is head or a published node; both valid for the map's lifetime.
+            let next = unsafe { &*x }.next(level);
+            if next.is_null() {
+                if level == 0 {
+                    return x;
+                }
+                level -= 1;
+            } else {
+                x = next;
+            }
+        }
+    }
+
     fn contains(&self, key: &[u8]) -> bool {
         let x = self.find_greater_or_equal(key);
         // SAFETY: `x`, if non-null, is a valid published node.
@@ -433,6 +453,16 @@ impl LdbIterator for SkipMapIter {
             Some((node.key.to_vec(), node.value.to_vec()))
         } else {
             None
+        }
+    }
+    fn seek_to_last(&mut self) {
+        // Mirrors C++ SkipList::Iterator::SeekToLast: jump straight to the greatest node via the
+        // list's max-level links. An empty list leaves the iterator invalid (points at head).
+        let last = self.map.find_last();
+        if last == self.map.head {
+            self.reset();
+        } else {
+            self.current = last;
         }
     }
     fn prev(&mut self) -> bool {

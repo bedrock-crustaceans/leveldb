@@ -676,6 +676,26 @@ impl VersionSet {
                     break;
                 }
                 let edit = VersionEdit::decode_from(&buf)?;
+
+                // Validate the comparator name against the one the DB is being opened with, exactly
+                // like C++ VersionSet::Recover (db/version_set.cc): a MANIFEST records the USER
+                // comparator's name (write_snapshot stores `self.opt.cmp.id()`), so a mismatch means
+                // the caller supplied a different comparator than the DB was created with, which
+                // would corrupt the on-disk ordering. Reject with InvalidArgument rather than open.
+                if let Some(name) = edit.comparator_name() {
+                    if name != self.opt.cmp.id() {
+                        return err(
+                            StatusCode::InvalidArgument,
+                            &format!(
+                                "comparator '{}' from MANIFEST does not match existing \
+                                 comparator '{}'",
+                                name,
+                                self.opt.cmp.id()
+                            ),
+                        );
+                    }
+                }
+
                 builder.apply(&edit, &mut self.compaction_ptrs);
                 if let Some(ln) = edit.log_number {
                     log_number = Some(ln);

@@ -117,6 +117,11 @@ impl LdbIterator for MemtableIterator {
     fn valid(&self) -> bool {
         self.skipmapiter.valid()
     }
+    fn seek_to_last(&mut self) {
+        // Delegate to the underlying skipmap iterator (C++ MemTableIterator::SeekToLast forwards to
+        // the SkipList iterator).
+        self.skipmapiter.seek_to_last();
+    }
     /// current returns the current key (in InternalKey format) and value.
     fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
         if !self.valid() {

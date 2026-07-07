@@ -617,22 +617,18 @@ fn iter_multi_with_delete() {
     assert_eq!(iter_status(&iter), "a->va");
 }
 
-/// KNOWN BUG (found by this port): MergingIter's forward-to-reverse direction
-/// switch (`update_direction`, src/merging_iter.rs) repositions the non-current
-/// child iterators with `seek(key)` + `prev()`, and when a child's seek lands
-/// past its end it falls back to "seek to last" via `while advance() {}` --
-/// but that loop terminates with the child INVALID (past-end), so any child
-/// whose keys are all below the pivot key is dropped from the reverse merge
-/// entirely. Concretely: with keys a,b,c in an SST and a tombstone for b in the
-/// memtable, seek("c") then prev() yields "b->vb" instead of "a->va" (the
-/// tombstone lives in a child that is lost on the direction switch, so the
-/// SST's stale "b" survives). Fixing this needs a real seek-to-last primitive
-/// on LdbIterator (advance() invalidates at the end by design) -- not a small
-/// change, so it is reported rather than fixed here.
-/// TODO: add a seek-to-last (or last-entry) primitive to LdbIterator, use it in
-/// MergingIter::update_direction, then un-ignore this test.
+/// REGRESSION (found + fixed by this port): MergingIter's forward-to-reverse
+/// direction switch (`update_direction`, src/merging_iter.rs) used to reposition
+/// the non-current child iterators with `seek(key)` + `prev()`, and when a
+/// child's seek landed past its end it fell back to "seek to last" via
+/// `while advance() {}` -- but that loop terminates with the child INVALID
+/// (past-end), so any child whose keys are all below the pivot key was dropped
+/// from the reverse merge entirely. Concretely: with keys a,b,c in an SST and a
+/// tombstone for b in the memtable, seek("c") then prev() yielded "b->vb"
+/// instead of "a->va". The fix adds a real seek_to_last() primitive to
+/// LdbIterator and uses it in MergingIter::update_direction (matching C++
+/// table/merger.cc's Prev direction switch).
 #[test]
-#[ignore = "MergingIter drops exhausted children on forward->reverse direction switch; see comment"]
 fn iter_multi_with_delete_and_compaction() {
     let h = Harness::new("dbt_iter_multi_delete_compact");
     h.put(b"b", b"vb");
@@ -956,13 +952,12 @@ fn custom_comparator() {
     }
 }
 
-/// KNOWN GAP: our `VersionSet::recover` stores the comparator name in the
-/// MANIFEST but does NOT validate it against the currently-configured
-/// comparator on reopen, so opening a DB with a differently-named comparator
-/// silently succeeds instead of returning a Corruption error. C++ rejects this.
-/// See the report; ignored until the port validates the comparator name.
+/// REGRESSION (found + fixed by this port): `VersionSet::recover` now validates
+/// the comparator name stored in the MANIFEST against the currently-configured
+/// comparator on reopen, returning InvalidArgument on mismatch (matching C++
+/// VersionSet::Recover). Previously it stored the name but never compared it, so
+/// reopening with a differently-named comparator silently succeeded.
 #[test]
-#[ignore = "port does not validate comparator name on reopen (see report)"]
 fn comparator_check() {
     struct NewComparator;
     impl Cmp for NewComparator {

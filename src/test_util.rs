@@ -63,6 +63,14 @@ impl LdbIterator for TestLdbIter<'_> {
             true
         }
     }
+    fn seek_to_last(&mut self) {
+        if self.v.is_empty() {
+            self.reset();
+        } else {
+            self.init = true;
+            self.ix = self.v.len() - 1;
+        }
+    }
 }
 
 /// LdbIteratorIter implements std::iter::Iterator for an LdbIterator.
@@ -117,6 +125,21 @@ pub fn test_iterator_properties<It: LdbIterator>(mut it: It) {
     assert!(it.advance());
     assert_eq!(second, current_key_val(&it));
     assert!(it.advance());
+    assert_eq!(third, current_key_val(&it));
+    assert!(it.prev());
+    assert_eq!(second, current_key_val(&it));
+    assert!(it.prev());
+    assert_eq!(first, current_key_val(&it));
+    assert!(!it.prev());
+    assert!(!it.valid());
+
+    // seek_to_last lands on the greatest element, and a full reverse scan from there visits
+    // fourth, third, second, first (this exercises the seek_to_last primitive on every impl).
+    it.reset();
+    it.seek_to_last();
+    assert!(it.valid());
+    assert_eq!(fourth, current_key_val(&it));
+    assert!(it.prev());
     assert_eq!(third, current_key_val(&it));
     assert!(it.prev());
     assert_eq!(second, current_key_val(&it));

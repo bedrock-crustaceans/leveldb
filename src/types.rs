@@ -72,6 +72,20 @@ pub trait LdbIterator {
     /// implementations.
     fn prev(&mut self) -> bool;
 
+    /// Seek to the last element. After this call the iterator is positioned at the greatest
+    /// element (i.e. `current()` returns it), or `!valid()` if the source is empty. This is the
+    /// reverse-iteration counterpart of `seek_to_first`; it exists because `advance()` invalidates
+    /// the iterator at the end by design, so there is no way to reach the last element via the
+    /// forward primitives. Mirrors C++ `Iterator::SeekToLast` (include/leveldb/iterator.h).
+    ///
+    /// NOTE: this method has no default implementation. A generic default is impossible: reaching
+    /// the last element requires either back-links, a real seek-to-last primitive on the source, or
+    /// cloning the iterator to remember the last-valid position -- none of which `LdbIterator`
+    /// exposes. (A `reset(); while advance() {}` "default" would leave the iterator invalid, which
+    /// is exactly the bug this method fixes.) Adding it is therefore a breaking change for any
+    /// out-of-crate `LdbIterator` implementor, who must supply their own `seek_to_last`.
+    fn seek_to_last(&mut self);
+
     // default implementations.
 
     /// next is like Iterator::next(). It's implemented here because Rust disallows implementing a
@@ -115,6 +129,9 @@ impl LdbIterator for Box<dyn LdbIterator + Send> {
     }
     fn prev(&mut self) -> bool {
         self.as_mut().prev()
+    }
+    fn seek_to_last(&mut self) {
+        self.as_mut().seek_to_last()
     }
 }
 

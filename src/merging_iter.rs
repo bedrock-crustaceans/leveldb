@@ -7,8 +7,12 @@ use std::sync::Arc;
 // Warning: This module is kinda messy. The original implementation is
 // not that much better though :-)
 //
-// Issues: 1) prev() may not work correctly at the beginning of a merging
-// iterator.
+// Note: the forward->reverse direction switch used to drop any child iterator whose keys were all
+// below the pivot (it "sought to last" via `while advance() {}`, which ends INVALID). That is fixed:
+// update_direction now uses the real seek_to_last() primitive on such children, matching C++
+// table/merger.cc. prev() at the very beginning of a merging iterator may still not be meaningful
+// (there is nothing before the first element), but a valid reverse scan started via seek/
+// seek_to_last works correctly.
 
 #[derive(PartialEq)]
 enum SL {
@@ -79,12 +83,19 @@ impl MergingIter {
                         self.direction = Direction::Reverse;
                         for i in 0..self.iters.len() {
                             if i != current {
+                                // Mirror C++ MergingIterator's Prev direction switch
+                                // (table/merger.cc): Seek(key); if the child landed on an entry,
+                                // step it back one (Prev); otherwise the key is past the child's
+                                // end, so position it at its last entry via SeekToLast(). The old
+                                // code used `while advance() {}` for the past-end case, which
+                                // terminates with the child INVALID -- silently dropping any child
+                                // whose keys are all below the pivot from the reverse merge (the
+                                // tombstone-loss bug in iter_multi_with_delete_and_compaction).
                                 self.iters[i].seek(&key);
                                 if self.iters[i].valid() {
                                     self.iters[i].prev();
                                 } else {
-                                    // seek to last.
-                                    while self.iters[i].advance() {}
+                                    self.iters[i].seek_to_last();
                                 }
                             }
                         }
@@ -187,6 +198,15 @@ impl LdbIterator for MergingIter {
         } else {
             false
         }
+    }
+    fn seek_to_last(&mut self) {
+        // Mirrors C++ MergingIterator::SeekToLast (table/merger.cc): position every child at its
+        // last entry, pick the largest as the current one, and switch to reverse direction.
+        for i in 0..self.iters.len() {
+            self.iters[i].seek_to_last();
+        }
+        self.find_largest();
+        self.direction = Direction::Reverse;
     }
 }
 

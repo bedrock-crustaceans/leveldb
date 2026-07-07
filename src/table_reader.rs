@@ -404,6 +404,19 @@ impl LdbIterator for TableIterator {
             None
         }
     }
+
+    // Mirrors C++ TwoLevelIterator::SeekToLast (table/two_level_iterator.cc): position the index
+    // iterator at its last entry, load that data block, then seek the data block to its last entry.
+    fn seek_to_last(&mut self) {
+        self.index_block.seek_to_last();
+        if let Some((_, handle)) = current_key_val(&self.index_block) {
+            if self.load_block(&handle).is_ok() {
+                self.current_block.as_mut().unwrap().seek_to_last();
+                return;
+            }
+        }
+        self.reset();
+    }
 }
 
 #[cfg(test)]

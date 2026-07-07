@@ -99,6 +99,13 @@ impl VersionEdit {
         self.comparator = Some(name.to_string())
     }
 
+    /// Returns the comparator name recorded in this edit, if any. Used by
+    /// `VersionSet::recover` to validate that a reopened DB uses the same comparator it was created
+    /// with (C++ `VersionEdit::has_comparator_` / `comparator_`).
+    pub fn comparator_name(&self) -> Option<&str> {
+        self.comparator.as_deref()
+    }
+
     pub fn set_log_num(&mut self, num: u64) {
         self.log_number = Some(num)
     }

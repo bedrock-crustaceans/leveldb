@@ -540,6 +540,26 @@ impl LdbIterator for VersionIter {
     fn valid(&self) -> bool {
         self.current.as_ref().map(|t| t.valid()).unwrap_or(false)
     }
+    fn seek_to_last(&mut self) {
+        // Mirrors C++ TwoLevelIterator::SeekToLast over the file-concatenating iterator: position
+        // at the last file, then seek its table iterator to its last entry.
+        if self.files.is_empty() {
+            self.reset();
+            return;
+        }
+        let last_ix = self.files.len() - 1;
+        let file_num = self.files[last_ix].read().unwrap().num;
+        if let Ok(tbl) = self.cache.write().unwrap().get_table(file_num) {
+            let mut iter = tbl.iter();
+            iter.seek_to_last();
+            if iter.valid() {
+                self.current_ix = last_ix;
+                self.current = Some(iter);
+                return;
+            }
+        }
+        self.reset();
+    }
     fn prev(&mut self) -> bool {
         if let Some(ref mut t) = self.current {
             if t.prev() {

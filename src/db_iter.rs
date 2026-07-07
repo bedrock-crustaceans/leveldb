@@ -295,6 +295,17 @@ impl LdbIterator for DBIterator {
             self.valid = false;
         }
     }
+    fn seek_to_last(&mut self) {
+        // Mirrors C++ DBIter::SeekToLast (db/db_iter.cc): position the underlying merging iterator
+        // at its last entry, switch to reverse direction, then resolve the newest visible version
+        // of the last user key via FindPrevUserEntry. find_prev_user_entry sets self.valid (false
+        // if the last user key is a tombstone or the source is empty).
+        self.dir = Direction::Reverse;
+        self.savedkey.clear();
+        self.savedval.clear();
+        self.iter.seek_to_last();
+        self.find_prev_user_entry();
+    }
     fn reset(&mut self) {
         self.iter.reset();
         self.valid = false;
