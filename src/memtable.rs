@@ -19,19 +19,19 @@ use integer_encoding::FixedInt;
 #[derive(Clone)]
 pub struct MemTable {
     map: SkipMap,
+    /// The USER comparator (unwrapped), used by get() to test user-key equality
+    /// the same way the ordering does. C++ MemTable::Get likewise compares with
+    /// user_comparator()->Compare(..) == 0, not with byte equality.
+    user_cmp: Arc<dyn Cmp + Send + Sync>,
 }
 
 impl MemTable {
     /// Returns a new MemTable.
     /// This wraps opt.cmp inside a MemtableKey-specific comparator.
     pub fn new(cmp: Arc<dyn Cmp + Send + Sync>) -> MemTable {
-        MemTable::new_raw(Arc::new(MemtableKeyCmp(cmp)))
-    }
-
-    /// Doesn't wrap the comparator in a MemtableKeyCmp.
-    fn new_raw(cmp: Arc<dyn Cmp + Send + Sync>) -> MemTable {
         MemTable {
-            map: SkipMap::new(cmp),
+            map: SkipMap::new(Arc::new(MemtableKeyCmp(cmp.clone()))),
+            user_cmp: cmp,
         }
     }
 
@@ -58,9 +58,14 @@ impl MemTable {
         if let Some((foundkey, _)) = current_key_val(&iter) {
             let (fkeylen, fkeyoff, tag, vallen, valoff) = parse_memtable_key(&foundkey);
 
-            // Compare user key -- if equal, proceed
-            // We only care about user key equality here
-            if key.user_key() == &foundkey[fkeyoff..fkeyoff + fkeylen] {
+            // Compare user key with the USER comparator -- if equal, proceed. Byte equality is
+            // wrong for custom comparators where distinct encodings compare equal (found by
+            // porting db_test.cc CustomComparator; C++ MemTable::Get uses user_comparator()).
+            if self
+                .user_cmp
+                .cmp(key.user_key(), &foundkey[fkeyoff..fkeyoff + fkeylen])
+                == std::cmp::Ordering::Equal
+            {
                 if tag & 0xff == ValueType::TypeValue as u64 {
                     return (Some(foundkey[valoff..valoff + vallen].to_vec()), false);
                 } else {
@@ -98,23 +103,16 @@ impl LdbIterator for MemtableIterator {
         self.skipmapiter.reset();
     }
     fn prev(&mut self) -> bool {
-        // Make sure this is actually needed (skipping deleted values?).
-        loop {
-            if !self.skipmapiter.prev() {
-                return false;
-            }
-            if let Some((key, _val)) = self.skipmapiter.current() {
-                let (_, _, tag, _, _) = parse_memtable_key(&key);
-
-                if tag & 0xff == ValueType::TypeValue as u64 {
-                    return true;
-                } else {
-                    continue;
-                }
-            } else {
-                return false;
-            }
+        // Mirror advance(): expose EVERY entry (including deletion tombstones) in
+        // reverse order. The DBIter layer (find_prev_user_entry) relies on seeing
+        // tombstones to hide older values of the same key. The previous version
+        // skipped TypeDeletion entries here, which caused backward iteration over
+        // a key whose newest version is a deletion to incorrectly surface the
+        // older value (surfaced by db_test.rs IterMultiWithDelete[AndCompaction]).
+        if !self.skipmapiter.prev() {
+            return false;
         }
+        self.skipmapiter.valid()
     }
     fn valid(&self) -> bool {
         self.skipmapiter.valid()

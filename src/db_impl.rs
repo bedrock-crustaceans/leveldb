@@ -382,21 +382,29 @@ impl DBInner {
     /// recover recovers from the existing state on disk. If the wrapped result is `true`, then
     /// log_and_apply() should be called after recovery has finished.
     fn recover(&self, ve: &mut VersionEdit) -> Result<bool> {
-        if self.opt.error_if_exists && self.opt.env.exists(self.path.as_ref()).unwrap_or(false) {
-            return err(StatusCode::AlreadyExists, "database already exists");
-        }
-
         let _ = self.opt.env.mkdir(Path::new(&self.path));
         self.acquire_lock()?;
 
-        if let Err(e) = read_current_file(self.opt.env.as_ref(), &self.path) {
-            if e.code == StatusCode::NotFound && self.opt.create_if_missing {
-                self.initialize_db()?;
-            } else {
-                return err(
-                    StatusCode::InvalidArgument,
-                    "database does not exist and create_if_missing is false",
-                );
+        // Mirror C++ DBImpl::Recover (db/db_impl.cc): both create_if_missing and
+        // error_if_exists are decided by whether the CURRENT file exists, not by
+        // whether the database *directory* exists. (The old directory-based
+        // error_if_exists check never fired on MemEnv, whose flat filesystem has
+        // no directory entries; found by porting db_test.cc DBOpen_Options.)
+        match read_current_file(self.opt.env.as_ref(), &self.path) {
+            Ok(_) => {
+                if self.opt.error_if_exists {
+                    return err(StatusCode::AlreadyExists, "database already exists");
+                }
+            }
+            Err(e) => {
+                if e.code == StatusCode::NotFound && self.opt.create_if_missing {
+                    self.initialize_db()?;
+                } else {
+                    return err(
+                        StatusCode::InvalidArgument,
+                        "database does not exist and create_if_missing is false",
+                    );
+                }
             }
         }
 

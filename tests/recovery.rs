@@ -1,0 +1,277 @@
+//! Port of upstream C++ LevelDB `db/recovery_test.cc`.
+//!
+//! Exercises the WAL/manifest recovery matrix. The C++ `RecoveryTest` fixture
+//! defaults `reuse_logs = true`; our port splits that into two flags
+//! (`reuse_logs` and `reuse_manifest`, both defaulting to FALSE), so the tests
+//! set them explicitly to mirror the C++ "reuse on" default. All file-level
+//! inspection (counting log/table files, resolving the live MANIFEST) is done
+//! through the public `Env` API against a shared `MemEnv`.
+//!
+//! Adaptation notes:
+//!   * `DBImpl::TEST_CompactMemTable()` -> `flush()` + `maybe_compact()`.
+//!   * `MakeLogFile` (fabricating a raw WAL with the internal `log::Writer`) is
+//!     not reachable through the public API, so `MultipleLogFiles` is not ported
+//!     here (its multi-WAL recovery path is covered indirectly by the reopen
+//!     cases and the db_model oracle). See the report.
+//!   * `CanAppend()` is always true for `MemEnv` (it implements
+//!     `open_appendable_file`), so the C++ "skip if !CanAppend" guards are
+//!     dropped.
+
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+use rusty_leveldb::env::Env;
+use rusty_leveldb::{CompactionMode, MemEnv, Options, DB};
+
+const DBNAME: &str = "recovery_test";
+
+fn base_options(env: Arc<MemEnv>) -> Options {
+    Options {
+        env,
+        create_if_missing: true,
+        reuse_logs: true,
+        reuse_manifest: true,
+        // Inline keeps flush/compaction synchronous and deterministic.
+        compaction_mode: CompactionMode::Inline,
+        ..Options::default()
+    }
+}
+
+// --- File-level inspection helpers (via the public Env) ---------------------
+
+/// Returns the numbers of all files in the DB directory whose name ends with
+/// `.<ext>` (e.g. "log", "ldb").
+fn files_with_ext(env: &MemEnv, ext: &str) -> Vec<u64> {
+    let suffix = format!(".{}", ext);
+    let mut out = vec![];
+    for child in env.children(Path::new(DBNAME)).unwrap() {
+        let name = child.to_string_lossy().to_string();
+        if let Some(stem) = name.strip_suffix(&suffix) {
+            if let Ok(n) = stem.parse::<u64>() {
+                out.push(n);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+fn num_logs(env: &MemEnv) -> usize {
+    files_with_ext(env, "log").len()
+}
+
+fn num_tables(env: &MemEnv) -> usize {
+    files_with_ext(env, "ldb").len()
+}
+
+fn first_log_file(env: &MemEnv) -> u64 {
+    files_with_ext(env, "log")[0]
+}
+
+/// Reads CURRENT and returns the absolute path of the live MANIFEST file.
+fn manifest_file_name(env: &MemEnv) -> String {
+    let mut current = String::new();
+    env.open_sequential_file(&Path::new(DBNAME).join("CURRENT"))
+        .unwrap()
+        .read_to_string(&mut current)
+        .unwrap();
+    let current = current.trim_end_matches('\n');
+    format!("{}/{}", DBNAME, current)
+}
+
+fn file_size(env: &MemEnv, fname: &str) -> usize {
+    env.size_of(Path::new(fname)).unwrap()
+}
+
+// --- Test harness -----------------------------------------------------------
+
+struct Harness {
+    env: Arc<MemEnv>,
+    db: Option<DB>,
+}
+
+impl Harness {
+    fn new() -> Harness {
+        let env = Arc::new(MemEnv::new());
+        let db = DB::open(DBNAME, base_options(env.clone())).unwrap();
+        Harness { env, db: Some(db) }
+    }
+
+    fn close(&mut self) {
+        self.db = None;
+    }
+
+    fn open_opts(&mut self, opts: Options) {
+        self.close();
+        self.db = Some(DB::open(DBNAME, opts).unwrap());
+    }
+
+    fn open(&mut self) {
+        let opts = base_options(self.env.clone());
+        self.open_opts(opts);
+        // The C++ Open() asserts exactly one live log file after recovery.
+        assert_eq!(1, num_logs(&self.env), "expected exactly one log file");
+    }
+
+    fn put(&self, k: &[u8], v: &[u8]) {
+        self.db.as_ref().unwrap().put(k, v).unwrap();
+    }
+
+    /// Mirrors the C++ Get: returns "NOT_FOUND" as bytes when absent.
+    fn get(&self, k: &[u8]) -> Vec<u8> {
+        match self.db.as_ref().unwrap().get(k) {
+            Some(v) => v,
+            None => b"NOT_FOUND".to_vec(),
+        }
+    }
+
+    fn compact_memtable(&self) {
+        let db = self.db.as_ref().unwrap();
+        db.flush().unwrap();
+        db.maybe_compact().unwrap();
+    }
+}
+
+// --- Tests ------------------------------------------------------------------
+
+#[test]
+fn manifest_reused() {
+    let mut h = Harness::new();
+    h.put(b"foo", b"bar");
+    h.close();
+    let old_manifest = manifest_file_name(&h.env);
+    h.open();
+    assert_eq!(old_manifest, manifest_file_name(&h.env));
+    assert_eq!(h.get(b"foo"), b"bar");
+    h.open();
+    assert_eq!(old_manifest, manifest_file_name(&h.env));
+    assert_eq!(h.get(b"foo"), b"bar");
+}
+
+#[test]
+fn large_manifest_compacted() {
+    let mut h = Harness::new();
+    h.put(b"foo", b"bar");
+    h.close();
+    let old_manifest = manifest_file_name(&h.env);
+
+    // Pad the manifest with zeroes to make it very big (> 3MiB).
+    {
+        let len = file_size(&h.env, &old_manifest);
+        let mut f = h
+            .env
+            .open_appendable_file(Path::new(&old_manifest))
+            .unwrap();
+        let zeroes = vec![0u8; 3 * 1048576 - len];
+        f.write_all(&zeroes).unwrap();
+        f.flush().unwrap();
+    }
+
+    h.open();
+    let new_manifest = manifest_file_name(&h.env);
+    assert_ne!(old_manifest, new_manifest, "manifest must be rewritten");
+    assert!(
+        file_size(&h.env, &new_manifest) < 10000,
+        "new manifest should be small, got {}",
+        file_size(&h.env, &new_manifest)
+    );
+    assert_eq!(h.get(b"foo"), b"bar");
+
+    h.open();
+    assert_eq!(new_manifest, manifest_file_name(&h.env));
+    assert_eq!(h.get(b"foo"), b"bar");
+}
+
+#[test]
+fn no_log_files() {
+    let mut h = Harness::new();
+    h.put(b"foo", b"bar");
+
+    // Remove all log files (close first so they are not held open).
+    h.close();
+    let logs = files_with_ext(&h.env, "log");
+    assert_eq!(1, logs.len());
+    for n in &logs {
+        h.env
+            .delete(&Path::new(DBNAME).join(format!("{:06}.log", n)))
+            .unwrap();
+    }
+
+    h.open();
+    assert_eq!(h.get(b"foo"), b"NOT_FOUND");
+    h.open();
+    assert_eq!(h.get(b"foo"), b"NOT_FOUND");
+}
+
+#[test]
+fn log_file_reuse() {
+    let mut h = Harness::new();
+    for i in 0..2 {
+        h.put(b"foo", b"bar");
+        if i == 0 {
+            // Compact to ensure the current log is empty.
+            h.compact_memtable();
+        }
+        h.close();
+        assert_eq!(1, num_logs(&h.env));
+        let number = first_log_file(&h.env);
+        let sz = file_size(&h.env, &format!("{}/{:06}.log", DBNAME, number));
+        if i == 0 {
+            assert_eq!(0, sz, "log should be empty after compaction");
+        } else {
+            assert!(sz > 0, "log should be non-empty");
+        }
+        h.open();
+        assert_eq!(1, num_logs(&h.env));
+        assert_eq!(number, first_log_file(&h.env), "did not reuse log file");
+        assert_eq!(h.get(b"foo"), b"bar");
+        h.open();
+        assert_eq!(1, num_logs(&h.env));
+        assert_eq!(number, first_log_file(&h.env), "did not reuse log file");
+        assert_eq!(h.get(b"foo"), b"bar");
+    }
+}
+
+#[test]
+fn multiple_mem_tables() {
+    let mut h = Harness::new();
+    const NUM: usize = 1000;
+    for i in 0..NUM {
+        let buf = format!("{:050}", i).into_bytes();
+        h.put(&buf, &buf);
+    }
+    assert_eq!(0, num_tables(&h.env));
+    h.close();
+    assert_eq!(0, num_tables(&h.env));
+    assert_eq!(1, num_logs(&h.env));
+    let old_log_file = first_log_file(&h.env);
+
+    // Force creation of multiple memtables by reducing the write buffer size.
+    let opts = Options {
+        write_buffer_size: (NUM * 100) / 2,
+        ..base_options(h.env.clone())
+    };
+    h.open_opts(opts);
+    assert!(2 <= num_tables(&h.env), "expected >= 2 tables");
+    assert_eq!(1, num_logs(&h.env));
+    assert_ne!(old_log_file, first_log_file(&h.env), "must not reuse log");
+    for i in 0..NUM {
+        let buf = format!("{:050}", i).into_bytes();
+        assert_eq!(h.get(&buf), buf, "mismatch at {}", i);
+    }
+}
+
+#[test]
+fn manifest_missing() {
+    let mut h = Harness::new();
+    h.put(b"foo", b"bar");
+    h.close();
+
+    let manifest = manifest_file_name(&h.env);
+    h.env.delete(Path::new(&manifest)).unwrap();
+
+    // Opening with the MANIFEST removed must fail (Corruption in C++).
+    let res = DB::open(DBNAME, base_options(h.env.clone()));
+    assert!(res.is_err(), "open must fail when MANIFEST is missing");
+}

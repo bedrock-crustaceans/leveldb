@@ -279,9 +279,16 @@ impl VersionSet {
         for level in 0..NUM_LEVELS {
             for f in &vg.files[level] {
                 let fg = f.read().unwrap();
-                if self.opt.cmp.cmp(&fg.largest, key) <= Ordering::Equal {
+                // fg.largest/smallest and `key` are INTERNAL keys; they must be compared with the
+                // internal-key comparator, exactly like C++ VersionSet::ApproximateOffsetOf
+                // (version_set.cc, uses icmp_). Comparing them with the raw user comparator
+                // (self.opt.cmp) treated the 8-byte tag as ordinary key bytes: for a range limit at
+                // the file's largest user key the MAX_SEQUENCE lookup tag compared *greater*
+                // bytewise, so the whole file size was added instead of the in-table offset of
+                // that key's block (found by porting db_test.cc ApproximateSizes_MixOfSmallAndLarge).
+                if self.cmp.cmp(&fg.largest, key) <= Ordering::Equal {
                     offset += fg.size;
-                } else if self.opt.cmp.cmp(&fg.smallest, key) == Ordering::Greater {
+                } else if self.cmp.cmp(&fg.smallest, key) == Ordering::Greater {
                     if level > 0 {
                         break;
                     }
@@ -1529,8 +1536,13 @@ mod tests {
                 232,
                 vs.approximate_offset(&v, LookupKey::new(b"bab", 9000).internal_key())
             );
+            // 917, not 1134: approximate_offset now compares internal keys with the
+            // internal-key comparator (like C++ VersionSet::ApproximateOffsetOf). The lookup
+            // "fab"@9000 sorts BEFORE the stored "fab"@<lower-seq> entry, so the file whose
+            // largest key is "fab" contributes only the in-table offset of that key's block,
+            // not its full file size (the old 1134 baked in the raw user-comparator bug).
             assert_eq!(
-                1134,
+                917,
                 vs.approximate_offset(&v, LookupKey::new(b"fab", 9000).internal_key())
             );
         }

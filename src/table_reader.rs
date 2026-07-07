@@ -54,8 +54,17 @@ impl Table {
     ) -> Result<Table> {
         let footer = read_footer(&*file, size)?;
         let indexblock = table_block::read_table_block(opt.clone(), &*file, &footer.index)?;
-        let metaindexblock =
-            table_block::read_table_block(opt.clone(), &*file, &footer.meta_index)?;
+        // The metaindex block's keys are raw strings ("filter.<name>"), NOT internal keys, and
+        // must always be compared bytewise regardless of the table's comparator. C++ does the same
+        // (table/table.cc ReadMeta uses BytewiseComparator()). Reading it with the table's
+        // InternalKeyCmp used to strip the last 8 bytes as a fake tag and feed the rest to the
+        // user comparator -- harmlessly wrong with DefaultCmp, but corrupting/panicking with a
+        // custom comparator (found by porting db_test.cc CustomComparator).
+        let metaopt = Options {
+            cmp: Arc::new(crate::cmp::DefaultCmp),
+            ..opt.clone()
+        };
+        let metaindexblock = table_block::read_table_block(metaopt, &*file, &footer.meta_index)?;
 
         let filter_block_reader = Table::read_filter_block(&metaindexblock, &*file, &opt)?;
         let cache_id = block_cache.write().unwrap().new_cache_id();

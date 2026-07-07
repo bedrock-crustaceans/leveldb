@@ -1241,4 +1241,174 @@ mod tests {
             &[7, 0, 1]
         ));
     }
+
+    // -----------------------------------------------------------------------
+    // Port of C++ db/version_set_test.cc FindFileTest.
+    //
+    // The C++ harness `Add(smallest, largest, smallest_seq=100, largest_seq=100)`
+    // maps to `new_file`. `Find(key)` builds an InternalKey at seq 100 and calls
+    // FindFile, returning files.size() when not found (our `find_file` returns
+    // None in that case). `Overlaps(smallest, largest)` uses nullptr to mean an
+    // unbounded boundary; our helpers `key_is_before/after_file` treat an empty
+    // user key as unbounded, so we pass `b""` for nullptr. The `disjoint`
+    // parameter selects between `some_file_overlaps_range_disjoint` (default,
+    // sorted non-overlapping files) and `some_file_overlaps_range`.
+    // -----------------------------------------------------------------------
+
+    fn ff_cmp() -> InternalKeyCmp {
+        InternalKeyCmp(Arc::new(DefaultCmp))
+    }
+
+    fn ff_find(files: &[FileMetaHandle], key: &[u8]) -> usize {
+        let cmp = ff_cmp();
+        let target = LookupKey::new(key, 100);
+        find_file(&cmp, files, target.internal_key()).unwrap_or(files.len())
+    }
+
+    /// Overlaps with `disjoint_sorted_files_ = true` (the FindFileTest default).
+    fn ff_overlaps(files: &[FileMetaHandle], smallest: &[u8], largest: &[u8]) -> bool {
+        some_file_overlaps_range_disjoint(&ff_cmp(), files, smallest, largest)
+    }
+
+    /// Overlaps with `disjoint_sorted_files_ = false` (OverlappingFiles case).
+    fn ff_overlaps_nondisjoint(files: &[FileMetaHandle], smallest: &[u8], largest: &[u8]) -> bool {
+        some_file_overlaps_range(&ff_cmp(), files, smallest, largest)
+    }
+
+    #[test]
+    fn test_find_file_empty() {
+        let files: Vec<FileMetaHandle> = vec![];
+        assert_eq!(0, ff_find(&files, b"foo"));
+        assert!(!ff_overlaps(&files, b"a", b"z"));
+        assert!(!ff_overlaps(&files, b"", b"z"));
+        assert!(!ff_overlaps(&files, b"a", b""));
+        assert!(!ff_overlaps(&files, b"", b""));
+    }
+
+    #[test]
+    fn test_find_file_single() {
+        let files = vec![new_file(1, b"p", 100, b"q", 100)];
+        assert_eq!(0, ff_find(&files, b"a"));
+        assert_eq!(0, ff_find(&files, b"p"));
+        assert_eq!(0, ff_find(&files, b"p1"));
+        assert_eq!(0, ff_find(&files, b"q"));
+        assert_eq!(1, ff_find(&files, b"q1"));
+        assert_eq!(1, ff_find(&files, b"z"));
+
+        assert!(!ff_overlaps(&files, b"a", b"b"));
+        assert!(!ff_overlaps(&files, b"z1", b"z2"));
+        assert!(ff_overlaps(&files, b"a", b"p"));
+        assert!(ff_overlaps(&files, b"a", b"q"));
+        assert!(ff_overlaps(&files, b"a", b"z"));
+        assert!(ff_overlaps(&files, b"p", b"p1"));
+        assert!(ff_overlaps(&files, b"p", b"q"));
+        assert!(ff_overlaps(&files, b"p", b"z"));
+        assert!(ff_overlaps(&files, b"p1", b"p2"));
+        assert!(ff_overlaps(&files, b"p1", b"z"));
+        assert!(ff_overlaps(&files, b"q", b"q"));
+        assert!(ff_overlaps(&files, b"q", b"q1"));
+
+        assert!(!ff_overlaps(&files, b"", b"j"));
+        assert!(!ff_overlaps(&files, b"r", b""));
+        assert!(ff_overlaps(&files, b"", b"p"));
+        assert!(ff_overlaps(&files, b"", b"p1"));
+        assert!(ff_overlaps(&files, b"q", b""));
+        assert!(ff_overlaps(&files, b"", b""));
+    }
+
+    #[test]
+    fn test_find_file_multiple() {
+        let files = vec![
+            new_file(1, b"150", 100, b"200", 100),
+            new_file(2, b"200", 100, b"250", 100),
+            new_file(3, b"300", 100, b"350", 100),
+            new_file(4, b"400", 100, b"450", 100),
+        ];
+        assert_eq!(0, ff_find(&files, b"100"));
+        assert_eq!(0, ff_find(&files, b"150"));
+        assert_eq!(0, ff_find(&files, b"151"));
+        assert_eq!(0, ff_find(&files, b"199"));
+        assert_eq!(0, ff_find(&files, b"200"));
+        assert_eq!(1, ff_find(&files, b"201"));
+        assert_eq!(1, ff_find(&files, b"249"));
+        assert_eq!(1, ff_find(&files, b"250"));
+        assert_eq!(2, ff_find(&files, b"251"));
+        assert_eq!(2, ff_find(&files, b"299"));
+        assert_eq!(2, ff_find(&files, b"300"));
+        assert_eq!(2, ff_find(&files, b"349"));
+        assert_eq!(2, ff_find(&files, b"350"));
+        assert_eq!(3, ff_find(&files, b"351"));
+        assert_eq!(3, ff_find(&files, b"400"));
+        assert_eq!(3, ff_find(&files, b"450"));
+        assert_eq!(4, ff_find(&files, b"451"));
+
+        assert!(!ff_overlaps(&files, b"100", b"149"));
+        assert!(!ff_overlaps(&files, b"251", b"299"));
+        assert!(!ff_overlaps(&files, b"451", b"500"));
+        assert!(!ff_overlaps(&files, b"351", b"399"));
+
+        assert!(ff_overlaps(&files, b"100", b"150"));
+        assert!(ff_overlaps(&files, b"100", b"200"));
+        assert!(ff_overlaps(&files, b"100", b"300"));
+        assert!(ff_overlaps(&files, b"100", b"400"));
+        assert!(ff_overlaps(&files, b"100", b"500"));
+        assert!(ff_overlaps(&files, b"375", b"400"));
+        assert!(ff_overlaps(&files, b"450", b"450"));
+        assert!(ff_overlaps(&files, b"450", b"500"));
+    }
+
+    #[test]
+    fn test_find_file_multiple_null_boundaries() {
+        let files = vec![
+            new_file(1, b"150", 100, b"200", 100),
+            new_file(2, b"200", 100, b"250", 100),
+            new_file(3, b"300", 100, b"350", 100),
+            new_file(4, b"400", 100, b"450", 100),
+        ];
+        assert!(!ff_overlaps(&files, b"", b"149"));
+        assert!(!ff_overlaps(&files, b"451", b""));
+        assert!(ff_overlaps(&files, b"", b""));
+        assert!(ff_overlaps(&files, b"", b"150"));
+        assert!(ff_overlaps(&files, b"", b"199"));
+        assert!(ff_overlaps(&files, b"", b"200"));
+        assert!(ff_overlaps(&files, b"", b"201"));
+        assert!(ff_overlaps(&files, b"", b"400"));
+        assert!(ff_overlaps(&files, b"", b"800"));
+        assert!(ff_overlaps(&files, b"100", b""));
+        assert!(ff_overlaps(&files, b"200", b""));
+        assert!(ff_overlaps(&files, b"449", b""));
+        assert!(ff_overlaps(&files, b"450", b""));
+    }
+
+    #[test]
+    fn test_find_file_overlap_sequence_checks() {
+        // Single file with smallest_seq=5000, largest_seq=3000.
+        let files = vec![new_file(1, b"200", 5000, b"200", 3000)];
+        assert!(!ff_overlaps(&files, b"199", b"199"));
+        assert!(!ff_overlaps(&files, b"201", b"300"));
+        assert!(ff_overlaps(&files, b"200", b"200"));
+        assert!(ff_overlaps(&files, b"190", b"200"));
+        assert!(ff_overlaps(&files, b"200", b"210"));
+    }
+
+    #[test]
+    fn test_find_file_overlapping_files() {
+        // disjoint_sorted_files_ = false
+        let files = vec![
+            new_file(1, b"150", 100, b"600", 100),
+            new_file(2, b"400", 100, b"500", 100),
+        ];
+        assert!(!ff_overlaps_nondisjoint(&files, b"100", b"149"));
+        assert!(!ff_overlaps_nondisjoint(&files, b"601", b"700"));
+        assert!(ff_overlaps_nondisjoint(&files, b"100", b"150"));
+        assert!(ff_overlaps_nondisjoint(&files, b"100", b"200"));
+        assert!(ff_overlaps_nondisjoint(&files, b"100", b"300"));
+        assert!(ff_overlaps_nondisjoint(&files, b"100", b"400"));
+        assert!(ff_overlaps_nondisjoint(&files, b"100", b"500"));
+        assert!(ff_overlaps_nondisjoint(&files, b"375", b"400"));
+        assert!(ff_overlaps_nondisjoint(&files, b"450", b"450"));
+        assert!(ff_overlaps_nondisjoint(&files, b"450", b"500"));
+        assert!(ff_overlaps_nondisjoint(&files, b"450", b"700"));
+        assert!(ff_overlaps_nondisjoint(&files, b"600", b"700"));
+    }
 }
