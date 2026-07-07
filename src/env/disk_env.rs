@@ -1,7 +1,7 @@
 use crate::env::{path_to_str, Env, FileLock, Logger, RandomAccess, WritableFile};
-use crate::env_common::{micros, sleep_for};
-use crate::error::{err, Result, Status, StatusCode};
-use crate::types::{share, Shared};
+use crate::env::env_common::{micros, sleep_for};
+use crate::util::error::{err, Result, Status, StatusCode};
+use crate::util::types::{share, Shared};
 use fs2::FileExt;
 
 use std::collections::HashMap;
@@ -462,12 +462,12 @@ mod tests {
         assert!(!env.exists(name).unwrap());
 
         match env.open_random_access_file(name) {
-            Err(e) => assert_eq!(e.code, crate::error::StatusCode::NotFound),
+            Err(e) => assert_eq!(e.code, crate::util::error::StatusCode::NotFound),
             Ok(_) => panic!("expected NotFound error"),
         }
 
         match env.open_sequential_file(name) {
-            Err(e) => assert_eq!(e.code, crate::error::StatusCode::NotFound),
+            Err(e) => assert_eq!(e.code, crate::util::error::StatusCode::NotFound),
             Ok(_) => panic!("expected NotFound error"),
         }
     }

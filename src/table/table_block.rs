@@ -1,13 +1,13 @@
-use crate::block::Block;
-use crate::blockhandle::BlockHandle;
-use crate::crc;
+use crate::table::block::Block;
+use crate::table::blockhandle::BlockHandle;
+use crate::util::crc;
 use crate::env::RandomAccess;
-use crate::error::{err, Result, StatusCode};
-use crate::filter;
-use crate::filter_block::FilterBlockReader;
+use crate::util::error::{err, Result, StatusCode};
+use crate::table::filter;
+use crate::table::filter_block::FilterBlockReader;
 use crate::log::unmask_crc;
 use crate::options::Options;
-use crate::table_builder;
+use crate::table::table_builder;
 
 use integer_encoding::FixedInt;
 use std::sync::Arc;

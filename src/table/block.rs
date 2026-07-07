@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use crate::options::Options;
-use crate::types::LdbIterator;
+use crate::util::types::LdbIterator;
 
 use integer_encoding::FixedInt;
 use integer_encoding::VarInt;
@@ -411,10 +411,10 @@ impl LdbIterator for BlockIter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block_builder::BlockBuilder;
+    use crate::table::block_builder::BlockBuilder;
     use crate::options;
-    use crate::test_util::{test_iterator_properties, LdbIteratorIter};
-    use crate::types::{current_key_val, LdbIterator};
+    use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
+    use crate::util::types::{current_key_val, LdbIterator};
 
     fn get_data() -> Vec<(&'static [u8], &'static [u8])> {
         vec![
@@ -747,7 +747,7 @@ mod tests {
     fn test_cpp_port_block_randomized_model() {
         use crate::rand::rngs::StdRng;
         use crate::rand::{RngCore, SeedableRng};
-        use crate::test_util::test_iterator_matches_model;
+        use crate::util::test_util::test_iterator_matches_model;
         use std::collections::BTreeMap;
 
         let mut rnd = StdRng::seed_from_u64(0x5eed_1234);
@@ -784,9 +784,9 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     use super::*;
-    use crate::block_builder::BlockBuilder;
+    use crate::table::block_builder::BlockBuilder;
     use crate::options;
-    use crate::types::LdbIterator;
+    use crate::util::types::LdbIterator;
     use proptest::prelude::*;
 
     /// Upper bound on iterations to detect infinite loops.

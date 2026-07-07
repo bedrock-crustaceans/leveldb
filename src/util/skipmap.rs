@@ -1,7 +1,7 @@
-use crate::cmp::{Cmp, MemtableKeyCmp};
+use crate::util::cmp::{Cmp, MemtableKeyCmp};
 use crate::rand::rngs::StdRng;
 use crate::rand::{RngCore, SeedableRng};
-use crate::types::LdbIterator;
+use crate::util::types::LdbIterator;
 
 use std::cmp::Ordering;
 use std::mem::size_of;
@@ -486,10 +486,10 @@ impl LdbIterator for SkipMapIter {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::cmp::MemtableKeyCmp;
+    use crate::util::cmp::MemtableKeyCmp;
     use crate::options;
-    use crate::test_util::{test_iterator_properties, LdbIteratorIter};
-    use crate::types::current_key_val;
+    use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
+    use crate::util::types::current_key_val;
 
     pub fn make_skipmap() -> SkipMap {
         let skm = SkipMap::new(options::for_test().cmp);

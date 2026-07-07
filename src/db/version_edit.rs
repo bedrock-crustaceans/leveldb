@@ -1,6 +1,6 @@
-use crate::error::{err, Result, StatusCode};
-use crate::key_types::InternalKey;
-use crate::types::{FileMetaData, FileNum, SequenceNumber};
+use crate::util::error::{err, Result, StatusCode};
+use crate::util::key_types::InternalKey;
+use crate::util::types::{FileMetaData, FileNum, SequenceNumber};
 
 use integer_encoding::{VarIntReader, VarIntWriter};
 
@@ -311,8 +311,8 @@ mod tests {
     use super::CompactionPointer;
     use super::VersionEdit;
 
-    use crate::cmp::{Cmp, DefaultCmp};
-    use crate::types::FileMetaData;
+    use crate::util::cmp::{Cmp, DefaultCmp};
+    use crate::util::types::FileMetaData;
 
     #[test]
     fn test_version_edit_encode_decode() {
@@ -422,8 +422,8 @@ mod tests {
 
     #[test]
     fn test_cpp_port_version_edit_encode_decode() {
-        use crate::key_types::LookupKey;
-        use crate::key_types::ValueType;
+        use crate::util::key_types::LookupKey;
+        use crate::util::key_types::ValueType;
         use std::sync::atomic::AtomicUsize;
 
         const K_BIG: u64 = 1u64 << 50;

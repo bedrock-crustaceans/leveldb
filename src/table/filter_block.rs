@@ -1,5 +1,5 @@
-use crate::block::BlockContents;
-use crate::filter::BoxedFilterPolicy;
+use crate::table::block::BlockContents;
+use crate::table::filter::BoxedFilterPolicy;
 
 use std::sync::Arc;
 
@@ -217,7 +217,7 @@ mod tests {
     use super::get_filter_index;
     use super::FILTER_BASE_LOG2;
     use super::*;
-    use crate::filter::BloomPolicy;
+    use crate::table::filter::BloomPolicy;
 
     #[test]
     fn test_filter_index() {
@@ -343,7 +343,7 @@ mod tests {
     }
 
     struct TestHashFilter;
-    impl crate::filter::FilterPolicy for TestHashFilter {
+    impl crate::table::filter::FilterPolicy for TestHashFilter {
         fn name(&self) -> &'static str {
             "TestHashFilter"
         }
@@ -481,7 +481,7 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     use super::*;
-    use crate::filter::BloomPolicy;
+    use crate::table::filter::BloomPolicy;
     use proptest::prelude::*;
 
     proptest! {

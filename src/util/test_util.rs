@@ -1,5 +1,5 @@
-use crate::cmp::{Cmp, DefaultCmp};
-use crate::types::{current_key_val, LdbIterator};
+use crate::util::cmp::{Cmp, DefaultCmp};
+use crate::util::types::{current_key_val, LdbIterator};
 
 use std::cmp::Ordering;
 

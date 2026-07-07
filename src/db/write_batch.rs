@@ -1,8 +1,8 @@
-use crate::error::{err, Result, StatusCode};
+use crate::util::error::{err, Result, StatusCode};
 use crate::integer_encoding::{FixedInt, VarInt, VarIntWriter};
-use crate::key_types::ValueType;
-use crate::memtable::MemTable;
-use crate::types::SequenceNumber;
+use crate::util::key_types::ValueType;
+use crate::db::memtable::MemTable;
+use crate::util::types::SequenceNumber;
 
 use std::io::Write;
 
@@ -368,7 +368,7 @@ mod tests {
             // Only valid records before the bad tag may have been added; the bad
             // "deletion" must NOT be present.
             assert!(mt
-                .get(&crate::key_types::LookupKey::new(b"bad", 100))
+                .get(&crate::util::key_types::LookupKey::new(b"bad", 100))
                 .0
                 .is_none());
         }
@@ -419,8 +419,8 @@ mod tests {
     /// the header count claims (the latter can't actually happen given
     /// insert_into_memtable's own count check, but mirrors the C++ structure).
     fn print_contents(b: &WriteBatch) -> String {
-        use crate::key_types::parse_internal_key;
-        use crate::types::LdbIterator;
+        use crate::util::key_types::parse_internal_key;
+        use crate::util::types::LdbIterator;
 
         let mt = memtable_for_test();
         let insert_result = b.insert_into_memtable(b.sequence(), &mt);
@@ -571,7 +571,7 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     use super::*;
-    use crate::memtable::MemTable;
+    use crate::db::memtable::MemTable;
     use crate::options;
     use proptest::prelude::*;
 

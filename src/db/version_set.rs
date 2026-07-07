@@ -1,16 +1,16 @@
-use crate::cmp::{Cmp, InternalKeyCmp};
+use crate::util::cmp::{Cmp, InternalKeyCmp};
 use crate::env::{Env, WritableFile};
-use crate::error::{err, Result, StatusCode};
-use crate::key_types::{parse_internal_key, InternalKey, UserKey};
+use crate::util::error::{err, Result, StatusCode};
+use crate::util::key_types::{parse_internal_key, InternalKey, UserKey};
 use crate::log::{LogReader, LogWriter};
-use crate::merging_iter::MergingIter;
+use crate::util::merging_iter::MergingIter;
 use crate::options::Options;
-use crate::table_cache::TableCache;
-use crate::types::{
+use crate::db::table_cache::TableCache;
+use crate::util::types::{
     parse_file_name, share, FileMetaData, FileNum, FileType, LdbIterator, Shared, NUM_LEVELS,
 };
-use crate::version::{new_version_iter, total_size, FileMetaHandle, Version};
-use crate::version_edit::VersionEdit;
+use crate::db::version::{new_version_iter, total_size, FileMetaHandle, Version};
+use crate::db::version_edit::VersionEdit;
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -1167,13 +1167,13 @@ fn add_boundary_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache::Cache;
-    use crate::cmp::DefaultCmp;
-    use crate::key_types::LookupKey;
+    use crate::util::cache::Cache;
+    use crate::util::cmp::DefaultCmp;
+    use crate::util::key_types::LookupKey;
     use crate::options;
-    use crate::test_util::LdbIteratorIter;
-    use crate::types::FileMetaData;
-    use crate::version::testutil::make_version;
+    use crate::util::test_util::LdbIteratorIter;
+    use crate::util::types::FileMetaData;
+    use crate::db::version::testutil::make_version;
 
     fn example_files() -> Vec<FileMetaHandle> {
         let f1 = FileMetaData {
@@ -1707,24 +1707,24 @@ mod tests {
     // TableFileName/InfoLogFileName are covered in table_cache.rs / db_impl.rs's own tests.
     #[test]
     fn test_cpp_port_filename_construction_manifest_temp_current() {
-        use crate::types::parse_file_name;
+        use crate::util::types::parse_file_name;
 
         let fname = manifest_file_name("foo", 2);
         assert_eq!(fname.parent().unwrap(), Path::new("foo"));
         let (num, typ) = parse_file_name(fname.file_name().unwrap()).unwrap();
         assert_eq!(num, 2);
-        assert_eq!(typ, crate::types::FileType::Descriptor);
+        assert_eq!(typ, crate::util::types::FileType::Descriptor);
 
         let fname = temp_file_name("tmp", 999);
         assert_eq!(fname.parent().unwrap(), Path::new("tmp"));
         let (num, typ) = parse_file_name(fname.file_name().unwrap()).unwrap();
         assert_eq!(num, 999);
-        assert_eq!(typ, crate::types::FileType::Temp);
+        assert_eq!(typ, crate::util::types::FileType::Temp);
 
         let fname = current_file_name("foo");
         assert_eq!(fname.parent().unwrap(), Path::new("foo"));
         let (num, typ) = parse_file_name(fname.file_name().unwrap()).unwrap();
         assert_eq!(num, 0);
-        assert_eq!(typ, crate::types::FileType::Current);
+        assert_eq!(typ, crate::util::types::FileType::Current);
     }
 }

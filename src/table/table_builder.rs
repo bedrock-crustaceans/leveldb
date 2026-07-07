@@ -1,13 +1,13 @@
-use crate::block::BlockContents;
-use crate::block_builder::BlockBuilder;
-use crate::blockhandle::BlockHandle;
-use crate::cmp::InternalKeyCmp;
-use crate::compressor::{self, Compressor, CompressorId};
-use crate::crc;
-use crate::error::{err, Result, StatusCode};
-use crate::filter::{InternalFilterPolicy, NoFilterPolicy};
-use crate::filter_block::FilterBlockBuilder;
-use crate::key_types::InternalKey;
+use crate::table::block::BlockContents;
+use crate::table::block_builder::BlockBuilder;
+use crate::table::blockhandle::BlockHandle;
+use crate::util::cmp::InternalKeyCmp;
+use crate::util::compressor::{self, Compressor, CompressorId};
+use crate::util::crc;
+use crate::util::error::{err, Result, StatusCode};
+use crate::table::filter::{InternalFilterPolicy, NoFilterPolicy};
+use crate::table::filter_block::FilterBlockBuilder;
+use crate::util::key_types::InternalKey;
 use crate::log::mask_crc;
 use crate::options::Options;
 
@@ -319,7 +319,7 @@ impl<Dst: Write> TableBuilder<Dst> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blockhandle::BlockHandle;
+    use crate::table::blockhandle::BlockHandle;
     use crate::options;
 
     #[test]
@@ -402,7 +402,7 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(
             result.unwrap_err().code,
-            crate::error::StatusCode::InvalidArgument
+            crate::util::error::StatusCode::InvalidArgument
         );
     }
 }

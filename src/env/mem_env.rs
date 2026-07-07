@@ -1,8 +1,8 @@
 //! An in-memory implementation of Env.
 
 use crate::env::{path_to_str, path_to_string, Env, FileLock, Logger, RandomAccess, WritableFile};
-use crate::env_common::{micros, sleep_for};
-use crate::error::{err, Result, StatusCode};
+use crate::env::env_common::{micros, sleep_for};
+use crate::util::error::{err, Result, StatusCode};
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;

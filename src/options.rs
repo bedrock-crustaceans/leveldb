@@ -1,11 +1,12 @@
-use crate::cmp::{Cmp, DefaultCmp};
-use crate::compressor::{self, Compressor, CompressorId};
+use crate::util::cmp::{Cmp, DefaultCmp};
+use crate::util::compressor::{self, Compressor, CompressorId};
 use crate::env::Env;
-use crate::infolog::{self, Logger};
-use crate::mem_env::MemEnv;
-use crate::types::{share, Shared};
+use crate::db::infolog::{self, Logger};
+use crate::env::mem_env::MemEnv;
+use crate::util::types::{share, Shared};
 use crate::Result;
-use crate::{filter, Status, StatusCode};
+use crate::table::filter;
+use crate::{Status, StatusCode};
 
 use std::default::Default;
 use std::sync::Arc;
@@ -98,10 +99,10 @@ pub struct Options {
 }
 
 #[cfg(feature = "fs")]
-type DefaultEnv = crate::disk_env::PosixDiskEnv;
+type DefaultEnv = crate::env::disk_env::PosixDiskEnv;
 
 #[cfg(not(feature = "fs"))]
-type DefaultEnv = crate::mem_env::MemEnv;
+type DefaultEnv = crate::env::mem_env::MemEnv;
 
 impl Default for Options {
     fn default() -> Options {

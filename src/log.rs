@@ -3,9 +3,9 @@
 //! A record is a bytestring: [checksum: uint32, length: uint16, type: uint8, data: [u8]]
 //! checksum is the crc32 sum of type and data; type is one of RecordType::{Full/First/Middle/Last}
 
-use crate::crc;
+use crate::util::crc;
 use crate::env::WritableFile;
-use crate::error::Result;
+use crate::util::error::Result;
 
 use std::io::{Read, Seek, SeekFrom, Write};
 

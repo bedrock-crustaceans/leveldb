@@ -1,9 +1,9 @@
-use crate::cmp::{Cmp, InternalKeyCmp};
-use crate::error::Result;
-use crate::key_types::{parse_internal_key, InternalKey, LookupKey, UserKey, ValueType};
-use crate::table_cache::TableCache;
-use crate::table_reader::TableIterator;
-use crate::types::{FileMetaData, FileNum, LdbIterator, Shared, MAX_SEQUENCE_NUMBER, NUM_LEVELS};
+use crate::util::cmp::{Cmp, InternalKeyCmp};
+use crate::util::error::Result;
+use crate::util::key_types::{parse_internal_key, InternalKey, LookupKey, UserKey, ValueType};
+use crate::db::table_cache::TableCache;
+use crate::table::table_reader::TableIterator;
+use crate::util::types::{FileMetaData, FileNum, LdbIterator, Shared, MAX_SEQUENCE_NUMBER, NUM_LEVELS};
 
 use std::cmp::Ordering;
 use std::default::Default;
@@ -663,14 +663,14 @@ fn some_file_overlaps_range(
 #[cfg(test)]
 pub mod testutil {
     use super::*;
-    use crate::cache::Cache;
-    use crate::cmp::DefaultCmp;
+    use crate::util::cache::Cache;
+    use crate::util::cmp::DefaultCmp;
     use crate::env::Env;
-    use crate::key_types::ValueType;
+    use crate::util::key_types::ValueType;
     use crate::options::{self, Options};
-    use crate::table_builder::TableBuilder;
-    use crate::table_cache::table_file_name;
-    use crate::types::{share, FileMetaData, FileNum};
+    use crate::table::table_builder::TableBuilder;
+    use crate::db::table_cache::table_file_name;
+    use crate::util::types::{share, FileMetaData, FileNum};
 
     use std::path::Path;
     use std::sync::atomic::AtomicUsize;
@@ -814,11 +814,11 @@ mod tests {
     use super::testutil::*;
     use super::*;
 
-    use crate::cmp::DefaultCmp;
-    use crate::error::Result;
-    use crate::merging_iter::MergingIter;
+    use crate::util::cmp::DefaultCmp;
+    use crate::util::error::Result;
+    use crate::util::merging_iter::MergingIter;
     use crate::options;
-    use crate::test_util::{test_iterator_properties, LdbIteratorIter};
+    use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
 
     #[test]
     fn test_version_concat_iter() {

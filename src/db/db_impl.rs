@@ -3,32 +3,32 @@
 
 #![allow(unused_attributes)]
 
-use crate::cache::Cache;
-use crate::db_iter::DBIterator;
+use crate::util::cache::Cache;
+use crate::db::db_iter::DBIterator;
 
-use crate::cmp::{Cmp, InternalKeyCmp};
+use crate::util::cmp::{Cmp, InternalKeyCmp};
 use crate::env::{Env, FileLock, WritableFile};
-use crate::error::{err, Result, Status, StatusCode};
-use crate::filter::{BoxedFilterPolicy, InternalFilterPolicy};
-use crate::infolog::Logger;
-use crate::key_types::{parse_internal_key, InternalKey, LookupKey, ValueType};
+use crate::util::error::{err, Result, Status, StatusCode};
+use crate::table::filter::{BoxedFilterPolicy, InternalFilterPolicy};
+use crate::db::infolog::Logger;
+use crate::util::key_types::{parse_internal_key, InternalKey, LookupKey, ValueType};
 use crate::log::{LogReader, LogWriter};
-use crate::memtable::MemTable;
-use crate::merging_iter::MergingIter;
+use crate::db::memtable::MemTable;
+use crate::util::merging_iter::MergingIter;
 use crate::options::{CompactionMode, Options};
-use crate::snapshot::{Snapshot, SnapshotList};
-use crate::table_builder::TableBuilder;
-use crate::table_cache::{table_file_name, TableCache};
-use crate::types::{
+use crate::db::snapshot::{Snapshot, SnapshotList};
+use crate::table::table_builder::TableBuilder;
+use crate::db::table_cache::{table_file_name, TableCache};
+use crate::util::types::{
     parse_file_name, share, FileMetaData, FileNum, FileType, LdbIterator, SequenceNumber, Shared,
     L0_SLOWDOWN_WRITES_TRIGGER, L0_STOP_WRITES_TRIGGER, MAX_SEQUENCE_NUMBER, NUM_LEVELS,
 };
-use crate::version::Version;
-use crate::version_edit::VersionEdit;
-use crate::version_set::{
+use crate::db::version::Version;
+use crate::db::version_edit::VersionEdit;
+use crate::db::version_set::{
     manifest_file_name, read_current_file, set_current_file, Compaction, VersionSet,
 };
-use crate::write_batch::WriteBatch;
+use crate::db::write_batch::WriteBatch;
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
@@ -1017,7 +1017,7 @@ impl DBInner {
             let v = current.read().unwrap();
             if let Ok(Some((value, stats))) = v.get(lkey.internal_key()) {
                 result = Some(value);
-                candidate = crate::version::charge_seek(stats);
+                candidate = crate::db::version::charge_seek(stats);
             }
         }
 
@@ -2392,7 +2392,7 @@ pub fn destroy_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
     let lockname = lock_file_name(dir);
     let lock = env.lock(&lockname)?;
 
-    let mut first_error: Option<crate::error::Status> = None;
+    let mut first_error: Option<crate::util::error::Status> = None;
 
     // Delete all recognized DB files except the lock file.
     for child in &children {
@@ -2719,7 +2719,7 @@ fn open_info_log<E: Env + ?Sized, P: AsRef<Path>>(env: &E, db: P) -> Logger {
 pub mod testutil {
     use super::*;
 
-    use crate::version::testutil::make_version;
+    use crate::db::version::testutil::make_version;
 
     /// build_db creates a database filled with the tables created by make_version().
     pub fn build_db() -> (DB, Options) {
@@ -2778,12 +2778,12 @@ mod tests {
     use super::testutil::{build_db, set_file_to_compact};
     use super::*;
 
-    use crate::error::Status;
-    use crate::key_types::LookupKey;
-    use crate::mem_env::MemEnv;
+    use crate::util::error::Status;
+    use crate::util::key_types::LookupKey;
+    use crate::env::mem_env::MemEnv;
     use crate::options;
-    use crate::test_util::LdbIteratorIter;
-    use crate::version::testutil::make_version;
+    use crate::util::test_util::LdbIteratorIter;
+    use crate::db::version::testutil::make_version;
 
     #[test]
     fn test_db_impl_open_info_log() {
@@ -4676,18 +4676,18 @@ mod tests {
     // version_set.rs, table/legacy-sst in table_cache.rs).
     #[test]
     fn test_cpp_port_filename_construction_log_lock() {
-        use crate::types::parse_file_name;
+        use crate::util::types::parse_file_name;
 
         let fname = log_file_name(Path::new("foo"), 192);
         assert_eq!(fname.parent().unwrap(), Path::new("foo"));
         let (num, typ) = parse_file_name(fname.file_name().unwrap()).unwrap();
         assert_eq!(num, 192);
-        assert_eq!(typ, crate::types::FileType::Log);
+        assert_eq!(typ, crate::util::types::FileType::Log);
 
         let fname = lock_file_name(Path::new("foo"));
         assert_eq!(fname.parent().unwrap(), Path::new("foo"));
         let (num, typ) = parse_file_name(fname.file_name().unwrap()).unwrap();
         assert_eq!(num, 0);
-        assert_eq!(typ, crate::types::FileType::DBLock);
+        assert_eq!(typ, crate::util::types::FileType::DBLock);
     }
 }

@@ -1,5 +1,5 @@
-use crate::cmp::Cmp;
-use crate::types::{current_key_val, Direction, LdbIterator};
+use crate::util::cmp::Cmp;
+use crate::util::types::{current_key_val, Direction, LdbIterator};
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -214,10 +214,10 @@ impl LdbIterator for MergingIter {
 mod tests {
     use super::*;
 
-    use crate::cmp::DefaultCmp;
-    use crate::skipmap::tests;
-    use crate::test_util::{test_iterator_properties, LdbIteratorIter, TestLdbIter};
-    use crate::types::{current_key_val, LdbIterator};
+    use crate::util::cmp::DefaultCmp;
+    use crate::util::skipmap::tests;
+    use crate::util::test_util::{test_iterator_properties, LdbIteratorIter, TestLdbIter};
+    use crate::util::types::{current_key_val, LdbIterator};
 
     #[test]
     fn test_merging_one() {

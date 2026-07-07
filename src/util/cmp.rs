@@ -1,5 +1,5 @@
-use crate::key_types::{self, LookupKey};
-use crate::types;
+use crate::util::key_types::{self, LookupKey};
+use crate::util::types;
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -365,7 +365,7 @@ mod tests {
     // reproduced as LookupKey::new_full(...).internal_key().)
     #[test]
     fn test_cpp_port_internal_key_short_separator() {
-        use crate::key_types::ValueType;
+        use crate::util::key_types::ValueType;
 
         fn ikey(key: &str, seq: u64, vt: ValueType) -> Vec<u8> {
             LookupKey::new_full(key.as_bytes(), seq, vt)
@@ -456,7 +456,7 @@ mod tests {
     // C++: FormatTest.InternalKeyShortestSuccessor
     #[test]
     fn test_cpp_port_internal_key_shortest_successor() {
-        use crate::key_types::ValueType;
+        use crate::util::key_types::ValueType;
 
         fn ikey(key: &str, seq: u64, vt: ValueType) -> Vec<u8> {
             LookupKey::new_full(key.as_bytes(), seq, vt)

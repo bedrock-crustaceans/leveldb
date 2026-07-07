@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::types::{share, SequenceNumber, Shared};
+use crate::util::types::{share, SequenceNumber, Shared};
 
 use std::sync::Arc;
 

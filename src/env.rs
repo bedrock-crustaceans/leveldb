@@ -1,7 +1,12 @@
 //! An `env` is an abstraction layer that allows the database to run both on different platforms as
 //! well as persisting data on disk or in memory.
 
-use crate::error::Result;
+use crate::util::error::Result;
+
+#[cfg(feature = "fs")]
+pub(crate) mod disk_env;
+pub(crate) mod env_common;
+pub(crate) mod mem_env;
 
 use std::fs::File;
 use std::io::prelude::*;

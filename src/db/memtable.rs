@@ -1,8 +1,8 @@
-use crate::cmp::{Cmp, MemtableKeyCmp};
-use crate::key_types::{build_memtable_key, parse_internal_key, parse_memtable_key, ValueType};
-use crate::key_types::{LookupKey, UserKey};
-use crate::skipmap::{SkipMap, SkipMapIter};
-use crate::types::{current_key_val, LdbIterator, SequenceNumber};
+use crate::util::cmp::{Cmp, MemtableKeyCmp};
+use crate::util::key_types::{build_memtable_key, parse_internal_key, parse_memtable_key, ValueType};
+use crate::util::key_types::{LookupKey, UserKey};
+use crate::util::skipmap::{SkipMap, SkipMapIter};
+use crate::util::types::{current_key_val, LdbIterator, SequenceNumber};
 
 use std::sync::Arc;
 
@@ -150,9 +150,9 @@ impl LdbIterator for MemtableIterator {
 #[allow(unused_variables)]
 mod tests {
     use super::*;
-    use crate::key_types::{parse_tag, truncate_to_userkey};
+    use crate::util::key_types::{parse_tag, truncate_to_userkey};
     use crate::options;
-    use crate::test_util::{test_iterator_properties, LdbIteratorIter};
+    use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
 
     fn get_memtable() -> MemTable {
         let mt = MemTable::new(options::for_test().cmp);

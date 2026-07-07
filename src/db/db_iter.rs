@@ -1,9 +1,9 @@
-use crate::cmp::Cmp;
-use crate::key_types::{parse_internal_key, truncate_to_userkey, LookupKey, ValueType};
-use crate::merging_iter::MergingIter;
-use crate::snapshot::Snapshot;
-use crate::types::{Direction, LdbIterator, Shared};
-use crate::version_set::VersionSet;
+use crate::util::cmp::Cmp;
+use crate::util::key_types::{parse_internal_key, truncate_to_userkey, LookupKey, ValueType};
+use crate::util::merging_iter::MergingIter;
+use crate::db::snapshot::Snapshot;
+use crate::util::types::{Direction, LdbIterator, Shared};
+use crate::db::version_set::VersionSet;
 
 use std::cmp::Ordering;
 use std::mem;
@@ -322,11 +322,11 @@ fn random_period() -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db_impl::testutil::*;
-    use crate::db_impl::DB;
+    use crate::db::db_impl::testutil::*;
+    use crate::db::db_impl::DB;
     use crate::options;
-    use crate::test_util::LdbIteratorIter;
-    use crate::types::{current_key_val, Direction};
+    use crate::util::test_util::LdbIteratorIter;
+    use crate::util::types::{current_key_val, Direction};
 
     use std::collections::HashMap;
     use std::collections::HashSet;

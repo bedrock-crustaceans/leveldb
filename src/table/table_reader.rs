@@ -1,16 +1,16 @@
-use crate::block::{Block, BlockIter};
-use crate::blockhandle::BlockHandle;
-use crate::cache::{self, Cache};
-use crate::cmp::InternalKeyCmp;
+use crate::table::block::{Block, BlockIter};
+use crate::table::blockhandle::BlockHandle;
+use crate::util::cache::{self, Cache};
+use crate::util::cmp::InternalKeyCmp;
 use crate::env::RandomAccess;
-use crate::error::{self, err, Result};
-use crate::filter;
-use crate::filter_block::FilterBlockReader;
-use crate::key_types::InternalKey;
+use crate::util::error::{self, err, Result};
+use crate::table::filter;
+use crate::table::filter_block::FilterBlockReader;
+use crate::util::key_types::InternalKey;
 use crate::options::Options;
-use crate::table_block;
-use crate::table_builder::{self, Footer};
-use crate::types::{current_key_val, LdbIterator, Shared};
+use crate::table::table_block;
+use crate::table::table_builder::{self, Footer};
+use crate::util::types::{current_key_val, LdbIterator, Shared};
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -61,7 +61,7 @@ impl Table {
         // user comparator -- harmlessly wrong with DefaultCmp, but corrupting/panicking with a
         // custom comparator (found by porting db_test.cc CustomComparator).
         let metaopt = Options {
-            cmp: Arc::new(crate::cmp::DefaultCmp),
+            cmp: Arc::new(crate::util::cmp::DefaultCmp),
             ..opt.clone()
         };
         let metaindexblock = table_block::read_table_block(metaopt, &*file, &footer.meta_index)?;
@@ -421,13 +421,14 @@ impl LdbIterator for TableIterator {
 
 #[cfg(test)]
 mod tests {
-    use crate::compressor::CompressorId;
-    use crate::filter::BloomPolicy;
-    use crate::key_types::LookupKey;
-    use crate::table_builder::TableBuilder;
-    use crate::test_util::{test_iterator_properties, LdbIteratorIter};
-    use crate::types::{current_key_val, share, LdbIterator};
-    use crate::{block, compressor, options};
+    use crate::util::compressor::CompressorId;
+    use crate::table::filter::BloomPolicy;
+    use crate::util::key_types::LookupKey;
+    use crate::table::table_builder::TableBuilder;
+    use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
+    use crate::util::types::{current_key_val, share, LdbIterator};
+    use crate::table::block;
+    use crate::{compressor, options};
 
     use super::*;
 
@@ -581,7 +582,7 @@ mod tests {
 
     #[test]
     fn test_table_approx_offset_corrupt_index() {
-        use crate::block_builder::BlockBuilder;
+        use crate::table::block_builder::BlockBuilder;
 
         // Build a valid table, then replace its index block with one whose only entry has a value
         // that is NOT a decodable BlockHandle (a lone 0xff is an unterminated varint).
@@ -839,7 +840,7 @@ mod tests {
     // general, but here we want to see that the other infrastructure works too.
     #[test]
     fn test_table_internal_keys() {
-        use crate::key_types::LookupKey;
+        use crate::util::key_types::LookupKey;
 
         let (src, size) = build_internal_table();
 
@@ -912,7 +913,7 @@ mod tests {
     // Options::verify_checksums for the default-safety rationale.
     #[test]
     fn test_read_table_block_verify_checksums_gate() {
-        use crate::error::StatusCode;
+        use crate::util::error::StatusCode;
 
         let (mut src, size) = build_table(build_data());
 
@@ -926,7 +927,7 @@ mod tests {
         // no longer match.
         let cksum_off = index_handle.offset()
             + index_handle.size()
-            + crate::table_builder::TABLE_BLOCK_COMPRESS_LEN;
+            + crate::table::table_builder::TABLE_BLOCK_COMPRESS_LEN;
         src[cksum_off] = src[cksum_off].wrapping_add(1);
 
         // With verify_checksums = true (the default), the corruption is detected.
@@ -1074,7 +1075,7 @@ mod tests {
     fn test_cpp_port_table_randomized_model() {
         use crate::rand::rngs::StdRng;
         use crate::rand::{RngCore, SeedableRng};
-        use crate::test_util::test_iterator_matches_model;
+        use crate::util::test_util::test_iterator_matches_model;
         use std::collections::BTreeMap;
 
         let mut rnd = StdRng::seed_from_u64(0x7ab1e_2b1e);

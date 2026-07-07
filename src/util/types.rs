@@ -1,6 +1,6 @@
 //! A collection of fundamental and/or simple types used by other modules
 
-use crate::error::{err, Result, StatusCode};
+use crate::util::error::{err, Result, StatusCode};
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};

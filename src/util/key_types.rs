@@ -1,5 +1,5 @@
-use crate::cmp::Cmp;
-use crate::types::{SequenceNumber, MAX_SEQUENCE_NUMBER};
+use crate::util::cmp::Cmp;
+use crate::util::types::{SequenceNumber, MAX_SEQUENCE_NUMBER};
 
 use std::cmp::Ordering;
 use std::io::Write;
@@ -459,7 +459,7 @@ mod proptests {
             a in proptest::collection::vec(any::<u8>(), 0..128),
             b in proptest::collection::vec(any::<u8>(), 0..128),
         ) {
-            use crate::cmp::DefaultCmp;
+            use crate::util::cmp::DefaultCmp;
             let cmp = DefaultCmp;
             let _ = cmp_memtable_key(&cmp, &a, &b);
         }
@@ -470,7 +470,7 @@ mod proptests {
             a in proptest::collection::vec(any::<u8>(), 0..128),
             b in proptest::collection::vec(any::<u8>(), 0..128),
         ) {
-            use crate::cmp::DefaultCmp;
+            use crate::util::cmp::DefaultCmp;
             let cmp = DefaultCmp;
             let _ = cmp_internal_key(&cmp, &a, &b);
         }
