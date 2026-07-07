@@ -31,14 +31,14 @@ fn delete(db: &mut DB, k: &str) {
 
 fn iter(db: &mut DB) {
     let mut it = db.new_iter().unwrap();
-    let (mut k, mut v) = (vec![], vec![]);
     let mut out = io::BufWriter::new(io::stdout());
     while it.advance() {
-        (k, v) = it.current();
-        out.write_all(&k).unwrap();
-        out.write_all(b" => ").unwrap();
-        out.write_all(&v).unwrap();
-        out.write_all(b"\n").unwrap();
+        if let Some((k, v)) = it.current() {
+            out.write_all(&k).unwrap();
+            out.write_all(b" => ").unwrap();
+            out.write_all(&v).unwrap();
+            out.write_all(b"\n").unwrap();
+        }
     }
 }
 
