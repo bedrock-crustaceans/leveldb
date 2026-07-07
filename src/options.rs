@@ -21,6 +21,43 @@ const BLOCK_CACHE_CAPACITY: usize = 8 * MB;
 const WRITE_BUFFER_SIZE: usize = 4 * MB;
 const DEFAULT_BITS_PER_KEY: u32 = 10; // NOTE: This may need to be optimized.
 
+/// Controls how and where compaction work is performed. This is a deliberate, documented
+/// extension over upstream C++ LevelDB, which always schedules compaction on a background thread
+/// via the `Env`. Most users should keep the default (`Background`); the other modes exist for
+/// deterministic / single-threaded or fully user-driven operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactionMode {
+    /// Default, and byte-for-byte the historical behavior. `DB::open` spawns a dedicated
+    /// background compaction thread (joined on `Drop`). Automatic memtable flushes and level
+    /// compactions run on that thread, overlapping foreground reads and writes: a write only
+    /// pauses when it hits the L0 slowdown/stop backpressure and must wait for the background
+    /// thread to catch up. This is the only mode that matches upstream LevelDB.
+    Background,
+
+    /// No background thread is spawned. All automatic compaction work — memtable flushes AND
+    /// level compactions — runs *synchronously on the calling thread*, inside the write path
+    /// (`make_room_for_write`), exactly like rusty-leveldb behaved before the background thread
+    /// was introduced. This is deterministic and single-threaded-friendly: nothing compacts
+    /// unless a foreground call drives it. The trade-off is that a write may pause while it runs
+    /// the compaction its own memtable rotation triggered. L0 backpressure (slowdown/stop) is
+    /// still honored, but instead of *waiting* for a background thread the write *does the work*
+    /// to bring L0 back under the stop trigger. `compact_range` / `flush` / `maybe_compact` also
+    /// run their work inline on the caller.
+    Inline,
+
+    /// No background thread is spawned and NO automatic level compaction is ever performed. The
+    /// user is fully in control: call [`DB::compact_range`] and/or [`DB::maybe_compact`] to drive
+    /// compaction. Memtable flushes still happen inline when the write path *must* rotate the
+    /// memtable (otherwise, once the memtable filled, writes could never proceed) — this is the
+    /// one piece of compaction that Manual mode cannot avoid.
+    ///
+    /// IMPORTANT: the L0 slowdown/stop write throttles are DISABLED in this mode. L0 files grow
+    /// **unbounded** until the user compacts. Reads remain correct at all times, but get slower as
+    /// L0 accumulates (every L0 file may have to be consulted). It is the user's responsibility to
+    /// call [`DB::maybe_compact`] (or [`DB::compact_range`]) periodically to keep L0 in check.
+    Manual,
+}
+
 /// Options contains general parameters for a LevelDB instance. Most of the names are
 /// self-explanatory; the defaults are defined in the `Default` implementation.
 #[derive(Clone)]
@@ -54,6 +91,10 @@ pub struct Options {
     pub reuse_logs: bool,
     pub reuse_manifest: bool,
     pub filter_policy: filter::BoxedFilterPolicy,
+    /// How compaction is scheduled and run. Defaults to [`CompactionMode::Background`] (a
+    /// dedicated compaction thread), which is byte-for-byte the historical behavior. See
+    /// [`CompactionMode`] for the deterministic (`Inline`) and user-driven (`Manual`) alternatives.
+    pub compaction_mode: CompactionMode,
 }
 
 #[cfg(feature = "fs")]
@@ -86,6 +127,8 @@ impl Default for Options {
             compressor: 0,
             compressor_list: Arc::new(CompressorList::default()),
             filter_policy: Arc::new(filter::BloomPolicy::new(DEFAULT_BITS_PER_KEY)),
+            // Default preserves the historical behavior exactly: a dedicated background thread.
+            compaction_mode: CompactionMode::Background,
         }
     }
 }

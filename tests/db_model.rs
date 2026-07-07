@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use proptest::prelude::*;
-use rusty_leveldb::{LdbIterator, MemEnv, Options, DB};
+use rusty_leveldb::{CompactionMode, LdbIterator, MemEnv, Options, DB};
 
 /// Small, fixed key pool so that overwrites, deletes, and compaction merges
 /// actually exercise the same keys repeatedly -- this is what surfaces
@@ -50,6 +50,14 @@ fn op_strategy() -> impl Strategy<Value = Op> {
 
 /// Create fresh Options backed by the given (shared) MemEnv.
 fn opts_with_env(env: Arc<MemEnv>) -> Options {
+    opts_with_env_mode(env, CompactionMode::Background)
+}
+
+/// Create fresh Options with an explicit compaction mode. Parameterizing by mode lets the same
+/// model-based oracle exercise the Inline driver (synchronous, no background thread) against the
+/// exact same operation sequences, catching any divergence between the background and inline
+/// compaction drivers.
+fn opts_with_env_mode(env: Arc<MemEnv>, mode: CompactionMode) -> Options {
     Options {
         env,
         // Smaller write buffer to trigger more memtable switches and exercise
@@ -57,7 +65,98 @@ fn opts_with_env(env: Arc<MemEnv>) -> Options {
         write_buffer_size: 1024,
         reuse_logs: false,
         reuse_manifest: false,
+        compaction_mode: mode,
         ..Options::default()
+    }
+}
+
+/// Run the model-based oracle for a whole op sequence under the given compaction mode. Shared by
+/// the Background and Inline proptests so both drivers are checked against the same oracle.
+fn run_model(ops: &[Op], dbname: &str, mode: CompactionMode) -> Result<(), TestCaseError> {
+    let env = Arc::new(MemEnv::new());
+    let mut oracle: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+
+    let opt = opts_with_env_mode(env.clone(), mode);
+    let mut db = DB::open(dbname, opt).unwrap();
+
+    for (i, op) in ops.iter().enumerate() {
+        match op {
+            Op::Put(ki, val) => {
+                let key = KEY_POOL[*ki];
+                db.put(key, val).unwrap();
+                oracle.insert(key.to_vec(), val.clone());
+            }
+            Op::Delete(ki) => {
+                let key = KEY_POOL[*ki];
+                db.delete(key).unwrap();
+                oracle.remove(&key.to_vec());
+            }
+            Op::Get(ki) => {
+                let key = KEY_POOL[*ki];
+                let db_val = db.get(key).map(|b| b.to_vec());
+                let oracle_val = oracle.get(&key.to_vec()).cloned();
+                prop_assert_eq!(
+                    &db_val,
+                    &oracle_val,
+                    "GET mismatch at op #{} for key {:?}: db={:?}, oracle={:?}",
+                    i,
+                    key,
+                    db_val,
+                    oracle_val
+                );
+            }
+            Op::Flush => {
+                db.flush().unwrap();
+                let _ = db.compact_range(b"\x00", b"\xff");
+            }
+            Op::CompactRange => {
+                let _ = db.compact_range(b"\x00", b"\xff");
+            }
+            Op::Reopen => {
+                drop(db);
+                let opt = opts_with_env_mode(env.clone(), mode);
+                db = DB::open(dbname, opt).unwrap();
+            }
+        }
+    }
+
+    // Final verification: every oracle key must match the DB.
+    for (key, expected) in &oracle {
+        let actual = db.get(key).map(|b| b.to_vec());
+        prop_assert_eq!(
+            actual.as_ref(),
+            Some(expected),
+            "FINAL GET mismatch for key {:?}: db={:?}, oracle={:?}",
+            key,
+            actual,
+            Some(expected)
+        );
+    }
+
+    // Verify DB contains no extra keys beyond the oracle.
+    let mut db_keys: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    {
+        let mut iter = db.new_iter().unwrap();
+        while let Some((k, v)) = iter.next() {
+            db_keys.insert(k.to_vec(), v.to_vec());
+        }
+    }
+    prop_assert_eq!(
+        &db_keys,
+        &oracle,
+        "FULL SCAN mismatch: DB has {} entries, oracle has {}",
+        db_keys.len(),
+        oracle.len()
+    );
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn db_model_oracle_inline(ops in prop::collection::vec(op_strategy(), 1..100)) {
+        run_model(&ops, "model_test_db_inline", CompactionMode::Inline)?;
     }
 }
 

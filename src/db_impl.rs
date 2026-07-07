@@ -15,7 +15,7 @@ use crate::key_types::{parse_internal_key, InternalKey, LookupKey, ValueType};
 use crate::log::{LogReader, LogWriter};
 use crate::memtable::MemTable;
 use crate::merging_iter::MergingIter;
-use crate::options::Options;
+use crate::options::{CompactionMode, Options};
 use crate::snapshot::{Snapshot, SnapshotList};
 use crate::table_builder::TableBuilder;
 use crate::table_cache::{table_file_name, TableCache};
@@ -41,6 +41,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
 type WalWriter = LogWriter<BufWriter<Box<dyn WritableFile + Send + Sync>>>;
+
+/// Safety cap on the number of compaction rounds any single inline driver
+/// (`maybe_compact`, `compact_range`, or `make_room_for_write`'s stop-trigger drive) will run
+/// before giving up. Each round installs progress (a memtable flush, a manual piece, or one level
+/// compaction), so the loops terminate on their own; this is purely a belt-and-suspenders guard so
+/// a pathological "compaction cannot reduce the trigger" situation can never spin forever.
+const MAX_INLINE_COMPACTION_ROUNDS: u32 = 10_000;
 
 /// LogState is the write-ahead log plus its file number. It is guarded by its own `Mutex` and is,
 /// by convention, only touched by whichever writer is currently at the FRONT of the writer queue
@@ -150,6 +157,28 @@ struct ManualCompaction {
 /// table is durable, so concurrent readers never lose the data), and the old WAL file is only
 /// deleted after the version edit that references the new L0 table is durable -- by which point the
 /// front writer is appending only to the NEW log, so the old WAL has no writer.
+///
+/// COMPACTION MODES (see [`CompactionMode`]). The single most important invariant across all
+/// three modes is: **at most one compaction driver installs version edits at any instant.** A
+/// "driver" is whatever runs `background_compaction` / `bg_compact_memtable` / `run_compaction_bg`
+/// (all of which mutate `core.imm` and call `VersionSet::log_and_apply`). Two drivers racing a
+/// version install is forbidden.
+///   * `Background` (default): the dedicated thread is the ONLY driver. Foreground paths
+///     (`make_room_for_write` stalls, `flush`, `compact_range`, `maybe_compact`) merely SCHEDULE
+///     (`bg_compaction_scheduled = true`) and WAIT on `bg_cv`; they never install. The scheduled
+///     flag also prevents double-scheduling, so the one thread runs one round at a time.
+///   * `Inline` / `Manual`: NO thread exists. Foreground callers drive compaction themselves. To
+///     keep the "one driver" invariant, every inline driver first takes the driver *lease* — it
+///     sets `bg_compaction_scheduled` (repurposed as a plain mutex-style flag, since no thread
+///     reads it) under `core`, waiting on `bg_cv` while another driver holds it. The lease is held
+///     across the whole drive (even while `core` is released for file I/O) and released with a
+///     `notify_all`. Because the writer queue serializes front writers AND every inline driver
+///     (`make_room_for_write`, `flush`/`compact_range` after their barrier, and `maybe_compact`)
+///     funnels through this lease, no two inline drivers can install concurrently — even though
+///     `compact_range`'s barrier only serializes the memtable *rotation*, its subsequent inline
+///     compaction phase is serialized by the lease. In these modes `maybe_schedule_compaction` is
+///     a no-op (nothing consumes a schedule), and a latched `bg_error` is both recorded (so later
+///     writes fail fast, as in Background) and returned directly to the driving call.
 pub struct DBInner {
     name: PathBuf,
     path: PathBuf,
@@ -253,13 +282,17 @@ impl DB {
         inner.maybe_do_compaction()?;
 
         // Spawn the long-lived background compaction thread now that recovery/initial compaction is
-        // done. It holds an `Arc<DBInner>` clone; `Drop` sets `shutting_down` and joins it.
-        let bg_inner = db.inner.clone();
-        let handle = std::thread::Builder::new()
-            .name("rusty-leveldb-compaction".to_string())
-            .spawn(move || bg_inner.background_loop())
-            .expect("failed to spawn compaction thread");
-        db.bg_thread = Some(handle);
+        // done -- ONLY in Background mode. In Inline/Manual mode no thread exists; foreground calls
+        // drive compaction synchronously (see CompactionMode). The thread holds an `Arc<DBInner>`
+        // clone; `Drop` sets `shutting_down` and joins it.
+        if inner.opt.compaction_mode == CompactionMode::Background {
+            let bg_inner = db.inner.clone();
+            let handle = std::thread::Builder::new()
+                .name("rusty-leveldb-compaction".to_string())
+                .spawn(move || bg_inner.background_loop())
+                .expect("failed to spawn compaction thread");
+            db.bg_thread = Some(handle);
+        }
         Ok(db)
     }
 }
@@ -874,10 +907,27 @@ impl DBInner {
         self.wait_for_imm_flushed()
     }
 
-    /// wait_for_imm_flushed blocks until `imm` is None (the background thread has written it to L0),
-    /// or fails fast on a latched background error / shutdown. Callers must NOT hold the core lock.
+    /// wait_for_imm_flushed drains `imm` to an L0 table. In `Background` mode it blocks until the
+    /// background thread has written `imm` to L0 (or fails fast on a latched background error /
+    /// shutdown). In `Inline`/`Manual` mode there is no thread to wait on, so it flushes `imm`
+    /// INLINE on the calling thread under the driver lease. Callers must NOT hold the core lock.
     fn wait_for_imm_flushed(&self) -> Result<()> {
         let mut core = self.core.lock().unwrap();
+        if self.opt.compaction_mode != CompactionMode::Background {
+            // Inline/Manual: flush the frozen memtable ourselves (single-driver via the lease).
+            core = self.acquire_driver_lease(core);
+            while core.imm.is_some() && core.bg_error.is_none() && !core.shutting_down {
+                core = self.bg_compact_memtable(core);
+            }
+            self.release_driver_lease(&mut core);
+            if let Some(e) = &core.bg_error {
+                return Err(e.clone());
+            }
+            if core.shutting_down {
+                return err(StatusCode::IOError, "database is shutting down");
+            }
+            return Ok(());
+        }
         loop {
             if let Some(e) = &core.bg_error {
                 return Err(e.clone());
@@ -1160,19 +1210,31 @@ impl DBInner {
     /// This runs on the FRONT writer while it holds the core lock (passed in as `core`). It returns
     /// the guard back so the caller keeps the lock.
     ///
-    /// Phase 4b: this is now WAIT-based (C++ shape). At the slowdown trigger it still sleeps 1ms with
-    /// the core lock released. At the stop trigger, or when a previous memtable is still pending
-    /// compaction (`imm`), it schedules a background compaction and WAITS on `bg_cv` (the background
-    /// thread signals it on completion). When the memtable is full and `imm` is free, it rotates
-    /// `mem` into `imm`, opens a new WAL, schedules the flush, and CONTINUES the loop (`force =
-    /// false`); the loop then returns because the fresh `mem` is empty. Every wait re-checks its
-    /// predicate AND `bg_error`/`shutting_down`, so a latched background error is returned rather
-    /// than waited on forever, and shutdown never hangs a writer.
+    /// Phase 4b: in `Background` mode this is WAIT-based (C++ shape). At the slowdown trigger it
+    /// sleeps 1ms with the core lock released. At the stop trigger, or when a previous memtable is
+    /// still pending compaction (`imm`), it schedules a background compaction and WAITS on `bg_cv`
+    /// (the background thread signals it on completion). When the memtable is full and `imm` is
+    /// free, it rotates `mem` into `imm`, opens a new WAL, schedules the flush, and CONTINUES the
+    /// loop (`force = false`); the loop then returns because the fresh `mem` is empty. Every wait
+    /// re-checks its predicate AND `bg_error`/`shutting_down`, so a latched background error is
+    /// returned rather than waited on forever, and shutdown never hangs a writer.
+    ///
+    /// In `Inline`/`Manual` mode there is NO background thread, so waiting on `bg_cv` for it would
+    /// hang forever. Instead:
+    ///   * imm-pending: flush `imm` to L0 INLINE (under the driver lease), on this thread.
+    ///   * stop-trigger (Inline only): drive automatic compactions INLINE until L0 is back under
+    ///     the stop trigger -- the pre-background bounded-loop behavior.
+    ///   * Manual mode DISABLES the slowdown/stop throttles entirely (L0 grows unbounded); it still
+    ///     flushes `imm` inline on rotation, because otherwise a full memtable could never drain.
+    /// The 1ms slowdown sleep is kept (Inline), still with the core lock released.
     fn make_room_for_write<'a>(
         &'a self,
         mut core: MutexGuard<'a, DbCore>,
         force: bool,
     ) -> (MutexGuard<'a, DbCore>, Result<()>) {
+        let bg = self.opt.compaction_mode == CompactionMode::Background;
+        // Manual mode never applies L0 write throttling: no slowdown sleep, no stop stall.
+        let throttle = self.opt.compaction_mode != CompactionMode::Manual;
         let mut force = force;
         // allow_delay is honored at most once per call, matching the C++ "do not delay a single
         // write more than once" comment.
@@ -1188,7 +1250,7 @@ impl DBInner {
                 return (core, err(StatusCode::IOError, "database is shutting down"));
             }
 
-            if allow_delay && self.num_level_0_files() >= L0_SLOWDOWN_WRITES_TRIGGER {
+            if throttle && allow_delay && self.num_level_0_files() >= L0_SLOWDOWN_WRITES_TRIGGER {
                 // We are getting close to hitting a hard limit on the number of L0 files. Rather
                 // than delaying a single write by a long time when we hit the hard limit, start
                 // delaying each individual write by 1ms to let compaction catch up. Release the core
@@ -1210,18 +1272,49 @@ impl DBInner {
             }
 
             if core.imm.is_some() {
-                // A previous memtable is still being flushed by the background thread. Wait for it.
-                log!(self.opt.log, "Current memtable full; waiting for flush...");
-                self.maybe_schedule_compaction(&mut core);
-                core = self.bg_cv.wait(core).unwrap();
+                if bg {
+                    // A previous memtable is still being flushed by the background thread. Wait.
+                    log!(self.opt.log, "Current memtable full; waiting for flush...");
+                    self.maybe_schedule_compaction(&mut core);
+                    core = self.bg_cv.wait(core).unwrap();
+                    continue;
+                }
+                // Inline/Manual: no thread -- flush the frozen memtable to L0 on this thread, under
+                // the driver lease so we never race another inline driver.
+                log!(self.opt.log, "Current memtable full; flushing inline...");
+                core = self.acquire_driver_lease(core);
+                if core.imm.is_some() && core.bg_error.is_none() && !core.shutting_down {
+                    core = self.bg_compact_memtable(core);
+                }
+                self.release_driver_lease(&mut core);
                 continue;
             }
 
-            if self.num_level_0_files() >= L0_STOP_WRITES_TRIGGER {
-                // Too many L0 files; wait for the background thread to compact some away.
-                log!(self.opt.log, "Too many L0 files; waiting...");
-                self.maybe_schedule_compaction(&mut core);
-                core = self.bg_cv.wait(core).unwrap();
+            if throttle && self.num_level_0_files() >= L0_STOP_WRITES_TRIGGER {
+                if bg {
+                    // Too many L0 files; wait for the background thread to compact some away.
+                    log!(self.opt.log, "Too many L0 files; waiting...");
+                    self.maybe_schedule_compaction(&mut core);
+                    core = self.bg_cv.wait(core).unwrap();
+                    continue;
+                }
+                // Inline: drive automatic compactions on this thread until L0 drops back under the
+                // stop trigger (bounded). Reuses the same per-round driver the bg thread uses.
+                log!(self.opt.log, "Too many L0 files; compacting inline...");
+                core = self.acquire_driver_lease(core);
+                let mut rounds: u32 = 0;
+                while core.bg_error.is_none()
+                    && !core.shutting_down
+                    && self.num_level_0_files() >= L0_STOP_WRITES_TRIGGER
+                    && self.vset.read().unwrap().needs_compaction()
+                {
+                    core = self.background_compaction(core);
+                    rounds += 1;
+                    if rounds >= MAX_INLINE_COMPACTION_ROUNDS {
+                        break;
+                    }
+                }
+                self.release_driver_lease(&mut core);
                 continue;
             }
 
@@ -1243,9 +1336,22 @@ impl DBInner {
                     let imm = mem::replace(&mut core.mem, MemTable::new(self.opt.cmp.clone()));
                     core.imm = Some(imm);
                     force = false;
-                    self.maybe_schedule_compaction(&mut core);
-                    // Continue: the fresh memtable is empty, so the next iteration returns Ok. The
-                    // flush of `imm` happens on the background thread.
+                    if self.opt.compaction_mode == CompactionMode::Inline {
+                        // Inline: match the pre-background synchronous behavior. After rotating, flush
+                        // `imm` AND run any needed automatic level/seek compaction INLINE (under the
+                        // driver lease), so ordinary compaction debt (score-based deeper-level and
+                        // seek-triggered compactions -- `vset.needs_compaction()`) is consumed on the
+                        // write path, not only when L0 reaches the stop trigger. This is exactly what
+                        // the old `maybe_do_compaction_locked` did on every rotation. Manual mode
+                        // deliberately skips automatic level compaction (it only flushes `imm`, via
+                        // the imm-pending branch on the next iteration); Background schedules the thread.
+                        core = self.drive_compactions_to_quiescence(core);
+                    } else {
+                        self.maybe_schedule_compaction(&mut core);
+                    }
+                    // Continue: the fresh memtable is empty, so the next iteration returns Ok. In
+                    // Background mode the flush of `imm` happens on the background thread; in Manual
+                    // mode the imm-pending branch flushes `imm` inline next iteration.
                     continue;
                 }
                 Err(e) => {
@@ -1262,6 +1368,12 @@ impl DBInner {
     /// none is already in flight (C++ DBImpl::MaybeScheduleCompaction). Must be called with the core
     /// lock held.
     fn maybe_schedule_compaction(&self, core: &mut DbCore) {
+        // In Inline/Manual mode there is no background thread to wake, and `bg_compaction_scheduled`
+        // is repurposed as the inline-driver lease -- so scheduling here would be meaningless at
+        // best and would wedge the lease at worst. Inline drivers run compaction directly instead.
+        if self.opt.compaction_mode != CompactionMode::Background {
+            return;
+        }
         if core.bg_compaction_scheduled || core.shutting_down || core.bg_error.is_some() {
             return;
         }
@@ -1273,6 +1385,68 @@ impl DBInner {
         }
         core.bg_compaction_scheduled = true;
         self.bg_cv.notify_all();
+    }
+
+    /// acquire_driver_lease takes the single inline-compaction-driver lease (Inline/Manual mode).
+    /// It reuses `bg_compaction_scheduled` as a plain mutex-style flag: since no background thread
+    /// exists in these modes, nothing else reads it, so setting it here serializes every inline
+    /// driver against every other. If another driver already holds the lease, we wait on `bg_cv`
+    /// (releasing `core`) until it is released. The lease is held for the entire drive -- including
+    /// the windows where the driver releases `core` for file I/O -- so no two drivers ever install
+    /// version edits concurrently. Must be paired with `release_driver_lease`.
+    fn acquire_driver_lease<'a>(
+        &'a self,
+        mut core: MutexGuard<'a, DbCore>,
+    ) -> MutexGuard<'a, DbCore> {
+        while core.bg_compaction_scheduled && !core.shutting_down {
+            core = self.bg_cv.wait(core).unwrap();
+        }
+        core.bg_compaction_scheduled = true;
+        core
+    }
+
+    /// release_driver_lease releases the inline-driver lease and wakes any waiting driver.
+    fn release_driver_lease(&self, core: &mut DbCore) {
+        core.bg_compaction_scheduled = false;
+        self.bg_cv.notify_all();
+    }
+
+    /// drive_compactions_to_quiescence runs pending compaction work SYNCHRONOUSLY on the calling
+    /// thread until nothing more is needed (Inline/Manual mode). It flushes `imm` if present, then
+    /// runs automatic level compactions until `needs_compaction()` is false, reusing the exact same
+    /// per-round driver the background thread uses (`background_compaction`, which releases `core`
+    /// for file I/O). Holds the driver lease throughout, so it never races another inline driver.
+    /// Bounded by `MAX_INLINE_COMPACTION_ROUNDS` as a safety net.
+    fn drive_compactions_to_quiescence<'a>(
+        &'a self,
+        core: MutexGuard<'a, DbCore>,
+    ) -> MutexGuard<'a, DbCore> {
+        let mut core = self.acquire_driver_lease(core);
+        let mut rounds: u32 = 0;
+        loop {
+            if core.bg_error.is_some() || core.shutting_down {
+                break;
+            }
+            let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
+            let more = core.imm.is_some()
+                || manual_pending
+                || self.vset.read().unwrap().needs_compaction();
+            if !more {
+                break;
+            }
+            core = self.background_compaction(core);
+            rounds += 1;
+            if rounds >= MAX_INLINE_COMPACTION_ROUNDS {
+                log!(
+                    self.opt.log,
+                    "drive_compactions_to_quiescence hit the round cap ({}); stopping",
+                    MAX_INLINE_COMPACTION_ROUNDS
+                );
+                break;
+            }
+        }
+        self.release_driver_lease(&mut core);
+        core
     }
 
     /// background_loop is the entry point of the long-lived background compaction thread. It waits
@@ -1564,9 +1738,12 @@ impl DBInner {
     /// calling this without actually adding new keys is not useful.
     ///
     /// Phase 4b: the memtable is rotated via the writer-queue barrier, then a manual-compaction
-    /// request is submitted to the background thread, which flushes the frozen memtable to L0 and
-    /// then compacts the requested range piece by piece. This call BLOCKS until the background
-    /// thread reports the manual compaction done (or a background error is latched).
+    /// request is serviced -- flushing the frozen memtable to L0 first, then compacting the
+    /// requested range piece by piece. In `Background` mode the request is handed to the background
+    /// thread and this call BLOCKS on `bg_cv` until it reports done. In `Inline`/`Manual` mode the
+    /// same request is driven INLINE on the calling thread (under the driver lease), reusing the
+    /// exact same `background_compaction` per-round code the thread uses. Either way file numbers
+    /// are allocated in the same order.
     pub fn compact_range(&self, from: &[u8], to: &[u8]) -> Result<()> {
         let mut max_level = 1;
         {
@@ -1582,8 +1759,8 @@ impl DBInner {
         // Rotate the memtable through the writer queue: a group leader inserts into `mem` with the
         // core lock RELEASED, so rotating `mem` out from under it here would lose acknowledged
         // writes. Taking a turn as the front writer is what makes the forced rotation safe. The
-        // background thread will flush the resulting `imm` to L0 (before the range pieces, so file
-        // numbers are allocated in the same order as the old synchronous code).
+        // resulting `imm` is flushed to L0 (before the range pieces, so file numbers are allocated
+        // in the same order as the old synchronous code).
         self.force_memtable_compaction()?;
 
         let ifrom = LookupKey::new(from, MAX_SEQUENCE_NUMBER)
@@ -1592,6 +1769,42 @@ impl DBInner {
         let iend = LookupKey::new_full(to, 0, ValueType::TypeDeletion)
             .internal_key()
             .to_vec();
+
+        if self.opt.compaction_mode != CompactionMode::Background {
+            // Inline/Manual: drive the manual compaction on this thread. Take the driver lease
+            // BEFORE installing the manual request so the single slot is ours exclusively, then run
+            // background_compaction rounds until it flushes any `imm` and reports the manual done.
+            let core = self.core.lock().unwrap();
+            let mut core = self.acquire_driver_lease(core);
+            core.manual = Some(ManualCompaction {
+                level: 0,
+                max_level,
+                begin: ifrom,
+                end: iend,
+                done: false,
+            });
+            let mut rounds: u32 = 0;
+            let result = loop {
+                if let Some(e) = &core.bg_error {
+                    break Err(e.clone());
+                }
+                if core.shutting_down {
+                    break err(StatusCode::IOError, "database is shutting down");
+                }
+                let done = core.manual.as_ref().map_or(true, |m| m.done);
+                if done && core.imm.is_none() {
+                    break Ok(());
+                }
+                core = self.background_compaction(core);
+                rounds += 1;
+                if rounds >= MAX_INLINE_COMPACTION_ROUNDS {
+                    break Ok(());
+                }
+            };
+            core.manual = None;
+            self.release_driver_lease(&mut core);
+            return result;
+        }
 
         let mut core = self.core.lock().unwrap();
         core.manual = Some(ManualCompaction {
@@ -1622,6 +1835,57 @@ impl DBInner {
         }
         core.manual = None;
         Ok(())
+    }
+
+    /// maybe_compact runs pending compaction work to quiescence: it flushes the immutable memtable
+    /// if present, then runs automatic level compactions until none are needed. It is the primary
+    /// way to drive compaction in `Manual` mode (where nothing compacts automatically), and is also
+    /// useful in `Inline` mode to force a full catch-up.
+    ///
+    /// Semantics per mode:
+    ///   * `Inline` / `Manual`: runs the work INLINE on the calling thread (the main use), reusing
+    ///     the same per-round driver the background thread uses, under the single-driver lease.
+    ///   * `Background`: does NOT run inline (that would race the background thread's version
+    ///     installs). Instead it triggers a schedule and WAITS on the existing `bg_cv` machinery
+    ///     until the database is quiescent (nothing scheduled, no `imm`, no manual request pending,
+    ///     and no further compaction needed).
+    pub fn maybe_compact(&self) -> Result<()> {
+        if self.opt.compaction_mode != CompactionMode::Background {
+            let core = self.core.lock().unwrap();
+            let core = self.drive_compactions_to_quiescence(core);
+            if let Some(e) = &core.bg_error {
+                return Err(e.clone());
+            }
+            if core.shutting_down {
+                return err(StatusCode::IOError, "database is shutting down");
+            }
+            return Ok(());
+        }
+
+        // Background: schedule and wait for the background thread to reach quiescence. We never
+        // install inline here -- the single-driver invariant forbids running compaction concurrently
+        // with the background thread.
+        let mut core = self.core.lock().unwrap();
+        loop {
+            if let Some(e) = &core.bg_error {
+                return Err(e.clone());
+            }
+            if core.shutting_down {
+                return err(StatusCode::IOError, "database is shutting down");
+            }
+            let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
+            let busy = core.bg_compaction_scheduled
+                || core.imm.is_some()
+                || manual_pending
+                || self.vset.read().unwrap().needs_compaction();
+            if !busy {
+                return Ok(());
+            }
+            // Make sure the background thread is actually working on the outstanding backlog, then
+            // wait for it to signal progress.
+            self.maybe_schedule_compaction(&mut core);
+            core = self.bg_cv.wait(core).unwrap();
+        }
     }
 
     /// start_compaction dispatches the different kinds of compactions depending on the current
@@ -4147,6 +4411,249 @@ mod tests {
         // And the data is still readable (now from the table).
         for i in 0..20u64 {
             let k = format!("fk{:04}", i);
+            assert_eq!(
+                db.get(k.as_bytes()).as_deref(),
+                Some(&b"v"[..]),
+                "missing {}",
+                k
+            );
+        }
+    }
+
+    // ---- CompactionMode: Inline ----------------------------------------------------------------
+
+    fn inline_opts() -> Options {
+        let mut opt = options::for_test();
+        opt.compaction_mode = CompactionMode::Inline;
+        opt
+    }
+
+    fn manual_opts() -> Options {
+        let mut opt = options::for_test();
+        opt.compaction_mode = CompactionMode::Manual;
+        opt
+    }
+
+    // Inline mode spawns NO background thread, yet a heavy write workload (tiny write buffer, like
+    // the l0_backpressure test) completes with L0 kept bounded by inline compaction, and every
+    // write is readable. The compaction runs synchronously on the writer's own thread.
+    #[test]
+    fn test_db_impl_inline_no_thread_and_l0_bounded() {
+        let mut opt = inline_opts();
+        opt.write_buffer_size = 32;
+        let db = DB::open("inline_l0", opt).unwrap();
+        // No background thread was spawned.
+        assert!(
+            db.bg_thread.is_none(),
+            "Inline mode must not spawn a thread"
+        );
+
+        let n = 200;
+        for i in 0..n {
+            let k = format!("key{:04}", i);
+            db.put(k.as_bytes(), b"value").unwrap();
+            let l0 = db.current().read().unwrap().num_level_files(0);
+            assert!(
+                l0 <= L0_STOP_WRITES_TRIGGER + 1,
+                "L0 grew unbounded in Inline mode: {} files",
+                l0
+            );
+        }
+        for i in 0..n {
+            let k = format!("key{:04}", i);
+            assert_eq!(
+                db.get(k.as_bytes()).as_deref(),
+                Some(&b"value"[..]),
+                "missing key {}",
+                k
+            );
+        }
+    }
+
+    // Inline mode: flush(), compact_range(), maybe_compact() and reopen all work end to end without
+    // a background thread.
+    #[test]
+    fn test_db_impl_inline_flush_compact_reopen() {
+        let opt = inline_opts();
+        {
+            let db = DB::open("inline_frc", opt.clone()).unwrap();
+            assert!(db.bg_thread.is_none());
+            for i in 0..50u64 {
+                let k = format!("k{:04}", i);
+                db.put(k.as_bytes(), b"v1").unwrap();
+            }
+            db.flush().unwrap();
+            // After an inline flush, imm is drained and the memtable is empty.
+            assert_eq!(0, db.core.lock().unwrap().mem.len());
+            assert!(db.core.lock().unwrap().imm.is_none());
+
+            db.put(b"zzz", b"late").unwrap();
+            db.compact_range(b"k0000", b"k0049").unwrap();
+            // maybe_compact runs to quiescence inline.
+            db.maybe_compact().unwrap();
+            assert!(!db.vset.read().unwrap().needs_compaction());
+
+            for i in 0..50u64 {
+                let k = format!("k{:04}", i);
+                assert_eq!(db.get(k.as_bytes()).as_deref(), Some(&b"v1"[..]));
+            }
+            assert_eq!(db.get(b"zzz").as_deref(), Some(&b"late"[..]));
+        }
+        // Reopen (also Inline) and confirm everything persisted.
+        {
+            let db = DB::open("inline_frc", opt).unwrap();
+            assert!(db.bg_thread.is_none());
+            for i in 0..50u64 {
+                let k = format!("k{:04}", i);
+                assert_eq!(db.get(k.as_bytes()).as_deref(), Some(&b"v1"[..]));
+            }
+            assert_eq!(db.get(b"zzz").as_deref(), Some(&b"late"[..]));
+        }
+    }
+
+    // Inline mode: a compaction error latched into bg_error surfaces to the next write (same
+    // fail-fast semantics as Background), proving the latch is honored without a thread.
+    #[test]
+    fn test_db_impl_inline_bg_error_fails_writes() {
+        let db = DB::open("inline_bg_error", inline_opts()).unwrap();
+        db.put(b"before", b"ok").unwrap();
+        {
+            let mut core = db.core.lock().unwrap();
+            core.bg_error = Some(Status::new(StatusCode::IOError, "injected inline failure"));
+        }
+        let r = db.put(b"after", b"nope");
+        assert!(r.is_err(), "write should fail fast on latched bg_error");
+        assert_eq!(r.unwrap_err().code, StatusCode::IOError);
+        // maybe_compact also surfaces the latched error.
+        assert!(db.maybe_compact().is_err());
+    }
+
+    // ---- CompactionMode: Manual ----------------------------------------------------------------
+
+    // Manual mode: automatic level compaction NEVER runs, so a heavy write workload lets L0 grow
+    // past the stop trigger WITHOUT stalling. Reads stay correct throughout. Then maybe_compact()
+    // drains the backlog (L0 drops, needs_compaction clears) and the data is intact.
+    #[test]
+    fn test_db_impl_manual_l0_grows_then_drains() {
+        let mut opt = manual_opts();
+        opt.write_buffer_size = 32;
+        let db = DB::open("manual_l0", opt).unwrap();
+        assert!(
+            db.bg_thread.is_none(),
+            "Manual mode must not spawn a thread"
+        );
+
+        // A small key pool written over and over: every flushed memtable OVERLAPS the previous L0
+        // files (same user keys), so each flush is forced into L0 rather than pushed to a deeper
+        // level. In Manual mode nothing compacts these away, so L0 grows past the stop trigger
+        // WITHOUT any write ever stalling.
+        let pool: &[&[u8]] = &[b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h"];
+        let n = 300;
+        for i in 0..n {
+            let k = pool[i % pool.len()];
+            let v = format!("v{:04}", i);
+            db.put(k, v.as_bytes()).unwrap();
+        }
+        // L0 was allowed to grow past the stop trigger (no throttling in Manual mode).
+        let l0_before = db.current().read().unwrap().num_level_files(0);
+        assert!(
+            l0_before > L0_STOP_WRITES_TRIGGER,
+            "expected L0 to exceed the stop trigger in Manual mode, got {}",
+            l0_before
+        );
+        // Reads are correct despite the large L0: each key holds its last-written value.
+        let last: std::collections::HashMap<&[u8], String> = {
+            let mut m = std::collections::HashMap::new();
+            for i in 0..n {
+                m.insert(pool[i % pool.len()], format!("v{:04}", i));
+            }
+            m
+        };
+        for (k, v) in &last {
+            assert_eq!(db.get(k).as_deref(), Some(v.as_bytes()));
+        }
+
+        // The user drives compaction to quiescence.
+        db.maybe_compact().unwrap();
+        assert!(!db.vset.read().unwrap().needs_compaction());
+        let l0_after = db.current().read().unwrap().num_level_files(0);
+        assert!(
+            l0_after < l0_before,
+            "maybe_compact should have reduced L0: {} -> {}",
+            l0_before,
+            l0_after
+        );
+        // Data still intact after the drain.
+        for (k, v) in &last {
+            assert_eq!(db.get(k).as_deref(), Some(v.as_bytes()));
+        }
+    }
+
+    // Manual mode: compact_range runs inline, and reopen works.
+    #[test]
+    fn test_db_impl_manual_compact_range_and_reopen() {
+        let opt = manual_opts();
+        {
+            let db = DB::open("manual_cr", opt.clone()).unwrap();
+            for i in 0..40u64 {
+                let k = format!("m{:04}", i);
+                db.put(k.as_bytes(), b"v").unwrap();
+            }
+            db.compact_range(b"m0000", b"m0039").unwrap();
+            for i in 0..40u64 {
+                let k = format!("m{:04}", i);
+                assert_eq!(db.get(k.as_bytes()).as_deref(), Some(&b"v"[..]));
+            }
+        }
+        {
+            let db = DB::open("manual_cr", opt).unwrap();
+            assert!(db.bg_thread.is_none());
+            for i in 0..40u64 {
+                let k = format!("m{:04}", i);
+                assert_eq!(db.get(k.as_bytes()).as_deref(), Some(&b"v"[..]));
+            }
+        }
+    }
+
+    // ---- maybe_compact in Background mode -----------------------------------------------------
+
+    // maybe_compact in Background mode schedules + waits for quiescence without racing the bg
+    // thread. Run it concurrently with a bounded burst of writes; it must return once the DB is
+    // quiescent, and all data must be present. Bounded by a watchdog via the harness timeout.
+    #[test]
+    fn test_db_impl_maybe_compact_background_quiescence() {
+        use std::thread;
+
+        let mut opt = options::for_test(); // default = Background
+        opt.write_buffer_size = 64;
+        let db = Arc::new(DB::open("maybe_compact_bg", opt).unwrap());
+        assert!(db.bg_thread.is_some(), "default mode spawns a thread");
+
+        let writer = {
+            let db = Arc::clone(&db);
+            thread::spawn(move || {
+                for i in 0..300u64 {
+                    let k = format!("k{:06}", i);
+                    db.put(k.as_bytes(), b"v").unwrap();
+                }
+            })
+        };
+        // Call maybe_compact a few times concurrently with writes; each must return.
+        for _ in 0..3 {
+            db.maybe_compact().unwrap();
+        }
+        writer.join().expect("writer panicked");
+        // Final drain to full quiescence.
+        db.maybe_compact().unwrap();
+        {
+            let core = db.core.lock().unwrap();
+            assert!(!core.bg_compaction_scheduled);
+            assert!(core.imm.is_none());
+        }
+        assert!(!db.vset.read().unwrap().needs_compaction());
+
+        for i in 0..300u64 {
+            let k = format!("k{:06}", i);
             assert_eq!(
                 db.get(k.as_bytes()).as_deref(),
                 Some(&b"v"[..]),
