@@ -198,16 +198,40 @@ impl<R: Read> LogReader<R> {
     pub fn read(&mut self, dst: &mut Vec<u8>) -> Result<usize> {
         let mut dst_offset: usize = 0;
         let mut record_start: usize = 0;
+        // BUG FIX (found by porting C++ LogTest.Unexpected{Middle,Last,Full,First}Type):
+        // this used to only guard against orphaned MIDDLE/LAST fragments via `self.resyncing`,
+        // which is only ever true right after an `new_with_off` initial-offset seek. In the
+        // normal (non-offset) case, `resyncing` is always false, so an isolated LAST record (not
+        // preceded by a FIRST) was wrongly accepted as a complete logical record, and a FULL or
+        // FIRST record arriving while a fragmented record was already in progress (e.g. due to a
+        // corrupted type byte) got silently concatenated with the abandoned fragment's bytes
+        // instead of discarding it -- both are real WAL-recovery correctness bugs, not just
+        // stylistic divergences from C++. `in_fragmented_record` mirrors the local variable of
+        // the same name in C++ `Reader::ReadRecord` (db/log_reader.cc): true from a FIRST record
+        // until the fragmented record completes (LAST) or is abandoned (FULL/FIRST interrupts it,
+        // or a BadRecord/Eof aborts it).
+        let mut in_fragmented_record = false;
 
         dst.clear();
 
         loop {
+            // dst_offset before this physical record's payload was appended; used to cut off an
+            // abandoned fragment's bytes (from an earlier FIRST/MIDDLE) that must not be
+            // considered part of whatever record we return.
+            let offset_before = dst_offset;
             match self.read_physical_record(dst, &mut dst_offset, &mut record_start)? {
                 PhysicalRecord::Full => {
                     if self.resyncing {
                         // After an initial seek we may land in the middle of a
                         // fragmented record. A Full record ends the resync.
                         self.resyncing = false;
+                    }
+                    if in_fragmented_record && offset_before > 0 {
+                        // A FULL record interrupted an in-progress fragmented record (C++
+                        // "partial record without end"): discard the abandoned prefix, keep
+                        // only this FULL record's bytes.
+                        dst.drain(0..offset_before);
+                        dst_offset -= offset_before;
                     }
                     return Ok(dst_offset);
                 }
@@ -220,6 +244,14 @@ impl<R: Read> LogReader<R> {
                         dst_offset = 0;
                         continue;
                     }
+                    if !in_fragmented_record {
+                        // Orphaned LAST (no preceding FIRST/MIDDLE in this logical record):
+                        // discard it and keep scanning, matching C++ "missing start of
+                        // fragmented record".
+                        dst.truncate(offset_before);
+                        dst_offset = offset_before;
+                        continue;
+                    }
                     return Ok(dst_offset);
                 }
                 PhysicalRecord::First => {
@@ -228,6 +260,14 @@ impl<R: Read> LogReader<R> {
                         // a new logical record at or after initial_offset.
                         self.resyncing = false;
                     }
+                    if in_fragmented_record && offset_before > 0 {
+                        // A FIRST record interrupted an in-progress fragmented record:
+                        // discard the abandoned prefix (C++ "partial record without end"),
+                        // then start reassembling this new one.
+                        dst.drain(0..offset_before);
+                        dst_offset -= offset_before;
+                    }
+                    in_fragmented_record = true;
                     // Keep reassembling.
                 }
                 PhysicalRecord::Middle => {
@@ -236,6 +276,13 @@ impl<R: Read> LogReader<R> {
                         // C++ (log_reader.cc:81-82).
                         dst.clear();
                         dst_offset = 0;
+                        continue;
+                    }
+                    if !in_fragmented_record {
+                        // Orphaned MIDDLE: discard just this fragment's bytes and keep
+                        // scanning, matching C++ "missing start of fragmented record".
+                        dst.truncate(offset_before);
+                        dst_offset = offset_before;
                         continue;
                     }
                     // Keep reassembling.
@@ -251,6 +298,7 @@ impl<R: Read> LogReader<R> {
                     // and restart reassembly from a fresh boundary.
                     dst.clear();
                     dst_offset = 0;
+                    in_fragmented_record = false;
                 }
             }
         }
@@ -864,6 +912,371 @@ mod tests {
         let mut lr2 = LogReader::new_with_off(Cursor::new(buf.clone()), true, len + 100).unwrap();
         assert_eq!(lr2.read(&mut dst).unwrap(), 0);
     }
+
+    // ---- C++ log_test.cc ports below ----
+    //
+    // The C++ harness (StringDest/StringSource/ReportCollector) exposes DroppedBytes() and
+    // ReportMessage() via a Reporter callback; this Rust LogReader has no reporter, so wherever
+    // the C++ test asserts exact dropped-byte counts / error message substrings, we instead
+    // assert the SEMANTIC outcome (which records survive), per the port's stated policy.
+
+    /// Build a string of length `n` by repeating `partial` (C++ `BigString`).
+    fn big_string(partial: &[u8], n: usize) -> Vec<u8> {
+        let mut result = Vec::with_capacity(n);
+        while result.len() < n {
+            result.extend_from_slice(partial);
+        }
+        result.truncate(n);
+        result
+    }
+
+    /// Recompute and patch the checksum header (bytes 0..4) at `header_offset` for a
+    /// `len`-byte payload, after the type byte (offset+6) has been tampered with in a test
+    /// (C++ `LogTest::FixChecksum`).
+    fn fix_checksum(buf: &mut [u8], header_offset: usize, len: usize) {
+        let mut digest = crc::digest();
+        digest.update(&buf[header_offset + 6..header_offset + 6 + 1 + len]);
+        let crc = mask_crc(digest.finalize());
+        buf[header_offset..header_offset + 4].copy_from_slice(&crc.encode_fixed_vec());
+    }
+
+    // C++: LogTest.Empty
+    #[test]
+    fn test_cpp_port_log_empty() {
+        let got = read_all(&[], BLOCK_SIZE, 10);
+        assert!(got.is_empty());
+    }
+
+    // C++: LogTest.ReadWrite
+    // Divergence note: C++ additionally writes and reads back an EMPTY record ("").
+    // This Rust `LogReader::read` returns `Ok(0)` for BOTH a genuine zero-length record and a
+    // clean EOF (documented on `read`'s doc-comment and in the `log_roundtrip` proptest, which
+    // excludes empty records for the same reason) -- there is no way to distinguish them through
+    // this API. So the empty-record leg of this test is not portable as-is; we port the
+    // non-empty legs and separately verify that reading repeatedly at EOF keeps returning Ok(0)
+    // without erroring (C++ "make sure reads at eof work").
+    #[test]
+    fn test_cpp_port_log_read_write() {
+        let bs = BLOCK_SIZE;
+        let records: Vec<&[u8]> = vec![b"foo", b"bar", b"xxxx"];
+        let buf = build_log(&records, bs);
+        let mut lr = LogReader::new(buf.as_slice(), true);
+        let mut dst = Vec::new();
+        for want in &records {
+            assert_eq!(lr.read(&mut dst).unwrap(), want.len());
+            assert_eq!(&dst, want);
+        }
+        // EOF, and reads at EOF keep working (don't error/panic).
+        assert_eq!(lr.read(&mut dst).unwrap(), 0);
+        assert_eq!(lr.read(&mut dst).unwrap(), 0);
+    }
+
+    // C++: LogTest.ManyBlocks (bounded down from 100000 to keep this fast).
+    #[test]
+    fn test_cpp_port_log_many_blocks() {
+        const N: usize = 2000;
+        let records: Vec<Vec<u8>> = (0..N).map(|i| format!("{}.", i).into_bytes()).collect();
+        let refs: Vec<&[u8]> = records.iter().map(|r| r.as_slice()).collect();
+        let buf = build_log(&refs, BLOCK_SIZE);
+        let got = read_all(&buf, BLOCK_SIZE, N + 10);
+        assert_eq!(got, records);
+    }
+
+    // C++: LogTest.Fragmentation
+    #[test]
+    fn test_cpp_port_log_fragmentation() {
+        let records: Vec<Vec<u8>> = vec![
+            b"small".to_vec(),
+            big_string(b"medium", 50000),
+            big_string(b"large", 100000),
+        ];
+        let refs: Vec<&[u8]> = records.iter().map(|r| r.as_slice()).collect();
+        let buf = build_log(&refs, BLOCK_SIZE);
+        let got = read_all(&buf, BLOCK_SIZE, 100);
+        assert_eq!(got, records);
+    }
+
+    // C++: LogTest.MarginalTrailer -- a record filling the block down to exactly
+    // kHeaderSize bytes short of the end (leaving a trailer as long as an empty record's
+    // header), followed by an actually-empty record and then a normal one. Since an empty
+    // record isn't distinguishable from EOF through this API (see ReadWrite above), we only
+    // assert the first and last (non-empty) records survive intact and reading terminates.
+    #[test]
+    fn test_cpp_port_log_marginal_trailer() {
+        let n = BLOCK_SIZE - 2 * HEADER_SIZE;
+        let first = big_string(b"foo", n);
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(&first).unwrap();
+        assert_eq!(lw.current_block_offset, BLOCK_SIZE - HEADER_SIZE);
+        lw.add_record(&[]).unwrap();
+        lw.add_record(b"bar").unwrap();
+        let buf = lw.dst;
+
+        let got = read_all(&buf, BLOCK_SIZE, 10);
+        // The empty record in the middle collapses into indistinguishable-from-nothing (see
+        // note above); what matters is that "foo..." and "bar" both survive, in order.
+        assert_eq!(got.first(), Some(&first));
+        assert_eq!(got.last(), Some(&b"bar".to_vec()));
+    }
+
+    // C++: LogTest.MarginalTrailer2
+    #[test]
+    fn test_cpp_port_log_marginal_trailer2() {
+        let n = BLOCK_SIZE - 2 * HEADER_SIZE;
+        let first = big_string(b"foo", n);
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(&first).unwrap();
+        assert_eq!(lw.current_block_offset, BLOCK_SIZE - HEADER_SIZE);
+        lw.add_record(b"bar").unwrap();
+        let buf = lw.dst;
+
+        let got = read_all(&buf, BLOCK_SIZE, 10);
+        assert_eq!(got, vec![first, b"bar".to_vec()]);
+    }
+
+    // C++: LogTest.ShortTrailer
+    #[test]
+    fn test_cpp_port_log_short_trailer() {
+        let n = BLOCK_SIZE - 2 * HEADER_SIZE + 4;
+        let first = big_string(b"foo", n);
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(&first).unwrap();
+        assert_eq!(lw.current_block_offset, BLOCK_SIZE - HEADER_SIZE + 4);
+        lw.add_record(&[]).unwrap();
+        lw.add_record(b"bar").unwrap();
+        let buf = lw.dst;
+
+        let got = read_all(&buf, BLOCK_SIZE, 10);
+        assert_eq!(got.first(), Some(&first));
+        assert_eq!(got.last(), Some(&b"bar".to_vec()));
+    }
+
+    // C++: LogTest.AlignedEof
+    #[test]
+    fn test_cpp_port_log_aligned_eof() {
+        let n = BLOCK_SIZE - 2 * HEADER_SIZE + 4;
+        let first = big_string(b"foo", n);
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(&first).unwrap();
+        assert_eq!(lw.current_block_offset, BLOCK_SIZE - HEADER_SIZE + 4);
+        let buf = lw.dst;
+
+        let got = read_all(&buf, BLOCK_SIZE, 10);
+        assert_eq!(got, vec![first]);
+    }
+
+    // C++: LogTest.OpenForAppend
+    #[test]
+    fn test_cpp_port_log_open_for_append() {
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(b"hello").unwrap();
+        let off = lw.current_block_offset;
+        let written_so_far = lw.dst.clone();
+
+        // ReopenForAppend: a fresh writer over the same backing store, positioned at the
+        // previously-written offset.
+        let mut lw2 = LogWriter::new_with_off(written_so_far, off);
+        lw2.add_record(b"world").unwrap();
+        let buf = lw2.dst;
+
+        let got = read_all(&buf, BLOCK_SIZE, 10);
+        assert_eq!(got, vec![b"hello".to_vec(), b"world".to_vec()]);
+    }
+
+    // C++: LogTest.ReadError
+    // Divergence: C++ converts a genuine I/O read error into a Corruption report (dropped_bytes
+    // == kBlockSize) and continues, so `Read()` returns "EOF". This Rust `LogReader::read`
+    // deliberately surfaces a real I/O error as `Err(..)` instead of silently swallowing it (see
+    // `read`'s doc-comment) so callers can distinguish "log ended cleanly" from "the log is
+    // broken here". Assert the Rust contract: a read error propagates as `Err`.
+    #[test]
+    fn test_cpp_port_log_read_error() {
+        struct ErrOnceThenEof {
+            errored: bool,
+        }
+        impl Read for ErrOnceThenEof {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.errored {
+                    self.errored = true;
+                    Err(std::io::Error::other("read error"))
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+        let mut lr = LogReader::new(ErrOnceThenEof { errored: false }, true);
+        let mut dst = Vec::new();
+        assert!(lr.read(&mut dst).is_err());
+    }
+
+    // C++: LogTest.BadRecordType -- already covered by
+    // test_reader_unknown_type_no_infinite_loop (unknown type byte -> dropped, resync,
+    // subsequent record survives). No gap.
+
+    // C++: LogTest.TruncatedTrailingRecordIsIgnored -- already covered by
+    // test_reader_truncated_tail (truncated tail treated as clean EOF, earlier record
+    // survives). No gap.
+
+    // C++: LogTest.BadLength (default block size variant; the existing
+    // test_reader_corrupt_length_dropped covers the same mechanism with a tiny custom block
+    // size -- this adds coverage of the cross-block-boundary case at the real BLOCK_SIZE).
+    #[test]
+    fn test_cpp_port_log_bad_length() {
+        let payload_size = BLOCK_SIZE - HEADER_SIZE;
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(&big_string(b"bar", payload_size)).unwrap();
+        lw.add_record(b"foo").unwrap();
+        let mut buf = lw.dst;
+        // Corrupt the length's least-significant byte (header offset 4) of the first record.
+        buf[4] = buf[4].wrapping_add(1);
+
+        let got = read_all(&buf, BLOCK_SIZE, 10);
+        assert_eq!(got, vec![b"foo".to_vec()]);
+    }
+
+    // C++: LogTest.BadLengthAtEndIsIgnored -- already covered in spirit by
+    // test_reader_truncated_tail (shrinking the tail is treated as clean EOF, not corruption).
+    // No gap.
+
+    // C++: LogTest.ChecksumMismatch -- already covered by test_reader (corrupting a checksum
+    // byte directly causes the record to be dropped and resynced past). No gap.
+
+    // C++: LogTest.UnexpectedMiddleType
+    // This test (and its First/Last/Full siblings below) found a genuine bug: see the BUG FIX
+    // comment on `LogReader::read` above. Before the fix, an isolated MIDDLE/LAST record with no
+    // preceding FIRST (outside the initial-offset-seek `resyncing` case) was mishandled.
+    #[test]
+    fn test_cpp_port_log_unexpected_middle_type() {
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(b"foo").unwrap();
+        let mut buf = lw.dst;
+        buf[6] = RecordType::Middle as u8;
+        fix_checksum(&mut buf, 0, 3);
+
+        let got = read_all(&buf, BLOCK_SIZE, 10);
+        assert!(
+            got.is_empty(),
+            "orphaned MIDDLE must not surface as a record: {got:?}"
+        );
+    }
+
+    // C++: LogTest.UnexpectedLastType
+    #[test]
+    fn test_cpp_port_log_unexpected_last_type() {
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(b"foo").unwrap();
+        let mut buf = lw.dst;
+        buf[6] = RecordType::Last as u8;
+        fix_checksum(&mut buf, 0, 3);
+
+        let got = read_all(&buf, BLOCK_SIZE, 10);
+        assert!(
+            got.is_empty(),
+            "orphaned LAST must not surface as a record: {got:?}"
+        );
+    }
+
+    // C++: LogTest.UnexpectedFullType
+    #[test]
+    fn test_cpp_port_log_unexpected_full_type() {
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(b"foo").unwrap();
+        lw.add_record(b"bar").unwrap();
+        let mut buf = lw.dst;
+        buf[6] = RecordType::First as u8;
+        fix_checksum(&mut buf, 0, 3);
+
+        let got = read_all(&buf, BLOCK_SIZE, 10);
+        // The wrongly-tagged "foo" FIRST fragment is abandoned (no LAST ever completes it);
+        // the subsequent genuine FULL "bar" record is returned on its own, not concatenated.
+        assert_eq!(got, vec![b"bar".to_vec()]);
+    }
+
+    // C++: LogTest.UnexpectedFirstType
+    #[test]
+    fn test_cpp_port_log_unexpected_first_type() {
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(b"foo").unwrap();
+        lw.add_record(&big_string(b"bar", 100000)).unwrap();
+        let mut buf = lw.dst;
+        buf[6] = RecordType::First as u8;
+        fix_checksum(&mut buf, 0, 3);
+
+        let got = read_all(&buf, BLOCK_SIZE, 10);
+        assert_eq!(got, vec![big_string(b"bar", 100000)]);
+    }
+
+    // C++: LogTest.MissingLastIsIgnored
+    #[test]
+    fn test_cpp_port_log_missing_last_is_ignored() {
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(&big_string(b"bar", BLOCK_SIZE)).unwrap();
+        let mut buf = lw.dst;
+        // Remove the LAST fragment's block, including its header.
+        buf.truncate(buf.len() - 14);
+
+        let got = read_all(&buf, BLOCK_SIZE, 10);
+        assert!(got.is_empty());
+    }
+
+    // C++: LogTest.PartialLastIsIgnored
+    #[test]
+    fn test_cpp_port_log_partial_last_is_ignored() {
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(&big_string(b"bar", BLOCK_SIZE)).unwrap();
+        let mut buf = lw.dst;
+        buf.truncate(buf.len() - 1);
+
+        let got = read_all(&buf, BLOCK_SIZE, 10);
+        assert!(got.is_empty());
+    }
+
+    // C++: LogTest.SkipIntoMultiRecord -- already covered in spirit by
+    // test_reader_with_offset_mid_fragmented_record (seeking into the middle of a fragmented
+    // record correctly suppresses the orphaned fragments and picks up the next full record).
+    // No gap.
+
+    // C++: LogTest.ErrorJoinsRecords -- exercises exactly the FIRST(R1)/LAST(R1)/FIRST(R2)/
+    // LAST(R2) sequence with the middle wiped out; this is the multi-block analogue of
+    // UnexpectedFullType/UnexpectedFirstType above (which already caught and fixed the
+    // underlying "abandoned fragment gets concatenated" bug). Ported for extra confidence at
+    // the block-spanning scale.
+    #[test]
+    fn test_cpp_port_log_error_joins_records() {
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(&big_string(b"foo", BLOCK_SIZE)).unwrap();
+        lw.add_record(&big_string(b"bar", BLOCK_SIZE)).unwrap();
+        lw.add_record(b"correct").unwrap();
+        let mut buf = lw.dst;
+
+        // Wipe the middle block (destroys LAST(R1)/FIRST(R2) fragments living there).
+        for b in &mut buf[BLOCK_SIZE..2 * BLOCK_SIZE] {
+            *b = b'x';
+        }
+
+        let got = read_all(&buf, BLOCK_SIZE, 10);
+        // Must not join the R1 prefix with the R2 suffix into a spurious record; only the
+        // untouched "correct" record survives.
+        assert_eq!(got, vec![b"correct".to_vec()]);
+    }
+
+    // C++: LogTest.ReadStart / ReadSecondOneOff / ReadSecondTenThousand / ReadSecondStart /
+    // ReadThirdOneOff / ReadThirdStart / ReadFourthOneOff / ReadFourthFirstBlockTrailer /
+    // ReadFourthMiddleBlock / ReadFourthLastBlock / ReadFourthStart /
+    // ReadInitialOffsetIntoBlockPadding / ReadEnd / ReadPastEnd (the "CheckInitialOffsetRecord" /
+    // "CheckOffsetPastEndReturnsNoRecords" series): already covered in spirit by
+    // test_reader_with_offset_at_record_boundary, test_reader_with_offset_mid_record,
+    // test_reader_with_offset_mid_fragmented_record, test_reader_with_offset_zero_matches_new,
+    // and test_reader_with_offset_at_end, which exercise the same initial-offset
+    // block/fragment-boundary logic (record-boundary seek, mid-record seek, mid-fragment seek,
+    // offset==0, offset-at/past-EOF). The C++ series additionally pins exact byte offsets via
+    // `LastRecordOffset()`, which this Rust `LogReader` does not expose; the seek/skip
+    // *semantics* those offsets exercise are what's covered here. No further gap deemed worth
+    // the bespoke block-arithmetic fixture required to replicate the exact byte tables.
+
+    // C++: LogTest.RandomRead -- already covered in spirit by the `log_roundtrip` proptest
+    // (arbitrary-length, arbitrary-content records via property-based testing rather than a
+    // fixed seeded PRNG sequence). No gap.
 }
 
 #[cfg(test)]

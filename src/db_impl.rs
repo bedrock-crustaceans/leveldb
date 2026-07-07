@@ -4662,4 +4662,24 @@ mod tests {
             );
         }
     }
+
+    // C++: FileNameTest.Construction (the parts mapping to this module's private
+    // log_file_name/lock_file_name helpers; manifest/temp/CURRENT are covered in
+    // version_set.rs, table/legacy-sst in table_cache.rs).
+    #[test]
+    fn test_cpp_port_filename_construction_log_lock() {
+        use crate::types::parse_file_name;
+
+        let fname = log_file_name(Path::new("foo"), 192);
+        assert_eq!(fname.parent().unwrap(), Path::new("foo"));
+        let (num, typ) = parse_file_name(fname.file_name().unwrap()).unwrap();
+        assert_eq!(num, 192);
+        assert_eq!(typ, crate::types::FileType::Log);
+
+        let fname = lock_file_name(Path::new("foo"));
+        assert_eq!(fname.parent().unwrap(), Path::new("foo"));
+        let (num, typ) = parse_file_name(fname.file_name().unwrap()).unwrap();
+        assert_eq!(num, 0);
+        assert_eq!(typ, crate::types::FileType::DBLock);
+    }
 }

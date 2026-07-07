@@ -477,6 +477,240 @@ mod tests {
         });
     }
 
+    // C++ CacheTest port. The C++ cache_test.cc harness uses a Deleter callback invoked when an
+    // entry is evicted or overwritten, tracking (key, value) pairs into `deleted_keys_` /
+    // `deleted_values_`. This Rust `Cache<T>` has no deleter callback: eviction/overwrite just
+    // drops the stored `T`. We reproduce the same observability by making `T` a value type whose
+    // `Drop` impl records itself into a shared log -- Insert-overwrite and LRU-eviction both drop
+    // the old `T` in place (see `Cache::insert`), and `Cache::remove` returns the `T` to the
+    // caller, who drops it by discarding the return value, exactly mirroring the C++ callback
+    // firing points (overwrite, eviction, explicit Erase).
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Clone)]
+    struct DeleteLog(Rc<RefCell<Vec<(i32, i32)>>>);
+
+    impl DeleteLog {
+        fn new() -> DeleteLog {
+            DeleteLog(Rc::new(RefCell::new(vec![])))
+        }
+        fn keys(&self) -> Vec<i32> {
+            self.0.borrow().iter().map(|(k, _)| *k).collect()
+        }
+        fn values(&self) -> Vec<i32> {
+            self.0.borrow().iter().map(|(_, v)| *v).collect()
+        }
+        fn len(&self) -> usize {
+            self.0.borrow().len()
+        }
+    }
+
+    struct TrackedValue {
+        key: i32,
+        value: i32,
+        log: DeleteLog,
+    }
+
+    impl Drop for TrackedValue {
+        fn drop(&mut self) {
+            self.log.0.borrow_mut().push((self.key, self.value));
+        }
+    }
+
+    fn encode_key(k: i32) -> CacheKey {
+        let mut buf = [0u8; 16];
+        buf[0..4].copy_from_slice(&k.to_le_bytes());
+        buf
+    }
+
+    struct CacheHarness {
+        cache: Cache<TrackedValue>,
+        log: DeleteLog,
+    }
+
+    impl CacheHarness {
+        fn new(cap: usize) -> CacheHarness {
+            CacheHarness {
+                cache: Cache::new(cap),
+                log: DeleteLog::new(),
+            }
+        }
+
+        fn insert(&mut self, key: i32, value: i32) {
+            self.insert_charge(key, value, 1);
+        }
+
+        fn insert_charge(&mut self, key: i32, value: i32, charge: usize) {
+            self.cache.insert(
+                &encode_key(key),
+                TrackedValue {
+                    key,
+                    value,
+                    log: self.log.clone(),
+                },
+                charge,
+            );
+        }
+
+        fn lookup(&mut self, key: i32) -> i32 {
+            match self.cache.get(&encode_key(key)) {
+                Some(v) => v.value,
+                None => -1,
+            }
+        }
+
+        fn erase(&mut self, key: i32) {
+            self.cache.remove(&encode_key(key));
+        }
+    }
+
+    // C++: CacheTest.HitAndMiss
+    #[test]
+    fn test_cpp_port_cache_hit_and_miss() {
+        let mut h = CacheHarness::new(1000);
+
+        assert_eq!(-1, h.lookup(100));
+
+        h.insert(100, 101);
+        assert_eq!(101, h.lookup(100));
+        assert_eq!(-1, h.lookup(200));
+        assert_eq!(-1, h.lookup(300));
+
+        h.insert(200, 201);
+        assert_eq!(101, h.lookup(100));
+        assert_eq!(201, h.lookup(200));
+        assert_eq!(-1, h.lookup(300));
+
+        h.insert(100, 102);
+        assert_eq!(102, h.lookup(100));
+        assert_eq!(201, h.lookup(200));
+        assert_eq!(-1, h.lookup(300));
+
+        assert_eq!(1, h.log.len());
+        assert_eq!(100, h.log.keys()[0]);
+        assert_eq!(101, h.log.values()[0]);
+    }
+
+    // C++: CacheTest.Erase
+    #[test]
+    fn test_cpp_port_cache_erase() {
+        let mut h = CacheHarness::new(1000);
+
+        h.erase(200);
+        assert_eq!(0, h.log.len());
+
+        h.insert(100, 101);
+        h.insert(200, 201);
+        h.erase(100);
+        assert_eq!(-1, h.lookup(100));
+        assert_eq!(201, h.lookup(200));
+        assert_eq!(1, h.log.len());
+        assert_eq!(100, h.log.keys()[0]);
+        assert_eq!(101, h.log.values()[0]);
+
+        h.erase(100);
+        assert_eq!(-1, h.lookup(100));
+        assert_eq!(201, h.lookup(200));
+        assert_eq!(1, h.log.len());
+    }
+
+    // C++: CacheTest.EntriesArePinned -- N/A. That test relies on Cache::Handle
+    // objects that keep an entry alive (pinned) independently of the cache's own
+    // LRU bookkeeping, even after the entry is logically overwritten/erased, until
+    // every outstanding handle is Release()d. This Rust `Cache<T>` has no handle
+    // type: `get` returns a borrow tied to `&mut self` and there is no way to keep
+    // an old, overwritten/erased entry alive via an outstanding handle. Skipped.
+
+    // C++: CacheTest.EvictionPolicy
+    // Divergence: in C++, `Cache::Handle* h = cache_->Lookup(EncodeKey(300))` is
+    // held for the whole loop, pinning entry 300 in the cache regardless of LRU
+    // order (it survives purely because the handle is outstanding, not because
+    // it's "frequently used"). This Rust `Cache<T>` has no handle type -- `get`
+    // borrows tied to `&mut self` and cannot pin an entry past subsequent
+    // operations (see EntriesArePinned note above) -- so entry 300, touched only
+    // once and never again, is evicted by LRU order just like untouched entry
+    // 200. Only entry 100 (looked up every iteration) survives. Assert the Rust
+    // (capacity/LRU-only, no pinning) contract.
+    #[test]
+    fn test_cpp_port_cache_eviction_policy() {
+        const CACHE_SIZE: i32 = 1000;
+        let mut h = CacheHarness::new(CACHE_SIZE as usize);
+
+        h.insert(100, 101);
+        h.insert(200, 201);
+        h.insert(300, 301);
+
+        // Frequently used entry must be kept around.
+        for i in 0..(CACHE_SIZE + 100) {
+            h.insert(1000 + i, 2000 + i);
+            assert_eq!(2000 + i, h.lookup(1000 + i));
+            assert_eq!(101, h.lookup(100));
+        }
+        assert_eq!(101, h.lookup(100));
+        assert_eq!(-1, h.lookup(200));
+        assert_eq!(-1, h.lookup(300)); // no pinning support: 300 is evicted too
+    }
+
+    // C++: CacheTest.UseExceedsCacheSize -- N/A. Relies on holding Cache::Handles
+    // for every inserted entry so all of them remain reachable despite exceeding
+    // capacity; this Rust cache has no handle type to pin entries past eviction.
+    // Skipped (see EntriesArePinned note above).
+
+    // C++: CacheTest.HeavyEntries
+    #[test]
+    fn test_cpp_port_cache_heavy_entries() {
+        const CACHE_SIZE: i32 = 1000;
+        let mut h = CacheHarness::new(CACHE_SIZE as usize);
+        const LIGHT: i32 = 1;
+        const HEAVY: i32 = 10;
+        let mut added = 0;
+        let mut index = 0;
+        while added < 2 * CACHE_SIZE {
+            let weight = if index & 1 != 0 { LIGHT } else { HEAVY };
+            h.insert_charge(index, 1000 + index, weight as usize);
+            added += weight;
+            index += 1;
+        }
+
+        let mut cached_weight = 0;
+        for i in 0..index {
+            let weight = if i & 1 != 0 { LIGHT } else { HEAVY };
+            let r = h.lookup(i);
+            if r >= 0 {
+                cached_weight += weight;
+                assert_eq!(1000 + i, r);
+            }
+        }
+        assert!(cached_weight <= CACHE_SIZE + CACHE_SIZE / 10);
+    }
+
+    // C++: CacheTest.NewId
+    #[test]
+    fn test_cpp_port_cache_new_id() {
+        let mut cache = Cache::<i32>::new(1000);
+        let a = cache.new_cache_id();
+        let b = cache.new_cache_id();
+        assert_ne!(a, b);
+    }
+
+    // C++: CacheTest.Prune -- N/A. This Rust `Cache` has no `Prune` method (an
+    // operation that evicts all entries with no outstanding handle); since there
+    // is also no handle-pinning concept here (see EntriesArePinned note), there is
+    // nothing for Prune to distinguish. Skipped.
+
+    // C++: CacheTest.ZeroSizeCache
+    // Divergence: C++ NewLRUCache(0) is legal and simply evicts every entry
+    // immediately (capacity 0 means nothing fits). This Rust `Cache::new` instead
+    // enforces `capacity > 0` via assert, treating a zero-size cache as a
+    // programmer error rather than a degenerate-but-legal configuration. Assert
+    // the Rust contract (the constructor panics) instead of the C++ behavior.
+    #[test]
+    #[should_panic]
+    fn test_cpp_port_cache_zero_size_cache() {
+        let _cache = Cache::<i32>::new(0);
+    }
+
     #[test]
     fn test_blockcache_lru_edge_cases() {
         let mut lru = LRUList::<usize>::new();

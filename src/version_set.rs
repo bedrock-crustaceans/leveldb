@@ -1669,4 +1669,30 @@ mod tests {
             );
         }
     }
+
+    // C++: FileNameTest.Construction (the parts mapping to this module's private file-naming
+    // helpers: manifest/temp/CURRENT file names). LogFileName/LockFileName are in db_impl.rs;
+    // TableFileName/InfoLogFileName are covered in table_cache.rs / db_impl.rs's own tests.
+    #[test]
+    fn test_cpp_port_filename_construction_manifest_temp_current() {
+        use crate::types::parse_file_name;
+
+        let fname = manifest_file_name("foo", 2);
+        assert_eq!(fname.parent().unwrap(), Path::new("foo"));
+        let (num, typ) = parse_file_name(fname.file_name().unwrap()).unwrap();
+        assert_eq!(num, 2);
+        assert_eq!(typ, crate::types::FileType::Descriptor);
+
+        let fname = temp_file_name("tmp", 999);
+        assert_eq!(fname.parent().unwrap(), Path::new("tmp"));
+        let (num, typ) = parse_file_name(fname.file_name().unwrap()).unwrap();
+        assert_eq!(num, 999);
+        assert_eq!(typ, crate::types::FileType::Temp);
+
+        let fname = current_file_name("foo");
+        assert_eq!(fname.parent().unwrap(), Path::new("foo"));
+        let (num, typ) = parse_file_name(fname.file_name().unwrap()).unwrap();
+        assert_eq!(num, 0);
+        assert_eq!(typ, crate::types::FileType::Current);
+    }
 }

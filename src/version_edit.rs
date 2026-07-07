@@ -375,4 +375,82 @@ mod tests {
         assert_eq!(decoded.deleted.len(), 1);
         assert!(decoded.deleted.contains(&(1, 132)));
     }
+
+    // C++: VersionEditTest.EncodeDecode
+    //
+    // Divergence note: the C++ test asserts the re-encoded bytes are byte-IDENTICAL to the
+    // original encoding (`encoded == encoded2`), which C++ can guarantee because its deleted-file
+    // set is a `std::set` with deterministic (sorted) iteration order. This Rust port's
+    // `deleted: HashSet<(usize, FileNum)>` uses the standard library's randomized-seed
+    // `RandomState` hasher, so a `VersionEdit` decoded into a *fresh* `HashSet` is not guaranteed
+    // to iterate (and therefore re-encode) its deleted-file entries in the same order as the
+    // original -- porting the byte-exact assertion as-is would make this test flaky. Since
+    // encode/decode only needs to preserve the *set* of edits (MANIFEST correctness doesn't
+    // depend on serialized byte order), we instead assert structural/semantic equality between
+    // the decoded edit and the original (and separately, that decoding the re-encoded bytes
+    // yields the same structural content again), which is a strictly stronger correctness check
+    // than a byte comparison would be anyway.
+    fn assert_version_edit_matches(edit: &VersionEdit, decoded: &VersionEdit) {
+        assert_eq!(decoded.comparator, edit.comparator);
+        assert_eq!(decoded.log_number, edit.log_number);
+        assert_eq!(decoded.prev_log_number, edit.prev_log_number);
+        assert_eq!(decoded.next_file_number, edit.next_file_number);
+        assert_eq!(decoded.last_seq, edit.last_seq);
+        assert_eq!(decoded.compaction_ptrs, edit.compaction_ptrs);
+        assert_eq!(decoded.deleted, edit.deleted);
+        assert_eq!(decoded.new_files, edit.new_files);
+    }
+
+    fn test_encode_decode(edit: &VersionEdit) {
+        let encoded = edit.encode();
+        let parsed = VersionEdit::decode_from(&encoded).expect("decode_from must succeed");
+        assert_version_edit_matches(edit, &parsed);
+
+        // Re-encoding the parsed edit and decoding *that* must still match: round-tripping
+        // twice doesn't lose or corrupt anything.
+        let encoded2 = parsed.encode();
+        let parsed2 = VersionEdit::decode_from(&encoded2).expect("re-decode_from must succeed");
+        assert_version_edit_matches(edit, &parsed2);
+    }
+
+    #[test]
+    fn test_cpp_port_version_edit_encode_decode() {
+        use crate::key_types::LookupKey;
+        use crate::key_types::ValueType;
+        use std::sync::atomic::AtomicUsize;
+
+        const K_BIG: u64 = 1u64 << 50;
+
+        fn ikey(k: &str, seq: u64, vt: ValueType) -> Vec<u8> {
+            LookupKey::new_full(k.as_bytes(), seq, vt)
+                .internal_key()
+                .to_vec()
+        }
+
+        let mut edit = VersionEdit::new();
+        for i in 0..4u64 {
+            test_encode_decode(&edit);
+            edit.add_file(
+                3,
+                FileMetaData {
+                    allowed_seeks: AtomicUsize::new(0),
+                    num: K_BIG + 300 + i,
+                    size: (K_BIG + 400 + i) as usize,
+                    smallest: ikey("foo", K_BIG + 500 + i, ValueType::TypeValue),
+                    largest: ikey("zoo", K_BIG + 600 + i, ValueType::TypeDeletion),
+                },
+            );
+            edit.delete_file(4, K_BIG + 700 + i);
+            edit.set_compact_pointer(
+                i as usize,
+                &ikey("x", K_BIG + 900 + i, ValueType::TypeValue),
+            );
+        }
+
+        edit.set_comparator_name("foo");
+        edit.set_log_num(K_BIG + 100);
+        edit.set_next_file(K_BIG + 200);
+        edit.set_last_seq(K_BIG + 1000);
+        test_encode_decode(&edit);
+    }
 }

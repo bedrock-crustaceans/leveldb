@@ -703,4 +703,87 @@ mod tests {
         assert!(me.micros() > 0);
         me.sleep_for(10);
     }
+
+    // ---- C++ memenv_test.cc ports below ----
+    //
+    // MemEnvTest.Basics, .ReadWrite, .Locks, and .Misc are already covered by
+    // test_memenv_all / test_mem_fs_memfile_read / test_mem_fs_memfile_readat /
+    // test_mem_fs_lock / test_memenv_sync_noop above (create/write/append/rename/delete/
+    // exists/children/size_of/lock-unlock/sync-noop). MemEnvTest.DBTest overlaps existing
+    // DB-level test coverage elsewhere in this crate (out of scope per this port's charter).
+
+    // C++: MemEnvTest.ReadWrite -- the "too high offset" RandomAccessFile::Read case.
+    // Divergence: C++'s in-memory `RandomAccessFile::Read` returns an IOError when `offset >
+    // size_`. This Rust port's `RandomAccess::read_at` instead returns `Ok(0)` uniformly for an
+    // out-of-range offset, matching the REAL disk-backed implementation (`env.rs`'s
+    // `impl RandomAccess for File`, a thin wrapper over POSIX `pread`, which also returns 0
+    // bytes read rather than an error when reading past EOF) -- i.e. the Rust `RandomAccess`
+    // trait's actual, load-bearing contract across both Env backends is "short/empty read past
+    // EOF, never an error for this case", unlike C++'s memenv-specific choice to error here
+    // (which doesn't even match C++'s own POSIX env). Assert the Rust contract.
+    #[test]
+    fn test_cpp_port_memenv_read_write_offset_too_high() {
+        let me = MemEnv::new();
+        let path = Path::new("/dir/f");
+        {
+            let mut w = me.open_writable_file(path).unwrap();
+            w.write_all(b"hello world").unwrap();
+        }
+        let rand_file = me.open_random_access_file(path).unwrap();
+        let mut scratch = [0u8; 5];
+        // Offset 1000 is far past the 11-byte file: Ok(0), not an error.
+        assert_eq!(rand_file.read_at(1000, &mut scratch).unwrap(), 0);
+    }
+
+    // C++: MemEnvTest.LargeWrite (bounded down from 300 KiB to keep this fast; still exercises
+    // multi-chunk sequential reads well past any small internal buffer size).
+    #[test]
+    fn test_cpp_port_memenv_large_write() {
+        const WRITE_SIZE: usize = 64 * 1024;
+        let write_data: Vec<u8> = (0..WRITE_SIZE).map(|i| (i % 256) as u8).collect();
+
+        let me = MemEnv::new();
+        let path = Path::new("/dir/f");
+        {
+            let mut w = me.open_writable_file(path).unwrap();
+            w.write_all(b"foo").unwrap();
+            w.write_all(&write_data).unwrap();
+        }
+
+        let mut seq_file = me.open_sequential_file(path).unwrap();
+        let mut prefix = [0u8; 3];
+        seq_file.read_exact(&mut prefix).unwrap();
+        assert_eq!(&prefix, b"foo");
+
+        let mut read_data = Vec::new();
+        seq_file.read_to_end(&mut read_data).unwrap();
+        assert_eq!(read_data, write_data);
+    }
+
+    // C++: MemEnvTest.OverwriteOpenFile -- overwriting a file that has an open
+    // RandomAccessFile handle must make the NEW data visible through that already-open handle
+    // (matches C++ memenv, which mutates the shared in-memory buffer in place rather than
+    // swapping in a new one).
+    #[test]
+    fn test_cpp_port_memenv_overwrite_open_file() {
+        let me = MemEnv::new();
+        let path = Path::new("/leveldb-TestFile.dat");
+
+        {
+            let mut w = me.open_writable_file(path).unwrap();
+            w.write_all(b"Write #1 data").unwrap();
+        }
+
+        let rand_file = me.open_random_access_file(path).unwrap();
+
+        {
+            // Overwrite (NewWritableFile truncates) while `rand_file` stays open.
+            let mut w = me.open_writable_file(path).unwrap();
+            w.write_all(b"Write #2 data").unwrap();
+        }
+
+        let mut scratch = [0u8; 13];
+        let n = rand_file.read_at(0, &mut scratch).unwrap();
+        assert_eq!(&scratch[0..n], b"Write #2 data");
+    }
 }

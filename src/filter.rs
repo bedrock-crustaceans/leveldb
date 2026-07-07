@@ -146,8 +146,17 @@ impl FilterPolicy for BloomPolicy {
         filter
     }
     fn key_may_match(&self, key: &[u8], filter: &[u8]) -> bool {
-        if filter.is_empty() {
-            return true;
+        // BUG FIX (found by porting C++ BloomTest.EmptyFilter and cross-checking against the
+        // real C++ util/bloom.cc, which was not consulted when this `filter.is_empty()` check was
+        // originally written): C++ `BloomFilterPolicy::KeyMayMatch` rejects any filter shorter
+        // than 2 bytes (`if (len < 2) return false;`), treating it as "definitely no match" (a
+        // filter with 0 keys added -- or a corrupt/truncated filter -- can't possibly contain
+        // `key`). This used to special-case only the exactly-empty (`len == 0`) filter, and
+        // return `true` (the OPPOSITE of C++) for it; a length-1 filter (no bits, just the `k`
+        // byte) wasn't special-cased at all and would divide by zero below (`bits == 0`). Both
+        // are fixed by matching C++'s `len < 2` guard, returning `false`.
+        if filter.len() < 2 {
+            return false;
         }
 
         let bits = (filter.len() - 1) as u32 * 8;
@@ -286,6 +295,145 @@ mod tests {
     #[test]
     fn test_filter_internal_keys_identical() {
         assert_eq!(create_filter(), create_internalkey_filter());
+    }
+
+    // C++: BloomTest harness (bits_per_key = 10) -- keys/filter/matches helpers.
+    struct BloomHarness {
+        policy: BloomPolicy,
+        keys: Vec<Vec<u8>>,
+        filter: Vec<u8>,
+    }
+
+    impl BloomHarness {
+        fn new() -> BloomHarness {
+            BloomHarness {
+                policy: BloomPolicy::new(10),
+                keys: vec![],
+                filter: vec![],
+            }
+        }
+
+        fn reset(&mut self) {
+            self.keys.clear();
+            self.filter.clear();
+        }
+
+        fn add(&mut self, k: &[u8]) {
+            self.keys.push(k.to_vec());
+        }
+
+        fn build(&mut self) {
+            let mut concat = vec![];
+            let mut offs = vec![];
+            for k in &self.keys {
+                offs.push(concat.len());
+                concat.extend_from_slice(k);
+            }
+            self.filter = self.policy.create_filter(&concat, &offs);
+            self.keys.clear();
+        }
+
+        fn matches(&mut self, k: &[u8]) -> bool {
+            if !self.keys.is_empty() {
+                self.build();
+            }
+            self.policy.key_may_match(k, &self.filter)
+        }
+
+        fn false_positive_rate(&mut self) -> f64 {
+            let mut result = 0;
+            for i in 0..10000 {
+                let key = (i + 1_000_000_000u32).to_le_bytes();
+                if self.matches(&key) {
+                    result += 1;
+                }
+            }
+            result as f64 / 10000.0
+        }
+    }
+
+    // C++: BloomTest.EmptyFilter
+    // NOTE: an earlier version of this port mis-labeled this as an intentional Rust divergence
+    // (assuming `key_may_match` was deliberately conservative for an empty filter) without
+    // checking the real C++ source. It was actually a genuine bug -- see the BUG FIX comment on
+    // `BloomPolicy::key_may_match` above -- now fixed to match C++ exactly (false for len < 2).
+    #[test]
+    fn test_cpp_port_bloom_empty_filter() {
+        let mut h = BloomHarness::new();
+        assert!(!h.matches(b"hello"));
+        assert!(!h.matches(b"world"));
+    }
+
+    // C++: BloomTest.Small
+    #[test]
+    fn test_cpp_port_bloom_small() {
+        let mut h = BloomHarness::new();
+        h.add(b"hello");
+        h.add(b"world");
+        assert!(h.matches(b"hello"));
+        assert!(h.matches(b"world"));
+        assert!(!h.matches(b"x"));
+        assert!(!h.matches(b"foo"));
+    }
+
+    fn next_length(length: i32) -> i32 {
+        if length < 10 {
+            length + 1
+        } else if length < 100 {
+            length + 10
+        } else if length < 1000 {
+            length + 100
+        } else {
+            length + 1000
+        }
+    }
+
+    // C++: BloomTest.VaryingLengths
+    #[test]
+    fn test_cpp_port_bloom_varying_lengths() {
+        let mut h = BloomHarness::new();
+        let mut mediocre_filters = 0;
+        let mut good_filters = 0;
+
+        let mut length = 1;
+        while length <= 10000 {
+            h.reset();
+            for i in 0..length {
+                h.add(&(i as u32).to_le_bytes());
+            }
+            h.build();
+
+            assert!(
+                h.filter.len() <= (length as usize * 10 / 8) + 40,
+                "length={}",
+                length
+            );
+
+            for i in 0..length {
+                assert!(
+                    h.matches(&(i as u32).to_le_bytes()),
+                    "length={}; key={}",
+                    length,
+                    i
+                );
+            }
+
+            let rate = h.false_positive_rate();
+            assert!(rate <= 0.02, "false positive rate too high: {}", rate);
+            if rate > 0.0125 {
+                mediocre_filters += 1;
+            } else {
+                good_filters += 1;
+            }
+
+            length = next_length(length);
+        }
+        assert!(
+            mediocre_filters <= good_filters / 5,
+            "mediocre={}, good={}",
+            mediocre_filters,
+            good_filters
+        );
     }
 
     #[test]

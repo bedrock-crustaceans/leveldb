@@ -727,4 +727,326 @@ pub mod tests {
         }
         assert_eq!(count, n as usize);
     }
+
+    // C++: SkipTest.Empty -- already covered by test_skipmap_iterator_0 /
+    // test_empty_skipmap_find_memtable_cmp (empty map: !contains, iterator invalid
+    // after SeekToFirst/Seek/SeekToLast-equivalent operations). Skipped, no gap.
+
+    // C++: SkipTest.InsertAndLookup
+    // Random insertion cross-checked against a `BTreeSet` model: membership for
+    // every key in the key space, forward iteration from every start point (a few
+    // steps), and a full backward scan. Keys are encoded as big-endian u32 bytes
+    // so the default byte-lexicographic comparator gives the same total order as
+    // the C++ numeric `Comparator`.
+    #[test]
+    fn test_cpp_port_skiplist_insert_and_lookup() {
+        use std::collections::BTreeSet;
+
+        const N: u32 = 2000;
+        const R: u32 = 5000;
+
+        fn enc(k: u32) -> Vec<u8> {
+            k.to_be_bytes().to_vec()
+        }
+
+        let mut rnd = StdRng::seed_from_u64(1000);
+        let mut keys: BTreeSet<u32> = BTreeSet::new();
+        let skm = SkipMap::new(options::for_test().cmp);
+
+        for _ in 0..N {
+            let key = rnd.next_u32() % R;
+            if keys.insert(key) {
+                skm.insert(enc(key), b"v".to_vec());
+            }
+        }
+
+        for i in 0..R {
+            assert_eq!(skm.contains(&enc(i)), keys.contains(&i));
+        }
+
+        // Simple iterator tests.
+        {
+            let mut iter = skm.iter();
+            assert!(!iter.valid());
+
+            iter.seek(&enc(0));
+            assert!(iter.valid());
+            assert_eq!(iter.current().unwrap().0, enc(*keys.iter().next().unwrap()));
+
+            iter.reset();
+            iter.advance();
+            assert!(iter.valid());
+            assert_eq!(iter.current().unwrap().0, enc(*keys.iter().next().unwrap()));
+        }
+
+        // Forward iteration test: for every start point i, compare a few steps of
+        // the skiplist iterator against the model (BTreeSet) iterator.
+        for i in 0..R {
+            let mut iter = skm.iter();
+            iter.seek(&enc(i));
+
+            let mut model_iter = keys.range(i..);
+            for _ in 0..3 {
+                match model_iter.next() {
+                    None => {
+                        assert!(!iter.valid());
+                        break;
+                    }
+                    Some(&mk) => {
+                        assert!(iter.valid());
+                        assert_eq!(iter.current().unwrap().0, enc(mk));
+                        iter.advance();
+                    }
+                }
+            }
+        }
+
+        // Backward iteration test: full scan from the last entry down to the
+        // first, cross-checked against the model in reverse.
+        {
+            let mut iter = skm.iter();
+            iter.seek(&enc(R)); // past the end
+            if !iter.valid() {
+                // seek(R) may land past the last key; go to the true last entry
+                // via reset+advance-to-end, matching SeekToLast semantics.
+                iter.reset();
+                while iter.advance() {}
+            }
+            // Position iterator at the actual last entry.
+            let mut last = None;
+            let mut it2 = skm.iter();
+            while it2.advance() {
+                last = it2.current();
+            }
+            let mut cur = last;
+            for &mk in keys.iter().rev() {
+                let (k, _) = cur.expect("iterator ran out before model");
+                assert_eq!(k, enc(mk));
+                cur = if k == enc(*keys.iter().next().unwrap()) {
+                    None
+                } else {
+                    let mut pit = skm.iter();
+                    pit.seek(&k);
+                    pit.prev();
+                    pit.current()
+                };
+            }
+        }
+    }
+
+    // C++: SkipTest.ConcurrentWithoutThreads / Concurrent1..5 (the "ConcurrentTest"
+    // harness). Ported faithfully: multi-part keys <key,gen,hash> where key in
+    // [0,K), gen is a per-key generation counter, and hash validates the key was
+    // constructed by this harness (guards against reading garbage/torn writes).
+    // A single writer increments a key's generation and inserts; readers snapshot
+    // the per-key generation counters, then scan/seek, asserting every key
+    // encountered is well-formed and that no generation known-to-exist at
+    // snapshot time is missing.
+    mod concurrent_test_harness {
+        use super::*;
+        use std::sync::atomic::{AtomicU32, Ordering as O};
+
+        pub const K: u32 = 4;
+
+        fn key_part(k: u64) -> u64 {
+            k >> 40
+        }
+        fn gen_part(k: u64) -> u64 {
+            (k >> 8) & 0xffff_ffffu64
+        }
+        fn hash_part(k: u64) -> u64 {
+            k & 0xff
+        }
+
+        // Deterministic FNV-1a-style mix over (k, g); doesn't need to match C++'s
+        // Hash() bit-for-bit, only needs to be a stable function of its inputs so
+        // IsValidKey can detect corruption/mis-decoding.
+        fn hash_numbers(k: u64, g: u64) -> u64 {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for &b in k.to_be_bytes().iter().chain(g.to_be_bytes().iter()) {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h
+        }
+
+        fn make_key(k: u64, g: u64) -> u64 {
+            assert!(k <= K as u64);
+            assert!(g <= 0xffff_ffffu64);
+            (k << 40) | (g << 8) | (hash_numbers(k, g) & 0xff)
+        }
+
+        fn is_valid_key(k: u64) -> bool {
+            hash_part(k) == (hash_numbers(key_part(k), gen_part(k)) & 0xff)
+        }
+
+        fn enc(k: u64) -> Vec<u8> {
+            k.to_be_bytes().to_vec()
+        }
+        fn dec(b: &[u8]) -> u64 {
+            u64::from_be_bytes(b.try_into().unwrap())
+        }
+
+        fn random_target(rnd: &mut StdRng) -> u64 {
+            match rnd.next_u32() % 10 {
+                0 => make_key(0, 0),
+                1 => make_key(K as u64, 0),
+                _ => make_key((rnd.next_u32() % K) as u64, 0),
+            }
+        }
+
+        pub struct State {
+            generation: Vec<AtomicU32>,
+        }
+
+        impl State {
+            fn new() -> State {
+                State {
+                    generation: (0..K).map(|_| AtomicU32::new(0)).collect(),
+                }
+            }
+            fn set(&self, k: u32, v: u32) {
+                self.generation[k as usize].store(v, O::Release);
+            }
+            fn get(&self, k: u32) -> u32 {
+                self.generation[k as usize].load(O::Acquire)
+            }
+        }
+
+        pub struct ConcurrentTest {
+            current: State,
+            list: SkipMap,
+        }
+
+        impl ConcurrentTest {
+            pub fn new() -> ConcurrentTest {
+                ConcurrentTest {
+                    current: State::new(),
+                    list: SkipMap::new(options::for_test().cmp),
+                }
+            }
+
+            // REQUIRES: external synchronization (single writer).
+            pub fn write_step(&self, rnd: &mut StdRng) {
+                let k = rnd.next_u32() % K;
+                let g = self.current.get(k) as u64 + 1;
+                let key = make_key(k as u64, g);
+                self.list.insert(enc(key), vec![]);
+                self.current.set(k, g as u32);
+            }
+
+            pub fn read_step(&self, rnd: &mut StdRng) {
+                // Snapshot the initial committed state.
+                let initial_state = State::new();
+                for k in 0..K {
+                    initial_state.set(k, self.current.get(k));
+                }
+
+                let mut pos = random_target(rnd);
+                let mut iter = self.list.iter();
+                iter.seek(&enc(pos));
+                loop {
+                    let current = if !iter.valid() {
+                        make_key(K as u64, 0)
+                    } else {
+                        let (k, _) = iter.current().unwrap();
+                        let cur = dec(&k);
+                        assert!(is_valid_key(cur), "invalid key {:#x}", cur);
+                        cur
+                    };
+                    assert!(pos <= current, "should not go backwards");
+
+                    // Everything in [pos, current) must not have been present at
+                    // snapshot time.
+                    while pos < current {
+                        assert!(key_part(pos) < K as u64, "pos={:#x}", pos);
+                        assert!(
+                            gen_part(pos) == 0
+                                || gen_part(pos) > initial_state.get(key_part(pos) as u32) as u64,
+                            "key: {}; gen: {}; initgen: {}",
+                            key_part(pos),
+                            gen_part(pos),
+                            initial_state.get(key_part(pos) as u32)
+                        );
+
+                        if key_part(pos) < key_part(current) {
+                            pos = make_key(key_part(pos) + 1, 0);
+                        } else {
+                            pos = make_key(key_part(pos), gen_part(pos) + 1);
+                        }
+                    }
+
+                    if !iter.valid() {
+                        break;
+                    }
+
+                    if rnd.next_u32() % 2 != 0 {
+                        iter.advance();
+                        pos = make_key(key_part(pos), gen_part(pos) + 1);
+                    } else {
+                        let new_target = random_target(rnd);
+                        if new_target > pos {
+                            pos = new_target;
+                            iter.seek(&enc(new_target));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // C++: SkipTest.ConcurrentWithoutThreads
+    #[test]
+    fn test_cpp_port_skiplist_concurrent_without_threads() {
+        use concurrent_test_harness::ConcurrentTest;
+
+        let test = ConcurrentTest::new();
+        let mut rnd = StdRng::seed_from_u64(0xC0FFEE);
+        // Bounded down from C++'s 10000 to keep this fast; still exercises the
+        // full read/write-step state machine many times.
+        for _ in 0..2000 {
+            test.read_step(&mut rnd);
+            test.write_step(&mut rnd);
+        }
+    }
+
+    // C++: SkipTest.Concurrent1..5 (single writer thread + 3 concurrent reader
+    // threads, no locking on the read path beyond the harness's own atomics).
+    // Run 3 times for stability, as with any concurrency stress test.
+    #[test]
+    fn test_cpp_port_skiplist_concurrent_threads() {
+        use concurrent_test_harness::ConcurrentTest;
+        use std::sync::atomic::{AtomicBool, Ordering as O};
+        use std::sync::Arc as StdArc;
+        use std::thread;
+
+        for run in 0..3 {
+            let test = StdArc::new(ConcurrentTest::new());
+            let quit = StdArc::new(AtomicBool::new(false));
+
+            let mut readers = Vec::new();
+            for t in 0..3 {
+                let test = test.clone();
+                let quit = quit.clone();
+                readers.push(thread::spawn(move || {
+                    let mut rnd = StdRng::seed_from_u64(0xF00D + run * 10 + t);
+                    while !quit.load(O::Relaxed) {
+                        test.read_step(&mut rnd);
+                    }
+                }));
+            }
+
+            let mut wrnd = StdRng::seed_from_u64(0xBEEF + run);
+            // Bounded from C++'s N=1000 * kSize=1000 writes per run to keep the
+            // whole 3-run test fast (< 5s total).
+            for _ in 0..2000 {
+                test.write_step(&mut wrnd);
+            }
+            quit.store(true, O::Relaxed);
+
+            for r in readers {
+                r.join().expect("reader thread panicked");
+            }
+        }
+    }
 }

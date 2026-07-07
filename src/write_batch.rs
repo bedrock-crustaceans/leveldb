@@ -61,9 +61,24 @@ impl WriteBatch {
         self.set_count(c + 1);
     }
 
-    /// Clear the contents of a WriteBatch.
+    /// Clear the contents of a WriteBatch, resetting it back to an empty (header-only) batch
+    /// that can be reused for further `put`/`delete`/`append_batch` calls.
+    ///
+    /// BUG FIX (found by porting C++ WriteBatchTest.Append, which does exactly this --
+    /// `b2.Clear(); b2.Put(...)` -- on a batch that's later reused): this used to call
+    /// `self.entries.clear()`, wiping out the fixed HEADER_SIZE header along with the entries.
+    /// Since `put`/`delete`/`count`/`set_count` all assume the header is always present (indices
+    /// 0..12 exist), any subsequent `put`/`delete` on a cleared batch would panic in `set_count`
+    /// once the header-less buffer stayed shorter than HEADER_SIZE (or, for a large enough
+    /// put/delete, silently mis-set the count at the wrong offset instead of the real header).
+    /// C++ `WriteBatch::Clear()` (`db/write_batch.cc`) instead does `rep_.clear();
+    /// rep_.resize(kHeader, 0)`, preserving the header slot. No current production call site in
+    /// this crate happens to `put`/`delete` after `clear()` (recovery's `batch.clear()` calls are
+    /// always followed by `set_contents`, which replaces the whole buffer), so this was latent,
+    /// not yet user-visible -- but it's exactly the kind of reuse the group-commit path could hit.
     pub fn clear(&mut self) {
-        self.entries.clear()
+        self.entries.clear();
+        self.entries.resize(HEADER_SIZE, 0);
     }
 
     pub(crate) fn byte_size(&self) -> usize {
@@ -392,6 +407,146 @@ mod tests {
         let r = b2.insert_into_memtable(1, &mt);
         assert!(r.is_err());
         assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
+    }
+
+    // ---- C++ write_batch_test.cc ports below ----
+
+    /// Mirrors C++ `PrintContents`: inserts the batch (at its own header sequence
+    /// number) into a fresh memtable, then renders each entry as it comes back out
+    /// of the (key-sorted, newest-seq-first-for-ties) memtable iterator, in the
+    /// format "Put(key, val)@seq" / "Delete(key)@seq", appending "ParseError()" if
+    /// insertion failed or "CountMismatch()" if fewer entries were inserted than
+    /// the header count claims (the latter can't actually happen given
+    /// insert_into_memtable's own count check, but mirrors the C++ structure).
+    fn print_contents(b: &WriteBatch) -> String {
+        use crate::key_types::parse_internal_key;
+        use crate::types::LdbIterator;
+
+        let mt = memtable_for_test();
+        let insert_result = b.insert_into_memtable(b.sequence(), &mt);
+
+        let mut state = String::new();
+        let mut count = 0;
+        let mut it = mt.iter();
+        it.seek_to_first();
+        while it.valid() {
+            let (ikey, val) = it.current().unwrap();
+            let (typ, seq, ukey) = parse_internal_key(&ikey);
+            match typ {
+                ValueType::TypeValue => {
+                    state.push_str("Put(");
+                    state.push_str(&String::from_utf8_lossy(ukey));
+                    state.push_str(", ");
+                    state.push_str(&String::from_utf8_lossy(&val));
+                    state.push(')');
+                    count += 1;
+                }
+                ValueType::TypeDeletion => {
+                    state.push_str("Delete(");
+                    state.push_str(&String::from_utf8_lossy(ukey));
+                    state.push(')');
+                    count += 1;
+                }
+            }
+            state.push('@');
+            state.push_str(&seq.to_string());
+            it.advance();
+        }
+        if insert_result.is_err() {
+            state.push_str("ParseError()");
+        } else if count != b.count() {
+            state.push_str("CountMismatch()");
+        }
+        state
+    }
+
+    // C++: WriteBatchTest.Empty
+    #[test]
+    fn test_cpp_port_write_batch_empty() {
+        let b = WriteBatch::new();
+        assert_eq!(print_contents(&b), "");
+        assert_eq!(b.count(), 0);
+    }
+
+    // C++: WriteBatchTest.Multiple
+    #[test]
+    fn test_cpp_port_write_batch_multiple() {
+        let mut b = WriteBatch::new();
+        b.put(b"foo", b"bar");
+        b.delete(b"box");
+        b.put(b"baz", b"boo");
+        b.set_sequence(100);
+        assert_eq!(b.sequence(), 100);
+        assert_eq!(b.count(), 3);
+        assert_eq!(
+            print_contents(&b),
+            "Put(baz, boo)@102Delete(box)@101Put(foo, bar)@100"
+        );
+    }
+
+    // C++: WriteBatchTest.Corruption
+    #[test]
+    fn test_cpp_port_write_batch_corruption() {
+        let mut b = WriteBatch::new();
+        b.put(b"foo", b"bar");
+        b.delete(b"box");
+        b.set_sequence(200);
+        // Truncate the last byte of the encoded contents (matches
+        // WriteBatchInternal::SetContents(&batch, Slice(contents.data(), size - 1))).
+        let contents = b.entries.clone();
+        b.set_contents(&contents[0..contents.len() - 1]);
+        // The first record ("foo"/"bar") is still fully parseable and gets
+        // inserted before the truncated second record ("box") triggers Corruption.
+        assert_eq!(print_contents(&b), "Put(foo, bar)@200ParseError()");
+    }
+
+    // C++: WriteBatchTest.Append
+    #[test]
+    fn test_cpp_port_write_batch_append() {
+        let mut b1 = WriteBatch::new();
+        let mut b2 = WriteBatch::new();
+        b1.set_sequence(200);
+        b2.set_sequence(300);
+
+        b1.append_batch(&b2);
+        assert_eq!(print_contents(&b1), "");
+
+        b2.put(b"a", b"va");
+        b1.append_batch(&b2);
+        assert_eq!(print_contents(&b1), "Put(a, va)@200");
+
+        b2.clear();
+        b2.put(b"b", b"vb");
+        b1.append_batch(&b2);
+        assert_eq!(print_contents(&b1), "Put(a, va)@200Put(b, vb)@201");
+
+        b2.delete(b"foo");
+        b1.append_batch(&b2);
+        assert_eq!(
+            print_contents(&b1),
+            "Put(a, va)@200Put(b, vb)@202Put(b, vb)@201Delete(foo)@203"
+        );
+    }
+
+    // C++: WriteBatchTest.ApproximateSize (this Rust port exposes the equivalent
+    // as `byte_size`, the raw encoded buffer length -- there's no separate
+    // approximation vs. exact size distinction here).
+    #[test]
+    fn test_cpp_port_write_batch_approximate_size() {
+        let mut b = WriteBatch::new();
+        let empty_size = b.byte_size();
+
+        b.put(b"foo", b"bar");
+        let one_key_size = b.byte_size();
+        assert!(empty_size < one_key_size);
+
+        b.put(b"baz", b"boo");
+        let two_keys_size = b.byte_size();
+        assert!(one_key_size < two_keys_size);
+
+        b.delete(b"box");
+        let post_delete_size = b.byte_size();
+        assert!(two_keys_size < post_delete_size);
     }
 
     /// (d) A truncated length-prefixed key/value reports Corruption, no panic.

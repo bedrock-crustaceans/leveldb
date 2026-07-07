@@ -190,11 +190,17 @@ impl FilterBlockReader {
             let filter_begin = self.offset_of(index);
             let filter_end = self.offset_of(index + 1);
 
+            // BUG FIX (found by porting C++ FilterBlockTest.MultiChunk's empty-third-filter
+            // case, and cross-checking against the real C++ table/filter_block.cc
+            // FilterBlockReader::KeyMayMatch): this used to special-case `filter_begin ==
+            // filter_end` (an empty filter slice) as unconditionally "may match" (true) BEFORE
+            // ever consulting the policy. C++ instead passes the (possibly empty) slice straight
+            // to `policy_->KeyMayMatch`, letting the policy decide -- which for both
+            // BloomFilterPolicy (see the `len < 2` fix above) and the test's TestHashFilter means
+            // "definitely no match" for a filter with zero keys in it. Removing the early return
+            // makes an empty per-block filter correctly report "no match" instead of forcing an
+            // unnecessary data-block read.
             if filter_begin <= filter_end && filter_end <= self.offsets_offset {
-                if filter_begin == filter_end {
-                    // Empty filter: no filter present for this block, so treat as "may match".
-                    return true;
-                }
                 return self
                     .policy
                     .key_may_match(key, &self.block[filter_begin..filter_end]);
@@ -317,6 +323,142 @@ mod tests {
             }
             assert!(reader.key_may_match(off, b"somerandomkey"));
         }
+    }
+
+    // ---- C++ filter_block_test.cc ports below ----
+    //
+    // C++ uses a `TestHashFilter` filter policy (one fixed32 hash value per key, via the
+    // internal `util/hash.h` Hash()) to test the builder/reader chunking logic independently of
+    // any real filter algorithm's false-positive behavior. This doesn't need to reproduce that
+    // exact hash function bit-for-bit (the test only needs internal consistency between
+    // create_filter/key_may_match, and no collisions among the handful of short test strings
+    // used below); a simple FNV-1a-style hash suffices.
+    fn test_hash(data: &[u8], seed: u32) -> u32 {
+        let mut h: u32 = seed ^ 0x811c_9dc5;
+        for &b in data {
+            h ^= b as u32;
+            h = h.wrapping_mul(16_777_619);
+        }
+        h
+    }
+
+    struct TestHashFilter;
+    impl crate::filter::FilterPolicy for TestHashFilter {
+        fn name(&self) -> &'static str {
+            "TestHashFilter"
+        }
+        fn create_filter(&self, keys: &[u8], key_offsets: &[usize]) -> Vec<u8> {
+            let mut dst = Vec::new();
+            for i in 0..key_offsets.len() {
+                let start = key_offsets[i];
+                let end = if i + 1 < key_offsets.len() {
+                    key_offsets[i + 1]
+                } else {
+                    keys.len()
+                };
+                let h = test_hash(&keys[start..end], 1);
+                dst.extend_from_slice(&h.to_le_bytes());
+            }
+            dst
+        }
+        fn key_may_match(&self, key: &[u8], filter: &[u8]) -> bool {
+            let h = test_hash(key, 1);
+            let mut i = 0;
+            while i + 4 <= filter.len() {
+                let v = u32::from_le_bytes(filter[i..i + 4].try_into().unwrap());
+                if v == h {
+                    return true;
+                }
+                i += 4;
+            }
+            false
+        }
+    }
+
+    // C++: FilterBlockTest.EmptyBuilder
+    #[test]
+    fn test_cpp_port_filter_block_empty_builder() {
+        let builder = FilterBlockBuilder::new(Arc::new(TestHashFilter));
+        let block = builder.finish();
+        assert_eq!(block, vec![0, 0, 0, 0, 0x0b]);
+
+        let reader = FilterBlockReader::new_owned(Arc::new(TestHashFilter), block);
+        assert!(reader.key_may_match(0, b"foo"));
+        assert!(reader.key_may_match(100000, b"foo"));
+    }
+
+    // C++: FilterBlockTest.SingleChunk
+    #[test]
+    fn test_cpp_port_filter_block_single_chunk() {
+        let mut builder = FilterBlockBuilder::new(Arc::new(TestHashFilter));
+        builder.start_block(100);
+        builder.add_key(b"foo");
+        builder.add_key(b"bar");
+        builder.add_key(b"box");
+        builder.start_block(200);
+        builder.add_key(b"box");
+        builder.start_block(300);
+        builder.add_key(b"hello");
+        let block = builder.finish();
+
+        let reader = FilterBlockReader::new_owned(Arc::new(TestHashFilter), block);
+        assert!(reader.key_may_match(100, b"foo"));
+        assert!(reader.key_may_match(100, b"bar"));
+        assert!(reader.key_may_match(100, b"box"));
+        assert!(reader.key_may_match(100, b"hello"));
+        assert!(reader.key_may_match(100, b"foo"));
+        assert!(!reader.key_may_match(100, b"missing"));
+        assert!(!reader.key_may_match(100, b"other"));
+    }
+
+    // C++: FilterBlockTest.MultiChunk
+    #[test]
+    fn test_cpp_port_filter_block_multi_chunk() {
+        let mut builder = FilterBlockBuilder::new(Arc::new(TestHashFilter));
+
+        // First filter.
+        builder.start_block(0);
+        builder.add_key(b"foo");
+        builder.start_block(2000);
+        builder.add_key(b"bar");
+
+        // Second filter.
+        builder.start_block(3100);
+        builder.add_key(b"box");
+
+        // Third filter is empty.
+
+        // Last filter.
+        builder.start_block(9000);
+        builder.add_key(b"box");
+        builder.add_key(b"hello");
+
+        let block = builder.finish();
+        let reader = FilterBlockReader::new_owned(Arc::new(TestHashFilter), block);
+
+        // Check first filter.
+        assert!(reader.key_may_match(0, b"foo"));
+        assert!(reader.key_may_match(2000, b"bar"));
+        assert!(!reader.key_may_match(0, b"box"));
+        assert!(!reader.key_may_match(0, b"hello"));
+
+        // Check second filter.
+        assert!(reader.key_may_match(3100, b"box"));
+        assert!(!reader.key_may_match(3100, b"foo"));
+        assert!(!reader.key_may_match(3100, b"bar"));
+        assert!(!reader.key_may_match(3100, b"hello"));
+
+        // Check third filter (empty).
+        assert!(!reader.key_may_match(4100, b"foo"));
+        assert!(!reader.key_may_match(4100, b"bar"));
+        assert!(!reader.key_may_match(4100, b"box"));
+        assert!(!reader.key_may_match(4100, b"hello"));
+
+        // Check last filter.
+        assert!(reader.key_may_match(9000, b"box"));
+        assert!(reader.key_may_match(9000, b"hello"));
+        assert!(!reader.key_may_match(9000, b"foo"));
+        assert!(!reader.key_may_match(9000, b"bar"));
     }
 
     #[test]

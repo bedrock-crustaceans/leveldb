@@ -453,6 +453,25 @@ mod tests {
         });
     }
 
+    // C++: Harness.ZeroRestartPointsInBlock
+    // A hand-crafted block with a restart *count* of zero (this crate's own `BlockBuilder` never
+    // emits such a block -- it always writes at least one restart point -- but other
+    // implementations, per the C++ comment, have been observed to). Must not panic; degrades to
+    // an always-invalid, empty iterator.
+    #[test]
+    fn test_cpp_port_block_zero_restart_points() {
+        let data: Vec<u8> = vec![0, 0, 0, 0]; // a single u32 restart count of 0
+        let block = Block::new(options::for_test(), Arc::new(data));
+        let mut it = block.iter();
+
+        it.seek_to_first();
+        assert!(!it.valid());
+        it.seek_to_last();
+        assert!(!it.valid());
+        it.seek(b"foo");
+        assert!(!it.valid());
+    }
+
     #[test]
     fn test_block_corrupt_too_short() {
         // A block buffer shorter than the 4-byte restart count must not panic; it yields an empty
@@ -710,6 +729,48 @@ mod tests {
                 current_key_val(&block),
                 Some((b"prefix_key3".to_vec(), b"value".to_vec()))
             );
+        }
+    }
+
+    // C++: table_test.cc `Harness` with `BlockConstructor` (TABLE_TEST=BLOCK_TEST in the
+    // `kTestArgList`): builds a Block from random key/value data and checks forward scan,
+    // backward scan, and 200 randomized Next/SeekToFirst/Seek/Prev/SeekToLast-equivalent
+    // operations against a `BTreeMap` model, across several restart intervals and dataset
+    // sizes (mirroring `TestArgs` and the `Randomized` test's growing `num_entries`).
+    #[test]
+    fn test_cpp_port_block_randomized_model() {
+        use crate::rand::rngs::StdRng;
+        use crate::rand::{RngCore, SeedableRng};
+        use crate::test_util::test_iterator_matches_model;
+        use std::collections::BTreeMap;
+
+        let mut rnd = StdRng::seed_from_u64(0x5eed_1234);
+
+        for &restart_interval in &[1usize, 2, 16] {
+            for &num_entries in &[0usize, 1, 3, 10, 50, 200] {
+                let mut opt = options::for_test();
+                opt.block_restart_interval = restart_interval;
+
+                let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+                for _ in 0..num_entries {
+                    let klen = 1 + (rnd.next_u32() % 8) as usize;
+                    let vlen = (rnd.next_u32() % 12) as usize;
+                    let key: Vec<u8> = (0..klen)
+                        .map(|_| b'a' + (rnd.next_u32() % 4) as u8)
+                        .collect();
+                    let val: Vec<u8> = (0..vlen).map(|_| (rnd.next_u32() % 256) as u8).collect();
+                    model.insert(key, val);
+                }
+
+                let mut builder = BlockBuilder::new(opt.clone());
+                for (k, v) in model.iter() {
+                    builder.add(k, v);
+                }
+                let block_contents = builder.finish();
+                let block = Block::new(opt, block_contents);
+
+                test_iterator_matches_model(&model, || block.iter(), &mut rnd);
+            }
         }
     }
 }

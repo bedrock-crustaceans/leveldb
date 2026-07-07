@@ -126,6 +126,135 @@ pub fn test_iterator_properties<It: LdbIterator>(mut it: It) {
     assert!(!it.valid());
 }
 
+/// C++ port harness (table/table_test.cc `Harness::Test` / `TestForwardScan` /
+/// `TestBackwardScan` / `TestRandomAccess`): checks an `LdbIterator` implementation against a
+/// sorted `BTreeMap` model via a forward scan, a backward scan, and 200 randomized
+/// Next/SeekToFirst/Seek/Prev/SeekToLast-equivalent operations, asserting the iterator's
+/// position always matches the model's. `make_iter` must return a fresh iterator over the same
+/// underlying data on each call (mirroring the C++ harness building a new `Iterator*` for each
+/// phase). This is the shared model-checking core used to port `BlockConstructor`/
+/// `TableConstructor`-driven cases for both `Block` and `Table`.
+///
+/// Simplification vs. C++: `PickRandomKey` also probes keys adjacent to (one less/one more
+/// than) existing ones to exercise near-miss seeks; this port seeks only existing keys (still
+/// exercises the Seek/lower_bound-equivalence at every present key, just not the gaps between
+/// them).
+pub fn test_iterator_matches_model<It: LdbIterator>(
+    model: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+    mut make_iter: impl FnMut() -> It,
+    rnd: &mut crate::rand::rngs::StdRng,
+) {
+    use crate::rand::RngCore;
+
+    fn check_pos<It: LdbIterator>(
+        it: &It,
+        keys: &[Vec<u8>],
+        model: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+        model_pos: usize,
+    ) {
+        if model_pos >= keys.len() {
+            assert!(!it.valid(), "expected invalid at model_pos {}", model_pos);
+        } else {
+            assert!(it.valid(), "expected valid at model_pos {}", model_pos);
+            let (ik, iv) = current_key_val(it).unwrap();
+            assert_eq!(ik, keys[model_pos]);
+            assert_eq!(&iv, model.get(&keys[model_pos]).unwrap());
+        }
+    }
+
+    // Forward scan.
+    {
+        let mut it = make_iter();
+        assert!(!it.valid());
+        it.seek_to_first();
+        for (k, v) in model.iter() {
+            assert!(it.valid());
+            let (ik, iv) = current_key_val(&it).unwrap();
+            assert_eq!(&ik, k);
+            assert_eq!(&iv, v);
+            it.advance();
+        }
+        assert!(!it.valid());
+    }
+
+    // Backward scan: land on the last key (if any) then walk Prev to the front.
+    {
+        let mut it = make_iter();
+        assert!(!it.valid());
+        if let Some((last_key, _)) = model.iter().next_back() {
+            it.seek(last_key);
+            for (k, v) in model.iter().rev() {
+                assert!(it.valid());
+                let (ik, iv) = current_key_val(&it).unwrap();
+                assert_eq!(&ik, k);
+                assert_eq!(&iv, v);
+                it.prev();
+            }
+        }
+        assert!(!it.valid());
+    }
+
+    // Randomized access.
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let mut it = make_iter();
+    // Index into `keys`; `keys.len()` represents "off the end" / invalid (matching `data.end()`).
+    let mut model_pos: usize = keys.len();
+    assert!(!it.valid());
+
+    for _ in 0..200 {
+        match rnd.next_u32() % 5 {
+            0 => {
+                // Next.
+                if it.valid() {
+                    it.advance();
+                    model_pos += 1;
+                    check_pos(&it, &keys, model, model_pos);
+                }
+            }
+            1 => {
+                // SeekToFirst.
+                it.reset();
+                it.advance();
+                model_pos = 0;
+                check_pos(&it, &keys, model, model_pos);
+            }
+            2 => {
+                // Seek to an existing key.
+                if !keys.is_empty() {
+                    let idx = (rnd.next_u32() as usize) % keys.len();
+                    let key = keys[idx].clone();
+                    it.seek(&key);
+                    model_pos = keys.partition_point(|k| k < &key);
+                    check_pos(&it, &keys, model, model_pos);
+                }
+            }
+            3 => {
+                // Prev.
+                if it.valid() {
+                    it.prev();
+                    model_pos = if model_pos == 0 {
+                        keys.len()
+                    } else {
+                        model_pos - 1
+                    };
+                    check_pos(&it, &keys, model, model_pos);
+                }
+            }
+            _ => {
+                // SeekToLast-equivalent: seek directly to the last key.
+                if let Some(last) = keys.last().cloned() {
+                    it.seek(&last);
+                    model_pos = keys.len() - 1;
+                } else {
+                    it.reset();
+                    model_pos = keys.len();
+                }
+                check_pos(&it, &keys, model, model_pos);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

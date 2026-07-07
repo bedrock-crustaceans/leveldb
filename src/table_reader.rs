@@ -196,9 +196,24 @@ impl Table {
         let mut index_iter = self.indexblock.iter();
         index_iter.seek(key);
 
+        // BUG FIX (found via the db_model proptest oracle after fixing InternalKeyCmp's
+        // find_shortest_sep/find_short_succ to match C++ exactly -- see cmp.rs): this used to
+        // require `key < last_in_block` (the index/separator key) STRICTLY, rejecting the
+        // legitimate `key == last_in_block` case. But an index separator is only ever
+        // *shortened* opportunistically (table_builder.rs's `find_shortest_sep`/
+        // `find_short_succ`); when the user key's short-successor can't be made strictly
+        // shorter (e.g. single-byte/short last keys), C++ `InternalKeyComparator::
+        // FindShortSuccessor` -- and this port, once correctly matching it -- leaves the
+        // separator EQUAL to the block's actual last key. The real C++ `Table::InternalGet`
+        // (table/table.cc) has no such comparison at all: it trusts the index iterator's own
+        // `Seek` (which finds the first separator >= target) unconditionally. Requiring strict
+        // `<` here silently dropped exactly those legitimately-unshortened last keys as "not
+        // found". Accept `key <= last_in_block` (i.e. reject only `Greater`, meaning the sought
+        // key is past every index entry, which `current_key_val` already reports as `None`
+        // via `index_iter.seek` finding nothing).
         let handle;
         if let Some((last_in_block, h)) = current_key_val(&index_iter) {
-            if self.opt.cmp.cmp(key, &last_in_block) == Ordering::Less {
+            if self.opt.cmp.cmp(key, &last_in_block) != Ordering::Greater {
                 handle = BlockHandle::decode(&h).unwrap().0;
             } else {
                 return Ok(None);
@@ -468,6 +483,57 @@ mod tests {
 
     fn wrap_buffer(src: Vec<u8>) -> Arc<dyn RandomAccess + Send + Sync> {
         Arc::new(src)
+    }
+
+    // C++: TableTest.ApproximateOffsetOfPlain
+    #[test]
+    fn test_cpp_port_table_approximate_offset_of_plain() {
+        let mut d = Vec::new();
+        let mut opt = options::for_test();
+        opt.block_size = 1024;
+        opt.compressor = compressor::NoneCompressor::ID;
+
+        let data: Vec<(&[u8], Vec<u8>)> = vec![
+            (&b"k01"[..], b"hello".to_vec()),
+            (&b"k02"[..], b"hello2".to_vec()),
+            (&b"k03"[..], vec![b'x'; 10000]),
+            (&b"k04"[..], vec![b'x'; 200000]),
+            (&b"k05"[..], vec![b'x'; 300000]),
+            (&b"k06"[..], b"hello3".to_vec()),
+            (&b"k07"[..], vec![b'x'; 100000]),
+        ];
+        {
+            let mut b = TableBuilder::new_raw(opt.clone(), &mut d);
+            for (k, v) in &data {
+                b.add(k, v).unwrap();
+            }
+            b.finish().unwrap();
+        }
+        let size = d.len();
+        let bc = share(Cache::new(128));
+        let table = Table::new_raw(opt, bc, wrap_buffer(d), size).unwrap();
+
+        fn between(off: usize, low: usize, high: usize) {
+            assert!(
+                off >= low && off <= high,
+                "offset {} not in [{}, {}]",
+                off,
+                low,
+                high
+            );
+        }
+
+        between(table.approx_offset_of(b"abc"), 0, 0);
+        between(table.approx_offset_of(b"k01"), 0, 0);
+        between(table.approx_offset_of(b"k01a"), 0, 0);
+        between(table.approx_offset_of(b"k02"), 0, 0);
+        between(table.approx_offset_of(b"k03"), 0, 0);
+        between(table.approx_offset_of(b"k04"), 10000, 11000);
+        between(table.approx_offset_of(b"k04a"), 210000, 211000);
+        between(table.approx_offset_of(b"k05"), 210000, 211000);
+        between(table.approx_offset_of(b"k06"), 510000, 511000);
+        between(table.approx_offset_of(b"k07"), 510000, 511000);
+        between(table.approx_offset_of(b"xyz"), 610000, 612000);
     }
 
     #[test]
@@ -972,6 +1038,56 @@ mod tests {
         for (k, v) in &entries {
             let got = table.get(k).unwrap();
             assert_eq!(got.map(|(_, val)| val.to_vec()), Some(v.clone()));
+        }
+    }
+
+    // C++: table_test.cc `Harness` with `TableConstructor` (the `TABLE_TEST` cases in
+    // `kTestArgList`): builds a Table from random key/value data and checks forward scan,
+    // backward scan, and 200 randomized Next/SeekToFirst/Seek/Prev/SeekToLast-equivalent
+    // operations against a `BTreeMap` model, across several block sizes and dataset sizes
+    // (mirroring `TestArgs`' varying `restart_interval` and `Randomized`'s growing
+    // `num_entries`). The `MemTableConstructor`/`DBConstructor` variants of this same harness
+    // overlap existing memtable/DB-level test coverage elsewhere in this crate; skipped here.
+    #[test]
+    fn test_cpp_port_table_randomized_model() {
+        use crate::rand::rngs::StdRng;
+        use crate::rand::{RngCore, SeedableRng};
+        use crate::test_util::test_iterator_matches_model;
+        use std::collections::BTreeMap;
+
+        let mut rnd = StdRng::seed_from_u64(0x7ab1e_2b1e);
+
+        for &block_size in &[32usize, 256] {
+            for &num_entries in &[0usize, 1, 3, 10, 50, 200] {
+                let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+                for _ in 0..num_entries {
+                    let klen = 1 + (rnd.next_u32() % 8) as usize;
+                    let vlen = (rnd.next_u32() % 20) as usize;
+                    let key: Vec<u8> = (0..klen)
+                        .map(|_| b'a' + (rnd.next_u32() % 4) as u8)
+                        .collect();
+                    let val: Vec<u8> = (0..vlen).map(|_| (rnd.next_u32() % 256) as u8).collect();
+                    model.insert(key, val);
+                }
+
+                let mut opt = options::for_test();
+                opt.block_size = block_size;
+                opt.compressor = compressor::NoneCompressor::ID;
+
+                let mut d = Vec::new();
+                {
+                    let mut b = TableBuilder::new_raw(opt.clone(), &mut d);
+                    for (k, v) in model.iter() {
+                        b.add(k, v).unwrap();
+                    }
+                    b.finish().unwrap();
+                }
+                let size = d.len();
+                let bc = share(Cache::new(128));
+                let table = Table::new_raw(opt, bc, wrap_buffer(d), size).unwrap();
+
+                test_iterator_matches_model(&model, || table.iter(), &mut rnd);
+            }
         }
     }
 }

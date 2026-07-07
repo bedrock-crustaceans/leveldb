@@ -238,4 +238,72 @@ mod tests {
         assert!(parse_file_name("0011.abc").is_err());
         assert!(parse_file_name("MANIFEST-trolol").is_err());
     }
+
+    // C++: FileNameTest.Parse
+    #[test]
+    fn test_cpp_port_filename_parse() {
+        // Successful parses.
+        let cases: &[(&str, u64, FileType)] = &[
+            ("100.log", 100, FileType::Log),
+            ("0.log", 0, FileType::Log),
+            ("0.sst", 0, FileType::Table),
+            ("0.ldb", 0, FileType::Table),
+            ("CURRENT", 0, FileType::Current),
+            ("LOCK", 0, FileType::DBLock),
+            ("MANIFEST-2", 2, FileType::Descriptor),
+            ("MANIFEST-7", 7, FileType::Descriptor),
+            ("LOG", 0, FileType::InfoLog),
+            ("LOG.old", 0, FileType::InfoLog),
+            (
+                "18446744073709551615.log",
+                18446744073709551615u64,
+                FileType::Log,
+            ),
+        ];
+        for (fname, num, typ) in cases {
+            let (n, t) =
+                parse_file_name(fname).unwrap_or_else(|_| panic!("failed to parse {fname}"));
+            assert_eq!(t, *typ, "type mismatch for {fname}");
+            assert_eq!(n, *num, "number mismatch for {fname}");
+        }
+
+        // Errors.
+        //
+        // Divergence notes vs. the literal C++ error list:
+        //  - "" (empty) and "100" and "100." are rejected here too, but via the
+        //    generic "unknown file type" / no-dot-found path, same net result.
+        //  - "MANIFEST-" (empty number) and "MANIFEST-3x" (trailing garbage) are
+        //    rejected because `FileNum::from_str_radix` fails on empty/non-numeric
+        //    input -- same outcome as C++'s ConsumeDecimalNumber failing.
+        //  - "18446744073709551616.log" (2^64, one past u64::MAX) and
+        //    "184467440737095516150.log" (overflows even more) are rejected
+        //    because `from_str_radix` fails to fit them in a u64 -- matching
+        //    C++'s ConsumeDecimalNumber overflow check.
+        let errors = [
+            "",
+            "foo",
+            "foo-dx-100.log",
+            ".log",
+            "manifest",
+            "CURREN",
+            "CURRENTX",
+            "MANIFES",
+            "MANIFEST",
+            "MANIFEST-",
+            "XMANIFEST-3",
+            "MANIFEST-3x",
+            "LOC",
+            "LOCKx",
+            "LO",
+            "LOGx",
+            "18446744073709551616.log",
+            "184467440737095516150.log",
+            "100",
+            "100.",
+            "100.lop",
+        ];
+        for f in errors {
+            assert!(parse_file_name(f).is_err(), "expected error for {f:?}");
+        }
+    }
 }
