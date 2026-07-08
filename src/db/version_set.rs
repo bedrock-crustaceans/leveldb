@@ -179,6 +179,13 @@ pub struct VersionSet {
     current: Option<Shared<Version>>,
     compaction_ptrs: [Vec<u8>; NUM_LEVELS],
 
+    /// Table file numbers that have been allocated for an in-flight table build (an L0 memtable
+    /// flush or a compaction output) but are not yet referenced by any version. They exist on disk
+    /// while their builder runs, so they must be treated as live by `live_files` — otherwise a
+    /// concurrent `delete_obsolete_files` would delete a table that is still being written. This is
+    /// the equivalent of C++ LevelDB's `DBImpl::pending_outputs_` (db/db_impl.cc).
+    pending_outputs: HashSet<FileNum>,
+
     descriptor_log: Option<LogWriter<Box<dyn WritableFile + Send + Sync>>>,
 }
 
@@ -201,8 +208,23 @@ impl VersionSet {
 
             current: Some(v),
             compaction_ptrs: Default::default(),
+            pending_outputs: HashSet::new(),
             descriptor_log: None,
         }
+    }
+
+    /// add_pending_output records `num` as an in-flight table build so that `live_files` (and hence
+    /// `delete_obsolete_files`) will not delete it while it is being written. Mirrors
+    /// `pending_outputs_.insert(...)` in C++ LevelDB.
+    pub fn add_pending_output(&mut self, num: FileNum) {
+        self.pending_outputs.insert(num);
+    }
+
+    /// remove_pending_output clears the in-flight marker set by `add_pending_output`, to be called
+    /// once the file is either installed in a version or has been cleaned up. Mirrors
+    /// `pending_outputs_.erase(...)` in C++ LevelDB.
+    pub fn remove_pending_output(&mut self, num: FileNum) {
+        self.pending_outputs.remove(&num);
     }
 
     pub fn current_summary(&self) -> String {
@@ -217,6 +239,10 @@ impl VersionSet {
     /// live_files returns the files that are currently active.
     pub fn live_files(&self) -> HashSet<FileNum> {
         let mut files = HashSet::new();
+        // In-flight table builds (memtable flushes and compaction outputs) exist on disk before
+        // they are referenced by any version; keep them, exactly as C++ seeds `live` with
+        // `pending_outputs_` in RemoveObsoleteFiles.
+        files.extend(self.pending_outputs.iter().copied());
         if let Some(ref version) = self.current {
             let v = version.read().unwrap();
             for level in 0..NUM_LEVELS {

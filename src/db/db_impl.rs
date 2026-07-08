@@ -539,8 +539,11 @@ impl DBInner {
                 compactions += 1;
                 {
                     let mut core = self.core.lock().unwrap();
-                    if let Some((level, stats)) = self.write_l0_table(&mem, ve, None)? {
+                    if let Some((level, stats, num)) = self.write_l0_table(&mem, ve, None)? {
                         Self::add_stats(&mut core, level, stats);
+                        // Recovery is single-threaded and `ve` is applied by the caller; the
+                        // in-flight marker is no longer needed once the file exists on disk.
+                        self.clear_pending_outputs(&[num]);
                     }
                 }
                 save_manifest = true;
@@ -566,12 +569,25 @@ impl DBInner {
             // Log is not reused, so write out the accumulated memtable.
             save_manifest = true;
             let mut core = self.core.lock().unwrap();
-            if let Some((level, stats)) = self.write_l0_table(&mem, ve, None)? {
+            if let Some((level, stats, num)) = self.write_l0_table(&mem, ve, None)? {
                 Self::add_stats(&mut core, level, stats);
+                self.clear_pending_outputs(&[num]);
             }
         }
 
         Ok((save_manifest, max_seq))
+    }
+
+    /// clear_pending_outputs releases the in-flight markers for a set of table file numbers once
+    /// they are either installed in a version or have been cleaned up (C++ pending_outputs_.erase).
+    fn clear_pending_outputs(&self, nums: &[FileNum]) {
+        if nums.is_empty() {
+            return;
+        }
+        let mut vset = self.vset.write().unwrap();
+        for &n in nums {
+            vset.remove_pending_output(n);
+        }
     }
 
     /// delete_obsolete_files removes files that are no longer needed from the file system.
@@ -1597,12 +1613,14 @@ impl DBInner {
         // Release the core lock for the heavy compaction I/O. Writers and readers run meanwhile.
         drop(core);
         let work = self.do_compaction_work(&mut state, true);
+        let output_nums: Vec<FileNum> = state.outputs.iter().map(|o| o.num).collect();
         let mut core = self.core.lock().unwrap();
 
         match work {
             Ok(stats) => {
                 core.cstats[level].add(stats);
                 if let Err(e) = self.install_compaction_results(state) {
+                    self.clear_pending_outputs(&output_nums);
                     self.record_background_error(&mut core, e);
                 } else {
                     log!(
@@ -1610,6 +1628,9 @@ impl DBInner {
                         "Compaction finished: {}",
                         self.vset.read().unwrap().current_summary()
                     );
+                    // Outputs are now referenced by the installed version; clear their in-flight
+                    // markers before delete_obsolete_files so live_files reflects the real state.
+                    self.clear_pending_outputs(&output_nums);
                     if let Err(e) = self.delete_obsolete_files() {
                         log!(self.opt.log, "Error deleting obsolete files: {}", e);
                     }
@@ -1617,6 +1638,7 @@ impl DBInner {
             }
             Err(e) => {
                 state.cleanup(self.opt.env.as_ref(), &self.path);
+                self.clear_pending_outputs(&output_nums);
                 log!(self.opt.log, "Compaction work failed: {}", e);
                 self.record_background_error(&mut core, e);
             }
@@ -1643,14 +1665,18 @@ impl DBInner {
 
         let mut core = self.core.lock().unwrap();
         match write_result {
-            Ok(Some((level, stats))) => {
+            Ok(Some((level, stats, num))) => {
                 Self::add_stats(&mut core, level, stats);
                 let logn = self.log.lock().unwrap().log_num.unwrap_or(0);
                 ve.set_log_num(logn);
                 if let Err(e) = self.vset.write().unwrap().log_and_apply(ve) {
+                    self.clear_pending_outputs(&[num]);
                     self.record_background_error(&mut core, e);
                     return core;
                 }
+                // The L0 table is now referenced by the installed version; clear its in-flight
+                // marker before delete_obsolete_files.
+                self.clear_pending_outputs(&[num]);
                 // Now that the L0 table is durably installed, drop the imm.
                 core.imm = None;
                 if let Err(e) = self.delete_obsolete_files() {
@@ -1910,9 +1936,12 @@ impl DBInner {
             };
             let level = compaction.level();
             let mut state = CompactionState::new(compaction, smallest);
-            match self.do_compaction_work(&mut state, false) {
+            let work = self.do_compaction_work(&mut state, false);
+            let output_nums: Vec<FileNum> = state.outputs.iter().map(|o| o.num).collect();
+            match work {
                 Err(e) => {
                     state.cleanup(self.opt.env.as_ref(), &self.path);
+                    self.clear_pending_outputs(&output_nums);
                     log!(self.opt.log, "Compaction work failed: {}", e);
                     // Match C++ LevelDB (db/db_impl.cc): InstallCompactionResults is
                     // only invoked when the compaction status is ok. Installing the
@@ -1923,7 +1952,9 @@ impl DBInner {
                 }
                 Ok(stats) => {
                     core.cstats[level].add(stats);
-                    self.install_compaction_results(state)?;
+                    let install = self.install_compaction_results(state);
+                    self.clear_pending_outputs(&output_nums);
+                    install?;
                     log!(
                         self.opt.log,
                         "Compaction finished: {}",
@@ -1944,19 +1975,25 @@ impl DBInner {
         let base = self.current();
 
         let imm = core.imm.take().unwrap();
+        let mut pending_l0 = None;
         match self.write_l0_table(&imm, &mut ve, Some(&base.read().unwrap())) {
             Err(e) => {
                 core.imm = Some(imm);
                 return Err(e);
             }
-            Ok(Some((level, stats))) => {
+            Ok(Some((level, stats, num))) => {
+                pending_l0 = Some(num);
                 Self::add_stats(core, level, stats);
             }
             Ok(None) => {}
         }
         let logn = self.log.lock().unwrap().log_num.unwrap_or(0);
         ve.set_log_num(logn);
-        self.vset.write().unwrap().log_and_apply(ve)?;
+        let applied = self.vset.write().unwrap().log_and_apply(ve);
+        if let Some(num) = pending_l0 {
+            self.clear_pending_outputs(&[num]);
+        }
+        applied?;
         if let Err(e) = self.delete_obsolete_files() {
             log!(self.opt.log, "Error deleting obsolete files: {}", e);
         }
@@ -1972,15 +2009,29 @@ impl DBInner {
         memt: &MemTable,
         ve: &mut VersionEdit,
         base: Option<&Version>,
-    ) -> Result<Option<(usize, CompactionStats)>> {
+    ) -> Result<Option<(usize, CompactionStats, FileNum)>> {
         let start_ts = self.opt.env.micros();
-        let num = self.vset.write().unwrap().new_file_number();
+        let num = {
+            let mut vset = self.vset.write().unwrap();
+            let num = vset.new_file_number();
+            // Protect the L0 table while it is being written from a concurrent
+            // delete_obsolete_files (C++ pending_outputs_ in WriteLevel0Table, db/db_impl.cc).
+            vset.add_pending_output(num);
+            num
+        };
         log!(self.opt.log, "Start write of L0 table {:06}", num);
-        let fmd = build_table(&self.path, &self.opt, memt.iter(), num)?;
+        let fmd = match build_table(&self.path, &self.opt, memt.iter(), num) {
+            Ok(fmd) => fmd,
+            Err(e) => {
+                self.clear_pending_outputs(&[num]);
+                return Err(e);
+            }
+        };
         log!(self.opt.log, "L0 table {:06} has {} bytes", num, fmd.size);
 
         // Wrote empty table.
         if fmd.size == 0 {
+            self.clear_pending_outputs(&[num]);
             self.vset.write().unwrap().reuse_file_number(num);
             return Ok(None);
         }
@@ -1997,6 +2048,7 @@ impl DBInner {
                 .opt
                 .env
                 .delete(Path::new(&table_file_name(&self.path, num)));
+            self.clear_pending_outputs(&[num]);
             return Err(e);
         }
 
@@ -2016,7 +2068,9 @@ impl DBInner {
 
         ve.add_file(level, fmd);
 
-        Ok(Some((level, stats)))
+        // NOTE: `num` remains a pending output; the caller clears it (clear_pending_outputs) only
+        // after log_and_apply installs it into a version, so it is never deletable in the gap.
+        Ok(Some((level, stats, num)))
     }
 
     /// do_compaction_work performs the heavy merge of a compaction's input files into new output
@@ -2130,17 +2184,29 @@ impl DBInner {
             last_seq_for_key = seq;
 
             if cs.builder.is_none() {
-                let fnum = self.vset.write().unwrap().new_file_number();
+                let fnum = {
+                    let mut vset = self.vset.write().unwrap();
+                    let fnum = vset.new_file_number();
+                    // Protect this output file from delete_obsolete_files while it is being written
+                    // (e.g. by a mid-compaction memtable flush on this same thread). C++ LevelDB
+                    // does this via pending_outputs_ in OpenCompactionOutputFile (db/db_impl.cc).
+                    vset.add_pending_output(fnum);
+                    fnum
+                };
                 let fmd = FileMetaData {
                     num: fnum,
                     ..Default::default()
                 };
 
+                // Record the output in `cs.outputs` BEFORE opening the file, mirroring C++
+                // OpenCompactionOutputFile (db/db_impl.cc): the caller derives the set of pending
+                // numbers to clear from `cs.outputs`, so if `open_writable_file` fails the number
+                // must already be there or its pending marker would leak forever.
+                cs.outputs.push(fmd);
                 let fname = table_file_name(&self.path, fnum);
                 let f = self.opt.env.open_writable_file(Path::new(&fname))?;
                 let f = Box::new(BufWriter::new(f));
                 cs.builder = Some(TableBuilder::new(self.opt.clone(), f));
-                cs.outputs.push(fmd);
             }
             if cs.builder.as_ref().unwrap().entries() == 0 {
                 cs.current_output().smallest.clone_from(&key_bytes);
