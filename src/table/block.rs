@@ -1,14 +1,38 @@
 use std::cmp::Ordering;
 
 use crate::options::Options;
+use crate::util::cmp::Cmp;
 use crate::util::types::LdbIterator;
 
 use integer_encoding::FixedInt;
-use integer_encoding::VarInt;
 
 use std::sync::Arc;
 
 pub type BlockContents = Arc<Vec<u8>>;
+
+/// Decode a LEB128 varint into a usize from the front of `buf`, returning (value, bytes_consumed).
+/// Returns None if the varint is truncated (continuation bit set with no following byte) within
+/// `buf`. This is an inlined fast path replacing the generic `integer_encoding` decoder, which the
+/// profile showed at ~10% of read-path instructions; the common single-byte case is branch-light.
+#[inline(always)]
+fn decode_varint_usize(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut result: u64 = 0;
+    let mut shift = 0;
+    let mut i = 0;
+    while i < buf.len() {
+        let b = buf[i];
+        result |= ((b & 0x7f) as u64) << shift;
+        i += 1;
+        if b & 0x80 == 0 {
+            return Some((result as usize, i));
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+    None
+}
 
 /// A Block is an immutable ordered set of key/value entries.
 ///
@@ -55,7 +79,7 @@ impl Block {
 
         BlockIter {
             block: self.block.clone(),
-            opt: self.opt.clone(),
+            cmp: self.opt.cmp.clone(),
 
             offset: 0,
             restarts_off: restart_offset,
@@ -112,7 +136,11 @@ pub struct BlockIter {
     /// The underlying block contents.
     /// TODO: Maybe (probably...) this needs an Arc.
     block: BlockContents,
-    opt: Options,
+    /// Key comparator (the only piece of `Options` the iterator needs). Holding just the `Arc<dyn
+    /// Cmp>` instead of a full cloned `Options` avoids copying the whole options struct (and its
+    /// several Arc refcount bumps + drop) on every `Block::iter()` -- and there are two such
+    /// iterators built per point lookup (index block + data block).
+    cmp: Arc<dyn Cmp + Send + Sync>,
     /// offset of restarts area within the block.
     restarts_off: usize,
     /// number of restarts in the block, validated against the block length at construction time.
@@ -197,13 +225,13 @@ impl BlockIter {
         }
 
         let mut i = 0;
-        let (shared, sharedlen) = usize::decode_var(&self.block[self.offset..limit])?;
+        let (shared, sharedlen) = decode_varint_usize(&self.block[self.offset..limit])?;
         i += sharedlen;
 
-        let (non_shared, non_sharedlen) = usize::decode_var(&self.block[self.offset + i..limit])?;
+        let (non_shared, non_sharedlen) = decode_varint_usize(&self.block[self.offset + i..limit])?;
         i += non_sharedlen;
 
-        let (valsize, valsizelen) = usize::decode_var(&self.block[self.offset + i..limit])?;
+        let (valsize, valsizelen) = decode_varint_usize(&self.block[self.offset + i..limit])?;
         i += valsizelen;
 
         // `shared` references bytes from the previously assembled key; it cannot exceed it.
@@ -339,7 +367,7 @@ impl LdbIterator for BlockIter {
             let middle = (left + right).div_ceil(2);
             self.seek_to_restart_point(middle);
 
-            let c = self.opt.cmp.cmp(&self.key, to);
+            let c = self.cmp.cmp(&self.key, to);
 
             if c == Ordering::Less {
                 left = middle;
@@ -352,9 +380,11 @@ impl LdbIterator for BlockIter {
         self.current_restart_ix = left;
         self.offset = self.get_restart_point(left);
 
-        // Linear search from here on
-        while let Some((k, _)) = self.next() {
-            if self.opt.cmp.cmp(k.as_slice(), to) >= Ordering::Equal {
+        // Linear search from here on. Compare against the assembled key in place instead of
+        // materializing an owned (key, value) pair per entry (as `self.next()` would), which
+        // avoids two heap allocations (key clone + value copy) for every entry scanned.
+        while self.advance() {
+            if self.cmp.cmp(&self.key, to) >= Ordering::Equal {
                 return;
             }
         }
