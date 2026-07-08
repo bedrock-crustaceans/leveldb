@@ -40,14 +40,17 @@ zstd = ["dep:zstd"]
 
 [dev-dependencies]
 time-test = "0.3"
-bencher = "0.1"
 futures-lite = "2.3"
 proptest = "1.6"
+criterion = "0.5"
 
 [[bench]]
 name = "maps_bench"
 harness = false
-path = "src/benches/maps_bench.rs"
+
+[[bench]]
+name = "db_bench"
+harness = false
 
 [workspace]
 members = [
