@@ -180,16 +180,31 @@ pub fn parse_memtable_key(mkey: MemtableKey) -> (usize, usize, u64, usize, usize
     }
 }
 
+/// Decodes the varint32 keylen prefix of a memtable key, with an inline single-byte fast path.
+/// Memtable keylens are (user key len + 8-byte tag); with real-world keys this is almost always
+/// < 128, so the fast path handles the overwhelmingly common case with a single comparison and
+/// no generic varint loop. This mirrors C++ LevelDB's `GetVarint32Ptr` (util/coding.h), which
+/// inlines exactly this single-byte check and falls back to `GetVarint32PtrFallback` otherwise.
+/// Only *how* the length is extracted changes here -- the decoded (value, bytes-consumed) pair is
+/// identical to what `VarInt::decode_var` would produce, so callers' behavior is unaffected.
+#[inline]
+fn decode_keylen(src: &[u8]) -> Option<(usize, usize)> {
+    match src.first() {
+        Some(&b) if b < 0x80 => Some((b as usize, 1)),
+        _ => VarInt::decode_var(src),
+    }
+}
+
 /// cmp_memtable_key efficiently compares two memtable keys by only parsing what's actually needed.
 pub fn cmp_memtable_key(ucmp: &dyn Cmp, a: MemtableKey<'_>, b: MemtableKey<'_>) -> Ordering {
     // This is invoked from the comparator (which must return an Ordering), so it cannot surface a
     // Corruption. We guard against truncated varints and usize underflow and fall back to a raw
     // byte comparison for malformed keys rather than panicking.
-    let (alen, aoff): (usize, usize) = match VarInt::decode_var(a) {
+    let (alen, aoff): (usize, usize) = match decode_keylen(a) {
         Some(v) if v.0 >= U64_SPACE => v,
         _ => return a.cmp(b),
     };
-    let (blen, boff): (usize, usize) = match VarInt::decode_var(b) {
+    let (blen, boff): (usize, usize) = match decode_keylen(b) {
         Some(v) if v.0 >= U64_SPACE => v,
         _ => return a.cmp(b),
     };
