@@ -1,9 +1,10 @@
+use crate::db::snapshot::Snapshot;
+use crate::db::version::Version;
+use crate::db::version_set::VersionSet;
 use crate::util::cmp::Cmp;
 use crate::util::key_types::{parse_internal_key, truncate_to_userkey, LookupKey, ValueType};
 use crate::util::merging_iter::MergingIter;
-use crate::db::snapshot::Snapshot;
 use crate::util::types::{Direction, LdbIterator, Shared};
-use crate::db::version_set::VersionSet;
 
 use std::cmp::Ordering;
 use std::mem;
@@ -20,6 +21,13 @@ pub struct DBIterator {
     // By holding onto a snapshot, we make sure that the iterator iterates over the state at the
     // point of its creation.
     ss: Snapshot,
+    // By holding a strong reference to the version this iterator was built from, we keep that
+    // version registered as "live" in the VersionSet (see VersionSet::live_files), which prevents
+    // delete_obsolete_files from deleting the sstables this iterator still reads. This is the Rust
+    // analog of C++ DBImpl::NewInternalIterator calling versions_->current()->Ref() and Unref-ing
+    // it via the iterator's cleanup (db/db_impl.cc). Without it, a compaction that supersedes and
+    // drops the version would let its files be deleted mid-iteration.
+    _version: Shared<Version>,
     dir: Direction,
     byte_count: isize,
 
@@ -38,12 +46,14 @@ impl DBIterator {
         vset: Shared<VersionSet>,
         iter: MergingIter,
         ss: Snapshot,
+        version: Shared<Version>,
     ) -> DBIterator {
         DBIterator {
             cmp,
             vset,
             iter,
             ss,
+            _version: version,
             dir: Direction::Forward,
             byte_count: random_period(),
 

@@ -16,7 +16,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, Weak};
 
 pub struct Compaction {
     level: usize,
@@ -179,6 +179,19 @@ pub struct VersionSet {
     current: Option<Shared<Version>>,
     compaction_ptrs: [Vec<u8>; NUM_LEVELS],
 
+    /// Registry of every version that has ever been installed as `current` and is still alive.
+    /// This mirrors C++ LevelDB's `VersionSet::dummy_versions_` doubly-linked list of all live
+    /// versions (db/version_set.cc, `AppendVersion`/`Version::Ref`/`Version::Unref`): readers
+    /// (gets, iterators, snapshots-in-use) hold `Shared<Version>` clones of OLDER versions, and the
+    /// files those versions reference must not be deleted while the version is alive, even after a
+    /// newer version has become `current`.
+    ///
+    /// Entries are `Weak` so a version is dropped as soon as its last strong reference goes away
+    /// (the Rust analog of `Version::Unref` removing itself in `~Version`). `live_files` upgrades
+    /// each `Weak`, pruning dead ones in place, and unions the files of every still-live version --
+    /// exactly like C++ `VersionSet::AddLiveFiles`, which walks every version in the list.
+    live_versions: Vec<Weak<RwLock<Version>>>,
+
     /// Table file numbers that have been allocated for an in-flight table build (an L0 memtable
     /// flush or a compaction output) but are not yet referenced by any version. They exist on disk
     /// while their builder runs, so they must be treated as live by `live_files` — otherwise a
@@ -194,6 +207,7 @@ impl VersionSet {
     // user-supplied one.
     pub fn new<P: AsRef<Path>>(db: P, opt: Options, cache: Shared<TableCache>) -> VersionSet {
         let v = share(Version::new(cache.clone(), opt.cmp.clone()));
+        let initial = Arc::downgrade(&v);
         VersionSet {
             dbname: db.as_ref().to_owned(),
             cmp: InternalKeyCmp(opt.cmp.clone()),
@@ -208,6 +222,7 @@ impl VersionSet {
 
             current: Some(v),
             compaction_ptrs: Default::default(),
+            live_versions: vec![initial],
             pending_outputs: HashSet::new(),
             descriptor_log: None,
         }
@@ -236,21 +251,36 @@ impl VersionSet {
             .level_summary()
     }
 
-    /// live_files returns the files that are currently active.
-    pub fn live_files(&self) -> HashSet<FileNum> {
+    /// live_files returns the file numbers of every table referenced by any live version, plus the
+    /// in-flight table builds. This mirrors C++ `VersionSet::AddLiveFiles` (db/version_set.cc),
+    /// which walks the `dummy_versions_` list of ALL live versions rather than only `current`: a
+    /// reader (get, iterator, snapshot-in-use) may still hold an older version whose files must not
+    /// be deleted, even though a newer version has since become `current`.
+    ///
+    /// `&mut self` because it prunes dead `Weak` registry entries in place -- the amortized analog
+    /// of a `Version` removing itself from the list in its destructor. `current` is itself in the
+    /// registry, so it is covered by the walk.
+    pub fn live_files(&mut self) -> HashSet<FileNum> {
         let mut files = HashSet::new();
         // In-flight table builds (memtable flushes and compaction outputs) exist on disk before
         // they are referenced by any version; keep them, exactly as C++ seeds `live` with
         // `pending_outputs_` in RemoveObsoleteFiles.
         files.extend(self.pending_outputs.iter().copied());
-        if let Some(ref version) = self.current {
-            let v = version.read().unwrap();
-            for level in 0..NUM_LEVELS {
-                for file in &v.files[level] {
-                    files.insert(file.read().unwrap().num);
+
+        // Walk every still-live version, pruning registry entries whose version has been dropped.
+        self.live_versions.retain(|weak| {
+            if let Some(version) = weak.upgrade() {
+                let v = version.read().unwrap();
+                for level in 0..NUM_LEVELS {
+                    for file in &v.files[level] {
+                        files.insert(file.read().unwrap().num);
+                    }
                 }
+                true
+            } else {
+                false
             }
-        }
+        });
         files
     }
 
@@ -262,7 +292,14 @@ impl VersionSet {
     }
 
     pub fn add_version(&mut self, v: Version) {
-        self.current = Some(share(v));
+        // Every version that becomes `current` is registered so that `live_files` keeps its files
+        // alive for as long as any reader still holds a strong reference to it (C++
+        // `VersionSet::AppendVersion`). Prune dead entries opportunistically to bound the registry
+        // under iterator-heavy workloads (the Rust analog of `Version::Unref`).
+        self.live_versions.retain(|w| w.strong_count() > 0);
+        let shared = share(v);
+        self.live_versions.push(Arc::downgrade(&shared));
+        self.current = Some(shared);
     }
 
     /// record_read_sample charges a read sample for `key` against the current version and returns

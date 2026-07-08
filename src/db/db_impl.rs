@@ -415,7 +415,7 @@ impl DBInner {
         // Recover from all log files not in the descriptor.
         let mut max_seq = 0;
         let filenames = self.opt.env.children(&self.path)?;
-        let mut expected = self.vset.read().unwrap().live_files();
+        let mut expected = self.vset.write().unwrap().live_files();
         let mut log_files = vec![];
 
         for file in &filenames {
@@ -592,7 +592,7 @@ impl DBInner {
 
     /// delete_obsolete_files removes files that are no longer needed from the file system.
     fn delete_obsolete_files(&self) -> Result<()> {
-        let files = self.vset.read().unwrap().live_files();
+        let files = self.vset.write().unwrap().live_files();
         let filenames = self.opt.env.children(Path::new(&self.path))?;
         for name in filenames {
             if let Ok((num, typ)) = parse_file_name(&name) {
@@ -1144,7 +1144,7 @@ impl DBInner {
     /// iterator sees a coherent view even while writers run concurrently (newly-inserted keys may or
     /// may not appear, matching LevelDB's live-memtable iterator semantics).
     pub fn new_iter_at(&self, ss: Snapshot) -> Result<DBIterator> {
-        let merge = {
+        let (merge, version) = {
             let core = self.core.lock().unwrap();
             self.merge_iterators(&core)?
         };
@@ -1153,13 +1153,20 @@ impl DBInner {
             self.vset.clone(),
             merge,
             ss,
+            version,
         ))
     }
 
     /// merge_iterators produces a MergingIter merging the entries in the memtable, the immutable
     /// memtable, and table files from all levels. Called with the core lock held so the captured set
     /// is consistent.
-    fn merge_iterators(&self, core: &DbCore) -> Result<MergingIter> {
+    ///
+    /// Returns the merging iterator together with the `Shared<Version>` it was built from, so the
+    /// caller (a DBIterator) can hold a strong reference to that version for its whole lifetime.
+    /// That keeps the version registered as live in the VersionSet and prevents
+    /// delete_obsolete_files from removing the sstables the iterator still reads (C++
+    /// DBImpl::NewInternalIterator's `current->Ref()`).
+    fn merge_iterators(&self, core: &DbCore) -> Result<(MergingIter, Shared<Version>)> {
         let mut iters: Vec<Box<dyn LdbIterator + Send>> = vec![];
         if core.mem.len() > 0 {
             iters.push(Box::new(core.mem.iter()));
@@ -1172,10 +1179,12 @@ impl DBInner {
 
         // Add iterators for table files.
         let current = self.vset.read().unwrap().current();
-        let current = current.read().unwrap();
-        iters.extend(current.new_iters()?);
+        {
+            let v = current.read().unwrap();
+            iters.extend(v.new_iters()?);
+        }
 
-        Ok(MergingIter::new(self.internal_cmp.clone(), iters))
+        Ok((MergingIter::new(self.internal_cmp.clone(), iters), current))
     }
 }
 
@@ -3542,9 +3551,15 @@ mod tests {
     #[test]
     fn test_db_impl_compaction() {
         let db = build_db().0;
-        let v = db.current();
-        v.write().unwrap().compaction_score = Some(2.0);
-        v.write().unwrap().compaction_level = Some(1);
+        {
+            let v = db.current();
+            v.write().unwrap().compaction_score = Some(2.0);
+            v.write().unwrap().compaction_level = Some(1);
+        }
+        // `v` must be dropped before compacting: holding a Shared<Version> now legitimately keeps
+        // that version's files alive (the reader-pinned-version fix, mirroring C++ Version::Ref), so
+        // 000003.ldb would not be deleted while a strong reference to the pre-compaction version is
+        // still in scope.
 
         db.maybe_do_compaction().unwrap();
 
