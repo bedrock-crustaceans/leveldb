@@ -159,7 +159,10 @@ pub struct FileMetaData {
 impl Clone for FileMetaData {
     fn clone(&self) -> Self {
         FileMetaData {
-            allowed_seeks: AtomicUsize::new(self.allowed_seeks.load(Ordering::SeqCst)),
+            // Relaxed everywhere on allowed_seeks: it is a self-contained seek-budget counter --
+            // no other memory is published through it, and the seek-compaction candidacy it feeds
+            // is re-validated under the Version write lock before being acted on.
+            allowed_seeks: AtomicUsize::new(self.allowed_seeks.load(Ordering::Relaxed)),
             num: self.num,
             size: self.size,
             smallest: self.smallest.clone(),
@@ -170,7 +173,7 @@ impl Clone for FileMetaData {
 
 impl PartialEq for FileMetaData {
     fn eq(&self, other: &Self) -> bool {
-        self.allowed_seeks.load(Ordering::SeqCst) == other.allowed_seeks.load(Ordering::SeqCst)
+        self.allowed_seeks.load(Ordering::Relaxed) == other.allowed_seeks.load(Ordering::Relaxed)
             && self.num == other.num
             && self.size == other.size
             && self.smallest == other.smallest

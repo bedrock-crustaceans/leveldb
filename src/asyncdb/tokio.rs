@@ -67,7 +67,7 @@ impl Drop for AsyncDB {
             // "am I last" check with the extraction, so exactly one of the racing drops succeeds.
             match Arc::try_unwrap(db) {
                 Ok(db) => {
-                    std::thread::spawn(move || drop(db));
+                    std::thread::spawn(move || std::mem::drop(db));
                 }
                 Err(_still_shared) => {
                     // Other handles remain; dropping the `Arc` here is just a cheap decrement.

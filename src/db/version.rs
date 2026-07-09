@@ -439,16 +439,18 @@ pub(crate) fn charge_seek(stats: GetStats) -> Option<(FileMetaHandle, usize)> {
     let file = stats.file?;
     {
         let fg = file.read().unwrap();
+        // Relaxed: allowed_seeks is a self-contained budget counter; no other memory is
+        // published through it, and the candidate is re-validated under the write lock.
         let _ =
             fg.allowed_seeks
-                .fetch_update(AtomicOrdering::SeqCst, AtomicOrdering::SeqCst, |s| {
+                .fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |s| {
                     if s > 0 {
                         Some(s - 1)
                     } else {
                         None
                     }
                 });
-        if fg.allowed_seeks.load(AtomicOrdering::SeqCst) != 0 {
+        if fg.allowed_seeks.load(AtomicOrdering::Relaxed) != 0 {
             return None;
         }
     }
