@@ -41,11 +41,11 @@ pub struct FileLock {
 /// A writable file handle that, in addition to being a `Write`, can be flushed
 /// all the way to durable storage with `sync()`.
 ///
-/// This mirrors C++ LevelDB's `WritableFile::Sync` (util/env_posix.cc:334), which
-/// performs an `fdatasync`/`fsync` so that acknowledged data survives a crash.
-/// `flush()` on a `std::fs::File` only pushes bytes into the kernel; it does NOT
-/// guarantee durability. `sync()` is the durability barrier and is only called at
-/// the points C++ calls it (sync writes, MANIFEST commits), never on every write.
+/// This performs an `fdatasync`/`fsync` so that acknowledged data survives a
+/// crash. `flush()` on a `std::fs::File` only pushes bytes into the kernel; it
+/// does NOT guarantee durability. `sync()` is the durability barrier and is
+/// only called where canonical LevelDB calls it (sync writes, MANIFEST
+/// commits), never on every write.
 pub trait WritableFile: Write {
     /// Flush buffered data and fsync the underlying file so that previously
     /// written data is durable across a crash/power loss.
@@ -87,8 +87,7 @@ pub trait Env {
     fn rename(&self, _: &Path, _: &Path) -> Result<()>;
 
     /// fsync the given directory so that prior `rename`/create operations within
-    /// it (e.g. the CURRENT file rename) are durable. This matches C++ LevelDB's
-    /// `SyncDirIfManifest` (util/env_posix.cc:375). Best-effort: implementations
+    /// it (e.g. the CURRENT file rename) are durable. Best-effort: implementations
     /// that cannot fsync a directory (in-memory, or non-unix platforms) return
     /// `Ok(())` without doing anything.
     fn sync_directory(&self, _: &Path) -> Result<()> {

@@ -48,16 +48,12 @@ impl Cmp for DefaultCmp {
             diff_at += 1;
         }
 
-        // First, try to find a short separator by looking ONLY at the first byte where a and b
-        // differ (diff_at). BUG FIX (found by porting C++ FormatTest.InternalKeyShortSeparator's
-        // "misordered user keys" case): this used to be a `while diff_at < min` loop that kept
-        // examining bytes *past* the first mismatch too. Since only the prefix up to diff_at is
-        // known to be shared between a and b, checking further positions can synthesize a "sep"
-        // that is not actually between a and b (e.g. a="foo", b="bar": the first mismatch is at
-        // index 0, but continuing to index 2 built the invalid separator "fop", which is greater
-        // than "bar" -- tripping the assert below in debug and returning a wrong value in
-        // release). C++'s BytewiseComparatorImpl::FindShortestSeparator only ever inspects
-        // diff_index (the first mismatch), never loops further; do the same here.
+        // Try to find a short separator by looking ONLY at the first byte where a and b differ
+        // (diff_at). Only the prefix up to diff_at is known to be shared between a and b, so
+        // checking further positions can synthesize a "sep" that is not actually between a and b
+        // (e.g. a="foo", b="bar": the first mismatch is at index 0, but continuing to index 2
+        // would build the invalid separator "fop", which is greater than "bar"). Inspect only
+        // diff_at, never loop further.
         if diff_at < min {
             let diff = a[diff_at];
             if diff < 0xff && diff + 1 < b[diff_at] {
@@ -69,8 +65,7 @@ impl Cmp for DefaultCmp {
         }
 
         // If `a` is empty, no shorter (or equal-length) separator can be constructed; return `a`
-        // unchanged, matching the C++ behavior of leaving `start` alone when nothing better is
-        // found.
+        // unchanged.
         if a.is_empty() {
             return a.to_vec();
         }
@@ -146,19 +141,12 @@ impl Cmp for InternalKeyCmp {
                 .to_vec();
         }
 
-        // BUG FIX (found by porting C++ FormatTest.InternalKeyShortSeparator's "misordered user
-        // keys" case): `sep` (from the user comparator's "backup" separator search -- widening
-        // rather than shortening `keya`, e.g. "abcd"/"abce" -> "abcd\0") used to be used
-        // unconditionally here, tagged with the original sequence number. But when `keya > keyb`
-        // (an out-of-contract, misordered call -- callers are expected to always pass keya <=
-        // keyb), the user comparator's backup search can produce a `sep` that isn't actually
-        // between `keya` and `keyb` at all (e.g. keya="foo" > keyb="bar" produced sep="foo\0",
-        // which is > "bar", not < it). Using such a `sep` would return an internal key that
-        // doesn't compare correctly against the caller's `b`, corrupting index-block invariants
-        // if this were ever reached with misordered input. Only use `sep` when it's verified to
-        // actually be a valid separator (keya < sep < keyb); otherwise fall back to leaving `a`
-        // completely unchanged, matching C++ InternalKeyComparator::FindShortestSeparator's
-        // conservative no-op when its shortcut doesn't apply.
+        // `sep` may come from the user comparator's "backup" separator search (widening rather
+        // than shortening `keya`, e.g. "abcd"/"abce" -> "abcd\0"). NOTE: callers are expected to
+        // always pass keya <= keyb; if that contract is violated, the backup search can produce a
+        // `sep` that isn't actually between `keya` and `keyb` (e.g. keya="foo" > keyb="bar" gives
+        // sep="foo\0", which is > "bar", not < it). Only use `sep` once it is verified to actually
+        // be a valid separator (keya < sep < keyb); otherwise leave `a` completely unchanged.
         if sep != keya
             && self.0.cmp(keya, &sep) == Ordering::Less
             && self.0.cmp(&sep, keyb) == Ordering::Less
@@ -169,14 +157,10 @@ impl Cmp for InternalKeyCmp {
     }
 
     fn find_short_succ(&self, a: &[u8]) -> Vec<u8> {
-        // BUG FIX (found by porting C++ FormatTest.InternalKeyShortestSuccessor): this used to
-        // always rebuild the key from `succ` tagged with the ORIGINAL sequence number, regardless
-        // of whether the user-comparator's successor was actually shorter. C++
-        // InternalKeyComparator::FindShortSuccessor only replaces the key when the successor is
-        // both shorter AND still compares greater than the original user key -- in that case it
-        // retags with kMaxSequenceNumber (matching find_shortest_sep's analogous guard just
-        // above). Otherwise (e.g. the all-0xff case, where the successor is *longer*), the
-        // original internal key is left completely unchanged.
+        // Only replace the key when the successor is both shorter AND still compares greater than
+        // the original user key -- in that case retag it with the max sequence number (matching
+        // find_shortest_sep's analogous guard above). Otherwise (e.g. the all-0xff case, where the
+        // successor is *longer*), leave the original internal key completely unchanged.
         let (_, _, key) = key_types::parse_internal_key(a);
         let succ: Vec<u8> = self.0.find_short_succ(key);
         if succ.len() < key.len() && self.0.cmp(key, &succ) == Ordering::Less {
@@ -359,10 +343,9 @@ mod tests {
         assert_eq!(Ordering::Greater, cmp.cmp_inner(e, d));
     }
 
-    // C++: FormatTest.InternalKeyShortSeparator
-    // (Rust equivalent: dbformat's InternalKey type doesn't exist here -- internal
-    // keys are plain byte slices built via LookupKey -- so IKey(key, seq, type) is
-    // reproduced as LookupKey::new_full(...).internal_key().)
+    // Internal keys here are plain byte slices built via LookupKey rather than a
+    // dedicated InternalKey type, so a key/seq/type triple is constructed via
+    // LookupKey::new_full(...).internal_key().
     #[test]
     fn test_cpp_port_internal_key_short_separator() {
         use crate::util::key_types::ValueType;
@@ -425,16 +408,11 @@ mod tests {
             )
         );
 
-        // When start user key is a prefix of the limit user key.
-        // Divergence: C++ leaves the key completely unchanged here (its
-        // BytewiseComparatorImpl::FindShortestSeparator has no "backup" separator
-        // search at all -- when the common prefix covers the whole shorter key,
-        // it does nothing). This Rust `DefaultCmp::find_shortest_sep` additionally
-        // tries a "widen and append a 0 byte" backup search even in the
+        // When start user key is a prefix of the limit user key: `find_shortest_sep`
+        // still tries a "widen and append a 0 byte" backup search even in the
         // prefix case, and that backup result ("foo\0") IS a valid separator
-        // (keya="foo" < "foo\0" < keyb="foobar"), so it gets used, tagged with
-        // the original sequence number -- unlike the misordered case above, this
-        // is a legitimately different-but-correct answer, not a bug.
+        // (keya="foo" < "foo\0" < keyb="foobar"), so it gets used, tagged with the
+        // original sequence number.
         assert_eq!(
             ikey("foo\0", 100, ValueType::TypeValue),
             cmp.find_shortest_sep(
@@ -453,7 +431,6 @@ mod tests {
         );
     }
 
-    // C++: FormatTest.InternalKeyShortestSuccessor
     #[test]
     fn test_cpp_port_internal_key_shortest_successor() {
         use crate::util::key_types::ValueType;
@@ -478,17 +455,15 @@ mod tests {
         assert_eq!(ff_ff, cmp.find_short_succ(&ff_ff));
     }
 
-    // C++: FormatTest.ParsedInternalKeyDebugString / InternalKeyDebugString --
-    // N/A. This Rust port has no InternalKey/ParsedInternalKey struct with a
-    // DebugString method; internal keys are plain byte slices/Vec<u8> built via
-    // LookupKey and manipulated with free functions (parse_internal_key,
-    // cmp_internal_key). There is nothing analogous to port. Skipped.
+    // Internal keys are plain byte slices/Vec<u8> built via LookupKey and
+    // manipulated with free functions (parse_internal_key, cmp_internal_key)
+    // rather than a dedicated struct with a debug-string method, so there is
+    // nothing to test here beyond what the other cases already cover.
 
-    // C++: FormatTest.InternalKey_EncodeDecode / InternalKey_DecodeFromEmpty --
-    // already covered in key_types.rs (memtable_key_roundtrip proptest for
-    // encode/decode across many seq values and both ValueTypes;
-    // test_parse_internal_key_truncated for the empty/too-short decode case).
-    // No gap to port here.
+    // Encode/decode round-tripping is covered in key_types.rs
+    // (memtable_key_roundtrip proptest for encode/decode across many seq values
+    // and both ValueTypes; test_parse_internal_key_truncated for the
+    // empty/too-short decode case).
 
     #[test]
     fn test_cmp_memtablekeycmp_corrupt_keys_no_panic() {

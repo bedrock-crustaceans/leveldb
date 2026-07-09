@@ -20,8 +20,7 @@ use integer_encoding::FixedInt;
 pub struct MemTable {
     map: SkipMap,
     /// The USER comparator (unwrapped), used by get() to test user-key equality
-    /// the same way the ordering does. C++ MemTable::Get likewise compares with
-    /// user_comparator()->Compare(..) == 0, not with byte equality.
+    /// the same way the ordering does.
     user_cmp: Arc<dyn Cmp + Send + Sync>,
 }
 
@@ -59,8 +58,7 @@ impl MemTable {
             let (fkeylen, fkeyoff, tag, vallen, valoff) = parse_memtable_key(&foundkey);
 
             // Compare user key with the USER comparator -- if equal, proceed. Byte equality is
-            // wrong for custom comparators where distinct encodings compare equal (found by
-            // porting db_test.cc CustomComparator; C++ MemTable::Get uses user_comparator()).
+            // wrong for custom comparators where distinct encodings compare equal.
             if self
                 .user_cmp
                 .cmp(key.user_key(), &foundkey[fkeyoff..fkeyoff + fkeylen])
@@ -103,12 +101,10 @@ impl LdbIterator for MemtableIterator {
         self.skipmapiter.reset();
     }
     fn prev(&mut self) -> bool {
-        // Mirror advance(): expose EVERY entry (including deletion tombstones) in
-        // reverse order. The DBIter layer (find_prev_user_entry) relies on seeing
-        // tombstones to hide older values of the same key. The previous version
-        // skipped TypeDeletion entries here, which caused backward iteration over
-        // a key whose newest version is a deletion to incorrectly surface the
-        // older value (surfaced by db_test.rs IterMultiWithDelete[AndCompaction]).
+        // Mirror advance(): expose EVERY entry (including deletion tombstones) in reverse order.
+        // The DBIter layer (find_prev_user_entry) relies on seeing tombstones to hide older values
+        // of the same key; skipping them here would let backward iteration over a key whose newest
+        // version is a deletion incorrectly surface the older value.
         if !self.skipmapiter.prev() {
             return false;
         }
@@ -118,8 +114,7 @@ impl LdbIterator for MemtableIterator {
         self.skipmapiter.valid()
     }
     fn seek_to_last(&mut self) {
-        // Delegate to the underlying skipmap iterator (C++ MemTableIterator::SeekToLast forwards to
-        // the SkipList iterator).
+        // Delegate to the underlying skipmap iterator.
         self.skipmapiter.seek_to_last();
     }
     /// current returns the current key (in InternalKey format) and value.

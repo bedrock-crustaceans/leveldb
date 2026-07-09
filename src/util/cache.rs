@@ -15,10 +15,10 @@ struct LRUSlot<T> {
     next: Option<usize>,
 }
 
-/// A safe doubly-linked LRU list backed by a slab (`Vec` of slots) with a free list of indices.
+/// A doubly-linked LRU list backed by a slab (`Vec` of slots) with a free list of indices.
 /// The front (`head`) is the most-recently-used end; the back (`tail`) is the least-recently-used
-/// end that is evicted first. This replaces the previous raw-pointer intrusive list; it contains
-/// no `unsafe` and no raw pointers, so `Cache` gets its `Send`/`Sync` for free.
+/// end that is evicted first. Contains no `unsafe` and no raw pointers, so `Cache` gets its
+/// `Send`/`Sync` for free.
 struct LRUList<T> {
     slots: Vec<LRUSlot<T>>,
     // Indices of free (reusable) slots.
@@ -131,15 +131,14 @@ impl<T> LRUList<T> {
 pub type CacheKey = [u8; 16];
 pub type CacheID = u64;
 // Each entry stores the cached value, the LRU handle keeping it ordered, and the byte `charge`
-// accounted against the cache's capacity (mirroring C++ `LRUHandle::charge`).
+// accounted against the cache's capacity.
 type CacheEntry<T> = (T, LRUHandle<CacheKey>, usize);
 
 /// Implementation of `ShardedLRUCache`.
 /// Based on a HashMap; the elements are linked in order to support the LRU ordering.
 ///
 /// The cache capacity is a BYTE budget: each entry is inserted with a `charge` (its byte size) and
-/// the cache evicts least-recently-used entries while the summed `usage` exceeds `cap`. This
-/// matches C++ LevelDB's `LRUCache` (`util/cache.cc`), where blocks are charged `block->size()`.
+/// the cache evicts least-recently-used entries while the summed `usage` exceeds `cap`.
 pub struct Cache<T> {
     // note: CacheKeys (Vec<u8>) are duplicated between list and map. If this turns out to be a
     // performance bottleneck, another layer of indirection™ can solve this by mapping the key
@@ -153,7 +152,7 @@ pub struct Cache<T> {
     id: u64,
 }
 
-// The LRU list is now a safe slab-backed structure (no raw pointers), so `Cache<T>` derives its
+// The LRU list is a safe slab-backed structure (no raw pointers), so `Cache<T>` derives its
 // `Send`/`Sync` automatically from its fields (a `HashMap` and a `Vec`-backed list). No `unsafe`
 // impls are needed.
 
@@ -196,9 +195,9 @@ impl<T> Cache<T> {
     /// Insert a new element into the cache, charged `charge` bytes against the cache's capacity.
     ///
     /// After insertion, the least recently used elements are evicted while the cache's total byte
-    /// usage exceeds its capacity (matching C++ `LRUCache::Insert`). Note that, as in C++, an entry
-    /// whose charge by itself exceeds the capacity is still inserted; it then gets evicted by the
-    /// next insert (it survives only as the single most-recently-used entry until then).
+    /// usage exceeds its capacity. Note that an entry whose charge by itself exceeds the capacity
+    /// is still inserted; it then gets evicted by the next insert (it survives only as the single
+    /// most-recently-used entry until then).
     pub fn insert(&mut self, key: &CacheKey, elem: T, charge: usize) {
         // If the key already exists, drop the old entry first so its charge is accounted correctly.
         if let Some((_, old_handle, old_charge)) = self.map.remove(key) {
@@ -211,7 +210,7 @@ impl<T> Cache<T> {
         self.usage += charge;
 
         // Evict least-recently-used entries while over the byte budget. Keep at least one entry so
-        // that an oversized single entry is still cached (matching C++ `lru_.next != &lru_`).
+        // that an oversized single entry is still cached.
         while self.usage > self.cap && self.list.count() > 1 {
             if let Some(removed_key) = self.list.remove_last() {
                 match self.map.remove(&removed_key) {
@@ -366,8 +365,8 @@ mod tests {
 
     #[test]
     fn test_blockcache_cache_oversized_entry() {
-        // A single entry larger than the whole capacity is still inserted (matching C++), and
-        // remains as the sole entry; it is evicted by the next insert.
+        // A single entry larger than the whole capacity is still inserted, and remains as the
+        // sole entry; it is evicted by the next insert.
         let mut cache = Cache::new(50);
 
         let h_big = make_key(1, 0, 0);
@@ -477,14 +476,11 @@ mod tests {
         });
     }
 
-    // C++ CacheTest port. The C++ cache_test.cc harness uses a Deleter callback invoked when an
-    // entry is evicted or overwritten, tracking (key, value) pairs into `deleted_keys_` /
-    // `deleted_values_`. This Rust `Cache<T>` has no deleter callback: eviction/overwrite just
-    // drops the stored `T`. We reproduce the same observability by making `T` a value type whose
-    // `Drop` impl records itself into a shared log -- Insert-overwrite and LRU-eviction both drop
+    // This `Cache<T>` has no deleter-callback mechanism: eviction/overwrite just drops the stored
+    // `T`. The tests below reproduce the same observability by making `T` a value type whose
+    // `Drop` impl records itself into a shared log -- insert-overwrite and LRU-eviction both drop
     // the old `T` in place (see `Cache::insert`), and `Cache::remove` returns the `T` to the
-    // caller, who drops it by discarding the return value, exactly mirroring the C++ callback
-    // firing points (overwrite, eviction, explicit Erase).
+    // caller, who drops it by discarding the return value.
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -565,7 +561,6 @@ mod tests {
         }
     }
 
-    // C++: CacheTest.HitAndMiss
     #[test]
     fn test_cpp_port_cache_hit_and_miss() {
         let mut h = CacheHarness::new(1000);
@@ -592,7 +587,6 @@ mod tests {
         assert_eq!(101, h.log.values()[0]);
     }
 
-    // C++: CacheTest.Erase
     #[test]
     fn test_cpp_port_cache_erase() {
         let mut h = CacheHarness::new(1000);
@@ -615,23 +609,14 @@ mod tests {
         assert_eq!(1, h.log.len());
     }
 
-    // C++: CacheTest.EntriesArePinned -- N/A. That test relies on Cache::Handle
-    // objects that keep an entry alive (pinned) independently of the cache's own
-    // LRU bookkeeping, even after the entry is logically overwritten/erased, until
-    // every outstanding handle is Release()d. This Rust `Cache<T>` has no handle
-    // type: `get` returns a borrow tied to `&mut self` and there is no way to keep
-    // an old, overwritten/erased entry alive via an outstanding handle. Skipped.
+    // This `Cache<T>` has no handle type that can pin an entry independently of
+    // LRU bookkeeping: `get` returns a borrow tied to `&mut self`, and there is no
+    // way to keep an old, overwritten/erased entry alive via an outstanding
+    // handle. There is therefore no pinning behavior to test.
 
-    // C++: CacheTest.EvictionPolicy
-    // Divergence: in C++, `Cache::Handle* h = cache_->Lookup(EncodeKey(300))` is
-    // held for the whole loop, pinning entry 300 in the cache regardless of LRU
-    // order (it survives purely because the handle is outstanding, not because
-    // it's "frequently used"). This Rust `Cache<T>` has no handle type -- `get`
-    // borrows tied to `&mut self` and cannot pin an entry past subsequent
-    // operations (see EntriesArePinned note above) -- so entry 300, touched only
-    // once and never again, is evicted by LRU order just like untouched entry
-    // 200. Only entry 100 (looked up every iteration) survives. Assert the Rust
-    // (capacity/LRU-only, no pinning) contract.
+    // Entry 300, touched only once and never again, is evicted by LRU order just
+    // like untouched entry 200, since there is no handle-pinning mechanism to keep
+    // it artificially alive. Only entry 100 (looked up every iteration) survives.
     #[test]
     fn test_cpp_port_cache_eviction_policy() {
         const CACHE_SIZE: i32 = 1000;
@@ -652,12 +637,10 @@ mod tests {
         assert_eq!(-1, h.lookup(300)); // no pinning support: 300 is evicted too
     }
 
-    // C++: CacheTest.UseExceedsCacheSize -- N/A. Relies on holding Cache::Handles
-    // for every inserted entry so all of them remain reachable despite exceeding
-    // capacity; this Rust cache has no handle type to pin entries past eviction.
-    // Skipped (see EntriesArePinned note above).
+    // No handle type exists to pin entries past eviction, so there is no case
+    // where holding references to every inserted entry keeps them all reachable
+    // despite exceeding capacity.
 
-    // C++: CacheTest.HeavyEntries
     #[test]
     fn test_cpp_port_cache_heavy_entries() {
         const CACHE_SIZE: i32 = 1000;
@@ -685,7 +668,6 @@ mod tests {
         assert!(cached_weight <= CACHE_SIZE + CACHE_SIZE / 10);
     }
 
-    // C++: CacheTest.NewId
     #[test]
     fn test_cpp_port_cache_new_id() {
         let mut cache = Cache::<i32>::new(1000);
@@ -694,17 +676,12 @@ mod tests {
         assert_ne!(a, b);
     }
 
-    // C++: CacheTest.Prune -- N/A. This Rust `Cache` has no `Prune` method (an
-    // operation that evicts all entries with no outstanding handle); since there
-    // is also no handle-pinning concept here (see EntriesArePinned note), there is
-    // nothing for Prune to distinguish. Skipped.
+    // There is no `Prune` operation (evicting all entries with no outstanding
+    // handle) since there is no handle-pinning concept here to make such an
+    // operation meaningful.
 
-    // C++: CacheTest.ZeroSizeCache
-    // Divergence: C++ NewLRUCache(0) is legal and simply evicts every entry
-    // immediately (capacity 0 means nothing fits). This Rust `Cache::new` instead
-    // enforces `capacity > 0` via assert, treating a zero-size cache as a
-    // programmer error rather than a degenerate-but-legal configuration. Assert
-    // the Rust contract (the constructor panics) instead of the C++ behavior.
+    // `Cache::new` enforces `capacity > 0` via assert, treating a zero-size cache
+    // as a programmer error rather than a degenerate-but-legal configuration.
     #[test]
     #[should_panic]
     fn test_cpp_port_cache_zero_size_cache() {

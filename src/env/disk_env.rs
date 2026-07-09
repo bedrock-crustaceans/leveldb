@@ -17,9 +17,8 @@ use std::sync::{LazyLock, Mutex};
 /// POSIX advisory locks (`fcntl`/`flock`, used here via `fs2`) are *per
 /// process*: a second lock attempt on the same file from the SAME process
 /// succeeds even though the file is already locked. That would let one process
-/// open the same database twice and corrupt it. C++ LevelDB guards against this
-/// with a process-wide `PosixLockTable` (util/env_posix.cc:494-516) that is
-/// consulted before taking the OS lock; we mirror that here. The per-instance
+/// open the same database twice and corrupt it. A process-wide lock table,
+/// consulted before taking the OS lock, guards against this. The per-instance
 /// map below is not sufficient because `Options::default()` builds a fresh
 /// `PosixDiskEnv` (with an empty map) on every open.
 static LOCKED_FILES: LazyLock<Mutex<HashSet<PathBuf>>> =
@@ -28,18 +27,17 @@ static LOCKED_FILES: LazyLock<Mutex<HashSet<PathBuf>>> =
 /// Resolve a lock path to a stable key for the process-wide lock table.
 ///
 /// Canonicalizing catches the same database referenced via different path
-/// strings (e.g. `./db/LOCK` vs `db/LOCK`). The lock file is created before we
-/// reach here, so canonicalization normally succeeds; if it fails for any
-/// reason we fall back to the path as given. The same function is used on both
-/// lock and unlock so the keys always match.
+/// strings (e.g. `./db/LOCK` vs `db/LOCK`). The lock file is created before
+/// this runs, so canonicalization normally succeeds; if it fails for any
+/// reason, this falls back to the path as given. The same function is used on
+/// both lock and unlock so the keys always match.
 fn lock_key(p: &Path) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// DiskWritableFile wraps a std::fs::File so that `sync()` can issue a real
 /// `fsync` (via `File::sync_all`) on the underlying handle. `sync_all` syncs
-/// both data and metadata, matching the intent of C++ `PosixWritableFile::Sync`
-/// (util/env_posix.cc:334).
+/// both data and metadata.
 struct DiskWritableFile {
     f: File,
     path: PathBuf,
@@ -99,7 +97,7 @@ fn map_err_with_name(method: &'static str, f: &Path, e: io::Error) -> Status {
     s
 }
 
-// Note: We're using Ok(f()?) in several locations below in order to benefit from the automatic
+// Note: Ok(f()?) is used in several locations below to benefit from the automatic
 // error conversion using std::convert::From.
 impl Env for PosixDiskEnv {
     fn open_sequential_file(&self, p: &Path) -> Result<Box<dyn Read + Send>> {
@@ -180,9 +178,9 @@ impl Env for PosixDiskEnv {
     }
 
     /// fsync the directory so that a prior create/rename within it is durable.
-    /// On unix this opens the directory read-only and fsyncs the fd, matching
-    /// C++ `SyncDirIfManifest` (util/env_posix.cc:375). On non-unix platforms a
-    /// directory cannot be fsynced portably, so this degrades to a no-op.
+    /// On unix this opens the directory read-only and fsyncs the fd. On
+    /// non-unix platforms a directory cannot be fsynced portably, so this
+    /// degrades to a no-op.
     #[cfg(unix)]
     fn sync_directory(&self, p: &Path) -> Result<()> {
         let dir =
@@ -203,7 +201,7 @@ impl Env for PosixDiskEnv {
             locks.entry(p.to_str().unwrap().to_string())
         {
             // Open (and create) the lock file before reserving it in the
-            // process-wide table, matching C++ which opens the fd first.
+            // process-wide table.
             let f = fs::OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -213,8 +211,7 @@ impl Env for PosixDiskEnv {
 
             // Reserve the path in the process-wide lock table BEFORE taking the
             // OS lock. The OS lock alone cannot detect a second lock attempt
-            // from the same process, so this in-process check must come first
-            // (mirrors C++ PosixLockTable::Insert running before fcntl).
+            // from the same process, so this in-process check must come first.
             let key = lock_key(p);
             {
                 let mut globally_locked = LOCKED_FILES.lock().unwrap();
@@ -407,7 +404,7 @@ mod tests {
         let l1 = env1.lock(&path).expect("first lock should succeed");
 
         // A second, independent env in the SAME process must fail to lock the
-        // same path (this is the bug being fixed).
+        // same path.
         assert!(
             env2.lock(&path).is_err(),
             "second env locked an already-locked path in the same process"
@@ -420,7 +417,7 @@ mod tests {
             .expect("re-lock after unlock should succeed");
         env2.unlock(l2).expect("unlock should succeed");
 
-        // Regression: normal lock/unlock/relock on a single env still works.
+        // Normal lock/unlock/relock on a single env still works.
         let l3 = env1.lock(&path).unwrap();
         env1.unlock(l3).unwrap();
         let l4 = env1.lock(&path).unwrap();
@@ -446,15 +443,14 @@ mod tests {
         assert!(env.rmdir(dirname).is_ok());
     }
 
-    // ---- C++ env_test.cc ports below ----
+    // Ports of the reference Env test suite below.
     //
-    // EnvTest.RunImmediately/.RunMany/.StartThread are Env::Schedule/StartThread-specific
-    // (background thread-pool APIs this Rust `Env` trait doesn't expose the same way) --- N/A,
-    // skipped. EnvTest.ReadWrite (large randomized-size read/write round trip) overlaps the
-    // read/write round-tripping already exercised by test_files/test_writable_file_sync above
-    // and log.rs's proptests; skipped rather than duplicating a slow (~10 MiB) randomized test.
+    // Tests covering background thread-pool scheduling are skipped: this
+    // `Env` trait doesn't expose that API. A large randomized read/write
+    // round-trip test is also skipped, since it overlaps the round-tripping
+    // already exercised by test_files/test_writable_file_sync above and
+    // log.rs's proptests, without needing a slow (~10 MiB) randomized case.
 
-    // C++: EnvTest.TestOpenNonExistentFile
     #[test]
     fn test_cpp_port_env_open_non_existent_file() {
         let env = PosixDiskEnv::new();
@@ -472,7 +468,6 @@ mod tests {
         }
     }
 
-    // C++: EnvTest.ReopenWritableFile
     #[test]
     fn test_cpp_port_env_reopen_writable_file() {
         let env = PosixDiskEnv::new();
@@ -498,7 +493,6 @@ mod tests {
         let _ = env.delete(name);
     }
 
-    // C++: EnvTest.ReopenAppendableFile
     #[test]
     fn test_cpp_port_env_reopen_appendable_file() {
         let env = PosixDiskEnv::new();

@@ -52,8 +52,8 @@ impl LookupKey {
         // The sequence number is packed into the upper 56 bits of the tag (see
         // build_memtable_key); a value larger than MAX_SEQUENCE_NUMBER would overflow into
         // the type byte and corrupt both fields. This is an internal invariant (sequence
-        // numbers are assigned by the DB, never by external data), so a debug_assert mirrors
-        // C++ LevelDB's PackSequenceAndType assertion without a release-mode panic.
+        // numbers are assigned by the DB, never by external data), so a debug_assert catches it
+        // without a release-mode panic.
         debug_assert!(s <= MAX_SEQUENCE_NUMBER);
         let mut key = Vec::new();
         let internal_keylen = k.len() + U64_SPACE;
@@ -93,8 +93,8 @@ impl LookupKey {
 }
 
 /// Parses a tag into (type, sequence number). Returns `None` if the type byte does not
-/// correspond to a known `ValueType`, mirroring C++ LevelDB's `ParseInternalKey`, which rejects
-/// any byte greater than `kTypeValue`. The sequence number is always recoverable from the upper
+/// correspond to a known `ValueType`, rejecting any byte greater than the highest known type,
+/// matching canonical LevelDB behavior. The sequence number is always recoverable from the upper
 /// 56 bits, so callers that only need the sequence (e.g. comparators) can fall back to `tag >> 8`.
 pub fn parse_tag(tag: u64) -> Option<(ValueType, u64)> {
     let seq = tag >> 8;
@@ -114,14 +114,13 @@ pub fn parse_tag(tag: u64) -> Option<(ValueType, u64)> {
 /// and for lookups we just search for the next bigger entry).
 /// keylen is the length of key + 8 (to account for the tag)
 pub fn build_memtable_key(key: &[u8], value: &[u8], t: ValueType, seq: SequenceNumber) -> Vec<u8> {
-    // We are using the original LevelDB approach here -- encoding key and value into the
-    // key that is used for insertion into the SkipMap.
+    // Encodes key and value into the key that is used for insertion into the SkipMap.
     // The format is: [key_size: varint32, key_data: [u8], flags: u64, value_size: varint32,
     // value_data: [u8]]
 
     // See LookupKey::new_full: seq is packed into the upper 56 bits of the tag, so a value
     // exceeding MAX_SEQUENCE_NUMBER would overflow into the type byte. Sequence numbers are an
-    // internal, DB-assigned invariant, so a debug_assert mirrors C++ PackSequenceAndType.
+    // internal, DB-assigned invariant, so a debug_assert catches it here too.
     debug_assert!(seq <= MAX_SEQUENCE_NUMBER);
     let keysize = key.len() + U64_SPACE;
     let valsize = value.len();
@@ -148,10 +147,9 @@ pub fn build_memtable_key(key: &[u8], value: &[u8], t: ValueType, seq: SequenceN
 pub fn parse_memtable_key(mkey: MemtableKey) -> (usize, usize, u64, usize, usize) {
     // A well-formed memtable key always carries an internal key of at least U64_SPACE (the tag),
     // so keylen >= 8. Truncated or corrupt input could violate this; guard against varint failure
-    // and usize underflow instead of unwrapping/panicking. On corruption we return a degenerate
-    // all-zero parse, which is the least-surprising safe behavior for the infallible callers (the
-    // resulting empty user key simply won't match a lookup). C++ LevelDB's ParseInternalKey
-    // likewise returns false (skipping the entry) rather than aborting.
+    // and usize underflow instead of unwrapping/panicking. On corruption this returns a degenerate
+    // all-zero parse, the least-surprising safe behavior for the infallible callers (the
+    // resulting empty user key simply won't match a lookup), rather than aborting.
     let (keylen, i): (usize, usize) = match VarInt::decode_var(mkey) {
         Some(v) => v,
         None => return (0, 0, 0, 0, 0),
@@ -183,10 +181,9 @@ pub fn parse_memtable_key(mkey: MemtableKey) -> (usize, usize, u64, usize, usize
 /// Decodes the varint32 keylen prefix of a memtable key, with an inline single-byte fast path.
 /// Memtable keylens are (user key len + 8-byte tag); with real-world keys this is almost always
 /// < 128, so the fast path handles the overwhelmingly common case with a single comparison and
-/// no generic varint loop. This mirrors C++ LevelDB's `GetVarint32Ptr` (util/coding.h), which
-/// inlines exactly this single-byte check and falls back to `GetVarint32PtrFallback` otherwise.
-/// Only *how* the length is extracted changes here -- the decoded (value, bytes-consumed) pair is
-/// identical to what `VarInt::decode_var` would produce, so callers' behavior is unaffected.
+/// no generic varint loop, falling back to the general decoder otherwise. Only *how* the length
+/// is extracted changes here -- the decoded (value, bytes-consumed) pair is identical to what
+/// `VarInt::decode_var` would produce, so callers' behavior is unaffected.
 #[inline]
 fn decode_keylen(src: &[u8]) -> Option<(usize, usize)> {
     match src.first() {
@@ -235,10 +232,10 @@ pub fn cmp_memtable_key(ucmp: &dyn Cmp, a: MemtableKey<'_>, b: MemtableKey<'_>) 
 
 /// Parse a key in InternalKey format.
 pub fn parse_internal_key(ikey: InternalKey) -> (ValueType, SequenceNumber, UserKey) {
-    // An internal key shorter than the 8-byte tag is corrupt/truncated. Like C++
-    // ParseInternalKey (which returns false), we can't propagate an error from this infallible
-    // signature, so we return an empty user key tagged as a deletion: the safe behavior is to
-    // treat unparseable data as a tombstone (hidden) rather than serving it as a value.
+    // An internal key shorter than the 8-byte tag is corrupt/truncated. This infallible
+    // signature can't propagate an error, so it returns an empty user key tagged as a deletion:
+    // the safe behavior is to treat unparseable data as a tombstone (hidden) rather than serving
+    // it as a value.
     if ikey.len() < U64_SPACE {
         return (ValueType::TypeDeletion, 0, &ikey[0..0]);
     }
@@ -343,7 +340,7 @@ mod tests {
     fn test_parse_memtable_key_truncated() {
         // Empty buffer: varint decode fails -> degenerate, no panic.
         assert_eq!(parse_memtable_key(&[]), (0, 0, 0, 0, 0));
-        // A claimed keylen < 8 would underflow `keylen - 8` in the old code.
+        // A claimed keylen < 8 would underflow `keylen - 8`; guarded against above.
         assert_eq!(parse_memtable_key(&[3, 1, 2, 3]), (0, 0, 0, 0, 0));
         // keylen says 8 (user key empty + tag) but the tag bytes are missing: key-only result,
         // no panic.
@@ -354,7 +351,7 @@ mod tests {
     #[test]
     fn test_parse_memtable_key_truncated_varint() {
         // A varint with the continuation bit set on every byte never terminates -> decode_var
-        // returns None; old code unwrapped and panicked.
+        // returns None, and is handled without unwrapping/panicking.
         assert_eq!(
             parse_memtable_key(&[0xff, 0xff, 0xff, 0xff, 0xff]),
             (0, 0, 0, 0, 0)

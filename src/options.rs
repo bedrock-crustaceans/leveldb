@@ -16,30 +16,29 @@ const MB: usize = KB * KB;
 
 const BLOCK_MAX_SIZE: usize = 4 * KB;
 /// Default byte budget for the block cache (`Options::block_cache_capacity_bytes`). This is the
-/// single source of truth for the default block cache capacity, matching C++ LevelDB's 8 MiB
-/// default block cache.
+/// single source of truth for the default block cache capacity, matching canonical LevelDB's
+/// 8 MiB default.
 const BLOCK_CACHE_CAPACITY: usize = 8 * MB;
 const WRITE_BUFFER_SIZE: usize = 4 * MB;
 const DEFAULT_BITS_PER_KEY: u32 = 10; // NOTE: This may need to be optimized.
 
 /// Controls how and where compaction work is performed. This is a deliberate, documented
-/// extension over upstream C++ LevelDB, which always schedules compaction on a background thread
+/// extension over upstream LevelDB, which always schedules compaction on a background thread
 /// via the `Env`. Most users should keep the default (`Background`); the other modes exist for
 /// deterministic / single-threaded or fully user-driven operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompactionMode {
-    /// Default, and byte-for-byte the historical behavior. `DB::open` spawns a dedicated
-    /// background compaction thread (joined on `Drop`). Automatic memtable flushes and level
-    /// compactions run on that thread, overlapping foreground reads and writes: a write only
-    /// pauses when it hits the L0 slowdown/stop backpressure and must wait for the background
-    /// thread to catch up. This is the only mode that matches upstream LevelDB.
+    /// Default. `DB::open` spawns a dedicated background compaction thread (joined on `Drop`).
+    /// Automatic memtable flushes and level compactions run on that thread, overlapping
+    /// foreground reads and writes: a write only pauses when it hits the L0 slowdown/stop
+    /// backpressure and must wait for the background thread to catch up. This is the only mode
+    /// that matches upstream LevelDB.
     Background,
 
     /// No background thread is spawned. All automatic compaction work — memtable flushes AND
     /// level compactions — runs *synchronously on the calling thread*, inside the write path
-    /// (`make_room_for_write`), exactly like rusty-leveldb behaved before the background thread
-    /// was introduced. This is deterministic and single-threaded-friendly: nothing compacts
-    /// unless a foreground call drives it. The trade-off is that a write may pause while it runs
+    /// (`make_room_for_write`). This is deterministic and single-threaded-friendly: nothing
+    /// compacts unless a foreground call drives it. The trade-off is that a write may pause while it runs
     /// the compaction its own memtable rotation triggered. L0 backpressure (slowdown/stop) is
     /// still honored, but instead of *waiting* for a background thread the write *does the work*
     /// to bring L0 back under the stop trigger. `compact_range` / `flush` / `maybe_compact` also
@@ -71,13 +70,11 @@ pub struct Options {
     pub paranoid_checks: bool,
     /// If true, the CRC of every block read from a table is verified before the block is used.
     ///
-    /// NOTE on default semantics: In C++ LevelDB this flag lives on `ReadOptions` and defaults to
-    /// `false`; checksum verification at open/compaction time is then driven by `paranoid_checks`
-    /// (see table/table.cc and db/version_set.cc). rusty-leveldb has a single combined `Options`
-    /// struct (no separate `ReadOptions`), and historically `read_table_block` ALWAYS verified the
-    /// block CRC. To avoid silently weakening the database's default safety, this field defaults to
-    /// `true` here, preserving the previous always-verify behavior. Set it to `false` to skip the
-    /// per-block CRC check (matching C++ `ReadBlock` when `verify_checksums == false`).
+    /// NOTE on default semantics: in canonical LevelDB this flag lives on a separate
+    /// `ReadOptions` and defaults to `false`, with `paranoid_checks` driving checksum
+    /// verification at open/compaction time instead. rusty-leveldb has a single combined
+    /// `Options` struct with no separate `ReadOptions`, so this field defaults to `true` here:
+    /// every block read is verified unless the caller opts out by setting it to `false`.
     pub verify_checksums: bool,
     pub write_buffer_size: usize,
     pub max_open_files: usize,
@@ -93,8 +90,8 @@ pub struct Options {
     pub reuse_manifest: bool,
     pub filter_policy: filter::BoxedFilterPolicy,
     /// How compaction is scheduled and run. Defaults to [`CompactionMode::Background`] (a
-    /// dedicated compaction thread), which is byte-for-byte the historical behavior. See
-    /// [`CompactionMode`] for the deterministic (`Inline`) and user-driven (`Manual`) alternatives.
+    /// dedicated compaction thread). See [`CompactionMode`] for the deterministic (`Inline`) and
+    /// user-driven (`Manual`) alternatives.
     pub compaction_mode: CompactionMode,
 }
 
@@ -113,9 +110,9 @@ impl Default for Options {
             create_if_missing: true,
             error_if_exists: false,
             paranoid_checks: false,
-            // Defaults to true to preserve the pre-existing always-verify behavior; see the field
-            // docs on `Options::verify_checksums`. This is a deliberate divergence from the C++
-            // `ReadOptions` default (false) so that the DB is not made less safe by default.
+            // Defaults to true (see the field docs on `Options::verify_checksums`): a deliberate
+            // divergence from canonical LevelDB's `ReadOptions` default of `false`, so the DB is
+            // not made less safe by default.
             verify_checksums: true,
             write_buffer_size: WRITE_BUFFER_SIZE,
             max_open_files: 1 << 10,
@@ -128,7 +125,6 @@ impl Default for Options {
             compressor: 0,
             compressor_list: Arc::new(CompressorList::default()),
             filter_policy: Arc::new(filter::BloomPolicy::new(DEFAULT_BITS_PER_KEY)),
-            // Default preserves the historical behavior exactly: a dedicated background thread.
             compaction_mode: CompactionMode::Background,
         }
     }

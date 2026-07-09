@@ -109,7 +109,7 @@ pub struct FilterBlockReader {
     policy: BoxedFilterPolicy,
     block: BlockContents,
 
-    // Start of the offset array (`last_word` in C++). When `num` is 0 there are no usable filters.
+    // Start of the offset array. When `num` is 0 there are no usable filters.
     offsets_offset: usize,
     // Number of entries in the offset array.
     num: u32,
@@ -124,9 +124,9 @@ impl FilterBlockReader {
     pub fn new(pol: BoxedFilterPolicy, data: BlockContents) -> FilterBlockReader {
         let n = data.len();
 
-        // Mirror the C++ FilterBlockReader constructor: any short or inconsistent block puts the
-        // reader into a "no filters" state (num == 0) instead of panicking. With num == 0 every
-        // query returns "may match" (true), which is always safe for a bloom filter.
+        // Any short or inconsistent block puts the reader into a "no filters" state (num == 0)
+        // instead of panicking. With num == 0 every query returns "may match" (true), which is
+        // always safe for a bloom filter.
         // 1 byte for base_lg2 and 4 for the start of the offset array.
         if n < 5 {
             return FilterBlockReader {
@@ -190,16 +190,9 @@ impl FilterBlockReader {
             let filter_begin = self.offset_of(index);
             let filter_end = self.offset_of(index + 1);
 
-            // BUG FIX (found by porting C++ FilterBlockTest.MultiChunk's empty-third-filter
-            // case, and cross-checking against the real C++ table/filter_block.cc
-            // FilterBlockReader::KeyMayMatch): this used to special-case `filter_begin ==
-            // filter_end` (an empty filter slice) as unconditionally "may match" (true) BEFORE
-            // ever consulting the policy. C++ instead passes the (possibly empty) slice straight
-            // to `policy_->KeyMayMatch`, letting the policy decide -- which for both
-            // BloomFilterPolicy (see the `len < 2` fix above) and the test's TestHashFilter means
-            // "definitely no match" for a filter with zero keys in it. Removing the early return
-            // makes an empty per-block filter correctly report "no match" instead of forcing an
-            // unnecessary data-block read.
+            // An empty filter slice (filter_begin == filter_end) is passed straight to the
+            // policy rather than special-cased as "may match": a filter built from zero keys
+            // should report "definitely no match", not force an unnecessary data-block read.
             if filter_begin <= filter_end && filter_end <= self.offsets_offset {
                 return self
                     .policy
@@ -325,14 +318,11 @@ mod tests {
         }
     }
 
-    // ---- C++ filter_block_test.cc ports below ----
-    //
-    // C++ uses a `TestHashFilter` filter policy (one fixed32 hash value per key, via the
-    // internal `util/hash.h` Hash()) to test the builder/reader chunking logic independently of
-    // any real filter algorithm's false-positive behavior. This doesn't need to reproduce that
-    // exact hash function bit-for-bit (the test only needs internal consistency between
+    // Tests below use a `TestHashFilter` filter policy (one fixed32 hash value per key) to
+    // exercise the builder/reader chunking logic independently of any real filter algorithm's
+    // false-positive behavior. The hash only needs internal consistency between
     // create_filter/key_may_match, and no collisions among the handful of short test strings
-    // used below); a simple FNV-1a-style hash suffices.
+    // used below, so a simple FNV-1a-style hash suffices.
     fn test_hash(data: &[u8], seed: u32) -> u32 {
         let mut h: u32 = seed ^ 0x811c_9dc5;
         for &b in data {
@@ -375,7 +365,7 @@ mod tests {
         }
     }
 
-    // C++: FilterBlockTest.EmptyBuilder
+    // An empty builder still produces a valid (empty) filter block.
     #[test]
     fn test_cpp_port_filter_block_empty_builder() {
         let builder = FilterBlockBuilder::new(Arc::new(TestHashFilter));
@@ -387,7 +377,7 @@ mod tests {
         assert!(reader.key_may_match(100000, b"foo"));
     }
 
-    // C++: FilterBlockTest.SingleChunk
+    // A single filter chunk covering several blocks matches known keys and rejects unknown ones.
     #[test]
     fn test_cpp_port_filter_block_single_chunk() {
         let mut builder = FilterBlockBuilder::new(Arc::new(TestHashFilter));
@@ -411,7 +401,7 @@ mod tests {
         assert!(!reader.key_may_match(100, b"other"));
     }
 
-    // C++: FilterBlockTest.MultiChunk
+    // Multiple filter chunks, including one that ends up empty, are each queried independently.
     #[test]
     fn test_cpp_port_filter_block_multi_chunk() {
         let mut builder = FilterBlockBuilder::new(Arc::new(TestHashFilter));

@@ -55,11 +55,10 @@ impl Table {
         let footer = read_footer(&*file, size)?;
         let indexblock = table_block::read_table_block(opt.clone(), &*file, &footer.index)?;
         // The metaindex block's keys are raw strings ("filter.<name>"), NOT internal keys, and
-        // must always be compared bytewise regardless of the table's comparator. C++ does the same
-        // (table/table.cc ReadMeta uses BytewiseComparator()). Reading it with the table's
-        // InternalKeyCmp used to strip the last 8 bytes as a fake tag and feed the rest to the
-        // user comparator -- harmlessly wrong with DefaultCmp, but corrupting/panicking with a
-        // custom comparator (found by porting db_test.cc CustomComparator).
+        // must always be compared bytewise regardless of the table's comparator. Reading it with
+        // the table's InternalKeyCmp would strip the last 8 bytes as a fake tag and feed the rest
+        // to the user comparator -- harmlessly wrong with DefaultCmp, but corrupting/panicking
+        // with a custom comparator.
         let metaopt = Options {
             cmp: Arc::new(crate::util::cmp::DefaultCmp),
             ..opt.clone()
@@ -153,7 +152,7 @@ impl Table {
 
         let b = table_block::read_table_block(self.opt.clone(), &*self.file, location)?;
 
-        // insert a cheap copy (Rc). Charge the block its byte size, matching C++ `block->size()`.
+        // insert a cheap copy (Rc). Charge the block its byte size.
         let charge = b.len();
         self.block_cache
             .write()
@@ -170,8 +169,7 @@ impl Table {
         iter.seek(key);
 
         if let Some((_, val)) = current_key_val(&iter) {
-            // On a corrupt index entry, fall back to the metaindex offset instead of panicking,
-            // mirroring the C++ Table::ApproximateOffsetOf (table/table.cc).
+            // On a corrupt index entry, fall back to the metaindex offset instead of panicking.
             if let Some((location, _)) = BlockHandle::decode(&val) {
                 return location.offset();
             }
@@ -205,21 +203,14 @@ impl Table {
         let mut index_iter = self.indexblock.iter();
         index_iter.seek(key);
 
-        // BUG FIX (found via the db_model proptest oracle after fixing InternalKeyCmp's
-        // find_shortest_sep/find_short_succ to match C++ exactly -- see cmp.rs): this used to
-        // require `key < last_in_block` (the index/separator key) STRICTLY, rejecting the
-        // legitimate `key == last_in_block` case. But an index separator is only ever
-        // *shortened* opportunistically (table_builder.rs's `find_shortest_sep`/
-        // `find_short_succ`); when the user key's short-successor can't be made strictly
-        // shorter (e.g. single-byte/short last keys), C++ `InternalKeyComparator::
-        // FindShortSuccessor` -- and this port, once correctly matching it -- leaves the
-        // separator EQUAL to the block's actual last key. The real C++ `Table::InternalGet`
-        // (table/table.cc) has no such comparison at all: it trusts the index iterator's own
-        // `Seek` (which finds the first separator >= target) unconditionally. Requiring strict
-        // `<` here silently dropped exactly those legitimately-unshortened last keys as "not
-        // found". Accept `key <= last_in_block` (i.e. reject only `Greater`, meaning the sought
-        // key is past every index entry, which `current_key_val` already reports as `None`
-        // via `index_iter.seek` finding nothing).
+        // NOTE: must accept `key <= last_in_block`, not `key < last_in_block` strictly. An index
+        // separator is only ever *shortened* opportunistically (table_builder.rs's
+        // `find_shortest_sep`/`find_short_succ`); when the user key's short-successor can't be
+        // made strictly shorter (e.g. single-byte/short last keys), the separator ends up EQUAL to
+        // the block's actual last key. Requiring strict `<` here would silently drop those
+        // legitimately-unshortened last keys as "not found". Reject only `Greater`, meaning the
+        // sought key is past every index entry, which `current_key_val` already reports as `None`
+        // via `index_iter.seek` finding nothing.
         let handle;
         if let Some((last_in_block, h)) = current_key_val(&index_iter) {
             if self.opt.cmp.cmp(key, &last_in_block) != Ordering::Greater {
@@ -405,8 +396,8 @@ impl LdbIterator for TableIterator {
         }
     }
 
-    // Mirrors C++ TwoLevelIterator::SeekToLast (table/two_level_iterator.cc): position the index
-    // iterator at its last entry, load that data block, then seek the data block to its last entry.
+    // Position the index iterator at its last entry, load that data block, then seek the data
+    // block to its last entry.
     fn seek_to_last(&mut self) {
         self.index_block.seek_to_last();
         if let Some((_, handle)) = current_key_val(&self.index_block) {
@@ -508,7 +499,6 @@ mod tests {
         Arc::new(src)
     }
 
-    // C++: TableTest.ApproximateOffsetOfPlain
     #[test]
     fn test_cpp_port_table_approximate_offset_of_plain() {
         let mut d = Vec::new();
@@ -974,8 +964,8 @@ mod tests {
     }
 
     /// A table whose single data block is incompressible must fall back to storing the block
-    /// uncompressed (NoCompression, id 0), mirroring C++ `TableBuilder::WriteBlock`'s 12.5%
-    /// threshold. This avoids bloating incompressible blocks. The table must still read back.
+    /// uncompressed (NoCompression, id 0) rather than bloating it with a 12.5%-threshold check on
+    /// the compressed size. The table must still read back.
     #[test]
     fn test_incompressible_block_falls_back_to_nocompression() {
         // Pseudo-random, incompressible payload via a simple LCG (keeps the test self-contained).
@@ -1064,13 +1054,11 @@ mod tests {
         }
     }
 
-    // C++: table_test.cc `Harness` with `TableConstructor` (the `TABLE_TEST` cases in
-    // `kTestArgList`): builds a Table from random key/value data and checks forward scan,
-    // backward scan, and 200 randomized Next/SeekToFirst/Seek/Prev/SeekToLast-equivalent
-    // operations against a `BTreeMap` model, across several block sizes and dataset sizes
-    // (mirroring `TestArgs`' varying `restart_interval` and `Randomized`'s growing
-    // `num_entries`). The `MemTableConstructor`/`DBConstructor` variants of this same harness
-    // overlap existing memtable/DB-level test coverage elsewhere in this crate; skipped here.
+    // Builds a Table from random key/value data and checks forward scan, backward scan, and 200
+    // randomized Next/SeekToFirst/Seek/Prev/SeekToLast-equivalent operations against a `BTreeMap`
+    // model, across several block sizes and dataset sizes. Table-construction variants of this
+    // same harness at the memtable/DB level overlap existing coverage elsewhere in this crate and
+    // are skipped here.
     #[test]
     fn test_cpp_port_table_randomized_model() {
         use crate::rand::rngs::StdRng;

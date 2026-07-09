@@ -67,9 +67,8 @@ pub fn read_table_block(
     let block_data_slice = &combined_buf[0..data_size];
     let compress_type = combined_buf[data_size];
 
-    // Only verify the block CRC when requested. This mirrors C++ `ReadBlock`
-    // (table/format.cc), which checks the checksum only when `options.verify_checksums` is set.
-    // See the docs on `Options::verify_checksums` for the (deliberately safe) default behavior.
+    // Only verify the block CRC when requested (`options.verify_checksums`). See the docs on
+    // `Options::verify_checksums` for the (deliberately safe) default behavior.
     if opt.verify_checksums {
         let cksum_slice =
             &combined_buf[data_size + table_builder::TABLE_BLOCK_COMPRESS_LEN..total_read_size];

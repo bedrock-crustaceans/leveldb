@@ -101,7 +101,7 @@ impl VersionEdit {
 
     /// Returns the comparator name recorded in this edit, if any. Used by
     /// `VersionSet::recover` to validate that a reopened DB uses the same comparator it was created
-    /// with (C++ `VersionEdit::has_comparator_` / `comparator_`).
+    /// with.
     pub fn comparator_name(&self) -> Option<&str> {
         self.comparator.as_deref()
     }
@@ -238,7 +238,6 @@ impl VersionEdit {
                     }
 
                     EditTag::CompactPointer => {
-                        // Monads by indentation...
                         if let Ok(lvl) = reader.read_varint() {
                             let key = read_length_prefixed(&mut reader)?;
 
@@ -383,20 +382,11 @@ mod tests {
         assert!(decoded.deleted.contains(&(1, 132)));
     }
 
-    // C++: VersionEditTest.EncodeDecode
-    //
-    // Divergence note: the C++ test asserts the re-encoded bytes are byte-IDENTICAL to the
-    // original encoding (`encoded == encoded2`), which C++ can guarantee because its deleted-file
-    // set is a `std::set` with deterministic (sorted) iteration order. This Rust port's
-    // `deleted: HashSet<(usize, FileNum)>` uses the standard library's randomized-seed
-    // `RandomState` hasher, so a `VersionEdit` decoded into a *fresh* `HashSet` is not guaranteed
-    // to iterate (and therefore re-encode) its deleted-file entries in the same order as the
-    // original -- porting the byte-exact assertion as-is would make this test flaky. Since
-    // encode/decode only needs to preserve the *set* of edits (MANIFEST correctness doesn't
-    // depend on serialized byte order), we instead assert structural/semantic equality between
-    // the decoded edit and the original (and separately, that decoding the re-encoded bytes
-    // yields the same structural content again), which is a strictly stronger correctness check
-    // than a byte comparison would be anyway.
+    // `deleted` is a `HashSet` with randomized iteration order, so re-encoding a decoded
+    // `VersionEdit` is not guaranteed to reproduce the original byte sequence even though the
+    // decoded content is equivalent. Asserting structural/semantic equality (rather than a raw
+    // byte comparison) is therefore both correct and a strictly stronger check, since MANIFEST
+    // correctness only depends on the set of edits, not their serialized byte order.
     fn assert_version_edit_matches(edit: &VersionEdit, decoded: &VersionEdit) {
         assert_eq!(decoded.comparator, edit.comparator);
         assert_eq!(decoded.log_number, edit.log_number);

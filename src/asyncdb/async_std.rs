@@ -96,8 +96,8 @@ mod tests {
 
     #[test]
     fn test_close_completes_pending_ops() {
-        // Behavioral guarantee (formerly "close drains queued requests"): every acknowledged
-        // operation completes without hanging, and after close() the writes are durable.
+        // Every acknowledged operation completes without hanging, and after close() the writes
+        // are durable.
         block_on(async {
             let db = new_db();
             let mut handles = vec![];

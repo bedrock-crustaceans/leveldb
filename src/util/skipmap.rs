@@ -16,10 +16,9 @@ const BRANCHING_FACTOR: u32 = 4;
 /// means "no successor at this level".
 ///
 /// The forward links are `AtomicPtr`s so that a single writer can publish freshly-linked nodes to
-/// concurrent, lock-free readers using release/acquire ordering (mirroring the `std::atomic<Node*>`
-/// links in C++ LevelDB `db/skiplist.h`). Everything else in a `Node` (`key`, `value`, and the
-/// *length* of `skips`) is immutable after construction, so readers may dereference a node the
-/// instant they observe its pointer through an acquire load.
+/// concurrent, lock-free readers using release/acquire ordering. Everything else in a `Node`
+/// (`key`, `value`, and the *length* of `skips`) is immutable after construction, so readers may
+/// dereference a node the instant they observe its pointer through an acquire load.
 struct Node {
     // One atomic forward pointer per level; length == this node's height.
     skips: Vec<AtomicPtr<Node>>,
@@ -42,23 +41,22 @@ impl Node {
     }
 
     /// Relaxed load, safe on the (externally-synchronized) writer path where no happens-before
-    /// with a concurrent publish is required (C++ `NoBarrier_Next`).
+    /// with a concurrent publish is required.
     #[inline]
     fn no_barrier_next(&self, level: usize) -> *mut Node {
         self.skips[level].load(atomic::Ordering::Relaxed)
     }
 
     /// Relaxed store, used to initialize a new node's links *before* it is published; the
-    /// subsequent release store in `set_next` on the predecessor provides the barrier (C++
-    /// `NoBarrier_SetNext`).
+    /// subsequent release store in `set_next` on the predecessor provides the barrier.
     #[inline]
     fn no_barrier_set_next(&self, level: usize, x: *mut Node) {
         self.skips[level].store(x, atomic::Ordering::Relaxed);
     }
 }
 
-/// Random height for a new node, biased towards small heights (C++ `RandomHeight`). Runs only on
-/// the writer path, under the writer mutex, so the `StdRng` sequence is deterministic.
+/// Random height for a new node, biased towards small heights. Runs only on the writer path,
+/// under the writer mutex, so the `StdRng` sequence is deterministic.
 fn random_height(rand: &mut StdRng) -> usize {
     let mut height = 1;
     while height < MAX_HEIGHT && rand.next_u32().is_multiple_of(BRANCHING_FACTOR) {
@@ -72,7 +70,7 @@ fn random_height(rand: &mut StdRng) -> usize {
 /// `seek()` to the key to look up (this is as fast as any lookup in a skip map), and then call
 /// `current()`.
 ///
-/// # Concurrency model (ported from C++ `db/skiplist.h`)
+/// # Concurrency model
 ///
 /// This structure supports ONE writer and MANY concurrent lock-free readers:
 ///
@@ -92,7 +90,7 @@ struct InnerSkipMap {
     writer: Mutex<StdRng>,
     // Height of the entire list; modified only by the writer, read racily (relaxed) by readers.
     // A stale value is harmless: a reader that misses a just-raised level simply drops down a
-    // level and still finds the node via its lower links (see C++ comment in `Insert`).
+    // level and still finds the node via its lower links.
     max_height: AtomicUsize,
     len: AtomicUsize,
     // Approximation of memory used.
@@ -103,8 +101,7 @@ struct InnerSkipMap {
 // SAFETY: `InnerSkipMap` contains raw `*mut Node` pointers, which make it `!Send`/`!Sync` by
 // default. Sending/sharing it across threads is nonetheless sound because:
 //   * all forward links are atomics accessed with correct release(publish)/acquire(read) ordering;
-//   * there is at most one writer at a time (the `writer` mutex), matching the C++ single-writer
-//     requirement, while readers are lock-free;
+//   * there is at most one writer at a time (the `writer` mutex), while readers are lock-free;
 //   * nodes are never freed or moved while the map is alive (only dropped, once, in `Drop`), so a
 //     pointer observed by any thread stays valid;
 //   * `key`/`value`/height are immutable after a node is published.
@@ -201,7 +198,7 @@ impl SkipMap {
 
 impl InnerSkipMap {
     /// Returns true iff `key` is greater than the key stored in node `n` (a null `n` is treated as
-    /// +infinity). Mirrors C++ `KeyIsAfterNode`.
+    /// +infinity).
     #[inline]
     fn key_is_after_node(&self, key: &[u8], n: *mut Node) -> bool {
         // SAFETY: a non-null `n` observed here was published with a release store and its `key` is
@@ -210,7 +207,7 @@ impl InnerSkipMap {
     }
 
     /// Reader-side search: returns the earliest node whose key is >= `key`, or null if none.
-    /// Traverses with acquire loads (C++ `FindGreaterOrEqual` with `prev == nullptr`).
+    /// Traverses with acquire loads.
     fn find_greater_or_equal(&self, key: &[u8]) -> *mut Node {
         let mut x = self.head;
         let mut level = self.max_height.load(atomic::Ordering::Relaxed) - 1;
@@ -229,8 +226,7 @@ impl InnerSkipMap {
 
     /// Writer-side search: like `find_greater_or_equal` but also records, for every level, the last
     /// node before the search position into `prev`. Uses relaxed (`no_barrier`) loads, which is
-    /// sound because inserts are externally synchronized by the writer mutex (C++
-    /// `FindGreaterOrEqual` with a non-null `prev`, called from `Insert`).
+    /// sound because inserts are externally synchronized by the writer mutex.
     fn find_greater_or_equal_with_prev(
         &self,
         key: &[u8],
@@ -254,7 +250,7 @@ impl InnerSkipMap {
     }
 
     /// Reader-side search: returns the latest node with a key strictly less than `key`, or the head
-    /// node if there is none (C++ `FindLessThan`).
+    /// node if there is none.
     fn find_less_than(&self, key: &[u8]) -> *mut Node {
         let mut x = self.head;
         let mut level = self.max_height.load(atomic::Ordering::Relaxed) - 1;
@@ -273,8 +269,8 @@ impl InnerSkipMap {
     }
 
     /// Reader-side search: returns the last (greatest) node in the list, or the head node if the
-    /// list is empty (C++ `SkipList::FindLast`). Traverses the max-level links, dropping a level
-    /// whenever the next pointer is null.
+    /// list is empty. Traverses the max-level links, dropping a level whenever the next pointer is
+    /// null.
     fn find_last(&self) -> *mut Node {
         let mut x = self.head;
         let mut level = self.max_height.load(atomic::Ordering::Relaxed) - 1;
@@ -330,8 +326,7 @@ impl InnerSkipMap {
         // Acquire the single-writer lock; also gives us the RNG.
         let mut rand = self.writer.lock().unwrap();
 
-        // Levels above the current height default to head (matching C++ where prev[i] = head_ for
-        // i in [GetMaxHeight, height)).
+        // Levels above the current height default to head.
         let mut prev: [*mut Node; MAX_HEIGHT] = [self.head; MAX_HEIGHT];
         let x = self.find_greater_or_equal_with_prev(&key, &mut prev);
 
@@ -347,7 +342,7 @@ impl InnerSkipMap {
         if height > cur_max {
             // It is ok to mutate max_height without synchronizing with readers: a reader observing
             // the new value will either see the new head links set below, or the old null links (in
-            // which case it just drops to the next level). See C++ `Insert`.
+            // which case it just drops to the next level).
             for p in prev.iter_mut().take(height).skip(cur_max) {
                 *p = self.head;
             }
@@ -371,8 +366,7 @@ impl InnerSkipMap {
         for i in 0..height {
             // SAFETY: `prev[i]` is head or a published node, valid for the map's lifetime. First set
             // the new node's outgoing link with a relaxed store (still private), then publish the
-            // node into the list with a release store on the predecessor. This is exactly the C++
-            // order: `NoBarrier_SetNext` then `SetNext`.
+            // node into the list with a release store on the predecessor.
             unsafe {
                 new_ref.no_barrier_set_next(i, (*prev[i]).no_barrier_next(i));
                 (*prev[i]).set_next(i, new);
@@ -456,8 +450,8 @@ impl LdbIterator for SkipMapIter {
         }
     }
     fn seek_to_last(&mut self) {
-        // Mirrors C++ SkipList::Iterator::SeekToLast: jump straight to the greatest node via the
-        // list's max-level links. An empty list leaves the iterator invalid (points at head).
+        // Jump straight to the greatest node via the list's max-level links. An empty list leaves
+        // the iterator invalid (points at head).
         let last = self.map.find_last();
         if last == self.map.head {
             self.reset();
@@ -466,8 +460,7 @@ impl LdbIterator for SkipMapIter {
         }
     }
     fn prev(&mut self) -> bool {
-        // Following the C++ implementation: there are no back links, so we seek to the node before
-        // the current key.
+        // There are no back links, so seek to the node before the current key.
         if self.valid() {
             // SAFETY: `valid()` implies `current` is a valid published node.
             let key = &unsafe { &*self.current }.key;
@@ -758,16 +751,14 @@ pub mod tests {
         assert_eq!(count, n as usize);
     }
 
-    // C++: SkipTest.Empty -- already covered by test_skipmap_iterator_0 /
+    // Empty-map behavior is already covered by test_skipmap_iterator_0 /
     // test_empty_skipmap_find_memtable_cmp (empty map: !contains, iterator invalid
-    // after SeekToFirst/Seek/SeekToLast-equivalent operations). Skipped, no gap.
+    // after seek-to-first/seek/seek-to-last-equivalent operations).
 
-    // C++: SkipTest.InsertAndLookup
     // Random insertion cross-checked against a `BTreeSet` model: membership for
     // every key in the key space, forward iteration from every start point (a few
     // steps), and a full backward scan. Keys are encoded as big-endian u32 bytes
-    // so the default byte-lexicographic comparator gives the same total order as
-    // the C++ numeric `Comparator`.
+    // so byte-lexicographic comparison matches numeric order.
     #[test]
     fn test_cpp_port_skiplist_insert_and_lookup() {
         use std::collections::BTreeSet;
@@ -838,7 +829,7 @@ pub mod tests {
             iter.seek(&enc(R)); // past the end
             if !iter.valid() {
                 // seek(R) may land past the last key; go to the true last entry
-                // via reset+advance-to-end, matching SeekToLast semantics.
+                // via reset+advance-to-end.
                 iter.reset();
                 while iter.advance() {}
             }
@@ -864,9 +855,8 @@ pub mod tests {
         }
     }
 
-    // C++: SkipTest.ConcurrentWithoutThreads / Concurrent1..5 (the "ConcurrentTest"
-    // harness). Ported faithfully: multi-part keys <key,gen,hash> where key in
-    // [0,K), gen is a per-key generation counter, and hash validates the key was
+    // Concurrency stress-test harness: multi-part keys <key,gen,hash> where key is
+    // in [0,K), gen is a per-key generation counter, and hash validates the key was
     // constructed by this harness (guards against reading garbage/torn writes).
     // A single writer increments a key's generation and inserts; readers snapshot
     // the per-key generation counters, then scan/seek, asserting every key
@@ -888,9 +878,8 @@ pub mod tests {
             k & 0xff
         }
 
-        // Deterministic FNV-1a-style mix over (k, g); doesn't need to match C++'s
-        // Hash() bit-for-bit, only needs to be a stable function of its inputs so
-        // IsValidKey can detect corruption/mis-decoding.
+        // Deterministic FNV-1a-style mix over (k, g); only needs to be a stable
+        // function of its inputs so is_valid_key can detect corruption/mis-decoding.
         fn hash_numbers(k: u64, g: u64) -> u64 {
             let mut h: u64 = 0xcbf29ce484222325;
             for &b in k.to_be_bytes().iter().chain(g.to_be_bytes().iter()) {
@@ -1025,24 +1014,23 @@ pub mod tests {
         }
     }
 
-    // C++: SkipTest.ConcurrentWithoutThreads
     #[test]
     fn test_cpp_port_skiplist_concurrent_without_threads() {
         use concurrent_test_harness::ConcurrentTest;
 
         let test = ConcurrentTest::new();
         let mut rnd = StdRng::seed_from_u64(0xC0FFEE);
-        // Bounded down from C++'s 10000 to keep this fast; still exercises the
-        // full read/write-step state machine many times.
+        // Bounded to keep this fast; still exercises the full read/write-step
+        // state machine many times.
         for _ in 0..2000 {
             test.read_step(&mut rnd);
             test.write_step(&mut rnd);
         }
     }
 
-    // C++: SkipTest.Concurrent1..5 (single writer thread + 3 concurrent reader
-    // threads, no locking on the read path beyond the harness's own atomics).
-    // Run 3 times for stability, as with any concurrency stress test.
+    // Single writer thread + 3 concurrent reader threads, no locking on the read
+    // path beyond the harness's own atomics. Run 3 times for stability, as with
+    // any concurrency stress test.
     #[test]
     fn test_cpp_port_skiplist_concurrent_threads() {
         use concurrent_test_harness::ConcurrentTest;
@@ -1067,8 +1055,7 @@ pub mod tests {
             }
 
             let mut wrnd = StdRng::seed_from_u64(0xBEEF + run);
-            // Bounded from C++'s N=1000 * kSize=1000 writes per run to keep the
-            // whole 3-run test fast (< 5s total).
+            // Bounded to keep the whole 3-run test fast (< 5s total).
             for _ in 0..2000 {
                 test.write_step(&mut wrnd);
             }

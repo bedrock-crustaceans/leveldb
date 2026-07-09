@@ -61,18 +61,17 @@ impl Version {
     /// Version.
     ///
     /// The returned GetStats records the first file that was read while at least two files were
-    /// consulted, mirroring C++ Version::Get (db/version_set.cc:420): the first matching file is
-    /// remembered, and it is only charged for a seek (via update_stats) once a second file has to
-    /// be searched. DBImpl::get_internal feeds this stat back into update_stats, which is what
-    /// drives seek-compaction.
+    /// consulted: the first matching file is remembered, and it is only charged for a seek (via
+    /// update_stats) once a second file has to be searched. DBImpl::get_internal feeds this stat
+    /// back into update_stats, which is what drives seek-compaction.
     pub fn get(&self, key: InternalKey<'_>) -> Result<Option<(Vec<u8>, GetStats)>> {
         let levels = self.get_overlapping(key);
         let ikey = key;
         let ukey = parse_internal_key(ikey).2;
 
-        // first_file/first_file_level remember the first file we ever read for this key, and
-        // matches counts how many files were searched. The seek charge is only applied to the
-        // first file once at least two files were read (see the C++ "matches >= 2" check).
+        // first_file/first_file_level remember the first file read for this key, and matches
+        // counts how many files were searched. The seek charge is only applied to the first file
+        // once at least two files were read.
         let mut first_file: Option<FileMetaHandle> = None;
         let mut first_file_level: usize = 0;
         let mut matches: usize = 0;
@@ -99,13 +98,13 @@ impl Version {
                     }
                 };
 
-                // We receive both key and value from the table. Because we're using InternalKey
-                // keys, we now need to check whether the found entry's user key is equal to the
-                // one we're looking for (get() just returns the next-bigger key).
+                // The table returns both key and value. Since lookups use InternalKey, the found
+                // entry's user key must be checked against the target (get() just returns the
+                // next-bigger key).
                 let f_num = f.read().unwrap().num;
                 if let Ok(Some((k, v))) = self.table_cache.write().unwrap().get(f_num, ikey) {
-                    // We don't need to check the sequence number; get() will not return an entry
-                    // with a higher sequence number than the one in the supplied key.
+                    // No need to check the sequence number; get() will not return an entry with a
+                    // higher sequence number than the one in the supplied key.
                     let (typ, _, foundkey) = parse_internal_key(&k);
                     if typ == ValueType::TypeValue
                         && self.user_cmp.cmp(foundkey, ukey) == Ordering::Equal
@@ -260,7 +259,7 @@ impl Version {
     /// unless one is already pending. Requires a write lock on the Version. Returns true if the
     /// file was newly marked (i.e. a compaction is now warranted). Separated out so the lock-free
     /// read path can take the Version write lock only in the rare case a file's seek budget hits
-    /// zero, mirroring C++ DBImpl::Get which relocks the mutex only to run UpdateStats.
+    /// zero.
     pub fn note_seek_compaction(&mut self, file: FileMetaHandle, level: usize) -> bool {
         if self.file_to_compact.is_none() {
             self.file_to_compact = Some(file);
@@ -296,11 +295,11 @@ impl Version {
         largest: UserKey<'a>,
     ) -> bool {
         assert!(level < NUM_LEVELS);
-        // Mirrors C++ `SomeFileOverlapsRange(icmp_, level > 0, ...)` (db/version_set.cc): level-0
-        // files may overlap each other and are not sorted by key, so EVERY file must be checked;
-        // the binary-search variant is only valid for the disjoint, sorted levels > 0. (These two
-        // used to be swapped, which let a fresh memtable flush be placed BELOW an L0 file holding
-        // an older version of the same key, making the stale version win reads after compaction.)
+        // Level-0 files may overlap each other and are not sorted by key, so EVERY file must be
+        // checked; the binary-search variant is only valid for the disjoint, sorted levels > 0.
+        // NOTE: swapping these two would let a fresh memtable flush be placed below an L0 file
+        // holding an older version of the same key, making the stale version win reads after
+        // compaction.
         if level == 0 {
             some_file_overlaps_range(
                 &InternalKeyCmp(self.user_cmp.clone()),
@@ -420,17 +419,15 @@ impl Version {
     }
 }
 
-/// charge_seek atomically charges the seek recorded in `stats` against the file it points at,
-/// mirroring C++ Version::UpdateStats (db/version_set.cc:402): it decrements the file's seek budget
-/// first, then tests whether the budget has hit zero. The decrement is done through a shared
-/// reference (the FileMetaHandle read lock + the `AtomicUsize`), so it can run while a concurrent
-/// reader holds only the Version's *read* lock during table-cache/disk I/O -- no Version write lock
-/// is taken here.
+/// charge_seek atomically charges the seek recorded in `stats` against the file it points at: it
+/// decrements the file's seek budget first, then tests whether the budget has hit zero. The
+/// decrement is done through a shared reference (the FileMetaHandle read lock + the `AtomicUsize`),
+/// so it can run while a concurrent reader holds only the Version's *read* lock during
+/// table-cache/disk I/O -- no Version write lock is taken here.
 ///
-/// The decrement is guarded to fire only while the budget is `> 0`, preserving the previous
-/// no-underflow guarantee (`allowed_seeks` is unsigned; C++ uses a signed int and lets it go
-/// negative, but the `== 0` boundary test is identical). `fetch_update` returns Err when the
-/// closure yields None (budget already 0); that is expected and ignored.
+/// NOTE: the decrement is guarded to fire only while the budget is `> 0`, since `allowed_seeks` is
+/// unsigned and must not underflow. `fetch_update` returns Err when the closure yields None
+/// (budget already 0); that is expected and ignored.
 ///
 /// Returns `Some((file, level))` when the file just exhausted its allowed seeks and should be
 /// marked as a compaction candidate by the caller (via `Version::note_seek_compaction` under a
@@ -478,8 +475,8 @@ pub fn new_version_iter(
 ///
 /// Note that VersionIter returns entries of type Deletion.
 pub struct VersionIter {
-    // NOTE: Maybe we need to change this to Rc to support modification of the file set after
-    // creation of the iterator. Versions should be immutable, though.
+    // NOTE: could change this to Rc to support modification of the file set after creation of the
+    // iterator, but Versions should be immutable.
     files: Vec<FileMetaHandle>,
     cache: Shared<TableCache>,
     cmp: InternalKeyCmp,
@@ -543,8 +540,7 @@ impl LdbIterator for VersionIter {
         self.current.as_ref().map(|t| t.valid()).unwrap_or(false)
     }
     fn seek_to_last(&mut self) {
-        // Mirrors C++ TwoLevelIterator::SeekToLast over the file-concatenating iterator: position
-        // at the last file, then seek its table iterator to its last entry.
+        // Position at the last file, then seek its table iterator to its last entry.
         if self.files.is_empty() {
             self.reset();
             return;
@@ -1026,10 +1022,8 @@ mod tests {
 
     #[test]
     fn test_version_update_stats_boundary() {
-        // Item A: update_stats must decrement allowed_seeks first and only mark a compaction
-        // candidate when allowed_seeks reaches exactly 0 -- never one seek early (the previous
-        // buggy code tested `<= 1` *before* decrementing). This matches C++
-        // Version::UpdateStats (db/version_set.cc:402).
+        // update_stats must decrement allowed_seeks first and only mark a compaction candidate
+        // when allowed_seeks reaches exactly 0 -- never one seek early.
         let mut v = make_version().0;
         let f = new_file(99, b"aaa", 1, b"zzz", 1);
         f.read()
@@ -1048,8 +1042,7 @@ mod tests {
         );
         assert!(v.file_to_compact.is_none());
 
-        // Second charge: 2 -> 1, still no candidate (the old `<= 1`-before-decrement bug would
-        // have fired here, one seek early).
+        // Second charge: 2 -> 1, still no candidate.
         assert!(!v.update_stats(GetStats {
             file: Some(f.clone()),
             level: 1
@@ -1076,9 +1069,8 @@ mod tests {
 
     #[test]
     fn test_version_get_first_file_hit_no_charge() {
-        // Item B (dead-store fix): when the value is found in the very first file searched (only
-        // one file actually read for the result), no seek is charged -- stats.file is None. This
-        // mirrors C++ Version::Get, which only calls UpdateStats once `matches >= 2`.
+        // When the value is found in the very first file searched (only one file actually read
+        // for the result), no seek is charged -- stats.file is None.
         let v = make_version().0;
         // "daa"@100 is found immediately in the first (newest) overlapping file, L1 file 4.
         let key = LookupKey::new(b"daa", 100);
@@ -1094,9 +1086,8 @@ mod tests {
 
     #[test]
     fn test_version_record_read_sample_marks_candidate() {
-        // Item B: a read sample over a key spanning more than one file charges the first file read
-        // and, once allowed_seeks are exhausted, marks it as a compaction candidate -- the wiring
-        // that the iterator now honors. This feeds update_stats exactly like C++ RecordReadSample.
+        // A read sample over a key spanning more than one file charges the first file read and,
+        // once allowed_seeks are exhausted, marks it as a compaction candidate.
         let mut v = make_version().0;
         // "aab" overlaps L0 file 1 and L1 file 3 -> contained_in > 1, so the first file (L0,
         // newest) is charged.
@@ -1265,16 +1256,15 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Port of C++ db/version_set_test.cc FindFileTest.
+    // Ports of the reference FindFile tests below.
     //
-    // The C++ harness `Add(smallest, largest, smallest_seq=100, largest_seq=100)`
-    // maps to `new_file`. `Find(key)` builds an InternalKey at seq 100 and calls
-    // FindFile, returning files.size() when not found (our `find_file` returns
-    // None in that case). `Overlaps(smallest, largest)` uses nullptr to mean an
-    // unbounded boundary; our helpers `key_is_before/after_file` treat an empty
-    // user key as unbounded, so we pass `b""` for nullptr. The `disjoint`
-    // parameter selects between `some_file_overlaps_range_disjoint` (default,
-    // sorted non-overlapping files) and `some_file_overlaps_range`.
+    // `Add(smallest, largest, smallest_seq=100, largest_seq=100)` maps to
+    // `new_file`. `Find(key)` builds an InternalKey at seq 100 and looks it up,
+    // returning files.len() when not found (`find_file` returns None in that
+    // case). An unbounded boundary is represented as an empty user key, which
+    // `key_is_before/after_file` treat as unbounded, so `b""` stands in for it.
+    // The `disjoint` variant selects between `some_file_overlaps_range_disjoint`
+    // (default, sorted non-overlapping files) and `some_file_overlaps_range`.
     // -----------------------------------------------------------------------
 
     fn ff_cmp() -> InternalKeyCmp {

@@ -83,7 +83,7 @@ impl TableCache {
         let mut name = table_file_name(&self.dbname, file_num);
         // Newer databases name table files `.ldb`; fall back to the legacy `.sst` name (used by
         // very old LevelDB databases) when the `.ldb` file is absent. New files are always written
-        // as `.ldb`. Mirrors C++ LevelDB's TableCache::FindTable.
+        // as `.ldb`.
         if !self.opts.env.exists(Path::new(&name)).unwrap_or(false) {
             let legacy = sst_table_file_name(&self.dbname, file_num);
             if self.opts.env.exists(Path::new(&legacy)).unwrap_or(false) {

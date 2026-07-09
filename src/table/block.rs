@@ -65,12 +65,10 @@ impl Block {
     /// Note that the iterator isn't bound to the block's lifetime; the iterator uses the same
     /// refcounted block contents as this block, meaning that if the iterator isn't released,
     /// the memory occupied by the block isn't, either)
-    /// Return an iterator over this block.
     ///
     /// If the block contents are corrupt (too short to contain the restart count, or a restart
     /// count that doesn't fit within the block), this returns an empty iterator that yields no
-    /// entries -- mirroring the C++ implementation's "size_ = 0" error marker (see
-    /// `table/block.cc`). This guarantees that reading a corrupt block can never panic.
+    /// entries. This guarantees that reading a corrupt block can never panic.
     pub fn iter(&self) -> BlockIter {
         // A valid block has at least a 4-byte restart count at the end. If the restart count
         // doesn't fit, or claims more restarts than the block can hold, treat the block as
@@ -112,8 +110,7 @@ impl Block {
         self.block.clone()
     }
 
-    /// Returns the size of the block's contents in bytes. Used as the cache charge for this block,
-    /// matching C++ `block->size()` (see `table/table.cc`).
+    /// Returns the size of the block's contents in bytes. Used as the cache charge for this block.
     pub fn len(&self) -> usize {
         self.block.len()
     }
@@ -312,7 +309,7 @@ impl LdbIterator for BlockIter {
     }
 
     fn prev(&mut self) -> bool {
-        // as in the original implementation -- seek to last restart point, then look for key
+        // Seek to the last restart point, then scan forward looking for the key.
         let orig_offset = self.current_entry_offset;
 
         // At the beginning, can't go further back
@@ -322,7 +319,6 @@ impl LdbIterator for BlockIter {
         }
 
         while self.get_restart_point(self.current_restart_ix) >= orig_offset {
-            // todo: double check this
             if self.current_restart_ix == 0 {
                 self.offset = self.restarts_off;
                 self.current_restart_ix = self.number_restarts();
@@ -405,8 +401,7 @@ impl LdbIterator for BlockIter {
         }
     }
 
-    // Mirrors C++ Block::Iter::SeekToLast (table/block.cc): seek to the last restart point, then
-    // linearly advance to the final entry of the block.
+    // Seeks to the last restart point, then linearly advances to the final entry of the block.
     fn seek_to_last(&mut self) {
         if self.number_restarts() == 0 {
             // No restarts means an empty or corrupt/invalid block; there is nothing to seek to and
@@ -489,11 +484,10 @@ mod tests {
         });
     }
 
-    // C++: Harness.ZeroRestartPointsInBlock
     // A hand-crafted block with a restart *count* of zero (this crate's own `BlockBuilder` never
     // emits such a block -- it always writes at least one restart point -- but other
-    // implementations, per the C++ comment, have been observed to). Must not panic; degrades to
-    // an always-invalid, empty iterator.
+    // implementations have been observed to). Must not panic; degrades to an always-invalid,
+    // empty iterator.
     #[test]
     fn test_cpp_port_block_zero_restart_points() {
         let data: Vec<u8> = vec![0, 0, 0, 0]; // a single u32 restart count of 0
@@ -768,11 +762,9 @@ mod tests {
         }
     }
 
-    // C++: table_test.cc `Harness` with `BlockConstructor` (TABLE_TEST=BLOCK_TEST in the
-    // `kTestArgList`): builds a Block from random key/value data and checks forward scan,
-    // backward scan, and 200 randomized Next/SeekToFirst/Seek/Prev/SeekToLast-equivalent
-    // operations against a `BTreeMap` model, across several restart intervals and dataset
-    // sizes (mirroring `TestArgs` and the `Randomized` test's growing `num_entries`).
+    // Builds a Block from random key/value data and checks forward scan, backward scan, and 200
+    // randomized Next/SeekToFirst/Seek/Prev/SeekToLast-equivalent operations against a
+    // `BTreeMap` model, across several restart intervals and dataset sizes.
     #[test]
     fn test_cpp_port_block_randomized_model() {
         use crate::rand::rngs::StdRng;

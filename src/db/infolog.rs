@@ -6,11 +6,10 @@ pub struct Logger(pub Box<dyn Write + Send + Sync>);
 impl Logger {
     /// Write a log line prefixed with a human-readable timestamp.
     ///
-    /// The format is `YYYY/MM/DD-HH:MM:SS.ffffff <message>\n`, matching the
-    /// C++ PosixLogger timestamp layout (util/posix_logger.h). The timestamp
-    /// is derived from `SystemTime` without requiring an external datetime
-    /// crate: we convert the Unix epoch seconds into calendar components
-    /// manually.
+    /// The format is `YYYY/MM/DD-HH:MM:SS.ffffff <message>\n`, matching
+    /// canonical LevelDB's logger timestamp layout. The timestamp is derived
+    /// from `SystemTime` without requiring an external datetime crate: the
+    /// Unix epoch seconds are converted into calendar components manually.
     pub fn log(&mut self, message: &str) {
         let prefix = Self::timestamp_prefix();
         let _ = self.0.write_all(prefix.as_bytes());

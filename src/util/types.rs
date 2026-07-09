@@ -24,10 +24,10 @@ pub const MAX_SEQUENCE_NUMBER: SequenceNumber = (1 << 56) - 1;
 
 /// A shared thingy with interior mutability.
 ///
-/// Phase 1 (Send+Sync): changed from `Rc<RefCell<T>>` to `Arc<RwLock<T>>` so that types
-/// containing `Shared<T>` are `Send + Sync` when `T: Send + Sync`. RwLock is chosen over Mutex
-/// because many access sites are read-only and RwLock allows concurrent readers, mirroring
-/// RefCell's multi-immutable-borrow semantics.
+/// `Arc<RwLock<T>>` rather than `Rc<RefCell<T>>` so that types containing `Shared<T>` are
+/// `Send + Sync` when `T: Send + Sync`. RwLock is chosen over Mutex because many access sites are
+/// read-only and RwLock allows concurrent readers, mirroring RefCell's multi-immutable-borrow
+/// semantics.
 pub type Shared<T> = Arc<RwLock<T>>;
 
 pub fn share<T>(t: T) -> Arc<RwLock<T>> {
@@ -76,7 +76,7 @@ pub trait LdbIterator {
     /// element (i.e. `current()` returns it), or `!valid()` if the source is empty. This is the
     /// reverse-iteration counterpart of `seek_to_first`; it exists because `advance()` invalidates
     /// the iterator at the end by design, so there is no way to reach the last element via the
-    /// forward primitives. Mirrors C++ `Iterator::SeekToLast` (include/leveldb/iterator.h).
+    /// forward primitives. Mirrors canonical LevelDB's `Iterator::SeekToLast`.
     ///
     /// NOTE: this method has no default implementation. A generic default is impossible: reaching
     /// the last element requires either back-links, a real seek-to-last primitive on the source, or
@@ -140,10 +140,10 @@ pub type FileNum = u64;
 
 /// Describes a file on disk.
 ///
-/// `allowed_seeks` is an `AtomicUsize` (Phase 3): a seek can be charged against a file through a
-/// shared reference (`FileMetaHandle` read lock + the atomic) during a lock-free concurrent read,
-/// so a lookup never needs a Version write lock across its table-cache/disk I/O just to record a
-/// read sample. Clone and PartialEq are hand-written because `AtomicUsize` is neither `Clone` nor
+/// `allowed_seeks` is an `AtomicUsize`: a seek can be charged against a file through a shared
+/// reference (`FileMetaHandle` read lock + the atomic) during a lock-free concurrent read, so a
+/// lookup never needs a Version write lock across its table-cache/disk I/O just to record a read
+/// sample. Clone and PartialEq are hand-written because `AtomicUsize` is neither `Clone` nor
 /// `PartialEq`; Debug and Default are still derived (`AtomicUsize` implements both).
 #[derive(Debug, Default)]
 pub struct FileMetaData {
@@ -259,7 +259,7 @@ mod tests {
         assert!(parse_file_name("MANIFEST-trolol").is_err());
     }
 
-    // C++: FileNameTest.Parse
+    // Parses a range of well-formed file names, then checks that malformed variants are rejected.
     #[test]
     fn test_cpp_port_filename_parse() {
         // Successful parses.
@@ -289,16 +289,13 @@ mod tests {
 
         // Errors.
         //
-        // Divergence notes vs. the literal C++ error list:
-        //  - "" (empty) and "100" and "100." are rejected here too, but via the
-        //    generic "unknown file type" / no-dot-found path, same net result.
-        //  - "MANIFEST-" (empty number) and "MANIFEST-3x" (trailing garbage) are
-        //    rejected because `FileNum::from_str_radix` fails on empty/non-numeric
-        //    input -- same outcome as C++'s ConsumeDecimalNumber failing.
+        //  - "" (empty) and "100" and "100." are rejected via the generic "unknown file type" /
+        //    no-dot-found path.
+        //  - "MANIFEST-" (empty number) and "MANIFEST-3x" (trailing garbage) are rejected because
+        //    `FileNum::from_str_radix` fails on empty/non-numeric input.
         //  - "18446744073709551616.log" (2^64, one past u64::MAX) and
-        //    "184467440737095516150.log" (overflows even more) are rejected
-        //    because `from_str_radix` fails to fit them in a u64 -- matching
-        //    C++'s ConsumeDecimalNumber overflow check.
+        //    "184467440737095516150.log" (overflows even more) are rejected because
+        //    `from_str_radix` fails to fit them in a u64.
         let errors = [
             "",
             "foo",

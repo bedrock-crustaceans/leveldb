@@ -180,23 +180,19 @@ pub struct VersionSet {
     compaction_ptrs: [Vec<u8>; NUM_LEVELS],
 
     /// Registry of every version that has ever been installed as `current` and is still alive.
-    /// This mirrors C++ LevelDB's `VersionSet::dummy_versions_` doubly-linked list of all live
-    /// versions (db/version_set.cc, `AppendVersion`/`Version::Ref`/`Version::Unref`): readers
-    /// (gets, iterators, snapshots-in-use) hold `Shared<Version>` clones of OLDER versions, and the
-    /// files those versions reference must not be deleted while the version is alive, even after a
-    /// newer version has become `current`.
+    /// Readers (gets, iterators, snapshots-in-use) hold `Shared<Version>` clones of OLDER
+    /// versions, and the files those versions reference must not be deleted while the version is
+    /// alive, even after a newer version has become `current`.
     ///
-    /// Entries are `Weak` so a version is dropped as soon as its last strong reference goes away
-    /// (the Rust analog of `Version::Unref` removing itself in `~Version`). `live_files` upgrades
-    /// each `Weak`, pruning dead ones in place, and unions the files of every still-live version --
-    /// exactly like C++ `VersionSet::AddLiveFiles`, which walks every version in the list.
+    /// Entries are `Weak` so a version is dropped as soon as its last strong reference goes away.
+    /// `live_files` upgrades each `Weak`, pruning dead ones in place, and unions the files of every
+    /// still-live version.
     live_versions: Vec<Weak<RwLock<Version>>>,
 
     /// Table file numbers that have been allocated for an in-flight table build (an L0 memtable
     /// flush or a compaction output) but are not yet referenced by any version. They exist on disk
     /// while their builder runs, so they must be treated as live by `live_files` — otherwise a
-    /// concurrent `delete_obsolete_files` would delete a table that is still being written. This is
-    /// the equivalent of C++ LevelDB's `DBImpl::pending_outputs_` (db/db_impl.cc).
+    /// concurrent `delete_obsolete_files` would delete a table that is still being written.
     pending_outputs: HashSet<FileNum>,
 
     descriptor_log: Option<LogWriter<Box<dyn WritableFile + Send + Sync>>>,
@@ -229,15 +225,13 @@ impl VersionSet {
     }
 
     /// add_pending_output records `num` as an in-flight table build so that `live_files` (and hence
-    /// `delete_obsolete_files`) will not delete it while it is being written. Mirrors
-    /// `pending_outputs_.insert(...)` in C++ LevelDB.
+    /// `delete_obsolete_files`) will not delete it while it is being written.
     pub fn add_pending_output(&mut self, num: FileNum) {
         self.pending_outputs.insert(num);
     }
 
     /// remove_pending_output clears the in-flight marker set by `add_pending_output`, to be called
-    /// once the file is either installed in a version or has been cleaned up. Mirrors
-    /// `pending_outputs_.erase(...)` in C++ LevelDB.
+    /// once the file is either installed in a version or has been cleaned up.
     pub fn remove_pending_output(&mut self, num: FileNum) {
         self.pending_outputs.remove(&num);
     }
@@ -252,10 +246,9 @@ impl VersionSet {
     }
 
     /// live_files returns the file numbers of every table referenced by any live version, plus the
-    /// in-flight table builds. This mirrors C++ `VersionSet::AddLiveFiles` (db/version_set.cc),
-    /// which walks the `dummy_versions_` list of ALL live versions rather than only `current`: a
-    /// reader (get, iterator, snapshot-in-use) may still hold an older version whose files must not
-    /// be deleted, even though a newer version has since become `current`.
+    /// in-flight table builds. It walks ALL live versions rather than only `current`: a reader
+    /// (get, iterator, snapshot-in-use) may still hold an older version whose files must not be
+    /// deleted, even though a newer version has since become `current`.
     ///
     /// `&mut self` because it prunes dead `Weak` registry entries in place -- the amortized analog
     /// of a `Version` removing itself from the list in its destructor. `current` is itself in the
@@ -263,8 +256,7 @@ impl VersionSet {
     pub fn live_files(&mut self) -> HashSet<FileNum> {
         let mut files = HashSet::new();
         // In-flight table builds (memtable flushes and compaction outputs) exist on disk before
-        // they are referenced by any version; keep them, exactly as C++ seeds `live` with
-        // `pending_outputs_` in RemoveObsoleteFiles.
+        // they are referenced by any version; keep them.
         files.extend(self.pending_outputs.iter().copied());
 
         // Walk every still-live version, pruning registry entries whose version has been dropped.
@@ -293,9 +285,8 @@ impl VersionSet {
 
     pub fn add_version(&mut self, v: Version) {
         // Every version that becomes `current` is registered so that `live_files` keeps its files
-        // alive for as long as any reader still holds a strong reference to it (C++
-        // `VersionSet::AppendVersion`). Prune dead entries opportunistically to bound the registry
-        // under iterator-heavy workloads (the Rust analog of `Version::Unref`).
+        // alive for as long as any reader still holds a strong reference to it. Prune dead entries
+        // opportunistically to bound the registry under iterator-heavy workloads.
         self.live_versions.retain(|w| w.strong_count() > 0);
         let shared = share(v);
         self.live_versions.push(Arc::downgrade(&shared));
@@ -343,12 +334,10 @@ impl VersionSet {
             for f in &vg.files[level] {
                 let fg = f.read().unwrap();
                 // fg.largest/smallest and `key` are INTERNAL keys; they must be compared with the
-                // internal-key comparator, exactly like C++ VersionSet::ApproximateOffsetOf
-                // (version_set.cc, uses icmp_). Comparing them with the raw user comparator
-                // (self.opt.cmp) treated the 8-byte tag as ordinary key bytes: for a range limit at
-                // the file's largest user key the MAX_SEQUENCE lookup tag compared *greater*
-                // bytewise, so the whole file size was added instead of the in-table offset of
-                // that key's block (found by porting db_test.cc ApproximateSizes_MixOfSmallAndLarge).
+                // internal-key comparator. Comparing them with the raw user comparator (self.opt.cmp)
+                // would treat the 8-byte tag as ordinary key bytes: for a range limit at the file's
+                // largest user key the MAX_SEQUENCE lookup tag compares *greater* bytewise, so the
+                // whole file size would be added instead of the in-table offset of that key's block.
                 if self.cmp.cmp(&fg.largest, key) <= Ordering::Equal {
                     offset += fg.size;
                 } else if self.cmp.cmp(&fg.smallest, key) == Ordering::Greater {
@@ -601,10 +590,10 @@ impl VersionSet {
         }
         self.finalize(&mut v);
 
-        // If we create a fresh descriptor (MANIFEST) file during this call, remember its path so
-        // that we can remove it again should the write below fail. This mirrors C++ LevelDB's
-        // `new_manifest_file`, which is only non-empty when this invocation created the manifest;
-        // we must never delete a reused, still-valid manifest.
+        // If a fresh descriptor (MANIFEST) file is created during this call, remember its path so
+        // that it can be removed again should the write below fail. `new_manifest_file` is only
+        // non-empty when this invocation created the manifest; a reused, still-valid manifest must
+        // never be deleted.
         let mut new_manifest_file: Option<PathBuf> = None;
         if self.descriptor_log.is_none() {
             let descname = manifest_file_name(&self.dbname, self.manifest_num);
@@ -636,7 +625,6 @@ impl VersionSet {
                 lw.add_record(&encoded)?;
                 lw.flush()?;
                 // Make the MANIFEST record durable before CURRENT can reference it.
-                // Mirrors descriptor_file_->Sync() in db/version_set.cc.
                 lw.sync()?;
             }
             // If we just created a new descriptor file, install it by writing a new CURRENT file
@@ -655,13 +643,13 @@ impl VersionSet {
                 Ok(())
             }
             Err(e) => {
-                // Roll back, mirroring C++ db/version_set.cc LogAndApply error handling:
+                // Roll back:
                 //  - drop the staged version `v` (never installed into the version set),
                 //  - only if THIS call created the manifest, tear down the descriptor log/file
                 //    handles and remove the freshly created manifest file.
                 // `v` is dropped at the end of this scope. `next_file_num` was not advanced in this
                 // function (the manifest file number was reserved during recovery), so there is
-                // nothing to restore there, matching C++ which also leaves next_file_number_ alone.
+                // nothing to restore there.
                 drop(v);
                 if let Some(descname) = new_manifest_file {
                     self.descriptor_log = None;
@@ -740,11 +728,11 @@ impl VersionSet {
                 }
                 let edit = VersionEdit::decode_from(&buf)?;
 
-                // Validate the comparator name against the one the DB is being opened with, exactly
-                // like C++ VersionSet::Recover (db/version_set.cc): a MANIFEST records the USER
-                // comparator's name (write_snapshot stores `self.opt.cmp.id()`), so a mismatch means
-                // the caller supplied a different comparator than the DB was created with, which
-                // would corrupt the on-disk ordering. Reject with InvalidArgument rather than open.
+                // Validate the comparator name against the one the DB is being opened with: a
+                // MANIFEST records the USER comparator's name (write_snapshot stores
+                // `self.opt.cmp.id()`), so a mismatch means the caller supplied a different
+                // comparator than the DB was created with, which would corrupt the on-disk
+                // ordering. Reject with InvalidArgument rather than open.
                 if let Some(name) = edit.comparator_name() {
                     if name != self.opt.cmp.id() {
                         return err(
@@ -873,12 +861,9 @@ impl VersionSet {
     /// make_input_iterator returns an iterator over the inputs of a compaction.
     ///
     /// If one of the input tables cannot be opened at all (missing file / unreadable header), the
-    /// error is propagated unconditionally so the compaction aborts. This mirrors upstream LevelDB:
-    /// `TableCache::NewIterator` returns an error iterator whose `status()` is non-ok, and
-    /// `DoCompactionWork` checks `if (status.ok()) status = input->status();` AFTER the merge loop
-    /// and fails the compaction with that status REGARDLESS of `paranoid_checks`
-    /// (`db/db_impl.cc`, `db/version_set.cc::MakeInputIterator`). Silently dropping an input here
-    /// would delete the input file on commit with zero/partial output -> data loss.
+    /// error is propagated unconditionally so the compaction aborts, regardless of
+    /// `paranoid_checks`. Silently dropping an input here would delete the input file on commit
+    /// with zero/partial output -> data loss.
     ///
     /// Note: `paranoid_checks` / `verify_checksums` govern whether *checksum mismatches* during
     /// block reads are surfaced, not whether a hard open failure aborts; the latter is always fatal.
@@ -1063,8 +1048,7 @@ pub fn set_current_file<P: AsRef<Path>>(
         let mut f = env.open_writable_file(Path::new(&tempfile))?;
         f.write_all(manifest_base.display().to_string().as_bytes())?;
         f.write_all(b"\n")?;
-        // Persist the temp CURRENT contents before the rename, matching
-        // WriteStringToFileSync in db/filename.cc.
+        // Persist the temp CURRENT contents before the rename.
         f.sync()?;
     }
     let currentfile = current_file_name(dbname);
@@ -1074,7 +1058,7 @@ pub fn set_current_file<P: AsRef<Path>>(
         return Err(e);
     }
     // Make the rename itself durable so a crash can't leave CURRENT missing
-    // or pointing at a non-durable MANIFEST (SyncDirIfManifest in env_posix.cc).
+    // or pointing at a non-durable MANIFEST.
     env.sync_directory(dbname)?;
     Ok(())
 }
@@ -1158,7 +1142,7 @@ fn get_range<'a, C: Cmp, I: Iterator<Item = &'a FileMetaHandle>>(
 }
 
 /// find_largest_key returns the largest internal key (in `icmp` order) among `files`, or None if
-/// `files` is empty. Mirrors C++ `FindLargestKey`.
+/// `files` is empty.
 fn find_largest_key(icmp: &InternalKeyCmp, files: &[FileMetaHandle]) -> Option<Vec<u8>> {
     let mut largest: Option<Vec<u8>> = None;
     for f in files {
@@ -1175,8 +1159,7 @@ fn find_largest_key(icmp: &InternalKeyCmp, files: &[FileMetaHandle]) -> Option<V
 }
 
 /// find_smallest_boundary_file finds the file b2=(l2, u2) in `level_files` with the smallest
-/// boundary l2 such that l2 > largest_key and user_key(l2) == user_key(largest_key). Mirrors C++
-/// `FindSmallestBoundaryFile`.
+/// boundary l2 such that l2 > largest_key and user_key(l2) == user_key(largest_key).
 fn find_smallest_boundary_file(
     icmp: &InternalKeyCmp,
     level_files: &[FileMetaHandle],
@@ -1204,8 +1187,12 @@ fn find_smallest_boundary_file(
 }
 
 /// add_boundary_inputs extends `compaction_files` with "boundary" files from `level_files`: files
-/// that share a user key with the largest key of `compaction_files`. This is the issue-320
-/// correctness fix; see C++ `AddBoundaryInputs`.
+/// that share a user key with the largest key of `compaction_files`.
+///
+/// NOTE: a user key can be split across two files at the same level when its versions straddle a
+/// snapshot boundary. Without pulling in the boundary file, a compaction could move only part of
+/// that user key's versions, leaving files whose key ranges overlap and violating the invariant
+/// that files within a level (other than level 0) have disjoint key ranges.
 fn add_boundary_inputs(
     icmp: &InternalKeyCmp,
     level_files: &[FileMetaHandle],
@@ -1619,11 +1606,10 @@ mod tests {
                 232,
                 vs.approximate_offset(&v, LookupKey::new(b"bab", 9000).internal_key())
             );
-            // 917, not 1134: approximate_offset now compares internal keys with the
-            // internal-key comparator (like C++ VersionSet::ApproximateOffsetOf). The lookup
-            // "fab"@9000 sorts BEFORE the stored "fab"@<lower-seq> entry, so the file whose
-            // largest key is "fab" contributes only the in-table offset of that key's block,
-            // not its full file size (the old 1134 baked in the raw user-comparator bug).
+            // 917, not 1134: approximate_offset compares internal keys with the internal-key
+            // comparator. The lookup "fab"@9000 sorts BEFORE the stored "fab"@<lower-seq> entry,
+            // so the file whose largest key is "fab" contributes only the in-table offset of that
+            // key's block, not its full file size.
             assert_eq!(
                 917,
                 vs.approximate_offset(&v, LookupKey::new(b"fab", 9000).internal_key())
@@ -1680,8 +1666,7 @@ mod tests {
                 .compact_range(2, from.internal_key(), to.internal_key())
                 .unwrap();
             // A manual compaction must never take the trivial-move fast path, even when
-            // the inputs would otherwise qualify (single file, no overlap). Matches C++
-            // `!is_manual && c->IsTrivialMove()`.
+            // the inputs would otherwise qualify (single file, no overlap).
             assert!(c.manual);
             assert!(!c.is_trivial_move());
             // The same inputs DO qualify for a trivial move for an automatic compaction.
@@ -1765,9 +1750,9 @@ mod tests {
         }
     }
 
-    // C++: FileNameTest.Construction (the parts mapping to this module's private file-naming
-    // helpers: manifest/temp/CURRENT file names). LogFileName/LockFileName are in db_impl.rs;
-    // TableFileName/InfoLogFileName are covered in table_cache.rs / db_impl.rs's own tests.
+    // Covers this module's private file-naming helpers: manifest/temp/CURRENT file names. Log and
+    // lock file names are covered in db_impl.rs; table and info-log file names are covered in
+    // table_cache.rs / db_impl.rs's own tests.
     #[test]
     fn test_cpp_port_filename_construction_manifest_temp_current() {
         use crate::util::types::parse_file_name;

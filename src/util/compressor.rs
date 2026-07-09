@@ -78,9 +78,8 @@ impl Compressor for SnappyCompressor {
 
 /// A compressor that compresses data with Zstandard (zstd).
 ///
-/// Matches C++ LevelDB's `kZstdCompression`. Its default id is `2`.
-///
-/// Only available when the `zstd` feature is enabled.
+/// Its default id is `2`, matching the on-disk compression type used by
+/// canonical LevelDB for zstd. Only available when the `zstd` feature is enabled.
 #[cfg(feature = "zstd")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ZstdCompressor;

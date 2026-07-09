@@ -23,10 +23,9 @@ pub struct DBIterator {
     ss: Snapshot,
     // By holding a strong reference to the version this iterator was built from, we keep that
     // version registered as "live" in the VersionSet (see VersionSet::live_files), which prevents
-    // delete_obsolete_files from deleting the sstables this iterator still reads. This is the Rust
-    // analog of C++ DBImpl::NewInternalIterator calling versions_->current()->Ref() and Unref-ing
-    // it via the iterator's cleanup (db/db_impl.cc). Without it, a compaction that supersedes and
-    // drops the version would let its files be deleted mid-iteration.
+    // delete_obsolete_files from deleting the sstables this iterator still reads. Without it, a
+    // compaction that supersedes and drops the version would let its files be deleted
+    // mid-iteration.
     _version: Shared<Version>,
     dir: Direction,
     byte_count: isize,
@@ -68,14 +67,13 @@ impl DBIterator {
     /// record_read_sample records a read sample using the current contents of self.keybuf, which
     /// should be an InternalKey.
     ///
-    /// This mirrors C++ DBIter::ParseKey -> DBImpl::RecordReadSample (db/db_iter.cc:128): the
-    /// sample is charged against the current version. The charge is what does the work: when a key
-    /// overlaps more than one file, record_read_sample marks the first file as a seek-compaction
-    /// candidate (via update_stats) directly on the shared current version. In the C++ background-
-    /// threaded model the DB would additionally MaybeScheduleCompaction here; in this synchronous,
-    /// uniquely-owned model the iterator cannot drive a compaction (it does not hold a &mut DB), so
-    /// the marked candidate is left for the next DB write/compaction cycle, where needs_compaction()
-    /// (which reads the version's file_to_compact) reports true and picks it up.
+    /// The sample is charged against the current version: when a key overlaps more than one file,
+    /// record_read_sample marks the first file as a seek-compaction candidate (via update_stats)
+    /// directly on the shared current version. In a background-threaded model the DB could
+    /// schedule a compaction immediately; in this synchronous, uniquely-owned model the iterator
+    /// cannot drive a compaction (it does not hold a &mut DB), so the marked candidate is left for
+    /// the next DB write/compaction cycle, where needs_compaction() (which reads the version's
+    /// file_to_compact) reports true and picks it up.
     fn record_read_sample(&mut self, len: usize) {
         self.byte_count -= len as isize;
         if self.byte_count < 0 {
@@ -306,10 +304,9 @@ impl LdbIterator for DBIterator {
         }
     }
     fn seek_to_last(&mut self) {
-        // Mirrors C++ DBIter::SeekToLast (db/db_iter.cc): position the underlying merging iterator
-        // at its last entry, switch to reverse direction, then resolve the newest visible version
-        // of the last user key via FindPrevUserEntry. find_prev_user_entry sets self.valid (false
-        // if the last user key is a tombstone or the source is empty).
+        // Position the underlying merging iterator at its last entry, switch to reverse direction,
+        // then resolve the newest visible version of the last user key via find_prev_user_entry,
+        // which sets self.valid (false if the last user key is a tombstone or the source is empty).
         self.dir = Direction::Reverse;
         self.savedkey.clear();
         self.savedval.clear();

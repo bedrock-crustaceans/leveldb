@@ -64,18 +64,12 @@ impl WriteBatch {
     /// Clear the contents of a WriteBatch, resetting it back to an empty (header-only) batch
     /// that can be reused for further `put`/`delete`/`append_batch` calls.
     ///
-    /// BUG FIX (found by porting C++ WriteBatchTest.Append, which does exactly this --
-    /// `b2.Clear(); b2.Put(...)` -- on a batch that's later reused): this used to call
-    /// `self.entries.clear()`, wiping out the fixed HEADER_SIZE header along with the entries.
-    /// Since `put`/`delete`/`count`/`set_count` all assume the header is always present (indices
-    /// 0..12 exist), any subsequent `put`/`delete` on a cleared batch would panic in `set_count`
-    /// once the header-less buffer stayed shorter than HEADER_SIZE (or, for a large enough
-    /// put/delete, silently mis-set the count at the wrong offset instead of the real header).
-    /// C++ `WriteBatch::Clear()` (`db/write_batch.cc`) instead does `rep_.clear();
-    /// rep_.resize(kHeader, 0)`, preserving the header slot. No current production call site in
-    /// this crate happens to `put`/`delete` after `clear()` (recovery's `batch.clear()` calls are
-    /// always followed by `set_contents`, which replaces the whole buffer), so this was latent,
-    /// not yet user-visible -- but it's exactly the kind of reuse the group-commit path could hit.
+    /// NOTE: must resize back to HEADER_SIZE rather than just clearing the buffer. `put`/`delete`/
+    /// `count`/`set_count` all assume the header is always present (indices 0..12 exist); clearing
+    /// without restoring it would make a subsequent `put`/`delete` panic in `set_count` once the
+    /// header-less buffer stayed shorter than HEADER_SIZE, or silently mis-set the count at the
+    /// wrong offset for a large enough put/delete. This matters for callers (such as group commit)
+    /// that reuse a batch via `clear()` followed by further `put`/`delete` calls.
     pub fn clear(&mut self) {
         self.entries.clear();
         self.entries.resize(HEADER_SIZE, 0);
@@ -124,11 +118,10 @@ impl WriteBatch {
         }
     }
 
-    /// Decodes every record in the batch and inserts it into `mt`. This is the
-    /// equivalent of C++ `WriteBatch::Iterate`: the batch may originate from
-    /// on-disk (untrusted-after-corruption) bytes during WAL replay, so any
-    /// malformed record results in a `Corruption` error rather than a panic or
-    /// a silently corrupt memtable.
+    /// Decodes every record in the batch and inserts it into `mt`. The batch may
+    /// originate from on-disk (untrusted-after-corruption) bytes during WAL
+    /// replay, so any malformed record results in a `Corruption` error rather
+    /// than a panic or a silently corrupt memtable.
     pub fn insert_into_memtable(&self, mut seq: SequenceNumber, mt: &MemTable) -> Result<()> {
         if self.entries.len() < HEADER_SIZE {
             return err(StatusCode::Corruption, "malformed WriteBatch (too small)");
@@ -166,10 +159,9 @@ impl WriteBatch {
     }
 
     /// Appends all records from `src` into this batch, preserving order, and bumps this batch's
-    /// entry count by `src`'s count. This is the equivalent of C++ `WriteBatchInternal::Append`,
-    /// used by `BuildBatchGroup` to merge several queued writers' batches into a single group batch.
-    /// The resulting header count equals the sum of both batches' counts, so a subsequent
-    /// `insert_into_memtable` / WAL append sees the correct number of entries.
+    /// entry count by `src`'s count. Used to merge several queued writers' batches into a single
+    /// group batch. The resulting header count equals the sum of both batches' counts, so a
+    /// subsequent `insert_into_memtable` / WAL append sees the correct number of entries.
     pub(crate) fn append_batch(&mut self, src: &WriteBatch) {
         debug_assert!(src.entries.len() >= HEADER_SIZE);
         let total = self.count() + src.count();
@@ -409,15 +401,15 @@ mod tests {
         assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
     }
 
-    // ---- C++ write_batch_test.cc ports below ----
+    // Ports of the reference write batch tests below.
 
-    /// Mirrors C++ `PrintContents`: inserts the batch (at its own header sequence
-    /// number) into a fresh memtable, then renders each entry as it comes back out
-    /// of the (key-sorted, newest-seq-first-for-ties) memtable iterator, in the
-    /// format "Put(key, val)@seq" / "Delete(key)@seq", appending "ParseError()" if
-    /// insertion failed or "CountMismatch()" if fewer entries were inserted than
-    /// the header count claims (the latter can't actually happen given
-    /// insert_into_memtable's own count check, but mirrors the C++ structure).
+    /// Inserts the batch (at its own header sequence number) into a fresh
+    /// memtable, then renders each entry as it comes back out of the
+    /// (key-sorted, newest-seq-first-for-ties) memtable iterator, in the
+    /// format "Put(key, val)@seq" / "Delete(key)@seq", appending "ParseError()"
+    /// if insertion failed or "CountMismatch()" if fewer entries were inserted
+    /// than the header count claims (the latter can't actually happen given
+    /// insert_into_memtable's own count check).
     fn print_contents(b: &WriteBatch) -> String {
         use crate::util::key_types::parse_internal_key;
         use crate::util::types::LdbIterator;
@@ -460,7 +452,6 @@ mod tests {
         state
     }
 
-    // C++: WriteBatchTest.Empty
     #[test]
     fn test_cpp_port_write_batch_empty() {
         let b = WriteBatch::new();
@@ -468,7 +459,6 @@ mod tests {
         assert_eq!(b.count(), 0);
     }
 
-    // C++: WriteBatchTest.Multiple
     #[test]
     fn test_cpp_port_write_batch_multiple() {
         let mut b = WriteBatch::new();
@@ -484,15 +474,13 @@ mod tests {
         );
     }
 
-    // C++: WriteBatchTest.Corruption
     #[test]
     fn test_cpp_port_write_batch_corruption() {
         let mut b = WriteBatch::new();
         b.put(b"foo", b"bar");
         b.delete(b"box");
         b.set_sequence(200);
-        // Truncate the last byte of the encoded contents (matches
-        // WriteBatchInternal::SetContents(&batch, Slice(contents.data(), size - 1))).
+        // Truncate the last byte of the encoded contents.
         let contents = b.entries.clone();
         b.set_contents(&contents[0..contents.len() - 1]);
         // The first record ("foo"/"bar") is still fully parseable and gets
@@ -500,7 +488,6 @@ mod tests {
         assert_eq!(print_contents(&b), "Put(foo, bar)@200ParseError()");
     }
 
-    // C++: WriteBatchTest.Append
     #[test]
     fn test_cpp_port_write_batch_append() {
         let mut b1 = WriteBatch::new();
@@ -528,9 +515,8 @@ mod tests {
         );
     }
 
-    // C++: WriteBatchTest.ApproximateSize (this Rust port exposes the equivalent
-    // as `byte_size`, the raw encoded buffer length -- there's no separate
-    // approximation vs. exact size distinction here).
+    // This port exposes the equivalent as `byte_size`, the raw encoded buffer
+    // length -- there's no separate approximation vs. exact size distinction here.
     #[test]
     fn test_cpp_port_write_batch_approximate_size() {
         let mut b = WriteBatch::new();

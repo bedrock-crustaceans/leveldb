@@ -32,9 +32,9 @@ impl Snapshot {
 /// A list of all live snapshots is kept in the DB.
 ///
 /// Snapshots are stored in an ordered map keyed by sequence number, mirroring the ordered
-/// linked list used by upstream LevelDB (db/snapshot.h). Because several live `Snapshot`
-/// instances may share the same sequence number, each entry keeps a reference count and is
-/// only removed once the count reaches zero.
+/// linked list used by upstream LevelDB. Because several live `Snapshot` instances may share
+/// the same sequence number, each entry keeps a reference count and is only removed once the
+/// count reaches zero.
 struct InnerSnapshotList {
     snapshots: BTreeMap<SequenceNumber, usize>,
 }
@@ -141,9 +141,9 @@ mod tests {
         assert_eq!(l.oldest(), 0);
     }
 
-    // Bug 1: oldest()/newest() must compare sequence numbers, not the order in which snapshots
-    // were created. Here we acquire a snapshot with a smaller sequence number *after* one with a
-    // larger sequence number, so a handle-ordered implementation would report the wrong value.
+    // oldest()/newest() must compare sequence numbers, not the order in which snapshots were
+    // created. This acquires a snapshot with a smaller sequence number *after* one with a larger
+    // sequence number, so a handle-ordered implementation would report the wrong value.
     #[test]
     fn test_oldest_uses_sequence_not_handle_order() {
         let mut l = SnapshotList::new();
@@ -160,8 +160,8 @@ mod tests {
         assert_eq!(l.newest(), 100);
     }
 
-    // Bug 2: empty() must report true again once the last snapshot is dropped, so compaction can
-    // resume dropping shadowed entries.
+    // empty() must report true again once the last snapshot is dropped, so compaction can resume
+    // dropping shadowed entries.
     #[test]
     fn test_empty_resets_after_all_dropped() {
         let mut l = SnapshotList::new();

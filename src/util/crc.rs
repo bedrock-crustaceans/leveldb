@@ -28,7 +28,7 @@ pub(crate) fn digest() -> Digest {
 mod tests {
     use super::*;
 
-    // C++: CRC.StandardResults (rfc3720 section B.4)
+    // Standard CRC32C results from rfc3720 section B.4.
     #[test]
     fn test_cpp_port_standard_results() {
         let buf = [0u8; 32];
@@ -58,13 +58,11 @@ mod tests {
         assert_eq!(0xd9963a56, crc32(&data));
     }
 
-    // C++: CRC.Values
     #[test]
     fn test_cpp_port_values() {
         assert_ne!(crc32(b"a"), crc32(b"foo"));
     }
 
-    // C++: CRC.Extend
     #[test]
     fn test_cpp_port_extend() {
         assert_eq!(
@@ -73,6 +71,6 @@ mod tests {
         );
     }
 
-    // C++: CRC.Mask -- mask/unmask live in log.rs (mask_crc/unmask_crc) in
-    // this port and are already tested there (test_crc_mask_crc).
+    // Masking/unmasking (mask_crc/unmask_crc) lives in log.rs and is tested
+    // there (test_crc_mask_crc).
 }

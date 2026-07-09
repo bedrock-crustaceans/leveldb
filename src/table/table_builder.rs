@@ -45,8 +45,7 @@ impl Footer {
     }
 
     /// Decodes a footer from `from`. Returns None if the buffer is too short or the magic number
-    /// doesn't match (i.e. the input is not a valid sstable / is corrupt), mirroring the C++
-    /// `Footer::DecodeFrom`, which returns a Corruption status in those cases. Callers translate the
+    /// doesn't match (i.e. the input is not a valid sstable / is corrupt). Callers translate the
     /// None into a `StatusCode::Corruption` error.
     pub fn decode(from: &[u8]) -> Option<Footer> {
         if from.len() < FULL_FOOTER_LENGTH || from[FOOTER_LENGTH..] != MAGIC_FOOTER_ENCODED {
@@ -154,10 +153,10 @@ impl<Dst: Write> TableBuilder<Dst> {
 
         // Keys must be added in strictly increasing order. The DB always feeds keys in memtable
         // iteration order, so an out-of-order key indicates a programming bug rather than corrupt
-        // external data. C++ uses an assert() here (compiled out under NDEBUG); since `add` already
-        // returns a Result, we surface this as an error instead of panicking in release builds.
+        // external data. Since `add` already returns a Result, this is surfaced as an error instead
+        // of panicking in release builds.
         // The last key added is the current data block's last key (if it has entries), otherwise
-        // the last key of the previous block, mirroring C++'s single `r->last_key` comparison.
+        // the last key of the previous block.
         let data_block = self.data_block.as_ref().unwrap();
         let last_key = if data_block.entries() > 0 {
             Some(data_block.last_key())
@@ -233,11 +232,11 @@ impl<Dst: Write> TableBuilder<Dst> {
         let raw_len = raw.len();
         let compressed = compressor.encode(raw.clone())?;
 
-        // Mirror C++ `TableBuilder::WriteBlock` (table/table_builder.cc): only keep the compressed
-        // form if it shrank the block by more than 12.5% (i.e. `compressed < raw - raw/8`).
-        // Otherwise store the raw bytes with the NoCompression type id, avoiding bloating
-        // incompressible blocks and paying decompression cost for no benefit. This applies to any
-        // compressor, falling back to the canonical NoCompression id (0) the reader dispatches on.
+        // Only keep the compressed form if it shrank the block by more than 12.5% (i.e.
+        // `compressed < raw - raw/8`). Otherwise store the raw bytes with the NoCompression type
+        // id, avoiding bloating incompressible blocks and paying decompression cost for no
+        // benefit. This applies to any compressor, falling back to the canonical NoCompression
+        // id (0) the reader dispatches on.
         let (ctype, data) = if compressed.len() < raw_len - raw_len / 8 {
             (ctype, compressed)
         } else {

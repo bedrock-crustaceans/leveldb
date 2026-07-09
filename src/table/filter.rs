@@ -146,15 +146,10 @@ impl FilterPolicy for BloomPolicy {
         filter
     }
     fn key_may_match(&self, key: &[u8], filter: &[u8]) -> bool {
-        // BUG FIX (found by porting C++ BloomTest.EmptyFilter and cross-checking against the
-        // real C++ util/bloom.cc, which was not consulted when this `filter.is_empty()` check was
-        // originally written): C++ `BloomFilterPolicy::KeyMayMatch` rejects any filter shorter
-        // than 2 bytes (`if (len < 2) return false;`), treating it as "definitely no match" (a
-        // filter with 0 keys added -- or a corrupt/truncated filter -- can't possibly contain
-        // `key`). This used to special-case only the exactly-empty (`len == 0`) filter, and
-        // return `true` (the OPPOSITE of C++) for it; a length-1 filter (no bits, just the `k`
-        // byte) wasn't special-cased at all and would divide by zero below (`bits == 0`). Both
-        // are fixed by matching C++'s `len < 2` guard, returning `false`.
+        // NOTE: any filter shorter than 2 bytes is treated as "definitely no match": a filter with
+        // 0 keys added -- or a corrupt/truncated filter -- can't possibly contain `key`. A
+        // length-1 filter (no bits, just the trailing `k` byte) must also be rejected here rather
+        // than falling through, since `bits` below would be 0 and divide by zero.
         if filter.len() < 2 {
             return false;
         }
@@ -297,7 +292,7 @@ mod tests {
         assert_eq!(create_filter(), create_internalkey_filter());
     }
 
-    // C++: BloomTest harness (bits_per_key = 10) -- keys/filter/matches helpers.
+    // Bloom filter test harness (bits_per_key = 10) -- keys/filter/matches helpers.
     struct BloomHarness {
         policy: BloomPolicy,
         keys: Vec<Vec<u8>>,
@@ -352,11 +347,8 @@ mod tests {
         }
     }
 
-    // C++: BloomTest.EmptyFilter
-    // NOTE: an earlier version of this port mis-labeled this as an intentional Rust divergence
-    // (assuming `key_may_match` was deliberately conservative for an empty filter) without
-    // checking the real C++ source. It was actually a genuine bug -- see the BUG FIX comment on
-    // `BloomPolicy::key_may_match` above -- now fixed to match C++ exactly (false for len < 2).
+    // An empty (or 1-byte) filter must never report a match; see the NOTE on
+    // `BloomPolicy::key_may_match` above.
     #[test]
     fn test_cpp_port_bloom_empty_filter() {
         let mut h = BloomHarness::new();
@@ -364,7 +356,6 @@ mod tests {
         assert!(!h.matches(b"world"));
     }
 
-    // C++: BloomTest.Small
     #[test]
     fn test_cpp_port_bloom_small() {
         let mut h = BloomHarness::new();
@@ -388,7 +379,6 @@ mod tests {
         }
     }
 
-    // C++: BloomTest.VaryingLengths
     #[test]
     fn test_cpp_port_bloom_varying_lengths() {
         let mut h = BloomHarness::new();

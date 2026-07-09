@@ -57,8 +57,8 @@ impl BlockBuilder {
         assert!(self.restart_counter <= self.opt.block_restart_interval);
         // Keys must be added in strictly increasing order. This is an internal invariant (the DB
         // always feeds keys in sorted order); an out-of-order key is a programming bug, not corrupt
-        // external data. C++ uses an assert() here, which is compiled out under NDEBUG, so we use a
-        // debug_assert! to catch misuse in debug/test builds without panicking in release.
+        // external data, so a debug_assert! catches misuse in debug/test builds without panicking
+        // in release.
         debug_assert!(
             self.buffer.is_empty()
                 || self.opt.cmp.cmp(self.last_key.as_slice(), key) == Ordering::Less

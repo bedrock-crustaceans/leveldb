@@ -211,9 +211,8 @@ mod tests {
 
     #[test]
     fn test_close_completes_pending_ops() {
-        // Behavioral guarantee (formerly "close drains queued requests"): every acknowledged
-        // operation completes without hanging, and after close() the writes are durable and
-        // readable. There is no server queue anymore; ops run to completion on the pool.
+        // Every acknowledged operation completes without hanging, and after close() the writes
+        // are durable and readable.
         block_on(async {
             let db = new_db();
             for i in 0..16u8 {
@@ -329,10 +328,10 @@ mod tests {
                 assert!(res.is_err());
             }
 
-            // Now drive many more ops than the worker cap through the same pool. If panics had
-            // killed workers (old behavior: `spawned` never decremented, so no replacement was
-            // ever spawned), remaining jobs would eventually queue up forever with no worker left
-            // to dequeue them. Success here proves every worker survived.
+            // Now drive many more ops than the worker cap through the same pool. If panics killed
+            // workers with no replacement ever spawned, remaining jobs would eventually queue up
+            // forever with no worker left to dequeue them. Success here proves every worker
+            // survived.
             for i in 0..50u8 {
                 db.put(vec![i], vec![i, i]).await.unwrap();
             }
@@ -345,10 +344,9 @@ mod tests {
 
     #[test]
     fn test_concurrent_gets_run_in_parallel() {
-        // The whole point of Phase 5: N concurrent async gets over a populated DB, all completing
-        // correctly, driven by a plain futures-lite executor (no tokio/async-std). The gets are
-        // polled concurrently (zip) and execute across the pool's threads; correctness (not
-        // timing) is asserted.
+        // N concurrent async gets over a populated DB, all completing correctly, driven by a plain
+        // futures-lite executor (no tokio/async-std). The gets are polled concurrently (zip) and
+        // execute across the pool's threads; correctness (not timing) is asserted.
         use futures_lite::future::FutureExt;
         block_on(async {
             let db = new_db();

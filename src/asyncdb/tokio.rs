@@ -108,10 +108,8 @@ mod tests {
 
     #[test]
     fn test_close_completes_pending_ops() {
-        // Behavioral guarantee (formerly "close drains queued requests"): every acknowledged
-        // operation completes without hanging, and after close() the writes are durable. There is no
-        // longer a server queue to drain — each op runs to completion on the blocking pool — so the
-        // guarantee is: concurrent ops all resolve, close() flushes, and readback sees every write.
+        // Every acknowledged operation completes without hanging, and after close() the writes are
+        // durable: concurrent ops all resolve, close() flushes, and readback sees every write.
         block_on(async {
             let db = new_db();
             let mut handles = vec![];
@@ -204,10 +202,9 @@ mod tests {
 
     #[test]
     fn test_concurrent_gets_run_in_parallel() {
-        // The whole point of Phase 5: many concurrent async gets over a populated DB all complete
-        // correctly, executing across tokio's blocking pool rather than being serialized by a single
-        // database thread. We assert correctness of N concurrent ops (no timing assertions, which
-        // would be flaky).
+        // Many concurrent async gets over a populated DB all complete correctly, executing across
+        // tokio's blocking pool rather than being serialized by a single database thread. Only
+        // correctness of N concurrent ops is asserted (no timing assertions, which would be flaky).
         block_on(async {
             let db = new_db();
             for i in 0..64u8 {

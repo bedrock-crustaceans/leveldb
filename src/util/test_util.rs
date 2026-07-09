@@ -149,19 +149,14 @@ pub fn test_iterator_properties<It: LdbIterator>(mut it: It) {
     assert!(!it.valid());
 }
 
-/// C++ port harness (table/table_test.cc `Harness::Test` / `TestForwardScan` /
-/// `TestBackwardScan` / `TestRandomAccess`): checks an `LdbIterator` implementation against a
-/// sorted `BTreeMap` model via a forward scan, a backward scan, and 200 randomized
-/// Next/SeekToFirst/Seek/Prev/SeekToLast-equivalent operations, asserting the iterator's
-/// position always matches the model's. `make_iter` must return a fresh iterator over the same
-/// underlying data on each call (mirroring the C++ harness building a new `Iterator*` for each
-/// phase). This is the shared model-checking core used to port `BlockConstructor`/
-/// `TableConstructor`-driven cases for both `Block` and `Table`.
+/// Checks an `LdbIterator` implementation against a sorted `BTreeMap` model via a forward scan, a
+/// backward scan, and 200 randomized Next/SeekToFirst/Seek/Prev/SeekToLast-equivalent operations,
+/// asserting the iterator's position always matches the model's. `make_iter` must return a fresh
+/// iterator over the same underlying data on each call. This is the shared model-checking core
+/// used for both `Block` and `Table` iterator tests.
 ///
-/// Simplification vs. C++: `PickRandomKey` also probes keys adjacent to (one less/one more
-/// than) existing ones to exercise near-miss seeks; this port seeks only existing keys (still
-/// exercises the Seek/lower_bound-equivalence at every present key, just not the gaps between
-/// them).
+/// Only existing keys are seeked (not the gaps between them), which still exercises the
+/// Seek/lower_bound-equivalence at every present key.
 pub fn test_iterator_matches_model<It: LdbIterator>(
     model: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     mut make_iter: impl FnMut() -> It,
