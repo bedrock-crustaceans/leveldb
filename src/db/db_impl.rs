@@ -3,32 +3,32 @@
 
 #![allow(unused_attributes)]
 
-use crate::util::cache::Cache;
 use crate::db::db_iter::DBIterator;
+use crate::util::cache::Cache;
 
-use crate::util::cmp::{Cmp, InternalKeyCmp};
-use crate::env::{Env, FileLock, WritableFile};
-use crate::util::error::{err, Result, Status, StatusCode};
-use crate::table::filter::{BoxedFilterPolicy, InternalFilterPolicy};
 use crate::db::infolog::Logger;
-use crate::util::key_types::{parse_internal_key, InternalKey, LookupKey, ValueType};
-use crate::log::{LogReader, LogWriter};
 use crate::db::memtable::MemTable;
-use crate::util::merging_iter::MergingIter;
-use crate::options::{CompactionMode, Options};
 use crate::db::snapshot::{Snapshot, SnapshotList};
-use crate::table::table_builder::TableBuilder;
 use crate::db::table_cache::{table_file_name, TableCache};
-use crate::util::types::{
-    parse_file_name, share, FileMetaData, FileNum, FileType, LdbIterator, SequenceNumber, Shared,
-    L0_SLOWDOWN_WRITES_TRIGGER, L0_STOP_WRITES_TRIGGER, MAX_SEQUENCE_NUMBER, NUM_LEVELS,
-};
 use crate::db::version::Version;
 use crate::db::version_edit::VersionEdit;
 use crate::db::version_set::{
     manifest_file_name, read_current_file, set_current_file, Compaction, VersionSet,
 };
 use crate::db::write_batch::WriteBatch;
+use crate::env::{Env, FileLock, WritableFile};
+use crate::log::{LogReader, LogWriter};
+use crate::options::{CompactionMode, Options};
+use crate::table::filter::{BoxedFilterPolicy, InternalFilterPolicy};
+use crate::table::table_builder::TableBuilder;
+use crate::util::cmp::{Cmp, InternalKeyCmp};
+use crate::util::error::{err, Result, Status, StatusCode};
+use crate::util::key_types::{parse_internal_key, InternalKey, LookupKey, ValueType};
+use crate::util::merging_iter::MergingIter;
+use crate::util::types::{
+    parse_file_name, share, FileMetaData, FileNum, FileType, LdbIterator, SequenceNumber, Shared,
+    L0_SLOWDOWN_WRITES_TRIGGER, L0_STOP_WRITES_TRIGGER, MAX_SEQUENCE_NUMBER, NUM_LEVELS,
+};
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
@@ -37,7 +37,9 @@ use std::mem;
 use std::ops::{Deref, Drop};
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::Arc;
+
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
 type WalWriter = LogWriter<BufWriter<Box<dyn WritableFile + Send + Sync>>>;
@@ -260,22 +262,22 @@ impl DB {
         let save_manifest = inner.recover(&mut ve)?;
 
         // Create log file if an old one is not being reused.
-        if inner.log.lock().unwrap().log.is_none() {
-            let lognum = inner.vset.write().unwrap().new_file_number();
+        if inner.log.lock().log.is_none() {
+            let lognum = inner.vset.write().new_file_number();
             let logfile = inner
                 .opt
                 .env
                 .open_writable_file(Path::new(&log_file_name(&inner.name, lognum)))?;
             ve.set_log_num(lognum);
-            let mut ls = inner.log.lock().unwrap();
+            let mut ls = inner.log.lock();
             ls.log = Some(LogWriter::new(BufWriter::new(logfile)));
             ls.log_num = Some(lognum);
         }
 
         if save_manifest {
-            let logn = inner.log.lock().unwrap().log_num.unwrap_or(0);
+            let logn = inner.log.lock().log_num.unwrap_or(0);
             ve.set_log_num(logn);
-            inner.vset.write().unwrap().log_and_apply(ve)?;
+            inner.vset.write().log_and_apply(ve)?;
         }
 
         inner.delete_obsolete_files()?;
@@ -360,7 +362,7 @@ impl DBInner {
     }
 
     fn current(&self) -> Shared<Version> {
-        self.vset.read().unwrap().current()
+        self.vset.read().current()
     }
 
     /// initialize_db initializes a new database.
@@ -413,19 +415,19 @@ impl DBInner {
         }
 
         // If save_manifest is true, log_and_apply() should run later to write the new manifest.
-        let mut save_manifest = self.vset.write().unwrap().recover()?;
+        let mut save_manifest = self.vset.write().recover()?;
 
         // Recover from all log files not in the descriptor.
         let mut max_seq = 0;
         let filenames = self.opt.env.children(&self.path)?;
-        let mut expected = self.vset.write().unwrap().live_files();
+        let mut expected = self.vset.write().live_files();
         let mut log_files = vec![];
 
         for file in &filenames {
             if let Ok((num, typ)) = parse_file_name(file) {
                 expected.remove(&num);
                 if typ == FileType::Log && {
-                    let vs = self.vset.read().unwrap();
+                    let vs = self.vset.read();
                     num >= vs.log_num || num == vs.prev_log_num
                 } {
                     log_files.push(num);
@@ -447,14 +449,11 @@ impl DBInner {
             if max_seq_ > max_seq {
                 max_seq = max_seq_;
             }
-            self.vset
-                .write()
-                .unwrap()
-                .mark_file_number_used(log_files[i]);
+            self.vset.write().mark_file_number_used(log_files[i]);
         }
 
-        if self.vset.read().unwrap().last_seq < max_seq {
-            self.vset.write().unwrap().last_seq = max_seq;
+        if self.vset.read().last_seq < max_seq {
+            self.vset.write().last_seq = max_seq;
         }
 
         Ok(save_manifest)
@@ -538,7 +537,7 @@ impl DBInner {
             if mem.approx_mem_usage() > self.opt.write_buffer_size {
                 compactions += 1;
                 {
-                    let mut core = self.core.lock().unwrap();
+                    let mut core = self.core.lock();
                     if let Some((level, stats, num)) = self.write_l0_table(&mem, ve, None)? {
                         Self::add_stats(&mut core, level, stats);
                         // Recovery is single-threaded and `ve` is applied by the caller; the
@@ -559,16 +558,16 @@ impl DBInner {
             let oldfile = self.opt.env.open_appendable_file(Path::new(&filename))?;
             let lw = LogWriter::new_with_off(BufWriter::new(oldfile), oldsize);
             {
-                let mut ls = self.log.lock().unwrap();
+                let mut ls = self.log.lock();
                 assert!(ls.log.is_none());
                 ls.log = Some(lw);
                 ls.log_num = Some(log_num);
             }
-            self.core.lock().unwrap().mem = mem;
+            self.core.lock().mem = mem;
         } else if mem.len() > 0 {
             // Log is not reused, so write out the accumulated memtable.
             save_manifest = true;
-            let mut core = self.core.lock().unwrap();
+            let mut core = self.core.lock();
             if let Some((level, stats, num)) = self.write_l0_table(&mem, ve, None)? {
                 Self::add_stats(&mut core, level, stats);
                 self.clear_pending_outputs(&[num]);
@@ -584,7 +583,7 @@ impl DBInner {
         if nums.is_empty() {
             return;
         }
-        let mut vset = self.vset.write().unwrap();
+        let mut vset = self.vset.write();
         for &n in nums {
             vset.remove_pending_output(n);
         }
@@ -592,18 +591,18 @@ impl DBInner {
 
     /// delete_obsolete_files removes files that are no longer needed from the file system.
     fn delete_obsolete_files(&self) -> Result<()> {
-        let files = self.vset.write().unwrap().live_files();
+        let files = self.vset.write().live_files();
         let filenames = self.opt.env.children(Path::new(&self.path))?;
         for name in filenames {
             if let Ok((num, typ)) = parse_file_name(&name) {
                 match typ {
                     FileType::Log => {
-                        if num >= self.vset.read().unwrap().log_num {
+                        if num >= self.vset.read().log_num {
                             continue;
                         }
                     }
                     FileType::Descriptor => {
-                        if num >= self.vset.read().unwrap().manifest_num {
+                        if num >= self.vset.read().manifest_num {
                             continue;
                         }
                     }
@@ -624,7 +623,7 @@ impl DBInner {
 
                 // If we're here, delete this file.
                 if typ == FileType::Table {
-                    let _ = self.cache.write().unwrap().evict(num);
+                    let _ = self.cache.write().evict(num);
                 }
                 log!(self.opt.log, "Deleting file type={:?} num={}", typ, num);
                 if let Err(e) = self.opt.env.delete(&self.path.join(&name)) {
@@ -640,7 +639,7 @@ impl DBInner {
         let lock_r = self.opt.env.lock(Path::new(&lock_file_name(&self.path)));
         match lock_r {
             Ok(lockfile) => {
-                self.core.lock().unwrap().file_lock = Some(lockfile);
+                self.core.lock().file_lock = Some(lockfile);
                 Ok(())
             }
             Err(ref e) if e.code == StatusCode::LockError => err(
@@ -653,14 +652,7 @@ impl DBInner {
 
     /// release_lock releases the lock file, if it's currently held.
     fn release_lock(&self) -> Result<()> {
-        // Runs on the Drop/close teardown path: recover a poisoned guard rather than panicking, so
-        // a prior panic-under-lock cannot escalate into a double-panic/abort during teardown.
-        let l = self
-            .core
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .file_lock
-            .take();
+        let l = self.core.lock().file_lock.take();
         if let Some(l) = l {
             self.opt.env.unlock(l)
         } else {
@@ -718,16 +710,16 @@ impl DBInner {
             }),
         });
 
-        let mut core = self.core.lock().unwrap();
+        let mut core = self.core.lock();
         core.writers.push_back(w.clone());
 
         // Wait until this writer is finished by a leader, or reaches the front of the queue.
-        while !w.inner.lock().unwrap().done && !Self::is_front(&core, &w) {
-            core = self.write_cv.wait(core).unwrap();
+        while !w.inner.lock().done && !Self::is_front(&core, &w) {
+            self.write_cv.wait(&mut core);
         }
-        if w.inner.lock().unwrap().done {
+        if w.inner.lock().done {
             // Finished as part of an earlier leader's group.
-            return w.inner.lock().unwrap().status.clone();
+            return w.inner.lock().status.clone();
         }
 
         // This writer is now the front of the queue -- it is the group leader.
@@ -742,7 +734,7 @@ impl DBInner {
             status = Err(e);
         } else {
             // Build the merged group batch, assign sequence numbers.
-            let seq_start = self.vset.read().unwrap().last_seq + 1;
+            let seq_start = self.vset.read().last_seq + 1;
             let (group, last_w, grouped) = self.build_batch_group(&core, &w);
             last_writer = last_w;
             let count = group.count() as u64;
@@ -765,7 +757,7 @@ impl DBInner {
                 status = group.insert_into_memtable(seq_start, &mem);
             }
 
-            core = self.core.lock().unwrap();
+            core = self.core.lock();
             if sync_error {
                 // A WAL fsync failed: the on-disk log state is indeterminate, so poison the DB the
                 // way the original does -- every subsequent write then fails
@@ -775,7 +767,7 @@ impl DBInner {
             if status.is_ok() {
                 // Advance last_seq ONLY after the whole group is in the memtable, and under the core
                 // lock, so a concurrent reader capturing last_seq never observes half a group.
-                self.vset.write().unwrap().last_seq += count;
+                self.vset.write().last_seq += count;
             }
         }
 
@@ -784,7 +776,7 @@ impl DBInner {
         loop {
             let ready = core.writers.pop_front().expect("writer queue underflow");
             if !Arc::ptr_eq(&ready, &w) {
-                let mut ri = ready.inner.lock().unwrap();
+                let mut ri = ready.inner.lock();
                 ri.done = true;
                 ri.status = status.clone();
             }
@@ -827,7 +819,7 @@ impl DBInner {
         leader: &Arc<Writer>,
     ) -> (WriteBatch, Arc<Writer>, bool) {
         let mut group = WriteBatch::new();
-        let leader_inner = leader.inner.lock().unwrap();
+        let leader_inner = leader.inner.lock();
         let mut size = leader_inner.batch.byte_size();
         group.append_batch(&leader_inner.batch);
         drop(leader_inner);
@@ -850,7 +842,7 @@ impl DBInner {
                 // Do not include a sync write into a batch handled by a non-sync write.
                 break;
             }
-            let wi = w.inner.lock().unwrap();
+            let wi = w.inner.lock();
             size += wi.batch.byte_size();
             if size > max_size {
                 // Do not make the batch too big.
@@ -874,7 +866,7 @@ impl DBInner {
     /// flag to route a sync fault through the background-error latch. A plain add_record failure
     /// (bool = false) surfaces to just this write.
     fn append_to_log(&self, bytes: &[u8], sync: bool) -> (Result<()>, bool) {
-        let mut ls = self.log.lock().unwrap();
+        let mut ls = self.log.lock();
         let log = ls.log.as_mut().expect("write() without an open log");
         if let Err(e) = log.add_record(bytes) {
             return (Err(e), false);
@@ -905,14 +897,14 @@ impl DBInner {
             }),
         });
 
-        let mut core = self.core.lock().unwrap();
+        let mut core = self.core.lock();
         core.writers.push_back(w.clone());
-        while !w.inner.lock().unwrap().done && !Self::is_front(&core, &w) {
-            core = self.write_cv.wait(core).unwrap();
+        while !w.inner.lock().done && !Self::is_front(&core, &w) {
+            self.write_cv.wait(&mut core);
         }
         // Barriers are never marked done by a leader (build_batch_group breaks at them), so at this
         // point we are the front writer.
-        debug_assert!(!w.inner.lock().unwrap().done);
+        debug_assert!(!w.inner.lock().done);
 
         // make_room_for_write with force=true rotates a non-empty memtable into `imm` (allocating a
         // new WAL) and schedules the background thread to flush it; it does NOT wait for the flush.
@@ -931,9 +923,7 @@ impl DBInner {
     /// does NOT compact the memtable, so data written since the last L0 flush stays recoverable only
     /// via the WAL. Used by `Drop` and by tests that specifically exercise WAL recovery.
     fn flush_wal(&self) -> Result<()> {
-        // Also on the Drop teardown path: tolerate a poisoned `log` mutex so teardown never
-        // double-panics.
-        let mut ls = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ls = self.log.lock();
         if let Some(ref mut log) = ls.log.as_mut() {
             log.flush()?;
         }
@@ -957,7 +947,7 @@ impl DBInner {
     /// shutdown). In `Inline`/`Manual` mode there is no thread to wait on, so it flushes `imm`
     /// INLINE on the calling thread under the driver lease. Callers must NOT hold the core lock.
     fn wait_for_imm_flushed(&self) -> Result<()> {
-        let mut core = self.core.lock().unwrap();
+        let mut core = self.core.lock();
         if self.opt.compaction_mode != CompactionMode::Background {
             // Inline/Manual: flush the frozen memtable ourselves (single-driver via the lease).
             core = self.acquire_driver_lease(core);
@@ -984,7 +974,7 @@ impl DBInner {
                 return Ok(());
             }
             self.maybe_schedule_compaction(&mut core);
-            core = self.bg_cv.wait(core).unwrap();
+            self.bg_cv.wait(&mut core);
         }
     }
 }
@@ -1002,7 +992,7 @@ impl DBInner {
         (
             core.mem.clone(),
             core.imm.clone(),
-            self.vset.read().unwrap().current(),
+            self.vset.read().current(),
         )
     }
 
@@ -1050,7 +1040,7 @@ impl DBInner {
         let mut result = None;
         let mut candidate = None;
         {
-            let v = current.read().unwrap();
+            let v = current.read();
             if let Ok(Some((value, stats))) = v.get(lkey.internal_key()) {
                 result = Some(value);
                 candidate = crate::db::version::charge_seek(stats);
@@ -1062,8 +1052,8 @@ impl DBInner {
         // background compaction. `get` is `&self`, but scheduling only sets a flag and notifies the
         // background thread; it never runs the compaction inline.
         if let Some((file, level)) = candidate {
-            current.write().unwrap().note_seek_compaction(file, level);
-            let mut core = self.core.lock().unwrap();
+            current.write().note_seek_compaction(file, level);
+            let mut core = self.core.lock();
             self.maybe_schedule_compaction(&mut core);
         }
         Ok(result)
@@ -1073,7 +1063,7 @@ impl DBInner {
     /// and performs the lookup at sequence `seq`.
     fn get_internal(&self, seq: SequenceNumber, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let (mem, imm, current) = {
-            let core = self.core.lock().unwrap();
+            let core = self.core.lock();
             self.capture(&core)
         };
         self.do_get(seq, key, &mem, &imm, &current)
@@ -1088,9 +1078,9 @@ impl DBInner {
     /// get is a simplified version of get_at(), translating errors to None.
     pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         let (seq, mem, imm, current) = {
-            let core = self.core.lock().unwrap();
+            let core = self.core.lock();
             // last_seq is read under the core lock so it is consistent with the captured mem/imm.
-            let seq = self.vset.read().unwrap().last_seq;
+            let seq = self.vset.read().last_seq;
             let (mem, imm, current) = self.capture(&core);
             (seq, mem, imm, current)
         };
@@ -1104,8 +1094,8 @@ impl DBInner {
     /// allocated Vec; the lookup itself still allocates internally for now.
     pub fn get_into(&self, key: &[u8], buf: &mut Vec<u8>) -> Result<bool> {
         let (seq, mem, imm, current) = {
-            let core = self.core.lock().unwrap();
-            let seq = self.vset.read().unwrap().last_seq;
+            let core = self.core.lock();
+            let seq = self.vset.read().last_seq;
             let (mem, imm, current) = self.capture(&core);
             (seq, mem, imm, current)
         };
@@ -1131,7 +1121,7 @@ impl DBInner {
     /// corresponding user data size. Also, the sizes only reflect on-disk SSTable data; keys
     /// that exist solely in the memtable will not contribute to the returned sizes.
     pub fn get_approximate_sizes(&self, ranges: &[(&[u8], &[u8])]) -> Vec<u64> {
-        let vset = self.vset.read().unwrap();
+        let vset = self.vset.read();
         let current = vset.current();
         ranges
             .iter()
@@ -1164,7 +1154,7 @@ impl DBInner {
     /// may not appear).
     pub fn new_iter_at(&self, ss: Snapshot) -> Result<DBIterator> {
         let (merge, version) = {
-            let core = self.core.lock().unwrap();
+            let core = self.core.lock();
             self.merge_iterators(&core)?
         };
         Ok(DBIterator::new(
@@ -1196,9 +1186,9 @@ impl DBInner {
         }
 
         // Add iterators for table files.
-        let current = self.vset.read().unwrap().current();
+        let current = self.vset.read().current();
         {
-            let v = current.read().unwrap();
+            let v = current.read();
             iters.extend(v.new_iters()?);
         }
 
@@ -1212,9 +1202,9 @@ impl DBInner {
     /// Returns a snapshot at the current state. It can be used to retrieve entries from the
     /// database as they were at an earlier point in time.
     pub fn get_snapshot(&self) -> Snapshot {
-        let mut core = self.core.lock().unwrap();
+        let mut core = self.core.lock();
         // last_seq under the core lock is consistent with concurrent writers' visibility.
-        let seq = self.vset.read().unwrap().last_seq;
+        let seq = self.vset.read().last_seq;
         core.snaps.new_snapshot(seq)
     }
 }
@@ -1230,8 +1220,8 @@ impl DBInner {
     /// candidate, SCHEDULES a background compaction. The detached DBIterator uses the same
     /// underlying VersionSet::record_read_sample, and schedules through this same path.
     pub fn record_read_sample(&self, k: InternalKey<'_>) {
-        if self.vset.read().unwrap().record_read_sample(k) {
-            let mut core = self.core.lock().unwrap();
+        if self.vset.read().record_read_sample(k) {
+            let mut core = self.core.lock();
             self.maybe_schedule_compaction(&mut core);
         }
     }
@@ -1243,7 +1233,7 @@ impl DBInner {
     /// num_level_0_files returns the number of files currently in level 0 of the current version.
     /// Used to drive L0 write throttling (slowdown/stop triggers).
     fn num_level_0_files(&self) -> usize {
-        self.current().read().unwrap().num_level_files(0)
+        self.current().read().num_level_files(0)
     }
 
     /// make_room_for_write ensures there is room for a new write. It applies L0 backpressure and,
@@ -1298,7 +1288,7 @@ impl DBInner {
                 // lock around the sleep.
                 drop(core);
                 self.opt.env.sleep_for(1000);
-                core = self.core.lock().unwrap();
+                core = self.core.lock();
                 allow_delay = false;
                 continue;
             }
@@ -1317,7 +1307,7 @@ impl DBInner {
                     // A previous memtable is still being flushed by the background thread. Wait.
                     log!(self.opt.log, "Current memtable full; waiting for flush...");
                     self.maybe_schedule_compaction(&mut core);
-                    core = self.bg_cv.wait(core).unwrap();
+                    self.bg_cv.wait(&mut core);
                     continue;
                 }
                 // Inline/Manual: no thread -- flush the frozen memtable to L0 on this thread, under
@@ -1336,7 +1326,7 @@ impl DBInner {
                     // Too many L0 files; wait for the background thread to compact some away.
                     log!(self.opt.log, "Too many L0 files; waiting...");
                     self.maybe_schedule_compaction(&mut core);
-                    core = self.bg_cv.wait(core).unwrap();
+                    self.bg_cv.wait(&mut core);
                     continue;
                 }
                 // Inline: drive automatic compactions on this thread until L0 drops back under the
@@ -1347,7 +1337,7 @@ impl DBInner {
                 while core.bg_error.is_none()
                     && !core.shutting_down
                     && self.num_level_0_files() >= L0_STOP_WRITES_TRIGGER
-                    && self.vset.read().unwrap().needs_compaction()
+                    && self.vset.read().needs_compaction()
                 {
                     core = self.background_compaction(core);
                     rounds += 1;
@@ -1360,7 +1350,7 @@ impl DBInner {
             }
 
             // Switch to a new memtable and schedule a background compaction of the old one.
-            let logn = self.vset.write().unwrap().new_file_number();
+            let logn = self.vset.write().new_file_number();
             let logf = self
                 .opt
                 .env
@@ -1369,7 +1359,7 @@ impl DBInner {
             match logf {
                 Ok(log) => {
                     {
-                        let mut ls = self.log.lock().unwrap();
+                        let mut ls = self.log.lock();
                         ls.log = Some(LogWriter::new(BufWriter::new(log)));
                         ls.log_num = Some(logn);
                     }
@@ -1395,7 +1385,7 @@ impl DBInner {
                     continue;
                 }
                 Err(e) => {
-                    self.vset.write().unwrap().reuse_file_number(logn);
+                    self.vset.write().reuse_file_number(logn);
                     return (core, Err(e));
                 }
             }
@@ -1417,8 +1407,7 @@ impl DBInner {
             return;
         }
         let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
-        let needs =
-            core.imm.is_some() || manual_pending || self.vset.read().unwrap().needs_compaction();
+        let needs = core.imm.is_some() || manual_pending || self.vset.read().needs_compaction();
         if !needs {
             return;
         }
@@ -1438,7 +1427,7 @@ impl DBInner {
         mut core: MutexGuard<'a, DbCore>,
     ) -> MutexGuard<'a, DbCore> {
         while core.bg_compaction_scheduled && !core.shutting_down {
-            core = self.bg_cv.wait(core).unwrap();
+            self.bg_cv.wait(&mut core);
         }
         core.bg_compaction_scheduled = true;
         core
@@ -1467,9 +1456,7 @@ impl DBInner {
                 break;
             }
             let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
-            let more = core.imm.is_some()
-                || manual_pending
-                || self.vset.read().unwrap().needs_compaction();
+            let more = core.imm.is_some() || manual_pending || self.vset.read().needs_compaction();
             if !more {
                 break;
             }
@@ -1493,10 +1480,10 @@ impl DBInner {
     /// then re-checks for more work (cascading compactions) and signals waiters. It exits when
     /// `shutting_down` is set.
     fn background_loop(&self) {
-        let mut core = self.core.lock().unwrap();
+        let mut core = self.core.lock();
         loop {
             while !core.shutting_down && !core.bg_compaction_scheduled {
-                core = self.bg_cv.wait(core).unwrap();
+                self.bg_cv.wait(&mut core);
             }
             if core.shutting_down {
                 return;
@@ -1542,10 +1529,10 @@ impl DBInner {
             return self.bg_manual_compaction(core);
         }
         // Automatic compaction.
-        if !self.vset.read().unwrap().needs_compaction() {
+        if !self.vset.read().needs_compaction() {
             return core;
         }
-        let c = self.vset.write().unwrap().pick_compaction();
+        let c = self.vset.write().pick_compaction();
         match c {
             Some(c) => self.run_compaction_bg(core, c),
             None => core,
@@ -1565,11 +1552,7 @@ impl DBInner {
                 let m = core.manual.as_ref().unwrap();
                 (m.level, m.begin.clone(), m.end.clone())
             };
-            let c = self
-                .vset
-                .write()
-                .unwrap()
-                .compact_range(level, &begin, &end);
+            let c = self.vset.write().compact_range(level, &begin, &end);
             match c {
                 Some(c) => break c,
                 None => {
@@ -1617,7 +1600,7 @@ impl DBInner {
             return core;
         }
         let smallest = if core.snaps.empty() {
-            self.vset.read().unwrap().last_seq
+            self.vset.read().last_seq
         } else {
             core.snaps.oldest()
         };
@@ -1628,7 +1611,7 @@ impl DBInner {
         drop(core);
         let work = self.do_compaction_work(&mut state, true);
         let output_nums: Vec<FileNum> = state.outputs.iter().map(|o| o.num).collect();
-        let mut core = self.core.lock().unwrap();
+        let mut core = self.core.lock();
 
         match work {
             Ok(stats) => {
@@ -1640,7 +1623,7 @@ impl DBInner {
                     log!(
                         self.opt.log,
                         "Compaction finished: {}",
-                        self.vset.read().unwrap().current_summary()
+                        self.vset.read().current_summary()
                     );
                     // Outputs are now referenced by the installed version; clear their in-flight
                     // markers before delete_obsolete_files so live_files reflects the real state.
@@ -1670,20 +1653,20 @@ impl DBInner {
         debug_assert!(core.imm.is_some());
         // Clone the frozen imm handle (shares storage) WITHOUT removing it from core.imm.
         let imm = core.imm.clone().unwrap();
-        let base = self.vset.read().unwrap().current();
+        let base = self.vset.read().current();
 
         // Release the core lock for the L0 table build (file I/O).
         drop(core);
         let mut ve = VersionEdit::new();
-        let write_result = self.write_l0_table(&imm, &mut ve, Some(&base.read().unwrap()));
+        let write_result = self.write_l0_table(&imm, &mut ve, Some(&base.read()));
 
-        let mut core = self.core.lock().unwrap();
+        let mut core = self.core.lock();
         match write_result {
             Ok(Some((level, stats, num))) => {
                 Self::add_stats(&mut core, level, stats);
-                let logn = self.log.lock().unwrap().log_num.unwrap_or(0);
+                let logn = self.log.lock().log_num.unwrap_or(0);
                 ve.set_log_num(logn);
-                if let Err(e) = self.vset.write().unwrap().log_and_apply(ve) {
+                if let Err(e) = self.vset.write().log_and_apply(ve) {
                     self.clear_pending_outputs(&[num]);
                     self.record_background_error(&mut core, e);
                     return core;
@@ -1724,11 +1707,7 @@ impl DBInner {
         // Bind the result to a local so the vset write guard (a temporary) is released BEFORE the
         // `current_summary()` read below -- otherwise the write lock would still be held across the
         // match arms and the read would deadlock on the same RwLock.
-        let r = self
-            .vset
-            .write()
-            .unwrap()
-            .log_and_apply(compaction.into_edit());
+        let r = self.vset.write().log_and_apply(compaction.into_edit());
         match r {
             Err(e) => {
                 log!(self.opt.log, "trivial move failed: {}", e);
@@ -1746,7 +1725,7 @@ impl DBInner {
                 log!(
                     self.opt.log,
                     "Summary: {}",
-                    self.vset.read().unwrap().current_summary()
+                    self.vset.read().current_summary()
                 );
                 Ok(())
             }
@@ -1757,7 +1736,7 @@ impl DBInner {
     /// `&self` entry point used by `open` (before the background thread exists) and by unit tests
     /// that poke compaction state and expect deterministic, immediate results.
     fn maybe_do_compaction(&self) -> Result<()> {
-        let mut core = self.core.lock().unwrap();
+        let mut core = self.core.lock();
         self.maybe_do_compaction_locked(&mut core)
     }
 
@@ -1770,8 +1749,8 @@ impl DBInner {
         }
         // After compacting a memtable into an L0 file, it is possible that the L0 files need to be
         // merged and promoted.
-        if self.vset.read().unwrap().needs_compaction() {
-            let c = self.vset.write().unwrap().pick_compaction();
+        if self.vset.read().needs_compaction() {
+            let c = self.vset.write().pick_compaction();
             if let Some(c) = c {
                 self.start_compaction(core, c)
             } else {
@@ -1795,8 +1774,8 @@ impl DBInner {
     pub fn compact_range(&self, from: &[u8], to: &[u8]) -> Result<()> {
         let mut max_level = 1;
         {
-            let v = self.vset.read().unwrap().current();
-            let v = v.read().unwrap();
+            let v = self.vset.read().current();
+            let v = v.read();
             for l in 1..NUM_LEVELS - 1 {
                 if v.overlap_in_level(l, from, to) {
                     max_level = l;
@@ -1822,7 +1801,7 @@ impl DBInner {
             // Inline/Manual: drive the manual compaction on this thread. Take the driver lease
             // BEFORE installing the manual request so the single slot is ours exclusively, then run
             // background_compaction rounds until it flushes any `imm` and reports the manual done.
-            let core = self.core.lock().unwrap();
+            let core = self.core.lock();
             let mut core = self.acquire_driver_lease(core);
             let id = core.next_manual_id;
             core.next_manual_id = core.next_manual_id.wrapping_add(1);
@@ -1857,7 +1836,7 @@ impl DBInner {
             return result;
         }
 
-        let mut core = self.core.lock().unwrap();
+        let mut core = self.core.lock();
         // The single `core.manual` slot must be shared by concurrent callers. Mirror the
         // original: WAIT until the slot is free (idle) before installing our own request,
         // and only ever clear the slot when it still holds OUR request (request-identity check via
@@ -1880,7 +1859,7 @@ impl DBInner {
                         break Ok(());
                     }
                     // Ours is still running; wait for the background thread to make progress.
-                    core = self.bg_cv.wait(core).unwrap();
+                    self.bg_cv.wait(&mut core);
                 }
                 // The slot is idle: install our request and kick the background thread.
                 None => {
@@ -1896,7 +1875,7 @@ impl DBInner {
                 }
                 // Another caller's request occupies the slot; wait for it to free.
                 Some(_) => {
-                    core = self.bg_cv.wait(core).unwrap();
+                    self.bg_cv.wait(&mut core);
                 }
             }
         };
@@ -1925,7 +1904,7 @@ impl DBInner {
     ///     and no further compaction needed).
     pub fn maybe_compact(&self) -> Result<()> {
         if self.opt.compaction_mode != CompactionMode::Background {
-            let core = self.core.lock().unwrap();
+            let core = self.core.lock();
             let core = self.drive_compactions_to_quiescence(core);
             if let Some(e) = &core.bg_error {
                 return Err(e.clone());
@@ -1939,7 +1918,7 @@ impl DBInner {
         // Background: schedule and wait for the background thread to reach quiescence. We never
         // install inline here -- the single-driver invariant forbids running compaction concurrently
         // with the background thread.
-        let mut core = self.core.lock().unwrap();
+        let mut core = self.core.lock();
         loop {
             if let Some(e) = &core.bg_error {
                 return Err(e.clone());
@@ -1951,14 +1930,14 @@ impl DBInner {
             let busy = core.bg_compaction_scheduled
                 || core.imm.is_some()
                 || manual_pending
-                || self.vset.read().unwrap().needs_compaction();
+                || self.vset.read().needs_compaction();
             if !busy {
                 return Ok(());
             }
             // Make sure the background thread is actually working on the outstanding backlog, then
             // wait for it to signal progress.
             self.maybe_schedule_compaction(&mut core);
-            core = self.bg_cv.wait(core).unwrap();
+            self.bg_cv.wait(&mut core);
         }
     }
 
@@ -1970,7 +1949,7 @@ impl DBInner {
             self.apply_trivial_move(compaction)
         } else {
             let smallest = if core.snaps.empty() {
-                self.vset.read().unwrap().last_seq
+                self.vset.read().last_seq
             } else {
                 core.snaps.oldest()
             };
@@ -1996,7 +1975,7 @@ impl DBInner {
                     log!(
                         self.opt.log,
                         "Compaction finished: {}",
-                        self.vset.read().unwrap().current_summary()
+                        self.vset.read().current_summary()
                     );
                     self.delete_obsolete_files()
                 }
@@ -2014,7 +1993,7 @@ impl DBInner {
 
         let imm = core.imm.take().unwrap();
         let mut pending_l0 = None;
-        match self.write_l0_table(&imm, &mut ve, Some(&base.read().unwrap())) {
+        match self.write_l0_table(&imm, &mut ve, Some(&base.read())) {
             Err(e) => {
                 core.imm = Some(imm);
                 return Err(e);
@@ -2025,9 +2004,9 @@ impl DBInner {
             }
             Ok(None) => {}
         }
-        let logn = self.log.lock().unwrap().log_num.unwrap_or(0);
+        let logn = self.log.lock().log_num.unwrap_or(0);
         ve.set_log_num(logn);
-        let applied = self.vset.write().unwrap().log_and_apply(ve);
+        let applied = self.vset.write().log_and_apply(ve);
         if let Some(num) = pending_l0 {
             self.clear_pending_outputs(&[num]);
         }
@@ -2050,7 +2029,7 @@ impl DBInner {
     ) -> Result<Option<(usize, CompactionStats, FileNum)>> {
         let start_ts = self.opt.env.micros();
         let num = {
-            let mut vset = self.vset.write().unwrap();
+            let mut vset = self.vset.write();
             let num = vset.new_file_number();
             // Protect the L0 table while it is being written from a concurrent
             // delete_obsolete_files.
@@ -2070,11 +2049,11 @@ impl DBInner {
         // Wrote empty table.
         if fmd.size == 0 {
             self.clear_pending_outputs(&[num]);
-            self.vset.write().unwrap().reuse_file_number(num);
+            self.vset.write().reuse_file_number(num);
             return Ok(None);
         }
 
-        let cache_result = self.cache.write().unwrap().get_table(num);
+        let cache_result = self.cache.write().get_table(num);
         if let Err(e) = cache_result {
             log!(
                 self.opt.log,
@@ -2118,14 +2097,8 @@ impl DBInner {
     /// the compaction's stats; the caller adds them to `cstats` under the core lock.
     fn do_compaction_work(&self, cs: &mut CompactionState, bg: bool) -> Result<CompactionStats> {
         {
-            let current = self.vset.read().unwrap().current();
-            assert!(
-                current
-                    .read()
-                    .unwrap()
-                    .num_level_files(cs.compaction.level())
-                    > 0
-            );
+            let current = self.vset.read().current();
+            assert!(current.read().num_level_files(cs.compaction.level()) > 0);
             assert!(cs.builder.is_none());
         }
         let start_ts = self.opt.env.micros();
@@ -2138,11 +2111,7 @@ impl DBInner {
             cs.compaction.level() + 1
         );
 
-        let mut input = self
-            .vset
-            .read()
-            .unwrap()
-            .make_input_iterator(&cs.compaction)?;
+        let mut input = self.vset.read().make_input_iterator(&cs.compaction)?;
         input.seek_to_first();
 
         let mut last_seq_for_key = MAX_SEQUENCE_NUMBER;
@@ -2159,7 +2128,7 @@ impl DBInner {
                 since_check += 1;
                 if since_check >= 1024 {
                     since_check = 0;
-                    let mut core = self.core.lock().unwrap();
+                    let mut core = self.core.lock();
                     if core.shutting_down {
                         // Abort a long compaction promptly so Drop's join doesn't wait behind it.
                         return err(
@@ -2222,7 +2191,7 @@ impl DBInner {
 
             if cs.builder.is_none() {
                 let fnum = {
-                    let mut vset = self.vset.write().unwrap();
+                    let mut vset = self.vset.write();
                     let fnum = vset.new_file_number();
                     // Protect this output file from delete_obsolete_files while it is being written
                     // (e.g. by a mid-compaction memtable flush on this same thread).
@@ -2293,7 +2262,7 @@ impl DBInner {
         if entries > 0 {
             // Verify that table can be used. (Separating get_table() because borrowing in an if
             // let expression is dangerous).
-            let r = self.cache.write().unwrap().get_table(output_num);
+            let r = self.cache.write().get_table(output_num);
             if let Err(e) = r {
                 log!(self.opt.log, "New table can't be read: {}", e);
                 return Err(e);
@@ -2324,10 +2293,7 @@ impl DBInner {
         for output in &cs.outputs {
             cs.compaction.edit().add_file(level + 1, output.clone());
         }
-        self.vset
-            .write()
-            .unwrap()
-            .log_and_apply(cs.compaction.into_edit())
+        self.vset.write().log_and_apply(cs.compaction.into_edit())
     }
 }
 
@@ -2338,10 +2304,7 @@ impl Drop for DB {
         // long compaction (do_compaction_work bg check), so the join never waits behind a huge
         // compaction.
         {
-            // Teardown must not double-panic: if another thread panicked while holding `core`, the
-            // mutex is poisoned. Recover the guard (into_inner) instead of unwrapping, so Drop can
-            // still signal shutdown rather than turning a prior panic into a process abort.
-            let mut core = self.inner.core.lock().unwrap_or_else(|e| e.into_inner());
+            let mut core = self.inner.core.lock();
             core.shutting_down = true;
         }
         self.inner.bg_cv.notify_all();
@@ -2751,7 +2714,7 @@ fn scan_table(
     let file_size = opt.env.size_of(Path::new(&fname))?;
 
     // Open the table through the cache and iterate.
-    let tbl = cache.write().unwrap().get_table(num)?;
+    let tbl = cache.write().get_table(num)?;
     let mut iter = tbl.iter();
 
     let mut smallest: Option<Vec<u8>> = None;
@@ -2841,7 +2804,7 @@ pub mod testutil {
 
         for l in 0..NUM_LEVELS {
             for f in &v.files[l] {
-                ve.add_file(l, f.read().unwrap().clone());
+                ve.add_file(l, f.read().clone());
             }
         }
 
@@ -2858,12 +2821,12 @@ pub mod testutil {
     /// set_file_to_compact ensures that the specified table file will be compacted next.
     pub fn set_file_to_compact(db: &mut DB, num: FileNum) {
         let v = db.current();
-        let mut v = v.write().unwrap();
+        let mut v = v.write();
 
         let mut ftc = None;
         for l in 0..NUM_LEVELS {
             for f in &v.files[l] {
-                if f.read().unwrap().num == num {
+                if f.read().num == num {
                     ftc = Some((f.clone(), l));
                 }
             }
@@ -2882,12 +2845,12 @@ mod tests {
     use super::testutil::{build_db, set_file_to_compact};
     use super::*;
 
-    use crate::util::error::Status;
-    use crate::util::key_types::LookupKey;
+    use crate::db::version::testutil::make_version;
     use crate::env::mem_env::MemEnv;
     use crate::options;
+    use crate::util::error::Status;
+    use crate::util::key_types::LookupKey;
     use crate::util::test_util::LdbIteratorIter;
-    use crate::db::version::testutil::make_version;
 
     #[test]
     fn test_db_impl_open_info_log() {
@@ -2942,7 +2905,7 @@ mod tests {
     /// then assert on the resulting state.
     fn wait_for_quiescence(db: &DB, timeout_ms: u64) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-        let mut core = db.core.lock().unwrap();
+        let mut core = db.core.lock();
         loop {
             if !core.bg_compaction_scheduled && core.imm.is_none() {
                 return true;
@@ -2951,8 +2914,7 @@ mod tests {
             if now >= deadline {
                 return false;
             }
-            let (g, res) = db.bg_cv.wait_timeout(core, deadline - now).unwrap();
-            core = g;
+            let res = db.bg_cv.wait_for(&mut core, deadline - now);
             if res.timed_out() && core.bg_compaction_scheduled {
                 // fall through to re-check at loop top
             }
@@ -3086,12 +3048,11 @@ mod tests {
             assert!(env.exists(&Path::new("db").join("000004.log")).unwrap());
             // Check that entry exists and is correct. Phew, long call chain!
             let current = db.current();
-            log!(opt.log, "files: {:?}", current.read().unwrap().files);
+            log!(opt.log, "files: {:?}", current.read().files);
             assert_eq!(
                 b"def",
                 current
                     .write()
-                    .unwrap()
                     .get(LookupKey::new(b"abc", 1).internal_key())
                     .unwrap()
                     .unwrap()
@@ -3130,7 +3091,7 @@ mod tests {
             // 000004 should be reused, no new log file should be created.
             assert!(!env.exists(&Path::new("db").join("000006.log")).unwrap());
             // Log is reused, so memtable should contain last written entry from above.
-            let core = db.core.lock().unwrap();
+            let core = db.core.lock();
             assert_eq!(1, core.mem.len());
             assert_eq!(
                 b"def",
@@ -3334,14 +3295,14 @@ mod tests {
         // On MemEnv sync() is a no-op success, so this exercises the wiring (and
         // the WritableFile::sync trait object dispatch) rather than real fsync.
         let db = build_db().0;
-        let seq_before = db.vset.read().unwrap().last_seq;
+        let seq_before = db.vset.read().last_seq;
 
         let mut wb = WriteBatch::new();
         wb.put(b"sync-key", b"sync-val");
         // sync = true takes the log.sync() branch in write().
         db.write(wb, true).unwrap();
 
-        assert_eq!(db.vset.read().unwrap().last_seq, seq_before + 1);
+        assert_eq!(db.vset.read().last_seq, seq_before + 1);
         assert_eq!(b"sync-val", db.get(b"sync-key").unwrap().as_slice());
     }
 
@@ -3349,7 +3310,7 @@ mod tests {
     fn test_db_impl_get_from_table_with_snapshot() {
         let db = build_db().0;
 
-        assert_eq!(30, db.vset.read().unwrap().last_seq);
+        assert_eq!(30, db.vset.read().last_seq);
 
         // seq = 31
         db.put(b"xyy", b"123").unwrap();
@@ -3426,11 +3387,10 @@ mod tests {
         // Exhaust allowed_seeks on every file so the first charge marks a candidate.
         {
             let v = db.current();
-            let v = v.read().unwrap();
+            let v = v.read();
             for l in 0..NUM_LEVELS {
                 for f in &v.files[l] {
                     f.read()
-                        .unwrap()
                         .allowed_seeks
                         .store(0, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -3449,8 +3409,8 @@ mod tests {
         );
 
         // After the background compaction the marked candidate has been consumed.
-        assert!(!db.current().read().unwrap().file_to_compact.is_some());
-        assert!(!db.vset.read().unwrap().needs_compaction());
+        assert!(!db.current().read().file_to_compact.is_some());
+        assert!(!db.vset.read().needs_compaction());
     }
 
     #[test]
@@ -3462,7 +3422,7 @@ mod tests {
         db.put(b"ab0", b"xyz").unwrap();
         db.put(b"abz", b"xyz").unwrap();
         {
-            let mut core = db.core.lock().unwrap();
+            let mut core = db.core.lock();
             assert_eq!(4, core.mem.len());
             let imm = mem::replace(&mut core.mem, MemTable::new(db.opt.cmp.clone()));
             core.imm = Some(imm);
@@ -3481,7 +3441,7 @@ mod tests {
 
         {
             let v = db.current();
-            let mut v = v.write().unwrap();
+            let mut v = v.write();
             v.file_to_compact = Some(v.files[2][0].clone());
             v.file_to_compact_lvl = 2;
         }
@@ -3490,7 +3450,7 @@ mod tests {
 
         {
             let v = db.current();
-            let v = v.write().unwrap();
+            let v = v.write();
             assert_eq!(1, v.files[3].len());
         }
     }
@@ -3512,7 +3472,7 @@ mod tests {
             db.put(k.as_bytes(), b"value").unwrap();
             // L0 must never blow past the stop trigger by more than a small slack (a single write
             // can add one file before backpressure runs on the next write).
-            let l0 = db.current().read().unwrap().num_level_files(0);
+            let l0 = db.current().read().num_level_files(0);
             assert!(
                 l0 <= super::L0_STOP_WRITES_TRIGGER + 1,
                 "L0 grew unbounded: {} files",
@@ -3539,19 +3499,19 @@ mod tests {
         let db = DB::new("db", opt);
 
         // Fill up memtable.
-        db.core.lock().unwrap().mem = build_memtable();
+        db.core.lock().mem = build_memtable();
 
         // Trigger a memtable rotation. make_room_for_write does not flush synchronously -- it
         // rotates `mem` into `imm` and schedules the background thread. This DB was built with
         // `DB::new`, which has NO background thread, so drive the flush synchronously via
         // maybe_do_compaction instead.
         {
-            let core = db.core.lock().unwrap();
+            let core = db.core.lock();
             let (_core, r) = db.make_room_for_write(core, true);
             r.unwrap();
         }
         db.maybe_do_compaction().unwrap();
-        assert_eq!(0, db.core.lock().unwrap().mem.len());
+        assert_eq!(0, db.core.lock().mem.len());
         assert!(db
             .opt
             .env
@@ -3571,8 +3531,7 @@ mod tests {
         );
         assert_eq!(
             7,
-            LdbIteratorIter::wrap(&mut db.cache.write().unwrap().get_table(3).unwrap().iter())
-                .count()
+            LdbIteratorIter::wrap(&mut db.cache.write().get_table(3).unwrap().iter()).count()
         );
     }
 
@@ -3581,8 +3540,8 @@ mod tests {
         let db = build_db().0;
         {
             let v = db.current();
-            v.write().unwrap().compaction_score = Some(2.0);
-            v.write().unwrap().compaction_level = Some(1);
+            v.write().compaction_score = Some(2.0);
+            v.write().compaction_level = Some(1);
         }
         // `v` must be dropped before compacting: holding a Shared<Version> legitimately keeps that
         // version's files alive, so 000003.ldb would not be deleted while a strong reference to the
@@ -3610,8 +3569,8 @@ mod tests {
 
         // New current version.
         let v = db.current();
-        assert_eq!(0, v.read().unwrap().files[1].len());
-        assert_eq!(2, v.read().unwrap().files[2].len());
+        assert_eq!(0, v.read().files[1].len());
+        assert_eq!(2, v.read().files[2].len());
     }
 
     #[test]
@@ -3623,8 +3582,8 @@ mod tests {
         v.file_to_compact_lvl = 2;
 
         let db = DB::new("db", opt.clone());
-        db.vset.write().unwrap().add_version(v);
-        db.vset.write().unwrap().next_file_num = 10;
+        db.vset.write().add_version(v);
+        db.vset.write().next_file_num = 10;
 
         db.maybe_do_compaction().unwrap();
 
@@ -3638,8 +3597,8 @@ mod tests {
         );
 
         let v = db.current();
-        assert_eq!(1, v.read().unwrap().files[2].len());
-        assert_eq!(3, v.read().unwrap().files[3].len());
+        assert_eq!(1, v.read().files[2].len());
+        assert_eq!(3, v.read().files[3].len());
     }
 
     #[test]
@@ -4238,7 +4197,7 @@ mod tests {
 
         // last_seq accounts for exactly one entry per put -- no gaps, no double counts.
         let total = threads * per_thread;
-        assert_eq!(db.vset.read().unwrap().last_seq, total);
+        assert_eq!(db.vset.read().last_seq, total);
     }
 
     // Mixed concurrent readers and writers on a shared Arc<DB>. Two writer threads and two
@@ -4329,9 +4288,9 @@ mod tests {
         }
 
         // All entries accounted for.
-        assert_eq!(db.vset.read().unwrap().last_seq, threads * per_thread);
+        assert_eq!(db.vset.read().last_seq, threads * per_thread);
         // Grouping actually happened under contention.
-        let grouped = db.core.lock().unwrap().grouped_commits;
+        let grouped = db.core.lock().grouped_commits;
         assert!(
             grouped > 0,
             "expected at least one grouped commit, got {}",
@@ -4447,7 +4406,7 @@ mod tests {
 
         // Latch a background error directly (test-only; same field RecordBackgroundError sets).
         {
-            let mut core = db.core.lock().unwrap();
+            let mut core = db.core.lock();
             core.bg_error = Some(Status::new(StatusCode::IOError, "injected bg failure"));
         }
 
@@ -4643,13 +4602,13 @@ mod tests {
             db.put(k.as_bytes(), b"v").unwrap();
         }
         // Data is in the memtable, not yet on disk.
-        assert!(db.core.lock().unwrap().mem.len() > 0);
+        assert!(db.core.lock().mem.len() > 0);
 
         db.flush().unwrap();
 
         // The memtable has been drained to L0 and no imm is pending.
-        assert_eq!(0, db.core.lock().unwrap().mem.len());
-        assert!(db.core.lock().unwrap().imm.is_none());
+        assert_eq!(0, db.core.lock().mem.len());
+        assert!(db.core.lock().imm.is_none());
 
         // At least one SSTable file exists on disk now.
         let table_files = db
@@ -4710,7 +4669,7 @@ mod tests {
         for i in 0..n {
             let k = format!("key{:04}", i);
             db.put(k.as_bytes(), b"value").unwrap();
-            let l0 = db.current().read().unwrap().num_level_files(0);
+            let l0 = db.current().read().num_level_files(0);
             assert!(
                 l0 <= L0_STOP_WRITES_TRIGGER + 1,
                 "L0 grew unbounded in Inline mode: {} files",
@@ -4742,14 +4701,14 @@ mod tests {
             }
             db.flush().unwrap();
             // After an inline flush, imm is drained and the memtable is empty.
-            assert_eq!(0, db.core.lock().unwrap().mem.len());
-            assert!(db.core.lock().unwrap().imm.is_none());
+            assert_eq!(0, db.core.lock().mem.len());
+            assert!(db.core.lock().imm.is_none());
 
             db.put(b"zzz", b"late").unwrap();
             db.compact_range(b"k0000", b"k0049").unwrap();
             // maybe_compact runs to quiescence inline.
             db.maybe_compact().unwrap();
-            assert!(!db.vset.read().unwrap().needs_compaction());
+            assert!(!db.vset.read().needs_compaction());
 
             for i in 0..50u64 {
                 let k = format!("k{:04}", i);
@@ -4776,7 +4735,7 @@ mod tests {
         let db = DB::open("inline_bg_error", inline_opts()).unwrap();
         db.put(b"before", b"ok").unwrap();
         {
-            let mut core = db.core.lock().unwrap();
+            let mut core = db.core.lock();
             core.bg_error = Some(Status::new(StatusCode::IOError, "injected inline failure"));
         }
         let r = db.put(b"after", b"nope");
@@ -4813,7 +4772,7 @@ mod tests {
             db.put(k, v.as_bytes()).unwrap();
         }
         // L0 was allowed to grow past the stop trigger (no throttling in Manual mode).
-        let l0_before = db.current().read().unwrap().num_level_files(0);
+        let l0_before = db.current().read().num_level_files(0);
         assert!(
             l0_before > L0_STOP_WRITES_TRIGGER,
             "expected L0 to exceed the stop trigger in Manual mode, got {}",
@@ -4833,8 +4792,8 @@ mod tests {
 
         // The user drives compaction to quiescence.
         db.maybe_compact().unwrap();
-        assert!(!db.vset.read().unwrap().needs_compaction());
-        let l0_after = db.current().read().unwrap().num_level_files(0);
+        assert!(!db.vset.read().needs_compaction());
+        let l0_after = db.current().read().num_level_files(0);
         assert!(
             l0_after < l0_before,
             "maybe_compact should have reduced L0: {} -> {}",
@@ -4904,11 +4863,11 @@ mod tests {
         // Final drain to full quiescence.
         db.maybe_compact().unwrap();
         {
-            let core = db.core.lock().unwrap();
+            let core = db.core.lock();
             assert!(!core.bg_compaction_scheduled);
             assert!(core.imm.is_none());
         }
-        assert!(!db.vset.read().unwrap().needs_compaction());
+        assert!(!db.vset.read().needs_compaction());
 
         for i in 0..300u64 {
             let k = format!("k{:06}", i);
@@ -4949,13 +4908,7 @@ mod tests {
         assert!(db.bg_thread.is_some(), "build_db uses Background mode");
         assert_eq!(
             2,
-            db.vset
-                .read()
-                .unwrap()
-                .current()
-                .read()
-                .unwrap()
-                .num_level_files(0),
+            db.vset.read().current().read().num_level_files(0),
             "fixture should start with exactly the 2 known L0 files"
         );
 
@@ -4977,13 +4930,7 @@ mod tests {
 
         assert_eq!(
             0,
-            db.vset
-                .read()
-                .unwrap()
-                .current()
-                .read()
-                .unwrap()
-                .num_level_files(0),
+            db.vset.read().current().read().num_level_files(0),
             "both compact_range calls reported success, but the L0-overlapping range's files \
              were never compacted away -- core.manual was clobbered by the concurrent caller"
         );

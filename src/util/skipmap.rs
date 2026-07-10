@@ -1,12 +1,14 @@
-use crate::util::cmp::{Cmp, MemtableKeyCmp};
 use crate::rand::rngs::StdRng;
 use crate::rand::{RngCore, SeedableRng};
+use crate::util::cmp::{Cmp, MemtableKeyCmp};
 use crate::util::types::LdbIterator;
 
 use std::cmp::Ordering;
 use std::mem::size_of;
 use std::sync::atomic::{self, AtomicPtr, AtomicUsize};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 const MAX_HEIGHT: usize = 12;
 const BRANCHING_FACTOR: u32 = 4;
@@ -324,7 +326,7 @@ impl InnerSkipMap {
         assert!(!key.is_empty());
 
         // Acquire the single-writer lock; also gives us the RNG.
-        let mut rand = self.writer.lock().unwrap();
+        let mut rand = self.writer.lock();
 
         // Levels above the current height default to head.
         let mut prev: [*mut Node; MAX_HEIGHT] = [self.head; MAX_HEIGHT];
@@ -479,8 +481,8 @@ impl LdbIterator for SkipMapIter {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::util::cmp::MemtableKeyCmp;
     use crate::options;
+    use crate::util::cmp::MemtableKeyCmp;
     use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
     use crate::util::types::current_key_val;
 

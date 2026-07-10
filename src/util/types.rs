@@ -4,7 +4,9 @@ use crate::util::error::{err, Result, StatusCode};
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+
+use parking_lot::RwLock;
 
 pub const NUM_LEVELS: usize = 7;
 

@@ -1,9 +1,11 @@
+use crate::db::table_cache::TableCache;
+use crate::table::table_reader::TableIterator;
 use crate::util::cmp::{Cmp, InternalKeyCmp};
 use crate::util::error::Result;
 use crate::util::key_types::{parse_internal_key, InternalKey, LookupKey, UserKey, ValueType};
-use crate::db::table_cache::TableCache;
-use crate::table::table_reader::TableIterator;
-use crate::util::types::{FileMetaData, FileNum, LdbIterator, Shared, MAX_SEQUENCE_NUMBER, NUM_LEVELS};
+use crate::util::types::{
+    FileMetaData, FileNum, LdbIterator, Shared, MAX_SEQUENCE_NUMBER, NUM_LEVELS,
+};
 
 use std::cmp::Ordering;
 use std::default::Default;
@@ -101,8 +103,8 @@ impl Version {
                 // The table returns both key and value. Since lookups use InternalKey, the found
                 // entry's user key must be checked against the target (get() just returns the
                 // next-bigger key).
-                let f_num = f.read().unwrap().num;
-                if let Ok(Some((k, v))) = self.table_cache.write().unwrap().get(f_num, ikey) {
+                let f_num = f.read().num;
+                if let Ok(Some((k, v))) = self.table_cache.write().get(f_num, ikey) {
                     // No need to check the sequence number; get() will not return an entry with a
                     // higher sequence number than the one in the supplied key.
                     let (typ, _, foundkey) = parse_internal_key(&k);
@@ -131,7 +133,7 @@ impl Version {
         let files = &self.files[0];
         levels[0].reserve(files.len());
         for f_ in files {
-            let f = f_.read().unwrap();
+            let f = f_.read();
             let (fsmallest, flargest) = (
                 parse_internal_key(&f.smallest).2,
                 parse_internal_key(&f.largest).2,
@@ -143,13 +145,13 @@ impl Version {
             }
         }
         // Sort by newest first. Extract file numbers to avoid holding two locks during comparison.
-        levels[0].sort_by_cached_key(|f| std::cmp::Reverse(f.read().unwrap().num));
+        levels[0].sort_by_cached_key(|f| std::cmp::Reverse(f.read().num));
 
         let icmp = InternalKeyCmp(self.user_cmp.clone());
         (1..NUM_LEVELS).for_each(|level| {
             let files = &self.files[level];
             if let Some(ix) = find_file(&icmp, files, ikey) {
-                let f = files[ix].read().unwrap();
+                let f = files[ix].read();
                 let fsmallest = parse_internal_key(&f.smallest).2;
                 if self.user_cmp.cmp(ukey, fsmallest) >= Ordering::Equal {
                     levels[level].push(files[ix].clone());
@@ -171,7 +173,7 @@ impl Version {
             let filedesc: Vec<(FileNum, usize)> = fs
                 .iter()
                 .map(|f| {
-                    let g = f.read().unwrap();
+                    let g = f.read();
                     (g.num, g.size)
                 })
                 .collect();
@@ -275,7 +277,7 @@ impl Version {
         let mut max = 0;
         for lvl in 1..NUM_LEVELS - 1 {
             for f in &self.files[lvl] {
-                let f = f.read().unwrap();
+                let f = f.read();
                 let ols = self.overlapping_inputs(lvl + 1, &f.smallest, &f.largest);
                 let sum = total_size(ols.iter());
                 if sum > max {
@@ -351,7 +353,7 @@ impl Version {
         ) -> DoSearchResult {
             let mut inputs = vec![];
             for f_ in myself.files[level].iter() {
-                let f = f_.read().unwrap();
+                let f = f_.read();
                 let (fsmallest, flargest) = (
                     parse_internal_key(&f.smallest).2,
                     parse_internal_key(&f.largest).2,
@@ -403,10 +405,8 @@ impl Version {
     pub fn new_iters(&self) -> Result<Vec<Box<dyn LdbIterator + Send>>> {
         let mut iters: Vec<Box<dyn LdbIterator + Send>> = vec![];
         for f in &self.files[0] {
-            let f_num = f.read().unwrap().num;
-            iters.push(Box::new(
-                self.table_cache.write().unwrap().get_table(f_num)?.iter(),
-            ));
+            let f_num = f.read().num;
+            iters.push(Box::new(self.table_cache.write().get_table(f_num)?.iter()));
         }
 
         for l in 1..NUM_LEVELS {
@@ -435,7 +435,7 @@ impl Version {
 pub(crate) fn charge_seek(stats: GetStats) -> Option<(FileMetaHandle, usize)> {
     let file = stats.file?;
     {
-        let fg = file.read().unwrap();
+        let fg = file.read();
         // Relaxed: allowed_seeks is a self-contained budget counter; no other memory is
         // published through it, and the candidate is re-validated under the write lock.
         let _ =
@@ -502,8 +502,8 @@ impl LdbIterator for VersionIter {
         }
 
         // Initialize iterator or load next table.
-        let file_num = self.files[self.current_ix].read().unwrap().num;
-        if let Ok(tbl) = self.cache.write().unwrap().get_table(file_num) {
+        let file_num = self.files[self.current_ix].read().num;
+        if let Ok(tbl) = self.cache.write().get_table(file_num) {
             self.current = Some(tbl.iter());
         } else {
             return false;
@@ -519,8 +519,8 @@ impl LdbIterator for VersionIter {
     }
     fn seek(&mut self, key: &[u8]) {
         if let Some(ix) = find_file(&self.cmp, &self.files, key) {
-            let file_num = self.files[ix].read().unwrap().num;
-            if let Ok(tbl) = self.cache.write().unwrap().get_table(file_num) {
+            let file_num = self.files[ix].read().num;
+            if let Ok(tbl) = self.cache.write().get_table(file_num) {
                 let mut iter = tbl.iter();
                 iter.seek(key);
                 if iter.valid() {
@@ -546,8 +546,8 @@ impl LdbIterator for VersionIter {
             return;
         }
         let last_ix = self.files.len() - 1;
-        let file_num = self.files[last_ix].read().unwrap().num;
-        if let Ok(tbl) = self.cache.write().unwrap().get_table(file_num) {
+        let file_num = self.files[last_ix].read().num;
+        if let Ok(tbl) = self.cache.write().get_table(file_num) {
             let mut iter = tbl.iter();
             iter.seek_to_last();
             if iter.valid() {
@@ -565,9 +565,9 @@ impl LdbIterator for VersionIter {
             } else if self.current_ix > 0 {
                 let f = &self.files[self.current_ix - 1];
                 // Find previous table, seek to last entry.
-                let f_num = f.read().unwrap().num;
-                let f_largest = f.read().unwrap().largest.clone();
-                if let Ok(tbl) = self.cache.write().unwrap().get_table(f_num) {
+                let f_num = f.read().num;
+                let f_largest = f.read().largest.clone();
+                if let Ok(tbl) = self.cache.write().get_table(f_num) {
                     let mut iter = tbl.iter();
                     iter.seek(&f_largest);
                     // The saved largest key must be in the table.
@@ -585,19 +585,19 @@ impl LdbIterator for VersionIter {
 
 /// total_size returns the sum of sizes of the given files.
 pub fn total_size<'a, I: Iterator<Item = &'a FileMetaHandle>>(files: I) -> usize {
-    files.fold(0, |a, f| a + f.read().unwrap().size)
+    files.fold(0, |a, f| a + f.read().size)
 }
 
 /// key_is_after_file returns true if the given user key is larger than the largest key in f.
 fn key_is_after_file(cmp: &InternalKeyCmp, key: UserKey<'_>, f: &FileMetaHandle) -> bool {
-    let f = f.read().unwrap();
+    let f = f.read();
     let ulargest = parse_internal_key(&f.largest).2;
     !key.is_empty() && cmp.cmp_inner(key, ulargest) == Ordering::Greater
 }
 
 /// key_is_before_file returns true if the given user key is larger than the largest key in f.
 fn key_is_before_file(cmp: &InternalKeyCmp, key: UserKey<'_>, f: &FileMetaHandle) -> bool {
-    let f = f.read().unwrap();
+    let f = f.read();
     let usmallest = parse_internal_key(&f.smallest).2;
     !key.is_empty() && cmp.cmp_inner(key, usmallest) == Ordering::Less
 }
@@ -613,7 +613,7 @@ fn find_file(
     let (mut left, mut right) = (0, files.len());
     while left < right {
         let mid = (left + right) / 2;
-        if cmp.cmp(&files[mid].read().unwrap().largest, key) == Ordering::Less {
+        if cmp.cmp(&files[mid].read().largest, key) == Ordering::Less {
             left = mid + 1;
         } else {
             right = mid;
@@ -661,13 +661,13 @@ fn some_file_overlaps_range(
 #[cfg(test)]
 pub mod testutil {
     use super::*;
-    use crate::util::cache::Cache;
-    use crate::util::cmp::DefaultCmp;
+    use crate::db::table_cache::table_file_name;
     use crate::env::Env;
-    use crate::util::key_types::ValueType;
     use crate::options::{self, Options};
     use crate::table::table_builder::TableBuilder;
-    use crate::db::table_cache::table_file_name;
+    use crate::util::cache::Cache;
+    use crate::util::cmp::DefaultCmp;
+    use crate::util::key_types::ValueType;
     use crate::util::types::{share, FileMetaData, FileNum};
 
     use std::path::Path;
@@ -722,7 +722,7 @@ pub mod testutil {
             contents[contents.len() - 1].0,
             startseq + (contents.len() - 1) as u64,
         );
-        f.write().unwrap().size = tbl.finish().unwrap();
+        f.write().size = tbl.finish().unwrap();
         f
     }
 
@@ -812,10 +812,10 @@ mod tests {
     use super::testutil::*;
     use super::*;
 
+    use crate::options;
     use crate::util::cmp::DefaultCmp;
     use crate::util::error::Result;
     use crate::util::merging_iter::MergingIter;
-    use crate::options;
     use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
 
     #[test]
@@ -909,13 +909,13 @@ mod tests {
         // Overlapped by tables 1 and 2.
         let ol = v.get_overlapping(LookupKey::new(b"aay", 50).internal_key());
         // Check that sorting order is newest-first in L0.
-        assert_eq!(2, ol[0][0].read().unwrap().num);
+        assert_eq!(2, ol[0][0].read().num);
         // Check that table from L1 matches.
-        assert_eq!(3, ol[1][0].read().unwrap().num);
+        assert_eq!(3, ol[1][0].read().num);
 
         let ol = v.get_overlapping(LookupKey::new(b"cb", 50).internal_key());
-        assert_eq!(3, ol[1][0].read().unwrap().num);
-        assert_eq!(6, ol[2][0].read().unwrap().num);
+        assert_eq!(3, ol[1][0].read().num);
+        assert_eq!(6, ol[2][0].read().num);
 
         let ol = v.get_overlapping(LookupKey::new(b"x", 50).internal_key());
         (0..NUM_LEVELS).for_each(|i| {
@@ -969,8 +969,8 @@ mod tests {
             let to = LookupKey::new("aae".as_bytes(), 0);
             let r = v.overlapping_inputs(0, from.internal_key(), to.internal_key());
             assert_eq!(r.len(), 2);
-            assert_eq!(r[0].read().unwrap().num, 1);
-            assert_eq!(r[1].read().unwrap().num, 2);
+            assert_eq!(r[0].read().num, 1);
+            assert_eq!(r[1].read().num, 2);
         }
         {
             let from = LookupKey::new("cab".as_bytes(), MAX_SEQUENCE_NUMBER);
@@ -978,7 +978,7 @@ mod tests {
             // expect one file.
             let r = v.overlapping_inputs(1, from.internal_key(), to.internal_key());
             assert_eq!(r.len(), 1);
-            assert_eq!(r[0].read().unwrap().num, 3);
+            assert_eq!(r[0].read().num, 3);
         }
         {
             let from = LookupKey::new("cab".as_bytes(), MAX_SEQUENCE_NUMBER);
@@ -986,9 +986,9 @@ mod tests {
             let r = v.overlapping_inputs(1, from.internal_key(), to.internal_key());
             // Assert that correct number of files and correct files were returned.
             assert_eq!(r.len(), 3);
-            assert_eq!(r[0].read().unwrap().num, 3);
-            assert_eq!(r[1].read().unwrap().num, 4);
-            assert_eq!(r[2].read().unwrap().num, 5);
+            assert_eq!(r[0].read().num, 3);
+            assert_eq!(r[1].read().num, 4);
+            assert_eq!(r[2].read().num, 5);
         }
         {
             let from = LookupKey::new("hhh".as_bytes(), MAX_SEQUENCE_NUMBER);
@@ -1011,10 +1011,7 @@ mod tests {
 
         for fs in v.files.iter() {
             for f in fs {
-                f.read()
-                    .unwrap()
-                    .allowed_seeks
-                    .store(0, AtomicOrdering::SeqCst);
+                f.read().allowed_seeks.store(0, AtomicOrdering::SeqCst);
             }
         }
         assert!(v.record_read_sample(k.internal_key()));
@@ -1026,20 +1023,14 @@ mod tests {
         // when allowed_seeks reaches exactly 0 -- never one seek early.
         let mut v = make_version().0;
         let f = new_file(99, b"aaa", 1, b"zzz", 1);
-        f.read()
-            .unwrap()
-            .allowed_seeks
-            .store(3, AtomicOrdering::SeqCst);
+        f.read().allowed_seeks.store(3, AtomicOrdering::SeqCst);
 
         // First charge: 3 -> 2, no candidate yet.
         assert!(!v.update_stats(GetStats {
             file: Some(f.clone()),
             level: 1
         }));
-        assert_eq!(
-            f.read().unwrap().allowed_seeks.load(AtomicOrdering::SeqCst),
-            2
-        );
+        assert_eq!(f.read().allowed_seeks.load(AtomicOrdering::SeqCst), 2);
         assert!(v.file_to_compact.is_none());
 
         // Second charge: 2 -> 1, still no candidate.
@@ -1047,10 +1038,7 @@ mod tests {
             file: Some(f.clone()),
             level: 1
         }));
-        assert_eq!(
-            f.read().unwrap().allowed_seeks.load(AtomicOrdering::SeqCst),
-            1
-        );
+        assert_eq!(f.read().allowed_seeks.load(AtomicOrdering::SeqCst), 1);
         assert!(v.file_to_compact.is_none());
 
         // Third charge: 1 -> 0, now the file becomes a compaction candidate.
@@ -1058,12 +1046,9 @@ mod tests {
             file: Some(f.clone()),
             level: 1
         }));
-        assert_eq!(
-            f.read().unwrap().allowed_seeks.load(AtomicOrdering::SeqCst),
-            0
-        );
+        assert_eq!(f.read().allowed_seeks.load(AtomicOrdering::SeqCst), 0);
         assert!(v.file_to_compact.is_some());
-        assert_eq!(v.file_to_compact.as_ref().unwrap().read().unwrap().num, 99);
+        assert_eq!(v.file_to_compact.as_ref().unwrap().read().num, 99);
         assert_eq!(v.file_to_compact_lvl, 1);
     }
 
@@ -1097,15 +1082,15 @@ mod tests {
         let charged = ol
             .iter()
             .find(|l| !l.is_empty())
-            .map(|l| l[0].read().unwrap().num)
+            .map(|l| l[0].read().num)
             .unwrap();
         let seeks = {
             // find allowed_seeks of the charged file
             let mut s = 0;
             for fs in v.files.iter() {
                 for f in fs {
-                    if f.read().unwrap().num == charged {
-                        s = f.read().unwrap().allowed_seeks.load(AtomicOrdering::SeqCst);
+                    if f.read().num == charged {
+                        s = f.read().allowed_seeks.load(AtomicOrdering::SeqCst);
                     }
                 }
             }
@@ -1123,10 +1108,7 @@ mod tests {
             "repeated read samples should eventually warrant a compaction"
         );
         assert!(v.file_to_compact.is_some());
-        assert_eq!(
-            v.file_to_compact.as_ref().unwrap().read().unwrap().num,
-            charged
-        );
+        assert_eq!(v.file_to_compact.as_ref().unwrap().read().num, charged);
     }
 
     #[test]

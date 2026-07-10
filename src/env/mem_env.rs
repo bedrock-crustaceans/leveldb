@@ -1,7 +1,7 @@
 //! An in-memory implementation of Env.
 
-use crate::env::{path_to_str, path_to_string, Env, FileLock, Logger, RandomAccess, WritableFile};
 use crate::env::env_common::{micros, sleep_for};
+use crate::env::{path_to_str, path_to_string, Env, FileLock, Logger, RandomAccess, WritableFile};
 use crate::util::error::{err, Result, StatusCode};
 
 use std::collections::hash_map::Entry;
@@ -9,7 +9,9 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 /// BufferBackedFile is a simple type implementing RandomAccess on a Vec<u8>.
 pub type BufferBackedFile = Vec<u8>;
@@ -55,7 +57,7 @@ impl MemFileReader {
 // MemFile in other types.
 impl Read for MemFileReader {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        let buf = (self.0).0.lock().unwrap();
+        let buf = (self.0).0.lock();
         if self.1 >= buf.len() {
             // EOF
             return Ok(0);
@@ -78,14 +80,14 @@ struct MemFileWriter(MemFile, usize);
 
 impl MemFileWriter {
     fn new(f: MemFile, append: bool) -> MemFileWriter {
-        let len = f.0.lock().unwrap().len();
+        let len = f.0.lock().len();
         MemFileWriter(f, if append { len } else { 0 })
     }
 }
 
 impl Write for MemFileWriter {
     fn write(&mut self, src: &[u8]) -> io::Result<usize> {
-        let mut buf = (self.0).0.lock().unwrap();
+        let mut buf = (self.0).0.lock();
         // Write is append.
         if self.1 == buf.len() {
             buf.extend_from_slice(src);
@@ -119,7 +121,7 @@ impl WritableFile for MemFileWriter {
 
 impl RandomAccess for MemFile {
     fn read_at(&self, off: usize, dst: &mut [u8]) -> Result<usize> {
-        let guard = self.0.lock().unwrap();
+        let guard = self.0.lock();
         let buf: &BufferBackedFile = guard.deref();
         buf.read_at(off, dst)
     }
@@ -146,7 +148,7 @@ impl MemFS {
     /// Open a file. The caller can use the MemFile either inside a MemFileReader or as
     /// RandomAccess.
     fn open(&self, p: &Path, create: bool) -> Result<MemFile> {
-        let mut fs = self.store.lock().unwrap();
+        let mut fs = self.store.lock();
         match fs.entry(path_to_string(p)) {
             Entry::Occupied(o) => Ok(o.get().f.clone()),
             Entry::Vacant(v) => {
@@ -174,16 +176,16 @@ impl MemFS {
     ) -> Result<Box<dyn WritableFile + Send + Sync>> {
         let f = self.open(p, true)?;
         if truncate {
-            f.0.lock().unwrap().clear();
+            f.0.lock().clear();
         }
         Ok(Box::new(MemFileWriter::new(f, append)))
     }
     fn exists_(&self, p: &Path) -> Result<bool> {
-        let fs = self.store.lock()?;
+        let fs = self.store.lock();
         Ok(fs.contains_key(path_to_str(p)))
     }
     fn children_of(&self, p: &Path) -> Result<Vec<PathBuf>> {
-        let fs = self.store.lock()?;
+        let fs = self.store.lock();
         let mut prefix = path_to_string(p);
         let main_separator_str = std::path::MAIN_SEPARATOR.to_string();
         if !prefix.ends_with(&main_separator_str) {
@@ -199,9 +201,9 @@ impl MemFS {
         Ok(children)
     }
     fn size_of_(&self, p: &Path) -> Result<usize> {
-        let mut fs = self.store.lock()?;
+        let mut fs = self.store.lock();
         match fs.entry(path_to_string(p)) {
-            Entry::Occupied(o) => Ok(o.get().f.0.lock()?.len()),
+            Entry::Occupied(o) => Ok(o.get().f.0.lock().len()),
             _ => err(
                 StatusCode::NotFound,
                 &format!("size_of: file not found: {}", path_to_str(p)),
@@ -209,7 +211,7 @@ impl MemFS {
         }
     }
     fn delete_(&self, p: &Path) -> Result<()> {
-        let mut fs = self.store.lock()?;
+        let mut fs = self.store.lock();
         match fs.entry(path_to_string(p)) {
             Entry::Occupied(o) => {
                 o.remove_entry();
@@ -222,7 +224,7 @@ impl MemFS {
         }
     }
     fn rename_(&self, from: &Path, to: &Path) -> Result<()> {
-        let mut fs = self.store.lock()?;
+        let mut fs = self.store.lock();
         match fs.remove(path_to_str(from)) {
             Some(v) => {
                 fs.insert(path_to_string(to), v);
@@ -235,7 +237,7 @@ impl MemFS {
         }
     }
     fn lock_(&self, p: &Path) -> Result<FileLock> {
-        let mut fs = self.store.lock()?;
+        let mut fs = self.store.lock();
         match fs.entry(path_to_string(p)) {
             Entry::Occupied(mut o) => {
                 if o.get().locked {
@@ -263,7 +265,7 @@ impl MemFS {
         }
     }
     fn unlock_(&self, l: FileLock) -> Result<()> {
-        let mut fs = self.store.lock()?;
+        let mut fs = self.store.lock();
         let id = l.id.clone();
         match fs.entry(l.id) {
             Entry::Occupied(mut o) => {
@@ -400,10 +402,7 @@ mod tests {
         assert_eq!(w1.write(&[1, 7, 8, 9]).unwrap(), 4);
         assert_eq!(w2.write(&[4, 5, 6]).unwrap(), 3);
 
-        assert_eq!(
-            (w1.0).0.lock().unwrap().as_ref() as &Vec<u8>,
-            &[1, 2, 3, 4, 5, 6, 9]
-        );
+        assert_eq!((w1.0).0.lock().as_ref() as &Vec<u8>, &[1, 2, 3, 4, 5, 6, 9]);
     }
 
     #[test]

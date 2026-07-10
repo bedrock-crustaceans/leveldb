@@ -3,7 +3,6 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::io;
 use std::result;
-use std::sync;
 
 /// StatusCode describes various failure modes of database operations.
 #[derive(Clone, Debug, PartialEq)]
@@ -91,12 +90,6 @@ impl From<io::Error> for Status {
         };
 
         Status::new(c, &e.to_string())
-    }
-}
-
-impl<T> From<sync::PoisonError<T>> for Status {
-    fn from(_: sync::PoisonError<T>) -> Status {
-        Status::new(StatusCode::LockError, "lock poisoned")
     }
 }
 

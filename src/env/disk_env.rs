@@ -1,5 +1,5 @@
-use crate::env::{path_to_str, Env, FileLock, Logger, RandomAccess, WritableFile};
 use crate::env::env_common::{micros, sleep_for};
+use crate::env::{path_to_str, Env, FileLock, Logger, RandomAccess, WritableFile};
 use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::types::{share, Shared};
 use fs2::FileExt;
@@ -10,7 +10,9 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::iter::FromIterator;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
+
+use parking_lot::Mutex;
 
 /// Process-wide table of currently-locked file paths.
 ///
@@ -195,7 +197,7 @@ impl Env for PosixDiskEnv {
     }
 
     fn lock(&self, p: &Path) -> Result<FileLock> {
-        let mut locks = self.locks.write().unwrap();
+        let mut locks = self.locks.write();
 
         if let std::collections::hash_map::Entry::Vacant(e) =
             locks.entry(p.to_str().unwrap().to_string())
@@ -214,7 +216,7 @@ impl Env for PosixDiskEnv {
             // from the same process, so this in-process check must come first.
             let key = lock_key(p);
             {
-                let mut globally_locked = LOCKED_FILES.lock().unwrap();
+                let mut globally_locked = LOCKED_FILES.lock();
                 if !globally_locked.insert(key.clone()) {
                     return Err(Status::new(
                         StatusCode::LockError,
@@ -227,14 +229,14 @@ impl Env for PosixDiskEnv {
             // undo the reservation above so the path isn't left stuck.
             match f.try_lock_exclusive() {
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                    LOCKED_FILES.lock().unwrap().remove(&key);
+                    LOCKED_FILES.lock().remove(&key);
                     return Err(Status::new(
                         StatusCode::LockError,
                         "lock on database is already held by different process",
                     ));
                 }
                 Err(_) => {
-                    LOCKED_FILES.lock().unwrap().remove(&key);
+                    LOCKED_FILES.lock().remove(&key);
                     return Err(Status::new(
                         StatusCode::Errno(errno::errno()),
                         &format!("unknown lock error on file {:?} (file {})", f, p.display()),
@@ -255,7 +257,7 @@ impl Env for PosixDiskEnv {
         }
     }
     fn unlock(&self, l: FileLock) -> Result<()> {
-        let mut locks = self.locks.write().unwrap();
+        let mut locks = self.locks.write();
         if !locks.contains_key(&l.id) {
             err(
                 StatusCode::LockError,
@@ -267,7 +269,7 @@ impl Env for PosixDiskEnv {
             // remove the EXACT key stored at lock time rather than re-deriving
             // it, so the entry is always found even if the lock file was
             // removed or the cwd changed in the meantime.
-            LOCKED_FILES.lock().unwrap().remove(&key);
+            LOCKED_FILES.lock().remove(&key);
             if f.unlock().is_err() {
                 return err(StatusCode::LockError, &format!("unlock failed: {}", l.id));
             }

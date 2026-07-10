@@ -69,10 +69,10 @@ pub fn stderr() -> Logger {
 
 #[macro_export]
 macro_rules! log {
-    ($l:expr) => ($l.as_ref().map(|l| l.write().unwrap().log("")));
+    ($l:expr) => ($l.as_ref().map(|l| l.write().log("")));
     ($l:expr, $fmt:expr) => (
-        $l.as_ref().map(|l| l.write().unwrap().log($fmt)));
+        $l.as_ref().map(|l| l.write().log($fmt)));
     ($l:expr, $fmt:expr, $($arg:tt)*) => (
         $l.as_ref().map(
-            |l| l.write().unwrap().log(&format!($fmt, $($arg)*))));
+            |l| l.write().log(&format!($fmt, $($arg)*))));
 }

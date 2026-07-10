@@ -14,7 +14,7 @@ struct InnerSnapshot {
 
 impl Drop for InnerSnapshot {
     fn drop(&mut self) {
-        self.sl.write().unwrap().delete(self.seq);
+        self.sl.write().delete(self.seq);
     }
 }
 
@@ -55,7 +55,7 @@ impl SnapshotList {
     pub fn new_snapshot(&mut self, seq: SequenceNumber) -> Snapshot {
         let inner = self.inner.clone();
         {
-            let mut sl = self.inner.write().unwrap();
+            let mut sl = self.inner.write();
             *sl.snapshots.entry(seq).or_insert(0) += 1;
         }
 
@@ -69,7 +69,6 @@ impl SnapshotList {
     pub fn oldest(&self) -> SequenceNumber {
         self.inner
             .read()
-            .unwrap()
             .snapshots
             .keys()
             .next()
@@ -82,7 +81,6 @@ impl SnapshotList {
     pub fn newest(&self) -> SequenceNumber {
         self.inner
             .read()
-            .unwrap()
             .snapshots
             .keys()
             .next_back()
@@ -91,7 +89,7 @@ impl SnapshotList {
     }
 
     pub fn empty(&self) -> bool {
-        self.inner.read().unwrap().snapshots.is_empty()
+        self.inner.read().snapshots.is_empty()
     }
 }
 

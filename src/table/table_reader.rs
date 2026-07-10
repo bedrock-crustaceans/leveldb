@@ -67,7 +67,7 @@ impl Table {
             table_block::read_table_block(metaopt, &*file, &footer.meta_index, size)?;
 
         let filter_block_reader = Table::read_filter_block(&metaindexblock, &*file, &opt)?;
-        let cache_id = block_cache.write().unwrap().new_cache_id();
+        let cache_id = block_cache.write().new_cache_id();
 
         Ok(Table {
             file,
@@ -147,7 +147,7 @@ impl Table {
     /// cache.
     fn read_block(&self, location: &BlockHandle) -> Result<Block> {
         let cachekey = self.block_cache_handle(location.offset());
-        if let Some(block) = self.block_cache.write().unwrap().get(&cachekey) {
+        if let Some(block) = self.block_cache.write().get(&cachekey) {
             return Ok(block.clone());
         }
 
@@ -158,7 +158,6 @@ impl Table {
         let charge = b.len();
         self.block_cache
             .write()
-            .unwrap()
             .insert(&cachekey, b.clone(), charge);
 
         Ok(b)
@@ -638,21 +637,21 @@ mod tests {
             let mut iter = table.iter();
 
             // index/metaindex blocks are not cached. That'd be a waste of memory.
-            assert_eq!(bc.read().unwrap().count(), 0);
+            assert_eq!(bc.read().count(), 0);
             iter.next();
-            assert_eq!(bc.read().unwrap().count(), 1);
+            assert_eq!(bc.read().count(), 1);
             // This may fail if block parameters or data change. In that case, adapt it.
             iter.next();
             iter.next();
             iter.next();
             iter.next();
-            assert_eq!(bc.read().unwrap().count(), 2);
+            assert_eq!(bc.read().count(), 2);
         }
 
         println!(
             "weak = {}, strong = {}",
-            Arc::<std::sync::RwLock<cache::Cache<block::Block>>>::weak_count(&bc),
-            Arc::<std::sync::RwLock<cache::Cache<block::Block>>>::strong_count(&bc)
+            Arc::<parking_lot::RwLock<cache::Cache<block::Block>>>::weak_count(&bc),
+            Arc::<parking_lot::RwLock<cache::Cache<block::Block>>>::strong_count(&bc)
         );
     }
 
@@ -844,7 +843,7 @@ mod tests {
             assert_eq!(Ok(Some((k, v))), r);
         }
 
-        assert_eq!(bc.read().unwrap().count(), 3);
+        assert_eq!(bc.read().count(), 3);
 
         // test that filters work and don't return anything at all.
         assert!(table.get(b"aaa").unwrap().is_none());

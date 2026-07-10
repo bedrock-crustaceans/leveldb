@@ -79,7 +79,7 @@ impl DBIterator {
         if self.byte_count < 0 {
             // The candidate (if any) is marked on the shared current version by this call; see the
             // method docs for why the bool return cannot drive a compaction from here.
-            self.vset.read().unwrap().record_read_sample(&self.keybuf);
+            self.vset.read().record_read_sample(&self.keybuf);
             while self.byte_count < 0 {
                 self.byte_count += random_period();
             }
