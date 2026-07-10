@@ -1,0 +1,446 @@
+use crate::log::mask_crc;
+use crate::options::Options;
+use crate::table::block::BlockContents;
+use crate::table::block_builder::BlockBuilder;
+use crate::table::blockhandle::BlockHandle;
+use crate::table::filter::{InternalFilterPolicy, NoFilterPolicy};
+use crate::table::filter_block::FilterBlockBuilder;
+use crate::util::cmp::InternalKeyCmp;
+use crate::util::compressor::{self, Compressor, CompressorId};
+use crate::util::crc;
+use crate::util::error::{err, Result, StatusCode};
+use crate::util::key_types::InternalKey;
+
+use std::cmp::Ordering;
+use std::io::Write;
+use std::sync::Arc;
+
+use integer_encoding::FixedIntWriter;
+
+pub const FOOTER_LENGTH: usize = 40;
+pub const FULL_FOOTER_LENGTH: usize = FOOTER_LENGTH + 8;
+pub const MAGIC_FOOTER_NUMBER: u64 = 0xdb4775248b80fb57;
+pub const MAGIC_FOOTER_ENCODED: [u8; 8] = [0x57, 0xfb, 0x80, 0x8b, 0x24, 0x75, 0x47, 0xdb];
+
+pub const TABLE_BLOCK_COMPRESS_LEN: usize = 1;
+pub const TABLE_BLOCK_CKSUM_LEN: usize = 4;
+
+/// Footer is a helper for encoding/decoding a table footer.
+#[derive(Debug, Clone)]
+pub struct Footer {
+    pub meta_index: BlockHandle,
+    pub index: BlockHandle,
+}
+
+/// A Table footer contains a pointer to the metaindex block, another pointer to the index block,
+/// and a magic number:
+/// [ { table data ... , METAINDEX blockhandle, INDEX blockhandle, PADDING bytes } = 40 bytes,
+/// MAGIC_FOOTER_ENCODED ]
+impl Footer {
+    pub fn new(metaix: BlockHandle, index: BlockHandle) -> Footer {
+        Footer {
+            meta_index: metaix,
+            index,
+        }
+    }
+
+    /// Decodes a footer from `from`. Returns None if the buffer is too short or the magic number
+    /// doesn't match (i.e. the input is not a valid sstable / is corrupt). Callers translate the
+    /// None into a `StatusCode::Corruption` error.
+    pub fn decode(from: &[u8]) -> Option<Footer> {
+        if from.len() < FULL_FOOTER_LENGTH || from[FOOTER_LENGTH..] != MAGIC_FOOTER_ENCODED {
+            return None;
+        }
+        let (meta, metalen) = BlockHandle::decode(&from[0..])?;
+        let (ix, _) = BlockHandle::decode(&from[metalen..])?;
+
+        Some(Footer {
+            meta_index: meta,
+            index: ix,
+        })
+    }
+
+    pub fn encode(&self, to: &mut [u8]) {
+        assert!(to.len() >= FOOTER_LENGTH + 8);
+
+        let s1 = self.meta_index.encode_to(to);
+        let s2 = self.index.encode_to(&mut to[s1..]);
+
+        (s1 + s2..FOOTER_LENGTH).for_each(|i| {
+            to[i] = 0;
+        });
+        (FOOTER_LENGTH..FULL_FOOTER_LENGTH).for_each(|i| {
+            to[i] = MAGIC_FOOTER_ENCODED[i - FOOTER_LENGTH];
+        });
+    }
+}
+
+/// A table consists of DATA BLOCKs, META BLOCKs, a METAINDEX BLOCK, an INDEX BLOCK and a FOOTER.
+///
+/// DATA BLOCKs, META BLOCKs, INDEX BLOCK and METAINDEX BLOCK are built using the code in
+/// the `block` module.
+///
+/// The FOOTER consists of a BlockHandle that points to the metaindex block, another pointing to
+/// the index block, padding to fill up to 40 B and at the end the 8B magic number
+/// 0xdb4775248b80fb57.
+pub struct TableBuilder<Dst: Write> {
+    opt: Options,
+    dst: Dst,
+
+    offset: usize,
+    num_entries: usize,
+    prev_block_last_key: Vec<u8>,
+
+    data_block: Option<BlockBuilder>,
+    index_block: Option<BlockBuilder>,
+    filter_block: Option<FilterBlockBuilder>,
+}
+
+impl<Dst: Write> TableBuilder<Dst> {
+    pub fn new_no_filter(mut opt: Options, dst: Dst) -> TableBuilder<Dst> {
+        opt.filter_policy = Arc::new(NoFilterPolicy::new());
+        TableBuilder::new(opt, dst)
+    }
+}
+
+/// TableBuilder is used for building a new SSTable. It groups entries into blocks,
+/// calculating checksums and bloom filters.
+impl<Dst: Write> TableBuilder<Dst> {
+    /// Create a new table builder.
+    /// The comparator in opt will be wrapped in a InternalKeyCmp, and the filter policy
+    /// in an InternalFilterPolicy.
+    pub fn new(mut opt: Options, dst: Dst) -> TableBuilder<Dst> {
+        opt.cmp = Arc::new(InternalKeyCmp(opt.cmp.clone()));
+        opt.filter_policy = Arc::new(InternalFilterPolicy::new(opt.filter_policy));
+        TableBuilder::new_raw(opt, dst)
+    }
+
+    /// Like new(), but doesn't wrap the comparator in an InternalKeyCmp (for testing)
+    pub fn new_raw(opt: Options, dst: Dst) -> TableBuilder<Dst> {
+        TableBuilder {
+            opt: opt.clone(),
+            dst,
+            offset: 0,
+            prev_block_last_key: vec![],
+            num_entries: 0,
+            data_block: Some(BlockBuilder::new(opt.clone())),
+            filter_block: Some(FilterBlockBuilder::new(opt.filter_policy.clone())),
+            index_block: Some(BlockBuilder::new(opt)),
+        }
+    }
+
+    pub fn entries(&self) -> usize {
+        self.num_entries
+    }
+
+    pub fn size_estimate(&self) -> usize {
+        let mut size = 0;
+        if let Some(ref b) = self.data_block {
+            size += b.size_estimate();
+        }
+        if let Some(ref b) = self.index_block {
+            size += b.size_estimate();
+        }
+        if let Some(ref b) = self.filter_block {
+            size += b.size_estimate();
+        }
+        size + self.offset + FULL_FOOTER_LENGTH
+    }
+
+    /// Add a key to the table. The key as to be lexically greater or equal to the last one added.
+    pub fn add(&mut self, key: InternalKey<'_>, val: &[u8]) -> Result<()> {
+        assert!(self.data_block.is_some());
+
+        // Keys must be added in strictly increasing order. The DB always feeds keys in memtable
+        // iteration order, so an out-of-order key indicates a programming bug rather than corrupt
+        // external data. Since `add` already returns a Result, this is surfaced as an error instead
+        // of panicking in release builds.
+        // The last key added is the current data block's last key (if it has entries), otherwise
+        // the last key of the previous block.
+        let data_block = self.data_block.as_ref().unwrap();
+        let last_key = if data_block.entries() > 0 {
+            Some(data_block.last_key())
+        } else if !self.prev_block_last_key.is_empty() {
+            Some(self.prev_block_last_key.as_slice())
+        } else {
+            None
+        };
+        if let Some(last_key) = last_key {
+            if self.opt.cmp.cmp(last_key, key) != Ordering::Less {
+                return err(
+                    StatusCode::InvalidArgument,
+                    "TableBuilder::add: keys must be added in strictly increasing order",
+                );
+            }
+        }
+
+        if self.data_block.as_ref().unwrap().size_estimate() > self.opt.block_size {
+            self.write_data_block(key)?;
+        }
+
+        let dblock = &mut self.data_block.as_mut().unwrap();
+
+        if let Some(ref mut fblock) = self.filter_block {
+            fblock.add_key(key);
+        }
+
+        self.num_entries += 1;
+        dblock.add(key, val);
+        Ok(())
+    }
+
+    /// Writes an index entry for the current data_block where `next_key` is the first key of the
+    /// next block.
+    /// Calls write_block() for writing the block to disk.
+    fn write_data_block(&mut self, next_key: InternalKey<'_>) -> Result<()> {
+        assert!(self.data_block.is_some());
+
+        let block = self.data_block.take().unwrap();
+        let sep = self.opt.cmp.find_shortest_sep(block.last_key(), next_key);
+        self.prev_block_last_key = Vec::from(block.last_key());
+        let contents = block.finish();
+
+        let compressor_list = self.opt.compressor_list.clone();
+        let compressor = compressor_list.get(self.opt.compressor)?;
+
+        let handle = self.write_block(contents, (self.opt.compressor, compressor))?;
+
+        let mut handle_enc = [0_u8; 16];
+        let enc_len = handle.encode_to(&mut handle_enc);
+
+        self.index_block
+            .as_mut()
+            .unwrap()
+            .add(&sep, &handle_enc[0..enc_len]);
+        self.data_block = Some(BlockBuilder::new(self.opt.clone()));
+
+        if let Some(ref mut fblock) = self.filter_block {
+            fblock.start_block(self.offset);
+        }
+
+        Ok(())
+    }
+
+    /// Calculates the checksum, writes the block to disk and updates the offset.
+    fn write_block(
+        &mut self,
+        block: BlockContents,
+        compressor_id_pair: (u8, &(dyn Compressor + Send + Sync)),
+    ) -> Result<BlockHandle> {
+        let (ctype, compressor) = compressor_id_pair;
+        let raw = block.to_vec();
+        let raw_len = raw.len();
+        let compressed = compressor.encode(raw.clone())?;
+
+        // Only keep the compressed form if it shrank the block by more than 12.5% (i.e.
+        // `compressed < raw - raw/8`). Otherwise store the raw bytes with the NoCompression type
+        // id, avoiding bloating incompressible blocks and paying decompression cost for no
+        // benefit. This applies to any compressor, falling back to the canonical NoCompression
+        // id (0) the reader dispatches on.
+        let (ctype, data) = if compressed.len() < raw_len - raw_len / 8 {
+            (ctype, compressed)
+        } else {
+            (compressor::NoneCompressor::ID, raw)
+        };
+
+        let mut digest = crc::digest();
+
+        digest.update(&data);
+        digest.update(&[ctype; TABLE_BLOCK_COMPRESS_LEN]);
+
+        self.dst.write_all(&data)?;
+        self.dst.write_all(&[ctype; TABLE_BLOCK_COMPRESS_LEN])?;
+        self.dst.write_fixedint(mask_crc(digest.finalize()))?;
+
+        let handle = BlockHandle::new(self.offset, data.len());
+        self.offset += data.len() + TABLE_BLOCK_COMPRESS_LEN + TABLE_BLOCK_CKSUM_LEN;
+
+        Ok(handle)
+    }
+
+    pub fn finish(mut self) -> Result<usize> {
+        assert!(self.data_block.is_some());
+
+        let compressor_list = self.opt.compressor_list.clone();
+        let compressor_id_pair = (
+            self.opt.compressor,
+            compressor_list.get(self.opt.compressor)?,
+        );
+
+        // If there's a pending data block, write it
+        if self.data_block.as_ref().unwrap().entries() > 0 {
+            // Find a key reliably past the last key
+            let key_past_last = self
+                .opt
+                .cmp
+                .find_short_succ(self.data_block.as_ref().unwrap().last_key());
+            self.write_data_block(&key_past_last)?;
+        }
+
+        // Create metaindex block
+        let mut meta_ix_block = BlockBuilder::new(self.opt.clone());
+
+        if self.filter_block.is_some() {
+            // if there's a filter block, write the filter block and add it to the metaindex block.
+            let fblock = self.filter_block.take().unwrap();
+            let filter_key = format!("filter.{}", fblock.filter_name());
+            let fblock_data = fblock.finish();
+            let fblock_handle = self.write_block(
+                fblock_data.into(),
+                (compressor::NoneCompressor::ID, &compressor::NoneCompressor),
+            )?;
+
+            let mut handle_enc = [0_u8; 16];
+            let enc_len = fblock_handle.encode_to(&mut handle_enc);
+
+            meta_ix_block.add(filter_key.as_bytes(), &handle_enc[0..enc_len]);
+        }
+
+        // write metaindex block
+        let meta_ix = meta_ix_block.finish();
+        let meta_ix_handle = self.write_block(meta_ix, compressor_id_pair)?;
+
+        // write index block
+        let index_cont = self.index_block.take().unwrap().finish();
+        let ix_handle = self.write_block(index_cont, compressor_id_pair)?;
+
+        // write footer.
+        let footer = Footer::new(meta_ix_handle, ix_handle);
+        let mut buf = [0; FULL_FOOTER_LENGTH];
+        footer.encode(&mut buf);
+
+        self.offset += self.dst.write(&buf[..])?;
+        self.dst.flush()?;
+        Ok(self.offset)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options;
+    use crate::table::blockhandle::BlockHandle;
+
+    #[test]
+    fn test_footer() {
+        let f = Footer::new(BlockHandle::new(44, 4), BlockHandle::new(55, 5));
+        let mut buf = [0; 48];
+        f.encode(&mut buf[..]);
+
+        let f2 = Footer::decode(&buf).unwrap();
+        assert_eq!(f2.meta_index.offset(), 44);
+        assert_eq!(f2.meta_index.size(), 4);
+        assert_eq!(f2.index.offset(), 55);
+        assert_eq!(f2.index.size(), 5);
+    }
+
+    #[test]
+    fn test_footer_decode_corrupt() {
+        // Too-short buffer must not panic and must return None.
+        assert!(Footer::decode(&[]).is_none());
+        assert!(Footer::decode(&[0u8; FULL_FOOTER_LENGTH - 1]).is_none());
+
+        // Correct length but wrong magic number must return None, not panic.
+        let f = Footer::new(BlockHandle::new(44, 4), BlockHandle::new(55, 5));
+        let mut buf = [0; FULL_FOOTER_LENGTH];
+        f.encode(&mut buf[..]);
+        // Corrupt the magic.
+        buf[FULL_FOOTER_LENGTH - 1] ^= 0xff;
+        assert!(Footer::decode(&buf).is_none());
+    }
+
+    #[test]
+    fn test_table_builder() {
+        let mut d = Vec::with_capacity(512);
+        let mut opt = options::for_test();
+        opt.block_restart_interval = 3;
+        opt.compressor = compressor::SnappyCompressor::ID;
+        let mut b = TableBuilder::new_raw(opt, &mut d);
+
+        let data = [
+            ("abc", "def"),
+            ("abe", "dee"),
+            ("bcd", "asa"),
+            ("dcc", "a00"),
+        ];
+        let data2 = [
+            ("abd", "def"),
+            ("abf", "dee"),
+            ("ccd", "asa"),
+            ("dcd", "a00"),
+        ];
+
+        for i in 0..data.len() {
+            b.add(data[i].0.as_bytes(), data[i].1.as_bytes()).unwrap();
+            b.add(data2[i].0.as_bytes(), data2[i].1.as_bytes()).unwrap();
+        }
+
+        let estimate = b.size_estimate();
+
+        assert_eq!(143, estimate);
+        assert!(b.filter_block.is_some());
+
+        let actual = b.finish().unwrap();
+        // The small data block does not compress by more than 12.5%, so the builder falls back to
+        // storing it uncompressed (NoCompression), producing a slightly smaller table than if the
+        // (bloated) snappy output were kept.
+        assert_eq!(221, actual);
+    }
+
+    #[test]
+    fn test_bad_input() {
+        let mut d = Vec::with_capacity(512);
+        let mut opt = options::for_test();
+        opt.block_restart_interval = 3;
+        let mut b = TableBuilder::new_raw(opt, &mut d);
+
+        // Out-of-order keys (here, two equal consecutive keys) must return an error rather than
+        // panicking in release builds.
+        b.add(b"abc", b"def").unwrap();
+        let result = b.add(b"abc", b"dee");
+        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err().code,
+            crate::util::error::StatusCode::InvalidArgument
+        );
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Arbitrary bytes fed to Footer::decode must return Some or None, never panic.
+        #[test]
+        fn footer_arbitrary_bytes_no_panic(data in proptest::collection::vec(any::<u8>(), 0..128)) {
+            // Must not panic; result is either Some(footer) or None.
+            let _ = Footer::decode(&data);
+        }
+
+        /// A correctly encoded footer must round-trip through decode.
+        #[test]
+        fn footer_roundtrip(
+            meta_off in 0u64..1_000_000,
+            meta_sz in 0u64..1_000_000,
+            ix_off in 0u64..1_000_000,
+            ix_sz in 0u64..1_000_000,
+        ) {
+            let f = Footer::new(
+                BlockHandle::new(meta_off as usize, meta_sz as usize),
+                BlockHandle::new(ix_off as usize, ix_sz as usize),
+            );
+            let mut buf = [0u8; FULL_FOOTER_LENGTH];
+            f.encode(&mut buf);
+
+            let f2 = Footer::decode(&buf).expect("round-trip decode must succeed");
+            assert_eq!(f2.meta_index.offset(), meta_off as usize);
+            assert_eq!(f2.meta_index.size(), meta_sz as usize);
+            assert_eq!(f2.index.offset(), ix_off as usize);
+            assert_eq!(f2.index.size(), ix_sz as usize);
+        }
+    }
+}

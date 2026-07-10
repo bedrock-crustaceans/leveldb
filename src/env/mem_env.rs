@@ -1,0 +1,780 @@
+//! An in-memory implementation of Env.
+
+use crate::env::env_common::{micros, sleep_for};
+use crate::env::{path_to_str, path_to_string, Env, FileLock, Logger, RandomAccess, WritableFile};
+use crate::util::error::{err, Result, StatusCode};
+
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+
+/// BufferBackedFile is a simple type implementing RandomAccess on a Vec<u8>.
+pub type BufferBackedFile = Vec<u8>;
+
+impl RandomAccess for BufferBackedFile {
+    fn read_at(&self, off: usize, dst: &mut [u8]) -> Result<usize> {
+        if off > self.len() {
+            return Ok(0);
+        }
+        let remaining = self.len() - off;
+        let to_read = if dst.len() > remaining {
+            remaining
+        } else {
+            dst.len()
+        };
+        dst[0..to_read].copy_from_slice(&self[off..off + to_read]);
+        Ok(to_read)
+    }
+}
+
+/// A MemFile holds a shared, concurrency-safe buffer. It can be shared among several
+/// MemFileReaders and MemFileWriters, each with an independent offset.
+#[derive(Clone)]
+pub struct MemFile(Arc<Mutex<BufferBackedFile>>);
+
+impl MemFile {
+    fn new() -> MemFile {
+        MemFile(Arc::new(Mutex::new(Vec::new())))
+    }
+}
+
+/// A MemFileReader holds a reference to a MemFile and a read offset.
+struct MemFileReader(MemFile, usize);
+
+impl MemFileReader {
+    fn new(f: MemFile, from: usize) -> MemFileReader {
+        MemFileReader(f, from)
+    }
+}
+
+// MemFile needs its own Read/Write/Seek implementations to work well with the concurrency
+// requirements; it's very hard or even impossible to implement those traits just by wrapping
+// MemFile in other types.
+impl Read for MemFileReader {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        let buf = (self.0).0.lock();
+        if self.1 >= buf.len() {
+            // EOF
+            return Ok(0);
+        }
+        let remaining = buf.len() - self.1;
+        let to_read = if dst.len() > remaining {
+            remaining
+        } else {
+            dst.len()
+        };
+
+        dst[0..to_read].copy_from_slice(&buf[self.1..self.1 + to_read]);
+        self.1 += to_read;
+        Ok(to_read)
+    }
+}
+
+/// A MemFileWriter holds a reference to a MemFile and a write offset.
+struct MemFileWriter(MemFile, usize);
+
+impl MemFileWriter {
+    fn new(f: MemFile, append: bool) -> MemFileWriter {
+        let len = f.0.lock().len();
+        MemFileWriter(f, if append { len } else { 0 })
+    }
+}
+
+impl Write for MemFileWriter {
+    fn write(&mut self, src: &[u8]) -> io::Result<usize> {
+        let mut buf = (self.0).0.lock();
+        // Write is append.
+        if self.1 == buf.len() {
+            buf.extend_from_slice(src);
+        } else {
+            // Write in the middle, possibly appending.
+            let remaining = buf.len() - self.1;
+            if src.len() <= remaining {
+                // src fits into buffer.
+                buf[self.1..self.1 + src.len()].copy_from_slice(src);
+            } else {
+                // src doesn't fit; first copy what fits, then append the rest/
+                buf[self.1..self.1 + remaining].copy_from_slice(&src[0..remaining]);
+                buf.extend_from_slice(&src[remaining..src.len()]);
+            }
+        }
+        self.1 += src.len();
+        Ok(src.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl WritableFile for MemFileWriter {
+    /// In-memory files have nothing to flush to durable media, so `sync()` is a
+    /// no-op success. The data already lives in the shared buffer.
+    fn sync(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl RandomAccess for MemFile {
+    fn read_at(&self, off: usize, dst: &mut [u8]) -> Result<usize> {
+        let guard = self.0.lock();
+        let buf: &BufferBackedFile = guard.deref();
+        buf.read_at(off, dst)
+    }
+}
+
+struct MemFSEntry {
+    f: MemFile,
+    locked: bool,
+}
+
+/// MemFS implements a completely in-memory file system, both for testing and temporary in-memory
+/// databases. It supports full concurrency.
+pub struct MemFS {
+    store: Arc<Mutex<HashMap<String, MemFSEntry>>>,
+}
+
+impl MemFS {
+    fn new() -> MemFS {
+        MemFS {
+            store: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Open a file. The caller can use the MemFile either inside a MemFileReader or as
+    /// RandomAccess.
+    fn open(&self, p: &Path, create: bool) -> Result<MemFile> {
+        let mut fs = self.store.lock();
+        match fs.entry(path_to_string(p)) {
+            Entry::Occupied(o) => Ok(o.get().f.clone()),
+            Entry::Vacant(v) => {
+                if !create {
+                    return err(
+                        StatusCode::NotFound,
+                        &format!("open: file not found: {}", path_to_str(p)),
+                    );
+                }
+                let f = MemFile::new();
+                v.insert(MemFSEntry {
+                    f: f.clone(),
+                    locked: false,
+                });
+                Ok(f)
+            }
+        }
+    }
+    /// Open a file for writing.
+    fn open_w(
+        &self,
+        p: &Path,
+        append: bool,
+        truncate: bool,
+    ) -> Result<Box<dyn WritableFile + Send + Sync>> {
+        let f = self.open(p, true)?;
+        if truncate {
+            f.0.lock().clear();
+        }
+        Ok(Box::new(MemFileWriter::new(f, append)))
+    }
+    fn exists_(&self, p: &Path) -> Result<bool> {
+        let fs = self.store.lock();
+        Ok(fs.contains_key(path_to_str(p)))
+    }
+    fn children_of(&self, p: &Path) -> Result<Vec<PathBuf>> {
+        let fs = self.store.lock();
+        let mut prefix = path_to_string(p);
+        let main_separator_str = std::path::MAIN_SEPARATOR.to_string();
+        if !prefix.ends_with(&main_separator_str) {
+            prefix.push(std::path::MAIN_SEPARATOR);
+        }
+
+        let mut children = Vec::new();
+        for k in fs.keys() {
+            if k.starts_with(&prefix) {
+                children.push(Path::new(k.strip_prefix(&prefix).unwrap_or(k)).to_owned());
+            }
+        }
+        Ok(children)
+    }
+    fn size_of_(&self, p: &Path) -> Result<usize> {
+        let mut fs = self.store.lock();
+        match fs.entry(path_to_string(p)) {
+            Entry::Occupied(o) => Ok(o.get().f.0.lock().len()),
+            _ => err(
+                StatusCode::NotFound,
+                &format!("size_of: file not found: {}", path_to_str(p)),
+            ),
+        }
+    }
+    fn delete_(&self, p: &Path) -> Result<()> {
+        let mut fs = self.store.lock();
+        match fs.entry(path_to_string(p)) {
+            Entry::Occupied(o) => {
+                o.remove_entry();
+                Ok(())
+            }
+            _ => err(
+                StatusCode::NotFound,
+                &format!("delete: file not found: {}", path_to_str(p)),
+            ),
+        }
+    }
+    fn rename_(&self, from: &Path, to: &Path) -> Result<()> {
+        let mut fs = self.store.lock();
+        match fs.remove(path_to_str(from)) {
+            Some(v) => {
+                fs.insert(path_to_string(to), v);
+                Ok(())
+            }
+            _ => err(
+                StatusCode::NotFound,
+                &format!("rename: file not found: {}", path_to_str(from)),
+            ),
+        }
+    }
+    fn lock_(&self, p: &Path) -> Result<FileLock> {
+        let mut fs = self.store.lock();
+        match fs.entry(path_to_string(p)) {
+            Entry::Occupied(mut o) => {
+                if o.get().locked {
+                    err(
+                        StatusCode::LockError,
+                        &format!("already locked: {}", path_to_str(p)),
+                    )
+                } else {
+                    o.get_mut().locked = true;
+                    Ok(FileLock {
+                        id: path_to_string(p),
+                    })
+                }
+            }
+            Entry::Vacant(v) => {
+                let f = MemFile::new();
+                v.insert(MemFSEntry {
+                    f: f.clone(),
+                    locked: true,
+                });
+                Ok(FileLock {
+                    id: path_to_string(p),
+                })
+            }
+        }
+    }
+    fn unlock_(&self, l: FileLock) -> Result<()> {
+        let mut fs = self.store.lock();
+        let id = l.id.clone();
+        match fs.entry(l.id) {
+            Entry::Occupied(mut o) => {
+                if !o.get().locked {
+                    err(
+                        StatusCode::LockError,
+                        &format!("unlocking unlocked file: {}", id),
+                    )
+                } else {
+                    o.get_mut().locked = false;
+                    Ok(())
+                }
+            }
+            _ => err(
+                StatusCode::NotFound,
+                &format!("unlock: file not found: {}", id),
+            ),
+        }
+    }
+}
+
+/// MemEnv is an in-memory environment that can be used for testing or ephemeral databases. The
+/// performance will be better than what a disk environment delivers.
+pub struct MemEnv(MemFS);
+
+impl Default for MemEnv {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MemEnv {
+    pub fn new() -> MemEnv {
+        MemEnv(MemFS::new())
+    }
+}
+
+impl Env for MemEnv {
+    fn open_sequential_file(&self, p: &Path) -> Result<Box<dyn Read + Send>> {
+        let f = self.0.open(p, false)?;
+        Ok(Box::new(MemFileReader::new(f, 0)))
+    }
+    fn open_random_access_file(&self, p: &Path) -> Result<Box<dyn RandomAccess + Send + Sync>> {
+        self.0
+            .open(p, false)
+            .map(|m| Box::new(m) as Box<dyn RandomAccess + Send + Sync>)
+    }
+    fn open_writable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
+        self.0.open_w(p, true, true)
+    }
+    fn open_appendable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
+        self.0.open_w(p, true, false)
+    }
+
+    fn exists(&self, p: &Path) -> Result<bool> {
+        self.0.exists_(p)
+    }
+    fn children(&self, p: &Path) -> Result<Vec<PathBuf>> {
+        self.0.children_of(p)
+    }
+    fn size_of(&self, p: &Path) -> Result<usize> {
+        self.0.size_of_(p)
+    }
+
+    fn delete(&self, p: &Path) -> Result<()> {
+        self.0.delete_(p)
+    }
+    fn mkdir(&self, p: &Path) -> Result<()> {
+        if self.exists(p)? {
+            err(StatusCode::AlreadyExists, "")
+        } else {
+            Ok(())
+        }
+    }
+    fn rmdir(&self, p: &Path) -> Result<()> {
+        if !self.exists(p)? {
+            err(StatusCode::NotFound, "")
+        } else {
+            Ok(())
+        }
+    }
+    fn rename(&self, old: &Path, new: &Path) -> Result<()> {
+        self.0.rename_(old, new)
+    }
+
+    fn lock(&self, p: &Path) -> Result<FileLock> {
+        self.0.lock_(p)
+    }
+    fn unlock(&self, p: FileLock) -> Result<()> {
+        self.0.unlock_(p)
+    }
+
+    fn micros(&self) -> u64 {
+        micros()
+    }
+    fn sleep_for(&self, micros: u32) {
+        sleep_for(micros)
+    }
+
+    fn new_logger(&self, p: &Path) -> Result<Logger> {
+        self.open_appendable_file(p)
+            .map(|dst| Logger::new(Box::new(dst)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env;
+
+    fn new_memfile(v: Vec<u8>) -> MemFile {
+        MemFile(Arc::new(Mutex::new(v)))
+    }
+
+    #[test]
+    fn test_mem_fs_memfile_read() {
+        let f = new_memfile(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut buf: [u8; 1] = [0];
+        let mut reader = MemFileReader(f, 0);
+
+        for i in [1, 2, 3, 4, 5, 6, 7, 8].iter() {
+            assert_eq!(reader.read(&mut buf).unwrap(), 1);
+            assert_eq!(buf, [*i]);
+        }
+    }
+
+    #[test]
+    fn test_mem_fs_memfile_write() {
+        let f = new_memfile(vec![]);
+        let mut w1 = MemFileWriter::new(f.clone(), false);
+        assert_eq!(w1.write(&[1, 2, 3]).unwrap(), 3);
+
+        let mut w2 = MemFileWriter::new(f, true);
+        assert_eq!(w1.write(&[1, 7, 8, 9]).unwrap(), 4);
+        assert_eq!(w2.write(&[4, 5, 6]).unwrap(), 3);
+
+        assert_eq!((w1.0).0.lock().as_ref() as &Vec<u8>, &[1, 2, 3, 4, 5, 6, 9]);
+    }
+
+    #[test]
+    fn test_mem_fs_memfile_readat() {
+        let f = new_memfile(vec![1, 2, 3, 4, 5]);
+
+        let mut buf = [0; 3];
+        assert_eq!(f.read_at(2, &mut buf).unwrap(), 3);
+        assert_eq!(buf, [3, 4, 5]);
+
+        assert_eq!(f.read_at(0, &mut buf[0..1]).unwrap(), 1);
+        assert_eq!(buf, [1, 4, 5]);
+
+        assert_eq!(f.read_at(5, &mut buf).unwrap(), 0);
+        assert_eq!(buf, [1, 4, 5]);
+
+        let mut buf2 = [0; 6];
+        assert_eq!(f.read_at(0, &mut buf2[0..5]).unwrap(), 5);
+        assert_eq!(buf2, [1, 2, 3, 4, 5, 0]);
+        assert_eq!(f.read_at(0, &mut buf2[0..6]).unwrap(), 5);
+        assert_eq!(buf2, [1, 2, 3, 4, 5, 0]);
+    }
+
+    #[test]
+    fn test_mem_fs_open_read_write() {
+        let fs = MemFS::new();
+        let path = Path::new("/a/b/hello.txt");
+
+        {
+            let mut w = fs.open_w(path, false, false).unwrap();
+            write!(w, "Hello").unwrap();
+            // Append.
+            let mut w2 = fs.open_w(path, true, false).unwrap();
+            write!(w2, "World").unwrap();
+        }
+        {
+            let mut r = MemFileReader::new(fs.open(path, false).unwrap(), 0);
+            let mut s = String::new();
+            assert_eq!(r.read_to_string(&mut s).unwrap(), 10);
+            assert_eq!(s, "HelloWorld");
+
+            let mut r2 = MemFileReader::new(fs.open(path, false).unwrap(), 2);
+            s.clear();
+            assert_eq!(r2.read_to_string(&mut s).unwrap(), 8);
+            assert_eq!(s, "lloWorld");
+        }
+        assert_eq!(fs.size_of_(path).unwrap(), 10);
+        assert!(fs.exists_(path).unwrap());
+        assert!(!fs.exists_(Path::new("/non/existing/path")).unwrap());
+    }
+
+    #[test]
+    fn test_mem_fs_open_read_write_append_truncate() {
+        let fs = MemFS::new();
+        let path = Path::new("/a/b/hello.txt");
+
+        {
+            let mut w0 = fs.open_w(path, false, true).unwrap();
+            write!(w0, "Garbage").unwrap();
+
+            // Truncate.
+            let mut w = fs.open_w(path, false, true).unwrap();
+            write!(w, "Xyz").unwrap();
+            // Write to the beginning.
+            let mut w2 = fs.open_w(path, false, false).unwrap();
+            write!(w2, "OverwritingEverythingWithGarbage").unwrap();
+            // Overwrite the overwritten stuff.
+            write!(w, "Xyz").unwrap();
+            assert!(w.flush().is_ok());
+        }
+        {
+            let mut r = MemFileReader::new(fs.open(path, false).unwrap(), 0);
+            let mut s = String::new();
+            assert_eq!(r.read_to_string(&mut s).unwrap(), 32);
+            assert_eq!(s, "OveXyzitingEverythingWithGarbage");
+        }
+        assert!(fs.exists_(path).unwrap());
+        assert_eq!(fs.size_of_(path).unwrap(), 32);
+        assert!(!fs.exists_(Path::new("/non/existing/path")).unwrap());
+    }
+
+    #[test]
+    fn test_mem_fs_metadata_operations() {
+        let fs = MemFS::new();
+        let path = Path::new("/a/b/hello.file");
+        let newpath = Path::new("/a/b/hello2.file");
+        let nonexist = Path::new("/blah");
+
+        // Make file/remove file.
+        {
+            let mut w = fs.open_w(path, false, false).unwrap();
+            write!(w, "Hello").unwrap();
+        }
+        assert!(fs.exists_(path).unwrap());
+        assert_eq!(fs.size_of_(path).unwrap(), 5);
+        fs.delete_(path).unwrap();
+        assert!(!fs.exists_(path).unwrap());
+        assert!(fs.delete_(nonexist).is_err());
+
+        // rename_ file.
+        {
+            let mut w = fs.open_w(path, false, false).unwrap();
+            write!(w, "Hello").unwrap();
+        }
+        assert!(fs.exists_(path).unwrap());
+        assert!(!fs.exists_(newpath).unwrap());
+        assert_eq!(fs.size_of_(path).unwrap(), 5);
+        assert!(fs.size_of_(newpath).is_err());
+
+        fs.rename_(path, newpath).unwrap();
+
+        assert!(!fs.exists_(path).unwrap());
+        assert!(fs.exists_(newpath).unwrap());
+        assert_eq!(fs.size_of_(newpath).unwrap(), 5);
+        assert!(fs.size_of_(path).is_err());
+
+        assert!(fs.rename_(nonexist, path).is_err());
+    }
+
+    #[test]
+    fn test_memenv_sync_noop() {
+        // sync() on an in-memory writable file is a no-op that always succeeds,
+        // and the directory fsync (defaulted) is likewise a no-op success.
+        let me = MemEnv::new();
+        let path = Path::new("/a/sync.txt");
+        let mut f = me.open_writable_file(path).unwrap();
+        f.write_all(b"hello").unwrap();
+        assert!(f.sync().is_ok());
+        // Repeated syncs stay successful and don't disturb the data.
+        assert!(f.sync().is_ok());
+        drop(f);
+        assert_eq!(me.size_of(path).unwrap(), 5);
+        assert!(me.sync_directory(Path::new("/a")).is_ok());
+    }
+
+    fn s2p(x: &str) -> PathBuf {
+        Path::new(x).to_owned()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_mem_fs_children() {
+        let fs = MemFS::new();
+        let (path1, path2, path3) = (
+            Path::new("/a/1.txt"),
+            Path::new("/a/2.txt"),
+            Path::new("/b/1.txt"),
+        );
+
+        for p in &[&path1, &path2, &path3] {
+            fs.open_w(p, false, false).unwrap();
+        }
+        let children = fs.children_of(Path::new("/a")).unwrap();
+        assert!(
+            (children == vec![s2p("1.txt"), s2p("2.txt")])
+                || (children == vec![s2p("2.txt"), s2p("1.txt")])
+        );
+        let children = fs.children_of(Path::new("/a/")).unwrap();
+        assert!(
+            (children == vec![s2p("1.txt"), s2p("2.txt")])
+                || (children == vec![s2p("2.txt"), s2p("1.txt")])
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_mem_fs_children() {
+        let fs = MemFS::new();
+        let (path1, path2, path3) = (
+            Path::new("\\a\\1.txt"),
+            Path::new("\\a\\2.txt"),
+            Path::new("\\b\\1.txt"),
+        );
+
+        for p in &[&path1, &path2, &path3] {
+            fs.open_w(*p, false, false).unwrap();
+        }
+        let children = fs.children_of(&Path::new("\\a")).unwrap();
+        assert!(
+            (children == vec![s2p("1.txt"), s2p("2.txt")])
+                || (children == vec![s2p("2.txt"), s2p("1.txt")])
+        );
+        let children = fs.children_of(&Path::new("\\a\\")).unwrap();
+        assert!(
+            (children == vec![s2p("1.txt"), s2p("2.txt")])
+                || (children == vec![s2p("2.txt"), s2p("1.txt")])
+        );
+    }
+
+    #[test]
+    fn test_mem_fs_lock() {
+        let fs = MemFS::new();
+        let p = Path::new("/a/lock");
+
+        {
+            let mut f = fs.open_w(p, true, true).unwrap();
+            f.write_all("abcdef".as_bytes()).expect("write failed");
+        }
+
+        // Locking on new file.
+        let lock = fs.lock_(p).unwrap();
+        assert!(fs.lock_(p).is_err());
+
+        // Unlock of locked file is ok.
+        assert!(fs.unlock_(lock).is_ok());
+
+        // Lock of unlocked file is ok.
+        let lock = fs.lock_(p).unwrap();
+        assert!(fs.lock_(p).is_err());
+        assert!(fs.unlock_(lock).is_ok());
+
+        // Rogue operation.
+        assert!(fs
+            .unlock_(env::FileLock {
+                id: "/a/lock".to_string(),
+            })
+            .is_err());
+
+        // Non-existent files.
+        let p2 = Path::new("/a/lock2");
+        assert!(fs.lock_(p2).is_ok());
+        assert!(fs
+            .unlock_(env::FileLock {
+                id: "/a/lock2".to_string(),
+            })
+            .is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_memenv_all() {
+        let me = MemEnv::new();
+        let (p1, p2, p3) = (Path::new("/a/b"), Path::new("/a/c"), Path::new("/a/d"));
+        let nonexist = Path::new("/x/y");
+        me.open_writable_file(p2).unwrap();
+        me.open_appendable_file(p3).unwrap();
+        me.open_sequential_file(p2).unwrap();
+        me.open_random_access_file(p3).unwrap();
+
+        assert!(me.exists(p2).unwrap());
+        assert_eq!(me.children(Path::new("/a/")).unwrap().len(), 2);
+        assert_eq!(me.size_of(p2).unwrap(), 0);
+
+        me.delete(p2).unwrap();
+        assert!(me.mkdir(p3).is_err());
+        me.mkdir(p1).unwrap();
+        me.rmdir(p3).unwrap();
+        assert!(me.rmdir(nonexist).is_err());
+
+        me.open_writable_file(p1).unwrap();
+        me.rename(p1, p3).unwrap();
+        assert!(!me.exists(p1).unwrap());
+        assert!(me.rename(nonexist, p1).is_err());
+
+        me.unlock(me.lock(p3).unwrap()).unwrap();
+        assert!(me.lock(nonexist).is_ok());
+
+        me.new_logger(p1).unwrap();
+        assert!(me.micros() > 0);
+        me.sleep_for(10);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_memenv_all() {
+        let me = MemEnv::new();
+        let (p1, p2, p3) = (
+            Path::new("\\a\\b"),
+            Path::new("\\a\\c"),
+            Path::new("\\a\\d"),
+        );
+        let nonexist = Path::new("\\x\\y");
+        me.open_writable_file(p2).unwrap();
+        me.open_appendable_file(p3).unwrap();
+        me.open_sequential_file(p2).unwrap();
+        me.open_random_access_file(p3).unwrap();
+
+        assert!(me.exists(p2).unwrap());
+        assert_eq!(me.children(Path::new("\\a\\")).unwrap().len(), 2);
+        assert_eq!(me.size_of(p2).unwrap(), 0);
+
+        me.delete(p2).unwrap();
+        assert!(me.mkdir(p3).is_err());
+        me.mkdir(p1).unwrap();
+        me.rmdir(p3).unwrap();
+        assert!(me.rmdir(nonexist).is_err());
+
+        me.open_writable_file(p1).unwrap();
+        me.rename(p1, p3).unwrap();
+        assert!(!me.exists(p1).unwrap());
+        assert!(me.rename(nonexist, p1).is_err());
+
+        me.unlock(me.lock(p3).unwrap()).unwrap();
+        assert!(me.lock(nonexist).is_ok());
+
+        me.new_logger(p1).unwrap();
+        assert!(me.micros() > 0);
+        me.sleep_for(10);
+    }
+
+    // Basic create/write/append/rename/delete/exists/children/size_of/lock-unlock/sync-noop
+    // coverage lives in test_memenv_all / test_mem_fs_memfile_read / test_mem_fs_memfile_readat /
+    // test_mem_fs_lock / test_memenv_sync_noop above. DB-level coverage lives elsewhere in this
+    // crate.
+
+    // The "too high offset" RandomAccessFile::read case: `RandomAccess::read_at` returns `Ok(0)`
+    // uniformly for an out-of-range offset, matching the disk-backed implementation (`env.rs`'s
+    // `impl RandomAccess for File`, a thin wrapper over POSIX `pread`, which also returns 0 bytes
+    // read rather than an error when reading past EOF). The `RandomAccess` trait's load-bearing
+    // contract across both Env backends is "short/empty read past EOF, never an error."
+    #[test]
+    fn test_cpp_port_memenv_read_write_offset_too_high() {
+        let me = MemEnv::new();
+        let path = Path::new("/dir/f");
+        {
+            let mut w = me.open_writable_file(path).unwrap();
+            w.write_all(b"hello world").unwrap();
+        }
+        let rand_file = me.open_random_access_file(path).unwrap();
+        let mut scratch = [0u8; 5];
+        // Offset 1000 is far past the 11-byte file: Ok(0), not an error.
+        assert_eq!(rand_file.read_at(1000, &mut scratch).unwrap(), 0);
+    }
+
+    // A large write (bounded down from 300 KiB to keep this fast; still exercises multi-chunk
+    // sequential reads well past any small internal buffer size).
+    #[test]
+    fn test_cpp_port_memenv_large_write() {
+        const WRITE_SIZE: usize = 64 * 1024;
+        let write_data: Vec<u8> = (0..WRITE_SIZE).map(|i| (i % 256) as u8).collect();
+
+        let me = MemEnv::new();
+        let path = Path::new("/dir/f");
+        {
+            let mut w = me.open_writable_file(path).unwrap();
+            w.write_all(b"foo").unwrap();
+            w.write_all(&write_data).unwrap();
+        }
+
+        let mut seq_file = me.open_sequential_file(path).unwrap();
+        let mut prefix = [0u8; 3];
+        seq_file.read_exact(&mut prefix).unwrap();
+        assert_eq!(&prefix, b"foo");
+
+        let mut read_data = Vec::new();
+        seq_file.read_to_end(&mut read_data).unwrap();
+        assert_eq!(read_data, write_data);
+    }
+
+    // Overwriting a file that has an open RandomAccessFile handle must make the new data visible
+    // through that already-open handle, since the shared in-memory buffer is mutated in place
+    // rather than swapped for a new one.
+    #[test]
+    fn test_cpp_port_memenv_overwrite_open_file() {
+        let me = MemEnv::new();
+        let path = Path::new("/leveldb-TestFile.dat");
+
+        {
+            let mut w = me.open_writable_file(path).unwrap();
+            w.write_all(b"Write #1 data").unwrap();
+        }
+
+        let rand_file = me.open_random_access_file(path).unwrap();
+
+        {
+            // Overwrite (opening a writable file truncates) while `rand_file` stays open.
+            let mut w = me.open_writable_file(path).unwrap();
+            w.write_all(b"Write #2 data").unwrap();
+        }
+
+        let mut scratch = [0u8; 13];
+        let n = rand_file.read_at(0, &mut scratch).unwrap();
+        assert_eq!(&scratch[0..n], b"Write #2 data");
+    }
+}

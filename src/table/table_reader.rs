@@ -1,0 +1,1146 @@
+use crate::env::RandomAccess;
+use crate::options::Options;
+use crate::table::block::{Block, BlockIter};
+use crate::table::blockhandle::BlockHandle;
+use crate::table::filter;
+use crate::table::filter_block::FilterBlockReader;
+use crate::table::table_block;
+use crate::table::table_builder::{self, Footer};
+use crate::util::cache::{self, Cache};
+use crate::util::cmp::InternalKeyCmp;
+use crate::util::error::{self, err, Result};
+use crate::util::key_types::InternalKey;
+use crate::util::types::{current_key_val, LdbIterator, Shared};
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use integer_encoding::FixedIntWriter;
+
+/// Reads the table footer.
+fn read_footer(f: &dyn RandomAccess, size: usize) -> Result<Footer> {
+    let mut buf = vec![0; table_builder::FULL_FOOTER_LENGTH];
+    f.read_at(size - table_builder::FULL_FOOTER_LENGTH, &mut buf)?;
+    match Footer::decode(&buf) {
+        Some(ok) => Ok(ok),
+        None => err(
+            error::StatusCode::Corruption,
+            &format!("Couldn't decode damaged footer {:?}", &buf),
+        ),
+    }
+}
+
+#[derive(Clone)]
+pub struct Table {
+    file: Arc<dyn RandomAccess + Send + Sync>,
+    file_size: usize,
+    cache_id: cache::CacheID,
+
+    opt: Options,
+    block_cache: Shared<Cache<Block>>,
+
+    footer: Footer,
+    indexblock: Block,
+    filters: Option<FilterBlockReader>,
+}
+
+impl Table {
+    /// Creates a new table reader operating on unformatted keys (i.e., UserKey).
+    fn new_raw(
+        opt: Options,
+        block_cache: Shared<Cache<Block>>,
+        file: Arc<dyn RandomAccess + Send + Sync>,
+        size: usize,
+    ) -> Result<Table> {
+        let footer = read_footer(&*file, size)?;
+        let indexblock = table_block::read_table_block(opt.clone(), &*file, &footer.index, size)?;
+        // The metaindex block's keys are raw strings ("filter.<name>"), NOT internal keys, and
+        // must always be compared bytewise regardless of the table's comparator. Reading it with
+        // the table's InternalKeyCmp would strip the last 8 bytes as a fake tag and feed the rest
+        // to the user comparator -- harmlessly wrong with DefaultCmp, but corrupting/panicking
+        // with a custom comparator.
+        let metaopt = Options {
+            cmp: Arc::new(crate::util::cmp::DefaultCmp),
+            ..opt.clone()
+        };
+        let metaindexblock =
+            table_block::read_table_block(metaopt, &*file, &footer.meta_index, size)?;
+
+        let filter_block_reader = Table::read_filter_block(&metaindexblock, &*file, &opt)?;
+        let cache_id = block_cache.write().new_cache_id();
+
+        Ok(Table {
+            file,
+            file_size: size,
+            cache_id,
+            opt,
+            block_cache,
+            footer,
+            filters: filter_block_reader,
+            indexblock,
+        })
+    }
+
+    fn read_filter_block(
+        metaix: &Block,
+        file: &dyn RandomAccess,
+        options: &Options,
+    ) -> Result<Option<FilterBlockReader>> {
+        // Open filter block for reading
+        let filter_name = format!("filter.{}", options.filter_policy.name())
+            .as_bytes()
+            .to_vec();
+
+        let mut metaindexiter = metaix.iter();
+        metaindexiter.seek(&filter_name);
+
+        if let Some((_key, val)) = current_key_val(&metaindexiter) {
+            let fbl = BlockHandle::decode(&val);
+            let filter_block_location = match fbl {
+                None => {
+                    return err(
+                        error::StatusCode::Corruption,
+                        &format!("Couldn't decode corrupt blockhandle {:?}", &val),
+                    )
+                }
+                Some(ok) => ok.0,
+            };
+            if filter_block_location.size() > 0 {
+                return Ok(Some(table_block::read_filter_block(
+                    file,
+                    &filter_block_location,
+                    options.filter_policy.clone(),
+                )?));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Creates a new table reader operating on internal keys (i.e., InternalKey). This means that
+    /// a different comparator (internal_key_cmp) and a different filter policy
+    /// (InternalFilterPolicy) are used.
+    pub fn new(
+        mut opt: Options,
+        block_cache: Shared<Cache<Block>>,
+        file: Arc<dyn RandomAccess + Send + Sync>,
+        size: usize,
+    ) -> Result<Table> {
+        opt.cmp = Arc::new(InternalKeyCmp(opt.cmp.clone()));
+        opt.filter_policy = Arc::new(filter::InternalFilterPolicy::new(opt.filter_policy));
+        Table::new_raw(opt, block_cache, file, size)
+    }
+
+    /// block_cache_handle creates a CacheKey for a block with a given offset to be used in the
+    /// block cache.
+    fn block_cache_handle(&self, block_off: usize) -> cache::CacheKey {
+        let mut dst = [0; 2 * 8];
+        (&mut dst[..8])
+            .write_fixedint(self.cache_id)
+            .expect("error writing to vec");
+        (&mut dst[8..])
+            .write_fixedint(block_off as u64)
+            .expect("error writing to vec");
+        dst
+    }
+
+    /// Read a block from the current table at `location`, and cache it in the options' block
+    /// cache.
+    fn read_block(&self, location: &BlockHandle) -> Result<Block> {
+        let cachekey = self.block_cache_handle(location.offset());
+        if let Some(block) = self.block_cache.write().get(&cachekey) {
+            return Ok(block.clone());
+        }
+
+        let b =
+            table_block::read_table_block(self.opt.clone(), &*self.file, location, self.file_size)?;
+
+        // insert a cheap copy (Rc). Charge the block its byte size.
+        let charge = b.len();
+        self.block_cache
+            .write()
+            .insert(&cachekey, b.clone(), charge);
+
+        Ok(b)
+    }
+
+    /// Returns the offset of the block that contains `key`.
+    pub fn approx_offset_of(&self, key: &[u8]) -> usize {
+        let mut iter = self.indexblock.iter();
+
+        iter.seek(key);
+
+        if let Some((_, val)) = current_key_val(&iter) {
+            // On a corrupt index entry, fall back to the metaindex offset instead of panicking.
+            if let Some((location, _)) = BlockHandle::decode(&val) {
+                return location.offset();
+            }
+        }
+
+        self.footer.meta_index.offset()
+    }
+
+    /// Iterators read from the file; thus only one iterator can be borrowed (mutably) per scope
+    pub fn iter(&self) -> TableIterator {
+        TableIterator {
+            current_block: None,
+            current_block_off: 0,
+            index_block: self.indexblock.iter(),
+            table: self.clone(),
+        }
+    }
+
+    /// Retrieve next-biggest entry for key from table. This function uses the attached filters, so
+    /// is better suited if you frequently look for non-existing values (as it will detect the
+    /// non-existence of an entry in a block without having to load the block).
+    ///
+    /// The caller must check if the returned key, which is the raw key (not e.g. the user portion
+    /// of an InternalKey) is acceptable (e.g. correct value type or sequence number), as it may
+    /// not be an exact match for key.
+    ///
+    /// This is done this way because some key types, like internal keys, will not result in an
+    /// exact match; it depends on other comparators than the one that the table reader knows
+    /// whether a match is acceptable.
+    pub fn get(&self, key: InternalKey<'_>) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let mut index_iter = self.indexblock.iter();
+        index_iter.seek(key);
+
+        // NOTE: must accept `key <= last_in_block`, not `key < last_in_block` strictly. An index
+        // separator is only ever *shortened* opportunistically (table_builder.rs's
+        // `find_shortest_sep`/`find_short_succ`); when the user key's short-successor can't be
+        // made strictly shorter (e.g. single-byte/short last keys), the separator ends up EQUAL to
+        // the block's actual last key. Requiring strict `<` here would silently drop those
+        // legitimately-unshortened last keys as "not found". Reject only `Greater`, meaning the
+        // sought key is past every index entry, which `current_key_val` already reports as `None`
+        // via `index_iter.seek` finding nothing.
+        let handle;
+        if let Some((last_in_block, h)) = current_key_val(&index_iter) {
+            if self.opt.cmp.cmp(key, &last_in_block) != Ordering::Greater {
+                handle = match BlockHandle::decode(&h) {
+                    Some((h, _)) => h,
+                    None => {
+                        return err(
+                            error::StatusCode::Corruption,
+                            &format!("Couldn't decode corrupt blockhandle {:?}", &h),
+                        )
+                    }
+                };
+            } else {
+                return Ok(None);
+            }
+        } else {
+            return Ok(None);
+        }
+
+        // found correct block.
+
+        // Check bloom (or whatever) filter
+        if let Some(ref filters) = self.filters {
+            if !filters.key_may_match(handle.offset(), key) {
+                return Ok(None);
+            }
+        }
+
+        // Read block (potentially from cache)
+        let tb = self.read_block(&handle)?;
+        let mut iter = tb.iter();
+
+        // Go to entry and check if it's the wanted entry.
+        iter.seek(key);
+        if let Some((k, v)) = current_key_val(&iter) {
+            if self.opt.cmp.cmp(&k, key) >= Ordering::Equal {
+                return Ok(Some((k, v)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// This iterator is a "TwoLevelIterator"; it uses an index block in order to get an offset hint
+/// into the data blocks.
+pub struct TableIterator {
+    // A TableIterator is independent of its table (on the syntax level -- it doesn't know its
+    // Table's lifetime). This is mainly required by the dynamic iterators used everywhere, where a
+    // lifetime makes things like returning an iterator from a function neigh-impossible.
+    //
+    // Instead, reference-counted pointers and locks inside the Table ensure that all
+    // TableIterators still share a table.
+    table: Table,
+    current_block: Option<BlockIter>,
+    current_block_off: usize,
+    index_block: BlockIter,
+}
+
+impl TableIterator {
+    // Skips to the entry referenced by the next entry in the index block.
+    // This is called once a block has run out of entries.
+    // Err means corruption or I/O error; Ok(true) means a new block was loaded; Ok(false) means
+    // tht there's no more entries.
+    fn skip_to_next_entry(&mut self) -> Result<bool> {
+        if let Some((_key, val)) = self.index_block.next() {
+            self.load_block(&val).map(|_| true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    // Load the block at `handle` into `self.current_block`
+    fn load_block(&mut self, handle: &[u8]) -> Result<()> {
+        let (new_block_handle, _) = match BlockHandle::decode(handle) {
+            None => {
+                return err(
+                    error::StatusCode::Corruption,
+                    "Couldn't decode corrupt block handle",
+                )
+            }
+            Some(ok) => ok,
+        };
+        let block = self.table.read_block(&new_block_handle)?;
+
+        self.current_block = Some(block.iter());
+        self.current_block_off = new_block_handle.offset();
+
+        Ok(())
+    }
+}
+
+impl LdbIterator for TableIterator {
+    fn advance(&mut self) -> bool {
+        // Uninitialized case.
+        if self.current_block.is_none() {
+            match self.skip_to_next_entry() {
+                Ok(true) => return self.advance(),
+                Ok(false) => {
+                    self.reset();
+                    return false;
+                }
+                // try next block from index, this might be corruption
+                Err(_) => return self.advance(),
+            }
+        }
+
+        // Initialized case -- does the current block have more entries?
+        if let Some(ref mut cb) = self.current_block {
+            if cb.advance() {
+                return true;
+            }
+        }
+
+        // If the current block is exhausted, try loading the next block.
+        self.current_block = None;
+        match self.skip_to_next_entry() {
+            Ok(true) => self.advance(),
+            Ok(false) => {
+                self.reset();
+                false
+            }
+            // try next block, this might be corruption
+            Err(_) => self.advance(),
+        }
+    }
+
+    // A call to valid() after seeking is necessary to ensure that the seek worked (e.g., no error
+    // while reading from disk)
+    fn seek(&mut self, to: &[u8]) {
+        // first seek in index block, rewind by one entry (so we get the next smaller index entry),
+        // then set current_block and seek there
+        self.index_block.seek(to);
+
+        // It's possible that this is a seek past-last; reset in that case.
+        if let Some((past_block, handle)) = current_key_val(&self.index_block) {
+            if self.table.opt.cmp.cmp(to, &past_block) <= Ordering::Equal {
+                // ok, found right block: continue
+                if let Ok(()) = self.load_block(&handle) {
+                    // current_block is always set if load_block() returned Ok.
+                    self.current_block.as_mut().unwrap().seek(to);
+                    return;
+                }
+            }
+        }
+        // Reached in case of failure.
+        self.reset();
+    }
+
+    fn prev(&mut self) -> bool {
+        // happy path: current block contains previous entry
+        if let Some(ref mut cb) = self.current_block {
+            if cb.prev() {
+                return true;
+            }
+        }
+
+        // Go back one block and look for the last entry in the previous block
+        if self.index_block.prev() {
+            if let Some((_, handle)) = current_key_val(&self.index_block) {
+                if self.load_block(&handle).is_ok() {
+                    self.current_block.as_mut().unwrap().seek_to_last();
+                    self.current_block.as_ref().unwrap().valid()
+                } else {
+                    self.reset();
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    }
+
+    fn reset(&mut self) {
+        self.index_block.reset();
+        self.current_block = None;
+    }
+
+    // This iterator is special in that it's valid even before the first call to advance(). It
+    // behaves correctly, though.
+    fn valid(&self) -> bool {
+        self.current_block.is_some() && (self.current_block.as_ref().unwrap().valid())
+    }
+
+    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        if let Some(ref cb) = self.current_block {
+            cb.current()
+        } else {
+            None
+        }
+    }
+
+    // Position the index iterator at its last entry, load that data block, then seek the data
+    // block to its last entry.
+    fn seek_to_last(&mut self) {
+        self.index_block.seek_to_last();
+        if let Some((_, handle)) = current_key_val(&self.index_block) {
+            if self.load_block(&handle).is_ok() {
+                self.current_block.as_mut().unwrap().seek_to_last();
+                return;
+            }
+        }
+        self.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::table::block;
+    use crate::table::filter::BloomPolicy;
+    use crate::table::table_builder::TableBuilder;
+    use crate::util::compressor::CompressorId;
+    use crate::util::key_types::LookupKey;
+    use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
+    use crate::util::types::{current_key_val, share, LdbIterator};
+    use crate::{compressor, options};
+
+    use super::*;
+
+    fn build_data() -> Vec<(&'static str, &'static str)> {
+        vec![
+            // block 1
+            ("abc", "def"),
+            ("abd", "dee"),
+            ("bcd", "asa"),
+            // block 2
+            ("bsr", "a00"),
+            ("xyz", "xxx"),
+            ("xzz", "yyy"),
+            // block 3
+            ("zzz", "111"),
+        ]
+    }
+
+    // Build a table containing raw keys (no format). It returns (vector, length) for convenience
+    // reason, a call f(v, v.len()) doesn't work for borrowing reasons.
+    fn build_table(data: Vec<(&'static str, &'static str)>) -> (Vec<u8>, usize) {
+        let mut d = Vec::with_capacity(512);
+        let mut opt = options::for_test();
+        opt.block_restart_interval = 2;
+        opt.block_size = 32;
+        opt.compressor = compressor::SnappyCompressor::ID;
+
+        {
+            // Uses the standard comparator in opt.
+            let mut b = TableBuilder::new_raw(opt, &mut d);
+
+            for &(k, v) in data.iter() {
+                b.add(k.as_bytes(), v.as_bytes()).unwrap();
+            }
+
+            b.finish().unwrap();
+        }
+
+        let size = d.len();
+        (d, size)
+    }
+
+    // Build a table containing keys in InternalKey format.
+    fn build_internal_table() -> (Vec<u8>, usize) {
+        let mut d = Vec::with_capacity(512);
+        let mut opt = options::for_test();
+        opt.block_restart_interval = 1;
+        opt.block_size = 32;
+        opt.filter_policy = Arc::new(BloomPolicy::new(4));
+
+        let mut i = 1_u64;
+        let data: Vec<(Vec<u8>, &'static str)> = build_data()
+            .into_iter()
+            .map(|(k, v)| {
+                i += 1;
+                (LookupKey::new(k.as_bytes(), i).internal_key().to_vec(), v)
+            })
+            .collect();
+
+        {
+            // Uses InternalKeyCmp
+            let mut b = TableBuilder::new(opt, &mut d);
+
+            for (k, v) in data.iter() {
+                b.add(k.as_slice(), v.as_bytes()).unwrap();
+            }
+
+            b.finish().unwrap();
+        }
+
+        let size = d.len();
+
+        (d, size)
+    }
+
+    fn wrap_buffer(src: Vec<u8>) -> Arc<dyn RandomAccess + Send + Sync> {
+        Arc::new(src)
+    }
+
+    #[test]
+    fn test_cpp_port_table_approximate_offset_of_plain() {
+        let mut d = Vec::new();
+        let mut opt = options::for_test();
+        opt.block_size = 1024;
+        opt.compressor = compressor::NoneCompressor::ID;
+
+        let data: Vec<(&[u8], Vec<u8>)> = vec![
+            (&b"k01"[..], b"hello".to_vec()),
+            (&b"k02"[..], b"hello2".to_vec()),
+            (&b"k03"[..], vec![b'x'; 10000]),
+            (&b"k04"[..], vec![b'x'; 200000]),
+            (&b"k05"[..], vec![b'x'; 300000]),
+            (&b"k06"[..], b"hello3".to_vec()),
+            (&b"k07"[..], vec![b'x'; 100000]),
+        ];
+        {
+            let mut b = TableBuilder::new_raw(opt.clone(), &mut d);
+            for (k, v) in &data {
+                b.add(k, v).unwrap();
+            }
+            b.finish().unwrap();
+        }
+        let size = d.len();
+        let bc = share(Cache::new(128));
+        let table = Table::new_raw(opt, bc, wrap_buffer(d), size).unwrap();
+
+        fn between(off: usize, low: usize, high: usize) {
+            assert!(
+                off >= low && off <= high,
+                "offset {} not in [{}, {}]",
+                off,
+                low,
+                high
+            );
+        }
+
+        between(table.approx_offset_of(b"abc"), 0, 0);
+        between(table.approx_offset_of(b"k01"), 0, 0);
+        between(table.approx_offset_of(b"k01a"), 0, 0);
+        between(table.approx_offset_of(b"k02"), 0, 0);
+        between(table.approx_offset_of(b"k03"), 0, 0);
+        between(table.approx_offset_of(b"k04"), 10000, 11000);
+        between(table.approx_offset_of(b"k04a"), 210000, 211000);
+        between(table.approx_offset_of(b"k05"), 210000, 211000);
+        between(table.approx_offset_of(b"k06"), 510000, 511000);
+        between(table.approx_offset_of(b"k07"), 510000, 511000);
+        between(table.approx_offset_of(b"xyz"), 610000, 612000);
+    }
+
+    #[test]
+    fn test_table_approximate_offset() {
+        let (src, size) = build_table(build_data());
+        let mut opt = options::for_test();
+        let bc = share(Cache::new(128));
+        opt.block_size = 32;
+        let table = Table::new_raw(opt, bc, wrap_buffer(src), size).unwrap();
+        let mut iter = table.iter();
+
+        // These small data blocks do not compress by more than 12.5%, so the builder stores them
+        // uncompressed (NoCompression). Each block is therefore 2 bytes smaller than if the bloated
+        // snappy output were kept, shifting the later block offsets down accordingly.
+        let expected_offsets = [0, 0, 0, 42, 42, 42, 86];
+        for (i, (k, _)) in LdbIteratorIter::wrap(&mut iter).enumerate() {
+            assert_eq!(expected_offsets[i], table.approx_offset_of(&k));
+        }
+
+        // Key-past-last returns offset of metaindex block.
+        assert_eq!(132, table.approx_offset_of("{aa".as_bytes()));
+    }
+
+    #[test]
+    fn test_table_approx_offset_corrupt_index() {
+        use crate::table::block_builder::BlockBuilder;
+
+        // Build a valid table, then replace its index block with one whose only entry has a value
+        // that is NOT a decodable BlockHandle (a lone 0xff is an unterminated varint).
+        let (src, size) = build_table(build_data());
+        let bc = share(Cache::new(128));
+        let mut opt = options::for_test();
+        opt.block_size = 32;
+        let mut table = Table::new_raw(opt.clone(), bc, wrap_buffer(src), size).unwrap();
+
+        let mut bb = BlockBuilder::new(opt.clone());
+        bb.add(b"zzz", &[0xff]);
+        let corrupt_index = block::Block::new(opt, bb.finish().into());
+        table.indexblock = corrupt_index;
+
+        // Must fall back to the metaindex offset rather than panicking on the corrupt handle.
+        let fallback = table.footer.meta_index.offset();
+        assert_eq!(table.approx_offset_of(b"abc"), fallback);
+    }
+
+    // Like `approx_offset_of` and `TableIterator::load_block`, `Table::get` must handle a
+    // non-decodable index-block BlockHandle gracefully rather than panicking: a corrupt on-disk
+    // index block whose entry value isn't a valid varint-encoded BlockHandle should surface as
+    // `Result::Err(Corruption)`.
+    #[test]
+    fn test_table_get_corrupt_index_errors() {
+        use crate::table::block_builder::BlockBuilder;
+
+        let (src, size) = build_table(build_data());
+        let bc = share(Cache::new(128));
+        let mut opt = options::for_test();
+        opt.block_size = 32;
+        let mut table = Table::new_raw(opt.clone(), bc, wrap_buffer(src), size).unwrap();
+
+        // Same corruption as `test_table_approx_offset_corrupt_index`: an index entry whose value
+        // is an unterminated varint, i.e. not a decodable BlockHandle.
+        let mut bb = BlockBuilder::new(opt.clone());
+        bb.add(b"zzz", &[0xff]);
+        let corrupt_index = block::Block::new(opt, bb.finish().into());
+        table.indexblock = corrupt_index;
+
+        assert!(table.get(b"abc").is_err());
+    }
+
+    #[test]
+    fn test_table_block_cache_use() {
+        let (src, size) = build_table(build_data());
+        let bc = share(Cache::new(128));
+        let mut opt = options::for_test();
+        opt.block_size = 32;
+
+        {
+            let table = Table::new_raw(opt.clone(), bc.clone(), wrap_buffer(src), size).unwrap();
+            let mut iter = table.iter();
+
+            // index/metaindex blocks are not cached. That'd be a waste of memory.
+            assert_eq!(bc.read().count(), 0);
+            iter.next();
+            assert_eq!(bc.read().count(), 1);
+            // This may fail if block parameters or data change. In that case, adapt it.
+            iter.next();
+            iter.next();
+            iter.next();
+            iter.next();
+            assert_eq!(bc.read().count(), 2);
+        }
+
+        println!(
+            "weak = {}, strong = {}",
+            Arc::<parking_lot::RwLock<cache::Cache<block::Block>>>::weak_count(&bc),
+            Arc::<parking_lot::RwLock<cache::Cache<block::Block>>>::strong_count(&bc)
+        );
+    }
+
+    #[test]
+    fn test_table_iterator_fwd_bwd() {
+        let (src, size) = build_table(build_data());
+        let data = build_data();
+        let bc = share(Cache::new(128));
+
+        let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
+        let mut iter = table.iter();
+        let mut i = 0;
+
+        while let Some((k, v)) = iter.next() {
+            assert_eq!(
+                (data[i].0.as_bytes(), data[i].1.as_bytes()),
+                (k.as_ref(), v.as_ref())
+            );
+            i += 1;
+        }
+
+        assert_eq!(i, data.len());
+        assert!(!iter.valid());
+
+        // Go forward again, to last entry.
+        while let Some((key, _)) = iter.next() {
+            if key.as_slice() == b"zzz" {
+                break;
+            }
+        }
+
+        assert!(iter.valid());
+        // backwards count
+        let mut j = 0;
+
+        while iter.prev() {
+            if let Some((k, v)) = current_key_val(&iter) {
+                j += 1;
+                assert_eq!(
+                    (
+                        data[data.len() - 1 - j].0.as_bytes(),
+                        data[data.len() - 1 - j].1.as_bytes()
+                    ),
+                    (k.as_ref(), v.as_ref())
+                );
+            } else {
+                break;
+            }
+        }
+
+        // expecting 7 - 1, because the last entry that the iterator stopped on is the last entry
+        // in the table; that is, it needs to go back over 6 entries.
+        assert_eq!(j, 6);
+    }
+
+    #[test]
+    fn test_table_iterator_filter() {
+        let (src, size) = build_table(build_data());
+        let bc = share(Cache::new(128));
+
+        let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
+        assert!(table.filters.is_some());
+        let filter_reader = table.filters.clone().unwrap();
+        let mut iter = table.iter();
+        while let Some((k, _)) = iter.next() {
+            assert!(filter_reader.key_may_match(iter.current_block_off, &k));
+            assert!(!filter_reader.key_may_match(iter.current_block_off, b"somerandomkey"));
+        }
+    }
+
+    #[test]
+    fn test_table_iterator_state_behavior() {
+        let (src, size) = build_table(build_data());
+        let bc = share(Cache::new(128));
+
+        let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
+        let mut iter = table.iter();
+
+        // behavior test
+
+        // See comment on valid()
+        assert!(!iter.valid());
+        assert!(current_key_val(&iter).is_none());
+        assert!(!iter.prev());
+
+        assert!(iter.advance());
+        let first = current_key_val(&iter);
+        assert!(iter.valid());
+        assert!(current_key_val(&iter).is_some());
+
+        assert!(iter.advance());
+        assert!(iter.prev());
+        assert!(iter.valid());
+
+        iter.reset();
+        assert!(!iter.valid());
+        assert!(current_key_val(&iter).is_none());
+        assert_eq!(first, iter.next());
+    }
+
+    #[test]
+    fn test_table_iterator_behavior_standard() {
+        let mut data = build_data();
+        data.truncate(4);
+        let (src, size) = build_table(data);
+        let bc = share(Cache::new(128));
+        let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
+        test_iterator_properties(table.iter());
+    }
+
+    #[test]
+    fn test_table_iterator_values() {
+        let (src, size) = build_table(build_data());
+        let data = build_data();
+        let bc = share(Cache::new(128));
+
+        let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
+        let mut iter = table.iter();
+        let mut i = 0;
+
+        iter.next();
+        iter.next();
+
+        // Go back to previous entry, check, go forward two entries, repeat
+        // Verifies that prev/next works well.
+        loop {
+            iter.prev();
+
+            if let Some((k, v)) = current_key_val(&iter) {
+                assert_eq!(
+                    (data[i].0.as_bytes(), data[i].1.as_bytes()),
+                    (k.as_ref(), v.as_ref())
+                );
+            } else {
+                break;
+            }
+
+            i += 1;
+            if iter.next().is_none() || iter.next().is_none() {
+                break;
+            }
+        }
+
+        // Skipping the last value because the second next() above will break the loop
+        assert_eq!(i, 6);
+    }
+
+    #[test]
+    fn test_table_iterator_seek() {
+        let (src, size) = build_table(build_data());
+        let bc = share(Cache::new(128));
+
+        let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
+        let mut iter = table.iter();
+
+        iter.seek(b"bcd");
+        assert!(iter.valid());
+        assert_eq!(
+            current_key_val(&iter),
+            Some((b"bcd".to_vec(), b"asa".to_vec()))
+        );
+        iter.seek(b"abc");
+        assert!(iter.valid());
+        assert_eq!(
+            current_key_val(&iter),
+            Some((b"abc".to_vec(), b"def".to_vec()))
+        );
+
+        // Seek-past-last invalidates.
+        iter.seek("{{{".as_bytes());
+        assert!(!iter.valid());
+        iter.seek(b"bbb");
+        assert!(iter.valid());
+    }
+
+    #[test]
+    fn test_table_get() {
+        let (src, size) = build_table(build_data());
+        let bc = share(Cache::new(128));
+
+        let table =
+            Table::new_raw(options::for_test(), bc.clone(), wrap_buffer(src), size).unwrap();
+        let table2 = table.clone();
+
+        let mut _iter = table.iter();
+        // Test that all of the table's entries are reachable via get()
+        for (k, v) in LdbIteratorIter::wrap(&mut _iter) {
+            let r = table2.get(&k);
+            assert_eq!(Ok(Some((k, v))), r);
+        }
+
+        assert_eq!(bc.read().count(), 3);
+
+        // test that filters work and don't return anything at all.
+        assert!(table.get(b"aaa").unwrap().is_none());
+        assert!(table.get(b"aaaa").unwrap().is_none());
+        assert!(table.get(b"aa").unwrap().is_none());
+        assert!(table.get(b"abcd").unwrap().is_none());
+        assert!(table.get(b"abb").unwrap().is_none());
+        assert!(table.get(b"zzy").unwrap().is_none());
+        assert!(table.get(b"zz1").unwrap().is_none());
+        assert!(table.get("zz{".as_bytes()).unwrap().is_none());
+    }
+
+    // This test verifies that the table and filters work with internal keys. This means:
+    // The table contains keys in InternalKey format and it uses a filter wrapped by
+    // InternalFilterPolicy.
+    // All the other tests use raw keys that don't have any internal structure; this is fine in
+    // general, but here we want to see that the other infrastructure works too.
+    #[test]
+    fn test_table_internal_keys() {
+        use crate::util::key_types::LookupKey;
+
+        let (src, size) = build_internal_table();
+
+        let bc = share(Cache::new(128));
+        let table = Table::new(options::for_test(), bc, wrap_buffer(src), size).unwrap();
+        let filter_reader = table.filters.clone().unwrap();
+
+        // Check that we're actually using internal keys
+        let mut _iter = table.iter();
+        for (ref k, ref v) in LdbIteratorIter::wrap(&mut _iter) {
+            assert_eq!(k.len(), 3 + 8);
+            let (result_k, result_v) = table.get(k).unwrap().unwrap();
+            assert_eq!(
+                (k.to_vec(), v.to_vec()),
+                (result_k.to_vec(), result_v.to_vec())
+            );
+        }
+
+        assert!(table
+            .get(LookupKey::new(b"abc", 1000).internal_key())
+            .unwrap()
+            .is_some());
+
+        let mut iter = table.iter();
+
+        while let Some((k, _)) = iter.next() {
+            let lk = LookupKey::new(&k, 123);
+            let userkey = lk.user_key();
+
+            assert!(filter_reader.key_may_match(iter.current_block_off, userkey));
+            assert!(!filter_reader.key_may_match(iter.current_block_off, b"somerandomkey"));
+        }
+    }
+
+    #[test]
+    fn test_table_reader_checksum() {
+        let bc = share(Cache::new(128));
+        let (mut src, size) = build_table(build_data());
+
+        src[10] += 1;
+
+        let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
+
+        assert!(table.filters.is_some());
+        assert_eq!(table.filters.as_ref().unwrap().num(), 1);
+
+        {
+            let mut _iter = table.iter();
+            let iter = LdbIteratorIter::wrap(&mut _iter);
+            // first block is skipped
+            assert_eq!(iter.count(), 4);
+        }
+
+        {
+            let mut _iter = table.iter();
+            let iter = LdbIteratorIter::wrap(&mut _iter);
+
+            for (k, _) in iter {
+                if k == build_data()[5].0.as_bytes() {
+                    return;
+                }
+            }
+
+            panic!("Should have hit 5th record in table!");
+        }
+    }
+
+    // verify_checksums (true by default) must detect a corrupted block; turning it off must skip
+    // the CRC check and read the (corrupted) block without raising Corruption. See the docs on
+    // Options::verify_checksums for the default-safety rationale.
+    #[test]
+    fn test_read_table_block_verify_checksums_gate() {
+        use crate::util::error::StatusCode;
+
+        let (mut src, size) = build_table(build_data());
+
+        // Decode the footer so we have a real BlockHandle to a stored block (the index block).
+        let footer = read_footer(&src as &dyn RandomAccess, size).unwrap();
+        let index_handle = footer.index.clone();
+
+        // Corrupt the stored CRC trailer of the index block. The trailer sits right after the
+        // block data and its 1-byte compression flag. Corrupting only the checksum (not the data)
+        // isolates the verify_checksums gate: the block still decompresses fine, but the CRC will
+        // no longer match.
+        let cksum_off = index_handle.offset()
+            + index_handle.size()
+            + crate::table::table_builder::TABLE_BLOCK_COMPRESS_LEN;
+        src[cksum_off] = src[cksum_off].wrapping_add(1);
+
+        // With verify_checksums = true (the default), the corruption is detected.
+        let mut opt_verify = options::for_test();
+        assert!(opt_verify.verify_checksums);
+        opt_verify.compressor = compressor::SnappyCompressor::ID;
+        let res = table_block::read_table_block(
+            opt_verify,
+            &src as &dyn RandomAccess,
+            &index_handle,
+            size,
+        );
+        match res {
+            Err(s) => assert_eq!(s.code, StatusCode::Corruption),
+            Ok(_) => panic!("expected Corruption with verify_checksums enabled"),
+        }
+
+        // With verify_checksums = false, the CRC check is skipped and the block is returned.
+        let mut opt_noverify = options::for_test();
+        opt_noverify.verify_checksums = false;
+        opt_noverify.compressor = compressor::SnappyCompressor::ID;
+        let res = table_block::read_table_block(
+            opt_noverify,
+            &src as &dyn RandomAccess,
+            &index_handle,
+            size,
+        );
+        assert!(
+            res.is_ok(),
+            "with verify_checksums disabled the corrupted block must still be read: {:?}",
+            res.err()
+        );
+    }
+
+    /// Returns the compression-type byte (the trailer type id) of the FIRST data block in a
+    /// serialized table. The first data block starts at offset 0; its [data] length is the size
+    /// recorded in the BlockHandle stored as the first entry of the index block, and the trailer
+    /// type byte immediately follows that data.
+    #[allow(clippy::ptr_arg)]
+    fn first_data_block_type(src: &Vec<u8>) -> u8 {
+        let footer = read_footer(src as &dyn RandomAccess, src.len()).unwrap();
+        // The index block here is stored uncompressed by these tests, so read it raw via the
+        // (NoneCompression-aware) block reader.
+        let opt = options::for_test();
+        let ix_block =
+            table_block::read_table_block(opt, src as &dyn RandomAccess, &footer.index, src.len())
+                .unwrap();
+        let mut it = ix_block.iter();
+        it.advance();
+        let (_, val) = current_key_val(&it).unwrap();
+        let (data_handle, _) = BlockHandle::decode(&val).unwrap();
+        src[data_handle.offset() + data_handle.size()]
+    }
+
+    /// A table whose single data block is incompressible must fall back to storing the block
+    /// uncompressed (NoCompression, id 0) rather than bloating it with a 12.5%-threshold check on
+    /// the compressed size. The table must still read back.
+    #[test]
+    fn test_incompressible_block_falls_back_to_nocompression() {
+        // Pseudo-random, incompressible payload via a simple LCG (keeps the test self-contained).
+        // The LCG's low bits have poor entropy, so use the high byte of each draw, which is good
+        // enough that snappy cannot shrink the block past the 12.5% threshold.
+        let mut state: u32 = 0x1234_5678;
+        let mut next_byte = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+
+        let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for _ in 0..256 {
+            let key: Vec<u8> = (0..12).map(|_| next_byte()).collect();
+            let val: Vec<u8> = (0..64).map(|_| next_byte()).collect();
+            entries.push((key, val));
+        }
+        entries.sort();
+        entries.dedup_by(|a, b| a.0 == b.0);
+
+        let mut d = Vec::new();
+        let mut opt = options::for_test();
+        opt.compressor = compressor::SnappyCompressor::ID;
+        opt.block_size = 1 << 20; // one big data block
+        {
+            let mut b = TableBuilder::new_raw(opt.clone(), &mut d);
+            for (k, v) in &entries {
+                b.add(k, v).unwrap();
+            }
+            b.finish().unwrap();
+        }
+
+        // Fallback kicked in: the first data block's trailer type is NoCompression.
+        assert_eq!(
+            first_data_block_type(&d),
+            compressor::NoneCompressor::ID,
+            "incompressible block should be stored uncompressed"
+        );
+
+        // Reads back correctly through the full reader.
+        let size = d.len();
+        let bc = share(Cache::new(128));
+        let table = Table::new_raw(opt, bc, wrap_buffer(d), size).unwrap();
+        for (k, v) in &entries {
+            let got = table.get(k).unwrap();
+            assert_eq!(got.map(|(_, val)| val.to_vec()), Some(v.clone()));
+        }
+    }
+
+    /// Regression: a highly compressible data block compresses past the 12.5% threshold and must
+    /// stay stored with the (snappy) compressor's type id, not be downgraded to NoCompression.
+    #[test]
+    fn test_compressible_block_stays_compressed() {
+        let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let val = vec![b'a'; 200]; // very compressible
+        for i in 0..256u32 {
+            entries.push((format!("key{:08}", i).into_bytes(), val.clone()));
+        }
+
+        let mut d = Vec::new();
+        let mut opt = options::for_test();
+        opt.compressor = compressor::SnappyCompressor::ID;
+        opt.block_size = 1 << 20;
+        {
+            let mut b = TableBuilder::new_raw(opt.clone(), &mut d);
+            for (k, v) in &entries {
+                b.add(k, v).unwrap();
+            }
+            b.finish().unwrap();
+        }
+
+        let ty = first_data_block_type(&d);
+        assert_eq!(
+            ty,
+            compressor::SnappyCompressor::ID,
+            "compressible block should stay snappy-compressed"
+        );
+        assert_ne!(ty, compressor::NoneCompressor::ID);
+
+        let size = d.len();
+        let bc = share(Cache::new(128));
+        let table = Table::new_raw(opt, bc, wrap_buffer(d), size).unwrap();
+        for (k, v) in &entries {
+            let got = table.get(k).unwrap();
+            assert_eq!(got.map(|(_, val)| val.to_vec()), Some(v.clone()));
+        }
+    }
+
+    // Builds a Table from random key/value data and checks forward scan, backward scan, and 200
+    // randomized Next/SeekToFirst/Seek/Prev/SeekToLast-equivalent operations against a `BTreeMap`
+    // model, across several block sizes and dataset sizes. Table-construction variants of this
+    // same harness at the memtable/DB level overlap existing coverage elsewhere in this crate and
+    // are skipped here.
+    #[test]
+    fn test_cpp_port_table_randomized_model() {
+        use crate::rand::rngs::StdRng;
+        use crate::rand::{RngCore, SeedableRng};
+        use crate::util::test_util::test_iterator_matches_model;
+        use std::collections::BTreeMap;
+
+        let mut rnd = StdRng::seed_from_u64(0x7ab1e_2b1e);
+
+        for &block_size in &[32usize, 256] {
+            for &num_entries in &[0usize, 1, 3, 10, 50, 200] {
+                let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+                for _ in 0..num_entries {
+                    let klen = 1 + (rnd.next_u32() % 8) as usize;
+                    let vlen = (rnd.next_u32() % 20) as usize;
+                    let key: Vec<u8> = (0..klen)
+                        .map(|_| b'a' + (rnd.next_u32() % 4) as u8)
+                        .collect();
+                    let val: Vec<u8> = (0..vlen).map(|_| (rnd.next_u32() % 256) as u8).collect();
+                    model.insert(key, val);
+                }
+
+                let mut opt = options::for_test();
+                opt.block_size = block_size;
+                opt.compressor = compressor::NoneCompressor::ID;
+
+                let mut d = Vec::new();
+                {
+                    let mut b = TableBuilder::new_raw(opt.clone(), &mut d);
+                    for (k, v) in model.iter() {
+                        b.add(k, v).unwrap();
+                    }
+                    b.finish().unwrap();
+                }
+                let size = d.len();
+                let bc = share(Cache::new(128));
+                let table = Table::new_raw(opt, bc, wrap_buffer(d), size).unwrap();
+
+                test_iterator_matches_model(&model, || table.iter(), &mut rnd);
+            }
+        }
+    }
+}

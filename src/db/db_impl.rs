@@ -1,0 +1,4957 @@
+//! db_impl contains the implementation of the database interface and high-level compaction and
+//! maintenance logic.
+
+#![allow(unused_attributes)]
+
+use crate::db::db_iter::DBIterator;
+use crate::util::cache::Cache;
+
+use crate::db::infolog::Logger;
+use crate::db::memtable::MemTable;
+use crate::db::snapshot::{Snapshot, SnapshotList};
+use crate::db::table_cache::{table_file_name, TableCache};
+use crate::db::version::Version;
+use crate::db::version_edit::VersionEdit;
+use crate::db::version_set::{
+    manifest_file_name, read_current_file, set_current_file, Compaction, VersionSet,
+};
+use crate::db::write_batch::WriteBatch;
+use crate::env::{Env, FileLock, WritableFile};
+use crate::log::{LogReader, LogWriter};
+use crate::options::{CompactionMode, Options};
+use crate::table::filter::{BoxedFilterPolicy, InternalFilterPolicy};
+use crate::table::table_builder::TableBuilder;
+use crate::util::cmp::{Cmp, InternalKeyCmp};
+use crate::util::error::{err, Result, Status, StatusCode};
+use crate::util::key_types::{parse_internal_key, InternalKey, LookupKey, ValueType};
+use crate::util::merging_iter::MergingIter;
+use crate::util::types::{
+    parse_file_name, share, FileMetaData, FileNum, FileType, LdbIterator, SequenceNumber, Shared,
+    L0_SLOWDOWN_WRITES_TRIGGER, L0_STOP_WRITES_TRIGGER, MAX_SEQUENCE_NUMBER, NUM_LEVELS,
+};
+
+use std::cmp::Ordering;
+use std::collections::VecDeque;
+use std::io::{self, BufWriter, Write};
+use std::mem;
+use std::ops::{Deref, Drop};
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use parking_lot::{Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+
+type WalWriter = LogWriter<BufWriter<Box<dyn WritableFile + Send + Sync>>>;
+
+/// Safety cap on the number of compaction rounds any single inline driver
+/// (`maybe_compact`, `compact_range`, or `make_room_for_write`'s stop-trigger drive) will run
+/// before giving up. Each round installs progress (a memtable flush, a manual piece, or one level
+/// compaction), so the loops terminate on their own; this is purely a belt-and-suspenders guard so
+/// a pathological "compaction cannot reduce the trigger" situation can never spin forever.
+const MAX_INLINE_COMPACTION_ROUNDS: u32 = 10_000;
+
+/// LogState is the write-ahead log plus its file number. It is guarded by its own `Mutex` and is,
+/// by convention, only touched by whichever writer is currently at the FRONT of the writer queue
+/// (see `DbCore::writers`) or by the single-threaded open/recovery/close paths: "protected by being
+/// the front writer". During a group commit the front writer appends to the WAL with the core lock
+/// RELEASED, and the log mutex -- which is effectively uncontended, since only one writer is ever
+/// the front writer -- provides the exclusion that `&mut` used to.
+struct LogState {
+    log: Option<WalWriter>,
+    log_num: Option<FileNum>,
+}
+
+/// A single queued writer. Each caller of `write()` creates one, pushes it onto `DbCore::writers`,
+/// and waits (on the shared `write_cv`) until it is either finished by the group leader
+/// (`done == true`) or becomes the front of the queue and therefore itself the leader. The mutable
+/// slot (`WriterInner`) is only ever accessed while the core lock is held (lock order:
+/// core -> writer.inner), so it never deadlocks against the core.
+struct Writer {
+    sync: bool,
+    /// A barrier writer carries no batch: it takes a turn as the FRONT of the queue solely to run a
+    /// forced memtable compaction (`compact_range`), serialized against group leaders the same way
+    /// a nil-batch write is. `build_batch_group` never absorbs a barrier into a group.
+    barrier: bool,
+    inner: Mutex<WriterInner>,
+}
+
+struct WriterInner {
+    /// The caller's batch. Read (not moved) by the leader during `build_batch_group`.
+    batch: WriteBatch,
+    /// Set true by the leader once this writer's batch has been committed (or failed).
+    done: bool,
+    /// The commit result, valid once `done` is true. Fanned out from the leader to every writer in
+    /// the group.
+    status: Result<()>,
+}
+
+/// DbCore is the mutable heart of the database. Every concurrent writer serializes on the single
+/// `DB::core` mutex that wraps it; readers take that same lock only *briefly* to capture a
+/// consistent snapshot of `(mem, imm, current version, last_seq)` before doing their lookups
+/// lock-free.
+///
+/// Lock-order invariant (acquire in this order, never the reverse):
+///   `DB::core`  ->  `DB::log`  ->  `VersionSet`/`Version`/`TableCache`  ->  `Writer::inner`
+/// `DB::log` is additionally acquired *alone* (without `core`) by the front writer during the WAL
+/// append phase; that is safe because only one writer is ever the front writer, so `log` never
+/// contends. `last_seq` lives in the `VersionSet`, but is only ever advanced or read-for-snapshot
+/// while `core` is held, which is what makes writer/reader visibility consistent.
+struct DbCore {
+    mem: MemTable,
+    imm: Option<MemTable>,
+    snaps: SnapshotList,
+    cstats: [CompactionStats; NUM_LEVELS],
+    /// The database file lock; held for the DB's lifetime, released on close/drop.
+    file_lock: Option<FileLock>,
+    /// The writer queue with group commit.
+    writers: VecDeque<Arc<Writer>>,
+    /// Count of group commits that actually merged >1 writer's batch. Exposed for tests to confirm
+    /// that grouping occurs under contention.
+    grouped_commits: u64,
+
+    // -- Background compaction state --
+    /// True while a compaction has been handed to the background thread and has not yet finished a
+    /// round. Prevents double-scheduling.
+    bg_compaction_scheduled: bool,
+    /// Set by `Drop` to tell the background thread (and any waiter) to stop.
+    shutting_down: bool,
+    /// Latched on the first background-compaction failure. Once set, every subsequent write fails
+    /// fast with this error and the background thread stops taking new work, so a broken DB can
+    /// never silently keep accepting writes it can never compact.
+    bg_error: Option<Status>,
+    /// A pending manual (range) compaction request, driven by `compact_range`. The background
+    /// thread prioritizes it (after any memtable flush) and advances `begin`/`level` piece by piece
+    /// until `done`.
+    manual: Option<ManualCompaction>,
+    /// Monotonic source of unique ids stamped onto each `ManualCompaction` request. Lets a
+    /// `compact_range` caller tell ITS OWN installed request apart from a later caller's (mirrors
+    /// the request-identity check the original uses on its single manual-compaction slot), so a
+    /// caller only ever observes/clears its own request and never clobbers a concurrent one.
+    next_manual_id: u64,
+}
+
+/// A manual range-compaction request submitted by `compact_range` and serviced by the background
+/// thread. `begin` carries across pieces AND across levels (not reset between levels), so
+/// file-number allocation order is preserved. `begin`/`end` are encoded internal keys.
+struct ManualCompaction {
+    /// Unique per-request identity (see `DbCore::next_manual_id`). Used by `compact_range` in
+    /// Background mode to recognize its own installed request and to clear the slot only when it
+    /// still holds that request.
+    id: u64,
+    level: usize,
+    max_level: usize,
+    begin: Vec<u8>,
+    end: Vec<u8>,
+    done: bool,
+}
+
+/// DBInner holds all of the database's shared state. It is wrapped in an `Arc` (see [`DB`]) so the
+/// long-lived background compaction thread can hold a clone and call back into the same methods the
+/// foreground uses.
+///
+/// All of `DBInner`'s methods take `&self`; interior mutability lives in `core`/`log`/`vset`/`cache`
+/// (mutexes and RwLocks), so no `&mut self` is needed even for recovery.
+///
+/// Lock-order invariant (acquire in this order, never the reverse):
+///   `core`  ->  `log`  ->  `VersionSet`/`Version`/`TableCache`  ->  `Writer::inner`
+/// The background compaction thread obeys the same order. It holds `core` only for metadata
+/// (picking a compaction, reading snapshots, installing version edits, updating `imm`) and RELEASES
+/// it for every file I/O window (building L0/output tables). It never APPENDS to the WAL; its only
+/// use of the `log` mutex is a brief `log_num` read taken under `core` (order `core -> log`, so
+/// still compliant). A memtable flush reads the *frozen* immutable memtable's
+/// skiplist lock-free (the imm handle is cloned, and stays installed in `core.imm` until the L0
+/// table is durable, so concurrent readers never lose the data), and the old WAL file is only
+/// deleted after the version edit that references the new L0 table is durable -- by which point the
+/// front writer is appending only to the NEW log, so the old WAL has no writer.
+///
+/// COMPACTION MODES (see [`CompactionMode`]). The single most important invariant across all
+/// three modes is: **at most one compaction driver installs version edits at any instant.** A
+/// "driver" is whatever runs `background_compaction` / `bg_compact_memtable` / `run_compaction_bg`
+/// (all of which mutate `core.imm` and call `VersionSet::log_and_apply`). Two drivers racing a
+/// version install is forbidden.
+///   * `Background` (default): the dedicated thread is the ONLY driver. Foreground paths
+///     (`make_room_for_write` stalls, `flush`, `compact_range`, `maybe_compact`) merely SCHEDULE
+///     (`bg_compaction_scheduled = true`) and WAIT on `bg_cv`; they never install. The scheduled
+///     flag also prevents double-scheduling, so the one thread runs one round at a time.
+///   * `Inline` / `Manual`: NO thread exists. Foreground callers drive compaction themselves. To
+///     keep the "one driver" invariant, every inline driver first takes the driver *lease* — it
+///     sets `bg_compaction_scheduled` (repurposed as a plain mutex-style flag, since no thread
+///     reads it) under `core`, waiting on `bg_cv` while another driver holds it. The lease is held
+///     across the whole drive (even while `core` is released for file I/O) and released with a
+///     `notify_all`. Because the writer queue serializes front writers AND every inline driver
+///     (`make_room_for_write`, `flush`/`compact_range` after their barrier, and `maybe_compact`)
+///     funnels through this lease, no two inline drivers can install concurrently — even though
+///     `compact_range`'s barrier only serializes the memtable *rotation*, its subsequent inline
+///     compaction phase is serialized by the lease. In these modes `maybe_schedule_compaction` is
+///     a no-op (nothing consumes a schedule), and a latched `bg_error` is both recorded (so later
+///     writes fail fast, as in Background) and returned directly to the driving call.
+pub struct DBInner {
+    name: PathBuf,
+    path: PathBuf,
+
+    internal_cmp: Arc<dyn Cmp + Send + Sync>,
+    fpol: InternalFilterPolicy<BoxedFilterPolicy>,
+    opt: Options,
+
+    /// The WAL, owned by the front writer (see `LogState`).
+    log: Mutex<LogState>,
+    cache: Shared<TableCache>,
+    vset: Shared<VersionSet>,
+
+    /// The serialized mutable core; paired with `write_cv` for the writer queue.
+    core: Mutex<DbCore>,
+    /// Condvar for the writer queue. A single shared condvar with `notify_all` is simpler than a
+    /// per-writer cv and equivalent at this scale. Paired with `core`.
+    write_cv: Condvar,
+    /// Condvar for background compaction, paired with `core`. It carries BOTH directions of the
+    /// hand-off; a single dedicated condvar with `notify_all` + predicate re-checks is race-free and
+    /// avoids mixing background signalling with writer signalling on `write_cv`:
+    ///   * the background thread waits on it for "there is work to do" (`bg_compaction_scheduled`
+    ///     or `shutting_down`);
+    ///   * foreground waiters (`make_room_for_write`'s stop/imm stalls, `compact_range`, `flush`)
+    ///     wait on it for "background work finished".
+    /// Every state change that could satisfy any waiter's predicate is made under `core` and
+    /// followed by `notify_all`, so there are no missed wakeups.
+    bg_cv: Condvar,
+}
+
+/// DB is the public database handle. It owns the shared [`DBInner`] plus the join handle of the
+/// long-lived background compaction thread. `Deref` exposes all of `DBInner`'s `&self` methods
+/// (`put`, `get`, `write`, `compact_range`, ...) directly on `DB`, so the public surface is
+/// unchanged.
+///
+/// Writes go through `write()`, which is `&self`: callers serialize internally via the writer queue
+/// (`DbCore::writers`) with group commit, so an `Arc<DB>` supports concurrent readers AND writers,
+/// while compaction runs on the background thread.
+pub struct DB {
+    inner: Arc<DBInner>,
+    /// The background compaction thread. `None` for bare `DB::new` handles (used only by unit tests
+    /// that drive compaction synchronously); `Some` after `DB::open`. Joined in `Drop`.
+    bg_thread: Option<JoinHandle<()>>,
+}
+
+impl Deref for DB {
+    type Target = DBInner;
+    fn deref(&self) -> &DBInner {
+        &self.inner
+    }
+}
+
+impl DB {
+    /// new initializes a new DB object, but doesn't touch disk and does NOT spawn the background
+    /// compaction thread (that happens in `open`). Bare `DB::new` handles are used by unit tests
+    /// that drive compaction synchronously via `maybe_do_compaction`.
+    fn new<P: AsRef<Path>>(name: P, opt: Options) -> DB {
+        DB {
+            inner: Arc::new(DBInner::new(name, opt)),
+            bg_thread: None,
+        }
+    }
+
+    /// Opens or creates a new or existing database. `name` is the name of the directory containing
+    /// the database.
+    ///
+    /// Whether a new database is created and what happens if a database exists at the given path
+    /// depends on the options set (`create_if_missing`, `error_if_exists`).
+    pub fn open<P: AsRef<Path>>(name: P, opt: Options) -> Result<DB> {
+        let name = name.as_ref();
+        let mut db = DB::new(name, opt);
+        let inner = &db.inner;
+        let mut ve = VersionEdit::new();
+        let save_manifest = inner.recover(&mut ve)?;
+
+        // Create log file if an old one is not being reused.
+        if inner.log.lock().log.is_none() {
+            let lognum = inner.vset.write().new_file_number();
+            let logfile = inner
+                .opt
+                .env
+                .open_writable_file(Path::new(&log_file_name(&inner.name, lognum)))?;
+            ve.set_log_num(lognum);
+            let mut ls = inner.log.lock();
+            ls.log = Some(LogWriter::new(BufWriter::new(logfile)));
+            ls.log_num = Some(lognum);
+        }
+
+        if save_manifest {
+            let logn = inner.log.lock().log_num.unwrap_or(0);
+            ve.set_log_num(logn);
+            inner.vset.write().log_and_apply(ve)?;
+        }
+
+        inner.delete_obsolete_files()?;
+        // Run any initial compaction SYNCHRONOUSLY before the background thread exists, so that a
+        // freshly opened DB is quiescent (background thread idle, nothing scheduled). Unit tests
+        // that poke compaction state and call `maybe_do_compaction` directly then never race the
+        // background thread.
+        inner.maybe_do_compaction()?;
+
+        // Spawn the long-lived background compaction thread now that recovery/initial compaction is
+        // done -- ONLY in Background mode. In Inline/Manual mode no thread exists; foreground calls
+        // drive compaction synchronously (see CompactionMode). The thread holds an `Arc<DBInner>`
+        // clone; `Drop` sets `shutting_down` and joins it.
+        if inner.opt.compaction_mode == CompactionMode::Background {
+            let bg_inner = db.inner.clone();
+            let handle = std::thread::Builder::new()
+                .name("rusty-leveldb-compaction".to_string())
+                .spawn(move || bg_inner.background_loop())
+                .expect("failed to spawn compaction thread");
+            db.bg_thread = Some(handle);
+        }
+        Ok(db)
+    }
+}
+
+impl DBInner {
+    // RECOVERY AND INITIALIZATION //
+
+    /// new initializes a new DBInner, but doesn't touch disk.
+    fn new<P: AsRef<Path>>(name: P, mut opt: Options) -> DBInner {
+        let name = name.as_ref();
+        if opt.log.is_none() {
+            let log = open_info_log(opt.env.as_ref(), name);
+            opt.log = Some(share(log));
+        }
+        let path = name.canonicalize().unwrap_or(name.to_owned());
+
+        let cache = share(TableCache::new(
+            name,
+            opt.clone(),
+            // The block cache capacity is a BYTE budget; pass it through directly. Blocks are
+            // charged their byte size at insert time (see table_reader::read_block).
+            share(Cache::new(opt.block_cache_capacity_bytes)),
+            opt.max_open_files - 10,
+        ));
+        let vset = VersionSet::new(name, opt.clone(), cache.clone());
+
+        let mem = MemTable::new(opt.cmp.clone());
+
+        DBInner {
+            name: name.to_owned(),
+            path,
+            internal_cmp: Arc::new(InternalKeyCmp(opt.cmp.clone())),
+            fpol: InternalFilterPolicy::new(opt.filter_policy.clone()),
+
+            opt,
+
+            log: Mutex::new(LogState {
+                log: None,
+                log_num: None,
+            }),
+            cache,
+            vset: share(vset),
+
+            core: Mutex::new(DbCore {
+                mem,
+                imm: None,
+                snaps: SnapshotList::new(),
+                cstats: Default::default(),
+                file_lock: None,
+                writers: VecDeque::new(),
+                grouped_commits: 0,
+                bg_compaction_scheduled: false,
+                shutting_down: false,
+                bg_error: None,
+                manual: None,
+                next_manual_id: 0,
+            }),
+            write_cv: Condvar::new(),
+            bg_cv: Condvar::new(),
+        }
+    }
+
+    fn current(&self) -> Shared<Version> {
+        self.vset.read().current()
+    }
+
+    /// initialize_db initializes a new database.
+    fn initialize_db(&self) -> Result<()> {
+        let mut ve = VersionEdit::new();
+        ve.set_comparator_name(self.opt.cmp.id());
+        ve.set_log_num(0);
+        ve.set_next_file(2);
+        ve.set_last_seq(0);
+
+        {
+            let manifest = manifest_file_name(&self.path, 1);
+            let manifest_file = self.opt.env.open_writable_file(Path::new(&manifest))?;
+            let mut lw = LogWriter::new(manifest_file);
+            lw.add_record(&ve.encode())?;
+            lw.flush()?;
+            // Make the initial MANIFEST durable before CURRENT references it,
+            // mirroring the descriptor sync in log_and_apply.
+            lw.sync()?;
+        }
+        set_current_file(self.opt.env.as_ref(), &self.path, 1)
+    }
+
+    /// recover recovers from the existing state on disk. If the wrapped result is `true`, then
+    /// log_and_apply() should be called after recovery has finished.
+    fn recover(&self, ve: &mut VersionEdit) -> Result<bool> {
+        let _ = self.opt.env.mkdir(Path::new(&self.path));
+        self.acquire_lock()?;
+
+        // Both create_if_missing and error_if_exists are decided by whether the CURRENT file
+        // exists, not by whether the database *directory* exists: a directory-based
+        // error_if_exists check would never fire on MemEnv, whose flat filesystem has no
+        // directory entries.
+        match read_current_file(self.opt.env.as_ref(), &self.path) {
+            Ok(_) => {
+                if self.opt.error_if_exists {
+                    return err(StatusCode::AlreadyExists, "database already exists");
+                }
+            }
+            Err(e) => {
+                if e.code == StatusCode::NotFound && self.opt.create_if_missing {
+                    self.initialize_db()?;
+                } else {
+                    return err(
+                        StatusCode::InvalidArgument,
+                        "database does not exist and create_if_missing is false",
+                    );
+                }
+            }
+        }
+
+        // If save_manifest is true, log_and_apply() should run later to write the new manifest.
+        let mut save_manifest = self.vset.write().recover()?;
+
+        // Recover from all log files not in the descriptor.
+        let mut max_seq = 0;
+        let filenames = self.opt.env.children(&self.path)?;
+        let mut expected = self.vset.write().live_files();
+        let mut log_files = vec![];
+
+        for file in &filenames {
+            if let Ok((num, typ)) = parse_file_name(file) {
+                expected.remove(&num);
+                if typ == FileType::Log && {
+                    let vs = self.vset.read();
+                    num >= vs.log_num || num == vs.prev_log_num
+                } {
+                    log_files.push(num);
+                }
+            }
+        }
+        if !expected.is_empty() {
+            log!(self.opt.log, "Missing at least these files: {:?}", expected);
+            return err(StatusCode::Corruption, "missing live files (see log)");
+        }
+
+        log_files.sort();
+        for i in 0..log_files.len() {
+            let (save_manifest_, max_seq_) =
+                self.recover_log_file(log_files[i], i == log_files.len() - 1, ve)?;
+            if save_manifest_ {
+                save_manifest = true;
+            }
+            if max_seq_ > max_seq {
+                max_seq = max_seq_;
+            }
+            self.vset.write().mark_file_number_used(log_files[i]);
+        }
+
+        if self.vset.read().last_seq < max_seq {
+            self.vset.write().last_seq = max_seq;
+        }
+
+        Ok(save_manifest)
+    }
+
+    /// recover_log_file reads a single log file into a memtable, writing new L0 tables if
+    /// necessary. If is_last is true, it checks whether the log file can be reused, and sets up
+    /// the database's logging handles appropriately if that's the case.
+    fn recover_log_file(
+        &self,
+        log_num: FileNum,
+        is_last: bool,
+        ve: &mut VersionEdit,
+    ) -> Result<(bool, SequenceNumber)> {
+        let filename = log_file_name(&self.path, log_num);
+        let logfile = self.opt.env.open_sequential_file(Path::new(&filename))?;
+        // Use the user-supplied comparator; it will be wrapped inside a MemtableKeyCmp.
+        let cmp: Arc<dyn Cmp + Send + Sync> = self.opt.cmp.clone();
+
+        let mut logreader = LogReader::new(
+            logfile, // checksum=
+            true,
+        );
+        log!(self.opt.log, "Recovering log file {:?}", filename);
+        let mut scratch = vec![];
+        let mut mem = MemTable::new(cmp.clone());
+        let mut batch = WriteBatch::new();
+
+        let mut compactions = 0;
+        let mut max_seq = 0;
+        let mut save_manifest = false;
+
+        loop {
+            // read() returns Ok(0) for a clean EOF (including a writer that crashed mid-record,
+            // treated as a clean truncation), and Err only for a genuine read error. Recoverable
+            // in-log corruption (bad checksum/length/type) is dropped internally by the reader,
+            // which resyncs and continues. A hard error here is surfaced rather than silently
+            // swallowed as EOF: replay of the (now untrustworthy) tail of the log stops and is
+            // reported, but recovery of the preceding records proceeds.
+            let len = match logreader.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(len) => len,
+                Err(e) => {
+                    log!(
+                        self.opt.log,
+                        "error reading log file {:06}, stopping replay at first corruption: {}",
+                        log_num,
+                        e
+                    );
+                    break;
+                }
+            };
+            if len < 12 {
+                log!(
+                    self.opt.log,
+                    "corruption in log file {:06}: record shorter than 12B",
+                    log_num
+                );
+                continue;
+            }
+
+            batch.set_contents(&scratch);
+            // The batch bytes come straight off disk and may be corrupt. A malformed batch
+            // surfaces a Corruption error here; replay of the (now untrustworthy) tail of the log
+            // stops, continuing with what was recovered so far, rather than panicking.
+            if let Err(e) = batch.insert_into_memtable(batch.sequence(), &mem) {
+                log!(
+                    self.opt.log,
+                    "corruption in log file {:06}, stopping replay: {}",
+                    log_num,
+                    e
+                );
+                batch.clear();
+                break;
+            }
+
+            let last_seq = batch.sequence() + batch.count() as u64 - 1;
+            if last_seq > max_seq {
+                max_seq = last_seq
+            }
+            if mem.approx_mem_usage() > self.opt.write_buffer_size {
+                compactions += 1;
+                {
+                    let mut core = self.core.lock();
+                    if let Some((level, stats, num)) = self.write_l0_table(&mem, ve, None)? {
+                        Self::add_stats(&mut core, level, stats);
+                        // Recovery is single-threaded and `ve` is applied by the caller; the
+                        // in-flight marker is no longer needed once the file exists on disk.
+                        self.clear_pending_outputs(&[num]);
+                    }
+                }
+                save_manifest = true;
+                mem = MemTable::new(cmp.clone());
+            }
+            batch.clear();
+        }
+
+        // Check if we can reuse the last log file.
+        if self.opt.reuse_logs && is_last && compactions == 0 {
+            log!(self.opt.log, "reusing log file {:?}", filename);
+            let oldsize = self.opt.env.size_of(Path::new(&filename))?;
+            let oldfile = self.opt.env.open_appendable_file(Path::new(&filename))?;
+            let lw = LogWriter::new_with_off(BufWriter::new(oldfile), oldsize);
+            {
+                let mut ls = self.log.lock();
+                assert!(ls.log.is_none());
+                ls.log = Some(lw);
+                ls.log_num = Some(log_num);
+            }
+            self.core.lock().mem = mem;
+        } else if mem.len() > 0 {
+            // Log is not reused, so write out the accumulated memtable.
+            save_manifest = true;
+            let mut core = self.core.lock();
+            if let Some((level, stats, num)) = self.write_l0_table(&mem, ve, None)? {
+                Self::add_stats(&mut core, level, stats);
+                self.clear_pending_outputs(&[num]);
+            }
+        }
+
+        Ok((save_manifest, max_seq))
+    }
+
+    /// clear_pending_outputs releases the in-flight markers for a set of table file numbers once
+    /// they are either installed in a version or have been cleaned up.
+    fn clear_pending_outputs(&self, nums: &[FileNum]) {
+        if nums.is_empty() {
+            return;
+        }
+        let mut vset = self.vset.write();
+        for &n in nums {
+            vset.remove_pending_output(n);
+        }
+    }
+
+    /// delete_obsolete_files removes files that are no longer needed from the file system.
+    fn delete_obsolete_files(&self) -> Result<()> {
+        let files = self.vset.write().live_files();
+        let filenames = self.opt.env.children(Path::new(&self.path))?;
+        for name in filenames {
+            if let Ok((num, typ)) = parse_file_name(&name) {
+                match typ {
+                    FileType::Log => {
+                        if num >= self.vset.read().log_num {
+                            continue;
+                        }
+                    }
+                    FileType::Descriptor => {
+                        if num >= self.vset.read().manifest_num {
+                            continue;
+                        }
+                    }
+                    FileType::Table => {
+                        if files.contains(&num) {
+                            continue;
+                        }
+                    }
+                    // NOTE: In this non-concurrent implementation, we likely never find temp
+                    // files.
+                    FileType::Temp => {
+                        if files.contains(&num) {
+                            continue;
+                        }
+                    }
+                    FileType::Current | FileType::DBLock | FileType::InfoLog => continue,
+                }
+
+                // If we're here, delete this file.
+                if typ == FileType::Table {
+                    let _ = self.cache.write().evict(num);
+                }
+                log!(self.opt.log, "Deleting file type={:?} num={}", typ, num);
+                if let Err(e) = self.opt.env.delete(&self.path.join(&name)) {
+                    log!(self.opt.log, "Deleting file num={} failed: {}", num, e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// acquire_lock acquires the lock file.
+    fn acquire_lock(&self) -> Result<()> {
+        let lock_r = self.opt.env.lock(Path::new(&lock_file_name(&self.path)));
+        match lock_r {
+            Ok(lockfile) => {
+                self.core.lock().file_lock = Some(lockfile);
+                Ok(())
+            }
+            Err(ref e) if e.code == StatusCode::LockError => err(
+                StatusCode::LockError,
+                "database lock is held by another instance",
+            ),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// release_lock releases the lock file, if it's currently held.
+    fn release_lock(&self) -> Result<()> {
+        let l = self.core.lock().file_lock.take();
+        if let Some(l) = l {
+            self.opt.env.unlock(l)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Flush data to disk and release lock.
+    pub fn close(&self) -> Result<()> {
+        self.flush()?;
+        self.release_lock()?;
+        Ok(())
+    }
+}
+
+impl DBInner {
+    // WRITE //
+
+    /// Adds a single entry. It's a short, non-synchronous, form of `write()`; in order to make
+    /// sure that the written entry is on disk, call `flush()` afterwards.
+    ///
+    /// Takes `&self`: writes are serialized internally by the writer queue, so an `Arc<DB>` can be
+    /// written from several threads concurrently.
+    pub fn put(&self, k: &[u8], v: &[u8]) -> Result<()> {
+        let mut wb = WriteBatch::new();
+        wb.put(k, v);
+        self.write(wb, false)
+    }
+
+    /// Deletes a single entry. Like with `put()`, you can call `flush()` to guarantee that
+    /// the operation made it to disk.
+    pub fn delete(&self, k: &[u8]) -> Result<()> {
+        let mut wb = WriteBatch::new();
+        wb.delete(k);
+        self.write(wb, false)
+    }
+
+    /// Writes an entire WriteBatch. `sync` determines whether the write should be flushed to disk.
+    ///
+    /// This is the group-commit path. Every caller enqueues a `Writer` and waits until it is either
+    /// finished by an earlier leader or becomes the front of the queue. The front writer runs
+    /// `make_room_for_write`, merges the batches of the writers behind it (`build_batch_group`),
+    /// assigns consecutive sequence numbers, appends to the WAL and inserts into the memtable with
+    /// the core lock RELEASED (safe because it alone owns the log while it is the front writer),
+    /// then re-locks, advances `last_seq`, and wakes every writer in the group with the shared
+    /// result.
+    pub fn write(&self, batch: WriteBatch, sync: bool) -> Result<()> {
+        let w = Arc::new(Writer {
+            sync,
+            barrier: false,
+            inner: Mutex::new(WriterInner {
+                batch,
+                done: false,
+                status: Ok(()),
+            }),
+        });
+
+        let mut core = self.core.lock();
+        core.writers.push_back(w.clone());
+
+        // Wait until this writer is finished by a leader, or reaches the front of the queue.
+        while !w.inner.lock().done && !Self::is_front(&core, &w) {
+            self.write_cv.wait(&mut core);
+        }
+        if w.inner.lock().done {
+            // Finished as part of an earlier leader's group.
+            return w.inner.lock().status.clone();
+        }
+
+        // This writer is now the front of the queue -- it is the group leader.
+        // MakeRoomForWrite may temporarily release the core lock (for the 1ms slowdown sleep).
+        let (mut core, room) = self.make_room_for_write(core, false);
+
+        let mut status: Result<()>;
+        // The last writer included in this leader's group; defaults to just the leader.
+        let mut last_writer = w.clone();
+
+        if let Err(e) = room {
+            status = Err(e);
+        } else {
+            // Build the merged group batch, assign sequence numbers.
+            let seq_start = self.vset.read().last_seq + 1;
+            let (group, last_w, grouped) = self.build_batch_group(&core, &w);
+            last_writer = last_w;
+            let count = group.count() as u64;
+            if grouped {
+                core.grouped_commits += 1;
+            }
+
+            // Clone the live memtable handle, then RELEASE the core lock for the WAL append + fsync +
+            // memtable insert. This is safe because &w is the sole front writer and therefore the
+            // sole owner of the log and the sole writer into `mem` right now.
+            let mem = core.mem.clone();
+            drop(core);
+
+            let wal_bytes = group.encode_with_seq(seq_start);
+            let (append_status, sync_error) = self.append_to_log(&wal_bytes, sync);
+            status = append_status;
+            if status.is_ok() {
+                // WAL-before-memtable: the record is durable (or at least buffered/fsynced) before
+                // it becomes visible.
+                status = group.insert_into_memtable(seq_start, &mem);
+            }
+
+            core = self.core.lock();
+            if sync_error {
+                // A WAL fsync failed: the on-disk log state is indeterminate, so poison the DB the
+                // way the original does -- every subsequent write then fails
+                // fast rather than trusting a WAL that may or may not contain this record.
+                self.record_background_error(&mut core, status.clone().unwrap_err());
+            }
+            if status.is_ok() {
+                // Advance last_seq ONLY after the whole group is in the memtable, and under the core
+                // lock, so a concurrent reader capturing last_seq never observes half a group.
+                self.vset.write().last_seq += count;
+            }
+        }
+
+        // Pop every writer in this group (front .. last_writer), fan the shared status out to each
+        // follower and wake it. Then signal the new front, if any.
+        loop {
+            let ready = core.writers.pop_front().expect("writer queue underflow");
+            if !Arc::ptr_eq(&ready, &w) {
+                let mut ri = ready.inner.lock();
+                ri.done = true;
+                ri.status = status.clone();
+            }
+            if Arc::ptr_eq(&ready, &last_writer) {
+                break;
+            }
+        }
+
+        // A memtable may have been rotated to `imm` by make_room_for_write, or this batch may have
+        // pushed a level over its compaction threshold: wake the background thread if there is now
+        // work to do. This also covers seek-triggered needs_compaction.
+        self.maybe_schedule_compaction(&mut core);
+        drop(core);
+        // A single shared condvar: wake all waiters so the new front (and any newly-finished
+        // followers) re-check their predicate.
+        self.write_cv.notify_all();
+
+        status
+    }
+
+    /// Returns true if `w` is the front of the writer queue.
+    fn is_front(core: &DbCore, w: &Arc<Writer>) -> bool {
+        core.writers
+            .front()
+            .map(|f| Arc::ptr_eq(f, w))
+            .unwrap_or(false)
+    }
+
+    /// build_batch_group merges the batches of the leader (`leader`, which must be the front of the
+    /// queue) and the writers immediately behind it into a single group batch, subject to these
+    /// limits:
+    ///   * total size capped at 1 MiB, or `size + 128 KiB` when the leader's batch is <= 128 KiB
+    ///     (so a small leader is not slowed down too much);
+    ///   * a sync follower is never merged into a non-sync leader's group.
+    /// Returns the group batch, the last writer included, and whether more than just the leader was
+    /// merged (for the grouping stat).
+    fn build_batch_group(
+        &self,
+        core: &DbCore,
+        leader: &Arc<Writer>,
+    ) -> (WriteBatch, Arc<Writer>, bool) {
+        let mut group = WriteBatch::new();
+        let leader_inner = leader.inner.lock();
+        let mut size = leader_inner.batch.byte_size();
+        group.append_batch(&leader_inner.batch);
+        drop(leader_inner);
+
+        let mut max_size = 1 << 20;
+        if size <= (128 << 10) {
+            max_size = size + (128 << 10);
+        }
+
+        let mut last_writer = leader.clone();
+        let mut grouped = false;
+        // Iterate writers after the leader.
+        for w in core.writers.iter().skip(1) {
+            if w.barrier {
+                // A forced-compaction barrier (compact_range) has no batch and must take its own
+                // turn as the front writer; never absorb it into a group.
+                break;
+            }
+            if w.sync && !leader.sync {
+                // Do not include a sync write into a batch handled by a non-sync write.
+                break;
+            }
+            let wi = w.inner.lock();
+            size += wi.batch.byte_size();
+            if size > max_size {
+                // Do not make the batch too big.
+                break;
+            }
+            group.append_batch(&wi.batch);
+            drop(wi);
+            last_writer = w.clone();
+            grouped = true;
+        }
+        (group, last_writer, grouped)
+    }
+
+    /// append_to_log writes `bytes` to the WAL and, when `sync` is set, fsyncs it. Called by the
+    /// front writer with the CORE lock released; the log's own mutex (uncontended, since only the
+    /// front writer touches the log) provides exclusion.
+    ///
+    /// The returned bool distinguishes a SYNC failure from an append failure: a failed `sync()`
+    /// leaves the on-disk WAL state indeterminate (the just-added record may or may not survive a
+    /// reopen), so the original poisons the whole DB via its background-error latch. The caller uses the
+    /// flag to route a sync fault through the background-error latch. A plain add_record failure
+    /// (bool = false) surfaces to just this write.
+    fn append_to_log(&self, bytes: &[u8], sync: bool) -> (Result<()>, bool) {
+        let mut ls = self.log.lock();
+        let log = ls.log.as_mut().expect("write() without an open log");
+        if let Err(e) = log.add_record(bytes) {
+            return (Err(e), false);
+        }
+        if sync {
+            // A sync write must be durable before we acknowledge it: flush the buffer into the file
+            // and fsync. A failure here poisons the DB (indeterminate WAL state).
+            if let Err(e) = log.sync() {
+                return (Err(e), true);
+            }
+        }
+        (Ok(()), false)
+    }
+
+    /// force_memtable_compaction rotates the current memtable and compacts it, taking a turn as
+    /// the FRONT of the writer queue so the rotation can never race a group leader that is
+    /// inserting into `mem` with the core lock released. The barrier writer carries no batch, is
+    /// never absorbed into a group (see `build_batch_group`), and once it is the front writer it
+    /// alone owns `mem`/the log, making the forced rotation safe.
+    fn force_memtable_compaction(&self) -> Result<()> {
+        let w = Arc::new(Writer {
+            sync: false,
+            barrier: true,
+            inner: Mutex::new(WriterInner {
+                batch: WriteBatch::new(),
+                done: false,
+                status: Ok(()),
+            }),
+        });
+
+        let mut core = self.core.lock();
+        core.writers.push_back(w.clone());
+        while !w.inner.lock().done && !Self::is_front(&core, &w) {
+            self.write_cv.wait(&mut core);
+        }
+        // Barriers are never marked done by a leader (build_batch_group breaks at them), so at this
+        // point we are the front writer.
+        debug_assert!(!w.inner.lock().done);
+
+        // make_room_for_write with force=true rotates a non-empty memtable into `imm` (allocating a
+        // new WAL) and schedules the background thread to flush it; it does NOT wait for the flush.
+        // An empty memtable is left as-is (no pointless rotation).
+        let (mut core, r) = self.make_room_for_write(core, true);
+        self.maybe_schedule_compaction(&mut core);
+
+        let front = core.writers.pop_front().expect("writer queue underflow");
+        debug_assert!(Arc::ptr_eq(&front, &w));
+        drop(core);
+        self.write_cv.notify_all();
+        r
+    }
+
+    /// flush_wal flushes the write-ahead log's buffer to its file (durability of the WAL bytes). It
+    /// does NOT compact the memtable, so data written since the last L0 flush stays recoverable only
+    /// via the WAL. Used by `Drop` and by tests that specifically exercise WAL recovery.
+    fn flush_wal(&self) -> Result<()> {
+        let mut ls = self.log.lock();
+        if let Some(ref mut log) = ls.log.as_mut() {
+            log.flush()?;
+        }
+        Ok(())
+    }
+
+    /// flush makes sure that all pending changes (e.g. from put()) are stored on disk: it flushes
+    /// the WAL buffer AND pushes the current memtable down to an L0 SSTable via the background
+    /// thread, waiting until that flush completes. After `flush()` returns, the memtable is empty
+    /// and its data lives in an L0 table.
+    pub fn flush(&self) -> Result<()> {
+        self.flush_wal()?;
+        // Rotate a non-empty memtable into `imm` and let the background thread write it to L0.
+        self.force_memtable_compaction()?;
+        // Wait until the background thread has drained `imm` into an L0 table.
+        self.wait_for_imm_flushed()
+    }
+
+    /// wait_for_imm_flushed drains `imm` to an L0 table. In `Background` mode it blocks until the
+    /// background thread has written `imm` to L0 (or fails fast on a latched background error /
+    /// shutdown). In `Inline`/`Manual` mode there is no thread to wait on, so it flushes `imm`
+    /// INLINE on the calling thread under the driver lease. Callers must NOT hold the core lock.
+    fn wait_for_imm_flushed(&self) -> Result<()> {
+        let mut core = self.core.lock();
+        if self.opt.compaction_mode != CompactionMode::Background {
+            // Inline/Manual: flush the frozen memtable ourselves (single-driver via the lease).
+            core = self.acquire_driver_lease(core);
+            while core.imm.is_some() && core.bg_error.is_none() && !core.shutting_down {
+                core = self.bg_compact_memtable(core);
+            }
+            self.release_driver_lease(&mut core);
+            if let Some(e) = &core.bg_error {
+                return Err(e.clone());
+            }
+            if core.shutting_down {
+                return err(StatusCode::IOError, "database is shutting down");
+            }
+            return Ok(());
+        }
+        loop {
+            if let Some(e) = &core.bg_error {
+                return Err(e.clone());
+            }
+            if core.shutting_down {
+                return err(StatusCode::IOError, "database is shutting down");
+            }
+            if core.imm.is_none() {
+                return Ok(());
+            }
+            self.maybe_schedule_compaction(&mut core);
+            self.bg_cv.wait(&mut core);
+        }
+    }
+}
+
+impl DBInner {
+    // READ //
+
+    /// Captures a consistent read snapshot -- the memtable handle, the immutable-memtable handle,
+    /// and the current version -- under one brief hold of the core lock. Since writers run
+    /// concurrently through `&self`, this is what prevents torn reads: the front writer only mutates
+    /// `mem`/`imm`/current-version and advances `last_seq` while holding this same lock, so a reader
+    /// that captures here sees a coherent set. The seq is supplied by the caller (a snapshot seq, or
+    /// `last_seq` captured under this lock for a "latest" read).
+    fn capture(&self, core: &DbCore) -> (MemTable, Option<MemTable>, Shared<Version>) {
+        (
+            core.mem.clone(),
+            core.imm.clone(),
+            self.vset.read().current(),
+        )
+    }
+
+    /// do_get performs a lookup without holding any DB-wide lock across I/O. It is `&self` so
+    /// several gets (and concurrent writers) may run at once.
+    ///
+    /// Concurrency model: the `(mem, imm, current)` handles are captured together under one brief
+    /// core lock (see `capture`) and are cheap clones sharing storage. The SkipMap supports one
+    /// writer + many lock-free readers, which is exactly what group commit produces (only the front
+    /// writer inserts). The table-cache/disk I/O below runs holding NO internal DB lock.
+    fn do_get(
+        &self,
+        seq: SequenceNumber,
+        key: &[u8],
+        mem: &MemTable,
+        imm: &Option<MemTable>,
+        current: &Shared<Version>,
+    ) -> Result<Option<Vec<u8>>> {
+        // Using this lookup key will skip all entries with higher sequence numbers, because they
+        // will compare "Lesser" using the InternalKeyCmp
+        let lkey = LookupKey::new(key, seq);
+
+        // Lock-free memtable / immutable-memtable lookups (SkipMap readers need no lock).
+        match mem.get(&lkey) {
+            (Some(v), _) => return Ok(Some(v)),
+            // deleted entry
+            (None, true) => return Ok(None),
+            // not found entry
+            (None, false) => {}
+        }
+
+        if let Some(imm) = imm.as_ref() {
+            match imm.get(&lkey) {
+                (Some(v), _) => return Ok(Some(v)),
+                // deleted entry
+                (None, true) => return Ok(None),
+                // not found entry
+                (None, false) => {}
+            }
+        }
+
+        // Do the version lookup holding only this Version's *read* lock (shared): multiple
+        // concurrent readers may search it at once. The seek charge is atomic (charge_seek), so no
+        // Version write lock is taken across the I/O.
+        let mut result = None;
+        let mut candidate = None;
+        {
+            let v = current.read();
+            if let Ok(Some((value, stats))) = v.get(lkey.internal_key()) {
+                result = Some(value);
+                candidate = crate::db::version::charge_seek(stats);
+            }
+        }
+
+        // Rare path: a file's seek budget hit zero. Escalate to a brief Version *write* lock to
+        // record the seek-compaction candidate, then take the core lock briefly to schedule a
+        // background compaction. `get` is `&self`, but scheduling only sets a flag and notifies the
+        // background thread; it never runs the compaction inline.
+        if let Some((file, level)) = candidate {
+            current.write().note_seek_compaction(file, level);
+            let mut core = self.core.lock();
+            self.maybe_schedule_compaction(&mut core);
+        }
+        Ok(result)
+    }
+
+    /// get_internal captures a consistent read snapshot (mem/imm/current under one brief core lock)
+    /// and performs the lookup at sequence `seq`.
+    fn get_internal(&self, seq: SequenceNumber, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let (mem, imm, current) = {
+            let core = self.core.lock();
+            self.capture(&core)
+        };
+        self.do_get(seq, key, &mem, &imm, &current)
+    }
+
+    /// get_at reads the value for a given key at or before snapshot. It returns Ok(None) if the
+    /// entry wasn't found, and Err(_) if an error occurred.
+    pub fn get_at(&self, snapshot: &Snapshot, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.get_internal(snapshot.sequence(), key)
+    }
+
+    /// get is a simplified version of get_at(), translating errors to None.
+    pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let (seq, mem, imm, current) = {
+            let core = self.core.lock();
+            // last_seq is read under the core lock so it is consistent with the captured mem/imm.
+            let seq = self.vset.read().last_seq;
+            let (mem, imm, current) = self.capture(&core);
+            (seq, mem, imm, current)
+        };
+        self.do_get(seq, key, &mem, &imm, &current)
+            .unwrap_or_default()
+    }
+
+    /// get_into reads the value for a given key into the provided buffer, returning Ok(true) if
+    /// found, Ok(false) if not found, and Err(_) on I/O or corruption errors. It reuses the
+    /// caller's buffer (clearing it and keeping its capacity) instead of returning a freshly
+    /// allocated Vec; the lookup itself still allocates internally for now.
+    pub fn get_into(&self, key: &[u8], buf: &mut Vec<u8>) -> Result<bool> {
+        let (seq, mem, imm, current) = {
+            let core = self.core.lock();
+            let seq = self.vset.read().last_seq;
+            let (mem, imm, current) = self.capture(&core);
+            (seq, mem, imm, current)
+        };
+        match self.do_get(seq, key, &mem, &imm, &current)? {
+            Some(v) => {
+                buf.clear();
+                buf.extend_from_slice(&v);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+}
+
+impl DBInner {
+    // SIZES //
+
+    /// get_approximate_sizes returns the approximate number of bytes of file system space used
+    /// by keys in each of the given ranges. The result vector has one entry per input range.
+    ///
+    /// Note that the returned sizes measure file system space usage, so if the user data
+    /// compresses by a factor of ten, the returned sizes will be one-tenth the size of the
+    /// corresponding user data size. Also, the sizes only reflect on-disk SSTable data; keys
+    /// that exist solely in the memtable will not contribute to the returned sizes.
+    pub fn get_approximate_sizes(&self, ranges: &[(&[u8], &[u8])]) -> Vec<u64> {
+        let vset = self.vset.read();
+        let current = vset.current();
+        ranges
+            .iter()
+            .map(|(start, limit)| {
+                let start_ikey = LookupKey::new(start, MAX_SEQUENCE_NUMBER);
+                let limit_ikey = LookupKey::new(limit, MAX_SEQUENCE_NUMBER);
+                let start_offset =
+                    vset.approximate_offset(&current, start_ikey.internal_key()) as u64;
+                let limit_offset =
+                    vset.approximate_offset(&current, limit_ikey.internal_key()) as u64;
+                limit_offset.saturating_sub(start_offset)
+            })
+            .collect()
+    }
+}
+
+impl DBInner {
+    // ITERATOR //
+
+    /// new_iter returns a DBIterator over the current state of the database. The iterator will not
+    /// return elements added to the database after its creation.
+    pub fn new_iter(&self) -> Result<DBIterator> {
+        let snapshot = self.get_snapshot();
+        self.new_iter_at(snapshot)
+    }
+
+    /// new_iter_at returns a DBIterator at the supplied snapshot. The memtable/immutable-memtable
+    /// iterators and the current version are captured together under one brief core lock, so the
+    /// iterator sees a coherent view even while writers run concurrently (newly-inserted keys may or
+    /// may not appear).
+    pub fn new_iter_at(&self, ss: Snapshot) -> Result<DBIterator> {
+        let (merge, version) = {
+            let core = self.core.lock();
+            self.merge_iterators(&core)?
+        };
+        Ok(DBIterator::new(
+            self.opt.cmp.clone(),
+            self.vset.clone(),
+            merge,
+            ss,
+            version,
+        ))
+    }
+
+    /// merge_iterators produces a MergingIter merging the entries in the memtable, the immutable
+    /// memtable, and table files from all levels. Called with the core lock held so the captured set
+    /// is consistent.
+    ///
+    /// Returns the merging iterator together with the `Shared<Version>` it was built from, so the
+    /// caller (a DBIterator) can hold a strong reference to that version for its whole lifetime.
+    /// That keeps the version registered as live in the VersionSet and prevents
+    /// delete_obsolete_files from removing the sstables the iterator still reads.
+    fn merge_iterators(&self, core: &DbCore) -> Result<(MergingIter, Shared<Version>)> {
+        let mut iters: Vec<Box<dyn LdbIterator + Send>> = vec![];
+        if core.mem.len() > 0 {
+            iters.push(Box::new(core.mem.iter()));
+        }
+        if let Some(ref imm) = core.imm {
+            if imm.len() > 0 {
+                iters.push(Box::new(imm.iter()));
+            }
+        }
+
+        // Add iterators for table files.
+        let current = self.vset.read().current();
+        {
+            let v = current.read();
+            iters.extend(v.new_iters()?);
+        }
+
+        Ok((MergingIter::new(self.internal_cmp.clone(), iters), current))
+    }
+}
+
+impl DBInner {
+    // SNAPSHOTS //
+
+    /// Returns a snapshot at the current state. It can be used to retrieve entries from the
+    /// database as they were at an earlier point in time.
+    pub fn get_snapshot(&self) -> Snapshot {
+        let mut core = self.core.lock();
+        // last_seq under the core lock is consistent with concurrent writers' visibility.
+        let seq = self.vset.read().last_seq;
+        core.snaps.new_snapshot(seq)
+    }
+}
+
+impl DBInner {
+    // STATISTICS //
+    fn add_stats(core: &mut DbCore, level: usize, cs: CompactionStats) {
+        assert!(level < NUM_LEVELS);
+        core.cstats[level].add(cs);
+    }
+
+    /// record_read_sample charges a read sample for `k` and, if that marks a seek-compaction
+    /// candidate, SCHEDULES a background compaction. The detached DBIterator uses the same
+    /// underlying VersionSet::record_read_sample, and schedules through this same path.
+    pub fn record_read_sample(&self, k: InternalKey<'_>) {
+        if self.vset.read().record_read_sample(k) {
+            let mut core = self.core.lock();
+            self.maybe_schedule_compaction(&mut core);
+        }
+    }
+}
+
+impl DBInner {
+    // COMPACTIONS //
+
+    /// num_level_0_files returns the number of files currently in level 0 of the current version.
+    /// Used to drive L0 write throttling (slowdown/stop triggers).
+    fn num_level_0_files(&self) -> usize {
+        self.current().read().num_level_files(0)
+    }
+
+    /// make_room_for_write ensures there is room for a new write. It applies L0 backpressure and,
+    /// if the memtable has become too large, switches to a new memtable and triggers a compaction.
+    ///
+    /// This runs on the FRONT writer while it holds the core lock (passed in as `core`). It returns
+    /// the guard back so the caller keeps the lock.
+    ///
+    /// In `Background` mode this is WAIT-based. At the slowdown trigger it sleeps 1ms with the core
+    /// lock released. At the stop trigger, or when a previous memtable is still pending compaction
+    /// (`imm`), it schedules a background compaction and WAITS on `bg_cv` (the background thread
+    /// signals it on completion). When the memtable is full and `imm` is free, it rotates `mem`
+    /// into `imm`, opens a new WAL, schedules the flush, and CONTINUES the loop (`force = false`);
+    /// the loop then returns because the fresh `mem` is empty. Every wait re-checks its predicate
+    /// AND `bg_error`/`shutting_down`, so a latched background error is returned rather than waited
+    /// on forever, and shutdown never hangs a writer.
+    ///
+    /// In `Inline`/`Manual` mode there is NO background thread, so waiting on `bg_cv` for it would
+    /// hang forever. Instead:
+    ///   * imm-pending: flush `imm` to L0 INLINE (under the driver lease), on this thread.
+    ///   * stop-trigger (Inline only): drive automatic compactions INLINE until L0 is back under
+    ///     the stop trigger -- the pre-background bounded-loop behavior.
+    ///   * Manual mode DISABLES the slowdown/stop throttles entirely (L0 grows unbounded); it still
+    ///     flushes `imm` inline on rotation, because otherwise a full memtable could never drain.
+    /// The 1ms slowdown sleep is kept (Inline), still with the core lock released.
+    fn make_room_for_write<'a>(
+        &'a self,
+        mut core: MutexGuard<'a, DbCore>,
+        force: bool,
+    ) -> (MutexGuard<'a, DbCore>, Result<()>) {
+        let bg = self.opt.compaction_mode == CompactionMode::Background;
+        // Manual mode never applies L0 write throttling: no slowdown sleep, no stop stall.
+        let throttle = self.opt.compaction_mode != CompactionMode::Manual;
+        let mut force = force;
+        // Do not delay a single write more than once per call.
+        let mut allow_delay = !force;
+
+        loop {
+            // Fail fast on a latched background error, and never wait through shutdown.
+            if core.bg_error.is_some() {
+                let e = core.bg_error.clone().unwrap();
+                return (core, Err(e));
+            }
+            if core.shutting_down {
+                return (core, err(StatusCode::IOError, "database is shutting down"));
+            }
+
+            if throttle && allow_delay && self.num_level_0_files() >= L0_SLOWDOWN_WRITES_TRIGGER {
+                // We are getting close to hitting a hard limit on the number of L0 files. Rather
+                // than delaying a single write by a long time when we hit the hard limit, start
+                // delaying each individual write by 1ms to let compaction catch up. Release the core
+                // lock around the sleep.
+                drop(core);
+                self.opt.env.sleep_for(1000);
+                core = self.core.lock();
+                allow_delay = false;
+                continue;
+            }
+
+            if !force && core.mem.approx_mem_usage() <= self.opt.write_buffer_size
+                || core.mem.len() == 0
+            {
+                // There is room in the current memtable (or it is empty). An empty memtable is never
+                // rotated even under `force`, so a forced compaction with nothing buffered is a
+                // no-op (preserves file-number allocation order).
+                return (core, Ok(()));
+            }
+
+            if core.imm.is_some() {
+                if bg {
+                    // A previous memtable is still being flushed by the background thread. Wait.
+                    log!(self.opt.log, "Current memtable full; waiting for flush...");
+                    self.maybe_schedule_compaction(&mut core);
+                    self.bg_cv.wait(&mut core);
+                    continue;
+                }
+                // Inline/Manual: no thread -- flush the frozen memtable to L0 on this thread, under
+                // the driver lease so we never race another inline driver.
+                log!(self.opt.log, "Current memtable full; flushing inline...");
+                core = self.acquire_driver_lease(core);
+                if core.imm.is_some() && core.bg_error.is_none() && !core.shutting_down {
+                    core = self.bg_compact_memtable(core);
+                }
+                self.release_driver_lease(&mut core);
+                continue;
+            }
+
+            if throttle && self.num_level_0_files() >= L0_STOP_WRITES_TRIGGER {
+                if bg {
+                    // Too many L0 files; wait for the background thread to compact some away.
+                    log!(self.opt.log, "Too many L0 files; waiting...");
+                    self.maybe_schedule_compaction(&mut core);
+                    self.bg_cv.wait(&mut core);
+                    continue;
+                }
+                // Inline: drive automatic compactions on this thread until L0 drops back under the
+                // stop trigger (bounded). Reuses the same per-round driver the bg thread uses.
+                log!(self.opt.log, "Too many L0 files; compacting inline...");
+                core = self.acquire_driver_lease(core);
+                let mut rounds: u32 = 0;
+                while core.bg_error.is_none()
+                    && !core.shutting_down
+                    && self.num_level_0_files() >= L0_STOP_WRITES_TRIGGER
+                    && self.vset.read().needs_compaction()
+                {
+                    core = self.background_compaction(core);
+                    rounds += 1;
+                    if rounds >= MAX_INLINE_COMPACTION_ROUNDS {
+                        break;
+                    }
+                }
+                self.release_driver_lease(&mut core);
+                continue;
+            }
+
+            // Switch to a new memtable and schedule a background compaction of the old one.
+            let logn = self.vset.write().new_file_number();
+            let logf = self
+                .opt
+                .env
+                .open_writable_file(Path::new(&log_file_name(&self.path, logn)));
+
+            match logf {
+                Ok(log) => {
+                    {
+                        let mut ls = self.log.lock();
+                        ls.log = Some(LogWriter::new(BufWriter::new(log)));
+                        ls.log_num = Some(logn);
+                    }
+
+                    let imm = mem::replace(&mut core.mem, MemTable::new(self.opt.cmp.clone()));
+                    core.imm = Some(imm);
+                    force = false;
+                    if self.opt.compaction_mode == CompactionMode::Inline {
+                        // Inline: after rotating, flush `imm` AND run any needed automatic
+                        // level/seek compaction INLINE (under the driver lease), so ordinary
+                        // compaction debt (score-based deeper-level and seek-triggered compactions
+                        // -- `vset.needs_compaction()`) is consumed on the write path, not only
+                        // when L0 reaches the stop trigger. Manual mode deliberately skips
+                        // automatic level compaction (it only flushes `imm`, via the imm-pending
+                        // branch on the next iteration); Background schedules the thread.
+                        core = self.drive_compactions_to_quiescence(core);
+                    } else {
+                        self.maybe_schedule_compaction(&mut core);
+                    }
+                    // Continue: the fresh memtable is empty, so the next iteration returns Ok. In
+                    // Background mode the flush of `imm` happens on the background thread; in Manual
+                    // mode the imm-pending branch flushes `imm` inline next iteration.
+                    continue;
+                }
+                Err(e) => {
+                    self.vset.write().reuse_file_number(logn);
+                    return (core, Err(e));
+                }
+            }
+        }
+    }
+
+    // -- Background compaction scheduling & the background thread -- //
+
+    /// maybe_schedule_compaction wakes the background compaction thread if there is work to do and
+    /// none is already in flight. Must be called with the core lock held.
+    fn maybe_schedule_compaction(&self, core: &mut DbCore) {
+        // In Inline/Manual mode there is no background thread to wake, and `bg_compaction_scheduled`
+        // is repurposed as the inline-driver lease -- so scheduling here would be meaningless at
+        // best and would wedge the lease at worst. Inline drivers run compaction directly instead.
+        if self.opt.compaction_mode != CompactionMode::Background {
+            return;
+        }
+        if core.bg_compaction_scheduled || core.shutting_down || core.bg_error.is_some() {
+            return;
+        }
+        let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
+        let needs = core.imm.is_some() || manual_pending || self.vset.read().needs_compaction();
+        if !needs {
+            return;
+        }
+        core.bg_compaction_scheduled = true;
+        self.bg_cv.notify_all();
+    }
+
+    /// acquire_driver_lease takes the single inline-compaction-driver lease (Inline/Manual mode).
+    /// It reuses `bg_compaction_scheduled` as a plain mutex-style flag: since no background thread
+    /// exists in these modes, nothing else reads it, so setting it here serializes every inline
+    /// driver against every other. If another driver already holds the lease, this waits on `bg_cv`
+    /// (releasing `core`) until it is released. The lease is held for the entire drive -- including
+    /// the windows where the driver releases `core` for file I/O -- so no two drivers ever install
+    /// version edits concurrently. Must be paired with `release_driver_lease`.
+    fn acquire_driver_lease<'a>(
+        &'a self,
+        mut core: MutexGuard<'a, DbCore>,
+    ) -> MutexGuard<'a, DbCore> {
+        while core.bg_compaction_scheduled && !core.shutting_down {
+            self.bg_cv.wait(&mut core);
+        }
+        core.bg_compaction_scheduled = true;
+        core
+    }
+
+    /// release_driver_lease releases the inline-driver lease and wakes any waiting driver.
+    fn release_driver_lease(&self, core: &mut DbCore) {
+        core.bg_compaction_scheduled = false;
+        self.bg_cv.notify_all();
+    }
+
+    /// drive_compactions_to_quiescence runs pending compaction work SYNCHRONOUSLY on the calling
+    /// thread until nothing more is needed (Inline/Manual mode). It flushes `imm` if present, then
+    /// runs automatic level compactions until `needs_compaction()` is false, reusing the exact same
+    /// per-round driver the background thread uses (`background_compaction`, which releases `core`
+    /// for file I/O). Holds the driver lease throughout, so it never races another inline driver.
+    /// Bounded by `MAX_INLINE_COMPACTION_ROUNDS` as a safety net.
+    fn drive_compactions_to_quiescence<'a>(
+        &'a self,
+        core: MutexGuard<'a, DbCore>,
+    ) -> MutexGuard<'a, DbCore> {
+        let mut core = self.acquire_driver_lease(core);
+        let mut rounds: u32 = 0;
+        loop {
+            if core.bg_error.is_some() || core.shutting_down {
+                break;
+            }
+            let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
+            let more = core.imm.is_some() || manual_pending || self.vset.read().needs_compaction();
+            if !more {
+                break;
+            }
+            core = self.background_compaction(core);
+            rounds += 1;
+            if rounds >= MAX_INLINE_COMPACTION_ROUNDS {
+                log!(
+                    self.opt.log,
+                    "drive_compactions_to_quiescence hit the round cap ({}); stopping",
+                    MAX_INLINE_COMPACTION_ROUNDS
+                );
+                break;
+            }
+        }
+        self.release_driver_lease(&mut core);
+        core
+    }
+
+    /// background_loop is the entry point of the long-lived background compaction thread. It waits
+    /// for scheduled work, performs ONE compaction round (releasing the core lock for all file I/O),
+    /// then re-checks for more work (cascading compactions) and signals waiters. It exits when
+    /// `shutting_down` is set.
+    fn background_loop(&self) {
+        let mut core = self.core.lock();
+        loop {
+            while !core.shutting_down && !core.bg_compaction_scheduled {
+                self.bg_cv.wait(&mut core);
+            }
+            if core.shutting_down {
+                return;
+            }
+            // Do one round with the core lock released across file I/O.
+            core = self.background_compaction(core);
+            // Clear the scheduled flag, then re-evaluate: a writer may have queued more work while
+            // we ran with the lock released, and a finished compaction may have cascaded into
+            // another.
+            core.bg_compaction_scheduled = false;
+            self.maybe_schedule_compaction(&mut core);
+            // Wake make_room_for_write / compact_range / flush waiters.
+            self.bg_cv.notify_all();
+        }
+    }
+
+    /// record_background_error latches the first background compaction failure and wakes everyone
+    /// so no writer or waiter hangs. Once latched, `maybe_schedule` stops scheduling and every
+    /// write fails fast with this error, instead of a background compaction failing silently.
+    fn record_background_error(&self, core: &mut DbCore, e: Status) {
+        if core.bg_error.is_none() {
+            log!(self.opt.log, "Background compaction error latched: {}", e);
+            core.bg_error = Some(e);
+            self.bg_cv.notify_all();
+            self.write_cv.notify_all();
+        }
+    }
+
+    /// background_compaction performs ONE unit of background work: flush the immutable memtable if
+    /// present (highest priority), else service a pending manual range compaction, else pick and run
+    /// an automatic compaction. Takes and returns the core guard; releases it internally for I/O.
+    fn background_compaction<'a>(&'a self, core: MutexGuard<'a, DbCore>) -> MutexGuard<'a, DbCore> {
+        if core.bg_error.is_some() {
+            return core;
+        }
+        // Highest priority: flush a frozen memtable to L0 so writers stop stalling.
+        if core.imm.is_some() {
+            return self.bg_compact_memtable(core);
+        }
+        // Manual (compact_range) has priority over automatic size/seek compactions.
+        let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
+        if manual_pending {
+            return self.bg_manual_compaction(core);
+        }
+        // Automatic compaction.
+        if !self.vset.read().needs_compaction() {
+            return core;
+        }
+        let c = self.vset.write().pick_compaction();
+        match c {
+            Some(c) => self.run_compaction_bg(core, c),
+            None => core,
+        }
+    }
+
+    /// bg_manual_compaction runs the next piece of the pending manual range compaction, advancing
+    /// its `begin`/`level` cursor. `begin` carries across pieces and across levels, so file-number
+    /// allocation order is preserved.
+    fn bg_manual_compaction<'a>(
+        &'a self,
+        mut core: MutexGuard<'a, DbCore>,
+    ) -> MutexGuard<'a, DbCore> {
+        // Find the next compaction piece, advancing the level cursor past empty levels.
+        let compaction = loop {
+            let (level, begin, end) = {
+                let m = core.manual.as_ref().unwrap();
+                (m.level, m.begin.clone(), m.end.clone())
+            };
+            let c = self.vset.write().compact_range(level, &begin, &end);
+            match c {
+                Some(c) => break c,
+                None => {
+                    let m = core.manual.as_mut().unwrap();
+                    m.level += 1;
+                    if m.level > m.max_level {
+                        m.done = true;
+                        self.bg_cv.notify_all();
+                        return core;
+                    }
+                }
+            }
+        };
+        // Advance `begin` to just past this piece (largest key of the last L0-side input file).
+        let ix = compaction.num_inputs(0) - 1;
+        let new_begin = compaction.input(0, ix).largest.clone();
+
+        core = self.run_compaction_bg(core, compaction);
+
+        let has_err = core.bg_error.is_some();
+        if let Some(m) = core.manual.as_mut() {
+            if has_err {
+                m.done = true;
+            } else {
+                m.begin = new_begin;
+            }
+        }
+        self.bg_cv.notify_all();
+        core
+    }
+
+    /// run_compaction_bg runs a single already-picked compaction on the background thread. Trivial
+    /// moves are installed under the core lock (metadata only). A real compaction releases the core
+    /// lock for the heavy table-building I/O (`do_compaction_work(bg=true)`), then re-acquires it to
+    /// install the results and delete obsolete files. Errors are latched via record_background_error.
+    fn run_compaction_bg<'a>(
+        &'a self,
+        mut core: MutexGuard<'a, DbCore>,
+        compaction: Compaction,
+    ) -> MutexGuard<'a, DbCore> {
+        if compaction.is_trivial_move() {
+            if let Err(e) = self.apply_trivial_move(compaction) {
+                self.record_background_error(&mut core, e);
+            }
+            return core;
+        }
+        let smallest = if core.snaps.empty() {
+            self.vset.read().last_seq
+        } else {
+            core.snaps.oldest()
+        };
+        let level = compaction.level();
+        let mut state = CompactionState::new(compaction, smallest);
+
+        // Release the core lock for the heavy compaction I/O. Writers and readers run meanwhile.
+        drop(core);
+        let work = self.do_compaction_work(&mut state, true);
+        let output_nums: Vec<FileNum> = state.outputs.iter().map(|o| o.num).collect();
+        let mut core = self.core.lock();
+
+        match work {
+            Ok(stats) => {
+                core.cstats[level].add(stats);
+                if let Err(e) = self.install_compaction_results(state) {
+                    self.clear_pending_outputs(&output_nums);
+                    self.record_background_error(&mut core, e);
+                } else {
+                    log!(
+                        self.opt.log,
+                        "Compaction finished: {}",
+                        self.vset.read().current_summary()
+                    );
+                    // Outputs are now referenced by the installed version; clear their in-flight
+                    // markers before delete_obsolete_files so live_files reflects the real state.
+                    self.clear_pending_outputs(&output_nums);
+                    if let Err(e) = self.delete_obsolete_files() {
+                        log!(self.opt.log, "Error deleting obsolete files: {}", e);
+                    }
+                }
+            }
+            Err(e) => {
+                state.cleanup(self.opt.env.as_ref(), &self.path);
+                self.clear_pending_outputs(&output_nums);
+                log!(self.opt.log, "Compaction work failed: {}", e);
+                self.record_background_error(&mut core, e);
+            }
+        }
+        core
+    }
+
+    /// bg_compact_memtable flushes the immutable memtable to an L0 table on the background thread,
+    /// releasing the core lock for the file I/O. Crucially, `imm` stays installed in `core.imm`
+    /// until the L0 table's version edit is durable: the frozen imm skiplist is read lock-free via a
+    /// cheap handle clone, so a concurrent reader always sees either the imm or the new L0 file,
+    /// never a gap. The old WAL is only removed by the subsequent delete_obsolete_files, by which
+    /// point the front writer is appending only to the NEW log.
+    fn bg_compact_memtable<'a>(&'a self, core: MutexGuard<'a, DbCore>) -> MutexGuard<'a, DbCore> {
+        debug_assert!(core.imm.is_some());
+        // Clone the frozen imm handle (shares storage) WITHOUT removing it from core.imm.
+        let imm = core.imm.clone().unwrap();
+        let base = self.vset.read().current();
+
+        // Release the core lock for the L0 table build (file I/O).
+        drop(core);
+        let mut ve = VersionEdit::new();
+        let write_result = self.write_l0_table(&imm, &mut ve, Some(&base.read()));
+
+        let mut core = self.core.lock();
+        match write_result {
+            Ok(Some((level, stats, num))) => {
+                Self::add_stats(&mut core, level, stats);
+                let logn = self.log.lock().log_num.unwrap_or(0);
+                ve.set_log_num(logn);
+                if let Err(e) = self.vset.write().log_and_apply(ve) {
+                    self.clear_pending_outputs(&[num]);
+                    self.record_background_error(&mut core, e);
+                    return core;
+                }
+                // The L0 table is now referenced by the installed version; clear its in-flight
+                // marker before delete_obsolete_files.
+                self.clear_pending_outputs(&[num]);
+                // Now that the L0 table is durably installed, drop the imm.
+                core.imm = None;
+                if let Err(e) = self.delete_obsolete_files() {
+                    log!(self.opt.log, "Error deleting obsolete files: {}", e);
+                }
+            }
+            Ok(None) => {
+                // Empty imm (nothing was buffered). Just clear it.
+                core.imm = None;
+            }
+            Err(e) => {
+                self.record_background_error(&mut core, e);
+            }
+        }
+        core
+    }
+
+    /// apply_trivial_move installs a trivial-move compaction (a single file promoted one level down
+    /// with no rewrite). Metadata only -- no table I/O -- so it runs under the core lock on either
+    /// the foreground (sync path) or background thread.
+    fn apply_trivial_move(&self, mut compaction: Compaction) -> Result<()> {
+        assert_eq!(1, compaction.num_inputs(0));
+        let f = compaction.input(0, 0);
+        let num = f.num;
+        let size = f.size;
+        let level = compaction.level();
+
+        compaction.edit().delete_file(level, num);
+        compaction.edit().add_file(level + 1, f);
+
+        // Bind the result to a local so the vset write guard (a temporary) is released BEFORE the
+        // `current_summary()` read below -- otherwise the write lock would still be held across the
+        // match arms and the read would deadlock on the same RwLock.
+        let r = self.vset.write().log_and_apply(compaction.into_edit());
+        match r {
+            Err(e) => {
+                log!(self.opt.log, "trivial move failed: {}", e);
+                Err(e)
+            }
+            Ok(()) => {
+                log!(
+                    self.opt.log,
+                    "Moved num={} bytes={} from L{} to L{}",
+                    num,
+                    size,
+                    level,
+                    level + 1
+                );
+                log!(
+                    self.opt.log,
+                    "Summary: {}",
+                    self.vset.read().current_summary()
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// maybe_do_compaction runs compaction SYNCHRONOUSLY (holding the core lock across the work).
+    /// `&self` entry point used by `open` (before the background thread exists) and by unit tests
+    /// that poke compaction state and expect deterministic, immediate results.
+    fn maybe_do_compaction(&self) -> Result<()> {
+        let mut core = self.core.lock();
+        self.maybe_do_compaction_locked(&mut core)
+    }
+
+    /// maybe_do_compaction_locked is the synchronous compaction driver; runs with the core lock
+    /// held throughout (used only by the open path and tests; the background thread uses
+    /// background_compaction instead, which releases the lock for I/O).
+    fn maybe_do_compaction_locked(&self, core: &mut DbCore) -> Result<()> {
+        if core.imm.is_some() {
+            self.compact_memtable(core)?;
+        }
+        // After compacting a memtable into an L0 file, it is possible that the L0 files need to be
+        // merged and promoted.
+        if self.vset.read().needs_compaction() {
+            let c = self.vset.write().pick_compaction();
+            if let Some(c) = c {
+                self.start_compaction(core, c)
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        }
+    }
+
+    /// compact_range triggers an immediate compaction on the specified key range. Repeatedly
+    /// calling this without actually adding new keys is not useful.
+    ///
+    /// The memtable is rotated via the writer-queue barrier, then a manual-compaction request is
+    /// serviced -- flushing the frozen memtable to L0 first, then compacting the requested range
+    /// piece by piece. In `Background` mode the request is handed to the background thread and this
+    /// call BLOCKS on `bg_cv` until it reports done. In `Inline`/`Manual` mode the same request is
+    /// driven INLINE on the calling thread (under the driver lease), reusing the same
+    /// `background_compaction` per-round code the thread uses. Either way file numbers are
+    /// allocated in the same order.
+    pub fn compact_range(&self, from: &[u8], to: &[u8]) -> Result<()> {
+        let mut max_level = 1;
+        {
+            let v = self.vset.read().current();
+            let v = v.read();
+            for l in 1..NUM_LEVELS - 1 {
+                if v.overlap_in_level(l, from, to) {
+                    max_level = l;
+                }
+            }
+        }
+
+        // Rotate the memtable through the writer queue: a group leader inserts into `mem` with the
+        // core lock RELEASED, so rotating `mem` out from under it here would lose acknowledged
+        // writes. Taking a turn as the front writer is what makes the forced rotation safe. The
+        // resulting `imm` is flushed to L0 before the range pieces, so file numbers are allocated
+        // in a consistent order.
+        self.force_memtable_compaction()?;
+
+        let ifrom = LookupKey::new(from, MAX_SEQUENCE_NUMBER)
+            .internal_key()
+            .to_vec();
+        let iend = LookupKey::new_full(to, 0, ValueType::TypeDeletion)
+            .internal_key()
+            .to_vec();
+
+        if self.opt.compaction_mode != CompactionMode::Background {
+            // Inline/Manual: drive the manual compaction on this thread. Take the driver lease
+            // BEFORE installing the manual request so the single slot is ours exclusively, then run
+            // background_compaction rounds until it flushes any `imm` and reports the manual done.
+            let core = self.core.lock();
+            let mut core = self.acquire_driver_lease(core);
+            let id = core.next_manual_id;
+            core.next_manual_id = core.next_manual_id.wrapping_add(1);
+            core.manual = Some(ManualCompaction {
+                id,
+                level: 0,
+                max_level,
+                begin: ifrom,
+                end: iend,
+                done: false,
+            });
+            let mut rounds: u32 = 0;
+            let result = loop {
+                if let Some(e) = &core.bg_error {
+                    break Err(e.clone());
+                }
+                if core.shutting_down {
+                    break err(StatusCode::IOError, "database is shutting down");
+                }
+                let done = core.manual.as_ref().map_or(true, |m| m.done);
+                if done && core.imm.is_none() {
+                    break Ok(());
+                }
+                core = self.background_compaction(core);
+                rounds += 1;
+                if rounds >= MAX_INLINE_COMPACTION_ROUNDS {
+                    break Ok(());
+                }
+            };
+            core.manual = None;
+            self.release_driver_lease(&mut core);
+            return result;
+        }
+
+        let mut core = self.core.lock();
+        // The single `core.manual` slot must be shared by concurrent callers. Mirror the
+        // original: WAIT until the slot is free (idle) before installing our own request,
+        // and only ever clear the slot when it still holds OUR request (request-identity check via
+        // `id`). Blindly clobbering or clearing would let a second caller either overwrite the
+        // first's in-flight request or return Ok() while its own range was never compacted.
+        let my_id = core.next_manual_id;
+        core.next_manual_id = core.next_manual_id.wrapping_add(1);
+
+        let result = loop {
+            if let Some(e) = &core.bg_error {
+                break Err(e.clone());
+            }
+            if core.shutting_down {
+                break err(StatusCode::IOError, "database is shutting down");
+            }
+            match core.manual.as_ref() {
+                // Our request is installed and the background thread reported it done.
+                Some(m) if m.id == my_id => {
+                    if m.done {
+                        break Ok(());
+                    }
+                    // Ours is still running; wait for the background thread to make progress.
+                    self.bg_cv.wait(&mut core);
+                }
+                // The slot is idle: install our request and kick the background thread.
+                None => {
+                    core.manual = Some(ManualCompaction {
+                        id: my_id,
+                        level: 0,
+                        max_level,
+                        begin: ifrom.clone(),
+                        end: iend.clone(),
+                        done: false,
+                    });
+                    self.maybe_schedule_compaction(&mut core);
+                }
+                // Another caller's request occupies the slot; wait for it to free.
+                Some(_) => {
+                    self.bg_cv.wait(&mut core);
+                }
+            }
+        };
+
+        // Clear the slot only if it still holds OUR request, then wake the next waiting caller so
+        // it can install its own. If we aborted on bg_error/shutdown before ever installing (or the
+        // slot now belongs to someone else), leave it untouched for its owner to clear.
+        if core.manual.as_ref().map_or(false, |m| m.id == my_id) {
+            core.manual = None;
+            self.bg_cv.notify_all();
+        }
+        result
+    }
+
+    /// maybe_compact runs pending compaction work to quiescence: it flushes the immutable memtable
+    /// if present, then runs automatic level compactions until none are needed. It is the primary
+    /// way to drive compaction in `Manual` mode (where nothing compacts automatically), and is also
+    /// useful in `Inline` mode to force a full catch-up.
+    ///
+    /// Semantics per mode:
+    ///   * `Inline` / `Manual`: runs the work INLINE on the calling thread (the main use), reusing
+    ///     the same per-round driver the background thread uses, under the single-driver lease.
+    ///   * `Background`: does NOT run inline (that would race the background thread's version
+    ///     installs). Instead it triggers a schedule and WAITS on the existing `bg_cv` machinery
+    ///     until the database is quiescent (nothing scheduled, no `imm`, no manual request pending,
+    ///     and no further compaction needed).
+    pub fn maybe_compact(&self) -> Result<()> {
+        if self.opt.compaction_mode != CompactionMode::Background {
+            let core = self.core.lock();
+            let core = self.drive_compactions_to_quiescence(core);
+            if let Some(e) = &core.bg_error {
+                return Err(e.clone());
+            }
+            if core.shutting_down {
+                return err(StatusCode::IOError, "database is shutting down");
+            }
+            return Ok(());
+        }
+
+        // Background: schedule and wait for the background thread to reach quiescence. We never
+        // install inline here -- the single-driver invariant forbids running compaction concurrently
+        // with the background thread.
+        let mut core = self.core.lock();
+        loop {
+            if let Some(e) = &core.bg_error {
+                return Err(e.clone());
+            }
+            if core.shutting_down {
+                return err(StatusCode::IOError, "database is shutting down");
+            }
+            let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
+            let busy = core.bg_compaction_scheduled
+                || core.imm.is_some()
+                || manual_pending
+                || self.vset.read().needs_compaction();
+            if !busy {
+                return Ok(());
+            }
+            // Make sure the background thread is actually working on the outstanding backlog, then
+            // wait for it to signal progress.
+            self.maybe_schedule_compaction(&mut core);
+            self.bg_cv.wait(&mut core);
+        }
+    }
+
+    /// start_compaction dispatches the different kinds of compactions depending on the current
+    /// state of the database. SYNCHRONOUS path: runs with the core lock held throughout (open path
+    /// and tests). The background thread uses run_compaction_bg instead.
+    fn start_compaction(&self, core: &mut DbCore, compaction: Compaction) -> Result<()> {
+        if compaction.is_trivial_move() {
+            self.apply_trivial_move(compaction)
+        } else {
+            let smallest = if core.snaps.empty() {
+                self.vset.read().last_seq
+            } else {
+                core.snaps.oldest()
+            };
+            let level = compaction.level();
+            let mut state = CompactionState::new(compaction, smallest);
+            let work = self.do_compaction_work(&mut state, false);
+            let output_nums: Vec<FileNum> = state.outputs.iter().map(|o| o.num).collect();
+            match work {
+                Err(e) => {
+                    state.cleanup(self.opt.env.as_ref(), &self.path);
+                    self.clear_pending_outputs(&output_nums);
+                    log!(self.opt.log, "Compaction work failed: {}", e);
+                    // Install the version edit only when the compaction status is ok: doing so
+                    // here would delete the input files while having zero or partial outputs,
+                    // causing data loss. Cleanup has already run above, so propagate the error.
+                    Err(e)
+                }
+                Ok(stats) => {
+                    core.cstats[level].add(stats);
+                    let install = self.install_compaction_results(state);
+                    self.clear_pending_outputs(&output_nums);
+                    install?;
+                    log!(
+                        self.opt.log,
+                        "Compaction finished: {}",
+                        self.vset.read().current_summary()
+                    );
+                    self.delete_obsolete_files()
+                }
+            }
+        }
+    }
+
+    /// compact_memtable flushes the immutable memtable to L0 SYNCHRONOUSLY (core lock held). Used by
+    /// the open path and tests; the background thread uses bg_compact_memtable instead.
+    fn compact_memtable(&self, core: &mut DbCore) -> Result<()> {
+        assert!(core.imm.is_some());
+
+        let mut ve = VersionEdit::new();
+        let base = self.current();
+
+        let imm = core.imm.take().unwrap();
+        let mut pending_l0 = None;
+        match self.write_l0_table(&imm, &mut ve, Some(&base.read())) {
+            Err(e) => {
+                core.imm = Some(imm);
+                return Err(e);
+            }
+            Ok(Some((level, stats, num))) => {
+                pending_l0 = Some(num);
+                Self::add_stats(core, level, stats);
+            }
+            Ok(None) => {}
+        }
+        let logn = self.log.lock().log_num.unwrap_or(0);
+        ve.set_log_num(logn);
+        let applied = self.vset.write().log_and_apply(ve);
+        if let Some(num) = pending_l0 {
+            self.clear_pending_outputs(&[num]);
+        }
+        applied?;
+        if let Err(e) = self.delete_obsolete_files() {
+            log!(self.opt.log, "Error deleting obsolete files: {}", e);
+        }
+        Ok(())
+    }
+
+    /// write_l0_table writes the given memtable to a table file. It does NOT touch the core lock
+    /// (only vset/cache, which are independently synchronized), so it is safe to call from the
+    /// background thread with the core lock released. Returns the chosen output level and its write
+    /// stats, or None if the memtable was empty (no table produced).
+    fn write_l0_table(
+        &self,
+        memt: &MemTable,
+        ve: &mut VersionEdit,
+        base: Option<&Version>,
+    ) -> Result<Option<(usize, CompactionStats, FileNum)>> {
+        let start_ts = self.opt.env.micros();
+        let num = {
+            let mut vset = self.vset.write();
+            let num = vset.new_file_number();
+            // Protect the L0 table while it is being written from a concurrent
+            // delete_obsolete_files.
+            vset.add_pending_output(num);
+            num
+        };
+        log!(self.opt.log, "Start write of L0 table {:06}", num);
+        let fmd = match build_table(&self.path, &self.opt, memt.iter(), num) {
+            Ok(fmd) => fmd,
+            Err(e) => {
+                self.clear_pending_outputs(&[num]);
+                return Err(e);
+            }
+        };
+        log!(self.opt.log, "L0 table {:06} has {} bytes", num, fmd.size);
+
+        // Wrote empty table.
+        if fmd.size == 0 {
+            self.clear_pending_outputs(&[num]);
+            self.vset.write().reuse_file_number(num);
+            return Ok(None);
+        }
+
+        let cache_result = self.cache.write().get_table(num);
+        if let Err(e) = cache_result {
+            log!(
+                self.opt.log,
+                "L0 table {:06} not returned by cache: {}",
+                num,
+                e
+            );
+            let _ = self
+                .opt
+                .env
+                .delete(Path::new(&table_file_name(&self.path, num)));
+            self.clear_pending_outputs(&[num]);
+            return Err(e);
+        }
+
+        let stats = CompactionStats {
+            micros: self.opt.env.micros() - start_ts,
+            written: fmd.size,
+            ..Default::default()
+        };
+
+        let mut level = 0;
+        if let Some(b) = base {
+            level = b.pick_memtable_output_level(
+                parse_internal_key(&fmd.smallest).2,
+                parse_internal_key(&fmd.largest).2,
+            );
+        }
+
+        ve.add_file(level, fmd);
+
+        // NOTE: `num` remains a pending output; the caller clears it (clear_pending_outputs) only
+        // after log_and_apply installs it into a version, so it is never deletable in the gap.
+        Ok(Some((level, stats, num)))
+    }
+
+    /// do_compaction_work performs the heavy merge of a compaction's input files into new output
+    /// tables. It does NOT hold the core lock while iterating (only vset/cache/table I/O). When
+    /// `bg` is true it periodically re-acquires the core lock to (a) abort promptly on shutdown and
+    /// (b) flush a newly-frozen memtable so writers don't stall during a long compaction. Returns
+    /// the compaction's stats; the caller adds them to `cstats` under the core lock.
+    fn do_compaction_work(&self, cs: &mut CompactionState, bg: bool) -> Result<CompactionStats> {
+        {
+            let current = self.vset.read().current();
+            assert!(current.read().num_level_files(cs.compaction.level()) > 0);
+            assert!(cs.builder.is_none());
+        }
+        let start_ts = self.opt.env.micros();
+        log!(
+            self.opt.log,
+            "Compacting {} files at L{} and {} files at L{}",
+            cs.compaction.num_inputs(0),
+            cs.compaction.level(),
+            cs.compaction.num_inputs(1),
+            cs.compaction.level() + 1
+        );
+
+        let mut input = self.vset.read().make_input_iterator(&cs.compaction)?;
+        input.seek_to_first();
+
+        let mut last_seq_for_key = MAX_SEQUENCE_NUMBER;
+
+        let mut have_ukey = false;
+        let mut current_ukey = vec![];
+
+        // Periodic background bookkeeping counter, checked every 1024 iterations of the merge loop
+        // to re-check shutdown and flush a newly-frozen memtable. Only used when `bg` is true.
+        let mut since_check: u32 = 0;
+
+        while input.valid() {
+            if bg {
+                since_check += 1;
+                if since_check >= 1024 {
+                    since_check = 0;
+                    let mut core = self.core.lock();
+                    if core.shutting_down {
+                        // Abort a long compaction promptly so Drop's join doesn't wait behind it.
+                        return err(
+                            StatusCode::IOError,
+                            "compaction aborted: database is shutting down",
+                        );
+                    }
+                    // If a writer has frozen a new memtable while we run, flush it first so writers
+                    // don't stall behind this big compaction.
+                    if core.imm.is_some() {
+                        core = self.bg_compact_memtable(core);
+                        // Wake make_room_for_write waiters that were stalled on the imm flush.
+                        self.bg_cv.notify_all();
+                    }
+                    drop(core);
+                }
+            }
+            let (key_bytes, val_bytes) = input.current().expect("Iterator should be valid here");
+
+            if cs.compaction.should_stop_before(&key_bytes) && cs.builder.is_some() {
+                self.finish_compaction_output(cs)?;
+            }
+            let (ktyp, seq, ukey) = parse_internal_key(&key_bytes);
+            if seq == 0 {
+                // Parsing failed.
+                log!(self.opt.log, "Encountered seq=0 in key: {:?}", &key_bytes);
+                last_seq_for_key = MAX_SEQUENCE_NUMBER;
+                have_ukey = false;
+                current_ukey.clear();
+                input.advance();
+                continue;
+            }
+
+            if !have_ukey || self.opt.cmp.cmp(ukey, &current_ukey) != Ordering::Equal {
+                // First occurrence of this key.
+                current_ukey.clear();
+                current_ukey.extend_from_slice(ukey);
+                have_ukey = true;
+                last_seq_for_key = MAX_SEQUENCE_NUMBER;
+            }
+
+            // We can omit the key under the following conditions:
+            if last_seq_for_key <= cs.smallest_seq {
+                last_seq_for_key = seq;
+                input.advance();
+                continue;
+            }
+            // The entry is a deletion, no older version is observable by any snapshot, and this is
+            // the base level for the key, so the deletion marker itself can be dropped.
+            if ktyp == ValueType::TypeDeletion
+                && seq <= cs.smallest_seq
+                && cs.compaction.is_base_level_for(ukey)
+            {
+                last_seq_for_key = seq;
+                input.advance();
+                continue;
+            }
+
+            last_seq_for_key = seq;
+
+            if cs.builder.is_none() {
+                let fnum = {
+                    let mut vset = self.vset.write();
+                    let fnum = vset.new_file_number();
+                    // Protect this output file from delete_obsolete_files while it is being written
+                    // (e.g. by a mid-compaction memtable flush on this same thread).
+                    vset.add_pending_output(fnum);
+                    fnum
+                };
+                let fmd = FileMetaData {
+                    num: fnum,
+                    ..Default::default()
+                };
+
+                // Record the output in `cs.outputs` BEFORE opening the file: the caller derives the
+                // set of pending numbers to clear from `cs.outputs`, so if `open_writable_file`
+                // fails the number must already be there or its pending marker would leak forever.
+                cs.outputs.push(fmd);
+                let fname = table_file_name(&self.path, fnum);
+                let f = self.opt.env.open_writable_file(Path::new(&fname))?;
+                let f = Box::new(BufWriter::new(f));
+                cs.builder = Some(TableBuilder::new(self.opt.clone(), f));
+            }
+            if cs.builder.as_ref().unwrap().entries() == 0 {
+                cs.current_output().smallest.clone_from(&key_bytes);
+            }
+            cs.current_output().largest.clone_from(&key_bytes);
+            cs.builder.as_mut().unwrap().add(&key_bytes, &val_bytes)?;
+            // NOTE: Adjust max file size based on level.
+            if cs.builder.as_ref().unwrap().size_estimate() > self.opt.max_file_size {
+                self.finish_compaction_output(cs)?;
+            }
+
+            input.advance();
+        }
+
+        if cs.builder.is_some() {
+            self.finish_compaction_output(cs)?;
+        }
+
+        let mut stats = CompactionStats {
+            micros: self.opt.env.micros() - start_ts,
+            ..Default::default()
+        };
+        for parent in 0..2 {
+            for inp in 0..cs.compaction.num_inputs(parent) {
+                stats.read += cs.compaction.input(parent, inp).size;
+            }
+        }
+        for output in &cs.outputs {
+            stats.written += output.size;
+        }
+        Ok(stats)
+    }
+
+    fn finish_compaction_output(&self, cs: &mut CompactionState) -> Result<()> {
+        assert!(cs.builder.is_some());
+        let output_num = cs.current_output().num;
+        assert!(output_num > 0);
+
+        // NOTE: does not check whether the input iterator ended in an error status; that would
+        // require extending the LdbIterator interface. A corruption partway through the input
+        // could therefore go unnoticed here.
+        let b = cs.builder.take().unwrap();
+        let entries = b.entries();
+        let bytes = b.finish()?;
+        cs.total_bytes += bytes;
+
+        cs.current_output().size = bytes;
+
+        if entries > 0 {
+            // Verify that table can be used. (Separating get_table() because borrowing in an if
+            // let expression is dangerous).
+            let r = self.cache.write().get_table(output_num);
+            if let Err(e) = r {
+                log!(self.opt.log, "New table can't be read: {}", e);
+                return Err(e);
+            }
+            log!(
+                self.opt.log,
+                "New table num={}: keys={} size={}",
+                output_num,
+                entries,
+                bytes
+            );
+        }
+        Ok(())
+    }
+
+    fn install_compaction_results(&self, mut cs: CompactionState) -> Result<()> {
+        log!(
+            self.opt.log,
+            "Compacted {} L{} files + {} L{} files => {}B",
+            cs.compaction.num_inputs(0),
+            cs.compaction.level(),
+            cs.compaction.num_inputs(1),
+            cs.compaction.level() + 1,
+            cs.total_bytes
+        );
+        cs.compaction.add_input_deletions();
+        let level = cs.compaction.level();
+        for output in &cs.outputs {
+            cs.compaction.edit().add_file(level + 1, output.clone());
+        }
+        self.vset.write().log_and_apply(cs.compaction.into_edit())
+    }
+}
+
+impl Drop for DB {
+    fn drop(&mut self) {
+        // Signal the background compaction thread to stop, wake it (and any waiter), and join it.
+        // The background loop re-checks `shutting_down` after every wait AND periodically inside a
+        // long compaction (do_compaction_work bg check), so the join never waits behind a huge
+        // compaction.
+        {
+            let mut core = self.inner.core.lock();
+            core.shutting_down = true;
+        }
+        self.inner.bg_cv.notify_all();
+        self.inner.write_cv.notify_all();
+        if let Some(handle) = self.bg_thread.take() {
+            let _ = handle.join();
+        }
+        // Flush the WAL buffer for durability (but do NOT force a memtable compaction: the
+        // background thread is gone). Then release the lock.
+        self.inner.flush_wal().ok();
+        let _ = self.inner.release_lock();
+    }
+}
+
+struct CompactionState {
+    compaction: Compaction,
+    smallest_seq: SequenceNumber,
+    outputs: Vec<FileMetaData>,
+    builder: Option<TableBuilder<Box<dyn Write>>>,
+    total_bytes: usize,
+}
+
+impl CompactionState {
+    fn new(c: Compaction, smallest: SequenceNumber) -> CompactionState {
+        CompactionState {
+            compaction: c,
+            smallest_seq: smallest,
+            outputs: vec![],
+            builder: None,
+            total_bytes: 0,
+        }
+    }
+
+    fn current_output(&mut self) -> &mut FileMetaData {
+        let len = self.outputs.len();
+        &mut self.outputs[len - 1]
+    }
+
+    /// cleanup cleans up after an aborted compaction.
+    fn cleanup<P: AsRef<Path>>(&mut self, env: &dyn Env, name: P) {
+        for o in self.outputs.drain(..) {
+            let name = table_file_name(name.as_ref(), o.num);
+            let _ = env.delete(&name);
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct CompactionStats {
+    micros: u64,
+    read: usize,
+    written: usize,
+}
+
+impl CompactionStats {
+    fn add(&mut self, cs: CompactionStats) {
+        self.micros += cs.micros;
+        self.read += cs.read;
+        self.written += cs.written;
+    }
+}
+
+pub fn build_table<I: LdbIterator, P: AsRef<Path>>(
+    dbname: P,
+    opt: &Options,
+    mut from: I,
+    num: FileNum,
+) -> Result<FileMetaData> {
+    from.reset();
+    let filename = table_file_name(dbname.as_ref(), num);
+
+    let (mut kbuf, mut vbuf) = (vec![], vec![]);
+    let mut firstkey = None;
+    // lastkey is what remains in kbuf.
+
+    // Clean up file if write fails at any point.
+    //
+    // TODO: Replace with catch {} when available.
+    let r = (|| -> Result<()> {
+        let f = opt.env.open_writable_file(Path::new(&filename))?;
+        let f = BufWriter::new(f);
+        let mut builder = TableBuilder::new(opt.clone(), f);
+        while from.advance() {
+            if let Some((key_bytes, val_bytes)) = from.current() {
+                kbuf = key_bytes;
+                vbuf = val_bytes;
+                if firstkey.is_none() {
+                    firstkey = Some(kbuf.clone());
+                }
+                builder.add(&kbuf, &vbuf)?;
+            } else {
+                panic!("Iterator should be valid here");
+            }
+        }
+        builder.finish()?;
+        Ok(())
+    })();
+
+    if let Err(e) = r {
+        let _ = opt.env.delete(Path::new(&filename));
+        return Err(e);
+    }
+
+    let mut md = FileMetaData::default();
+    match firstkey {
+        None => {
+            let _ = opt.env.delete(Path::new(&filename));
+        }
+        Some(key) => {
+            md.num = num;
+            md.size = opt.env.size_of(Path::new(&filename))?;
+            md.smallest = key;
+            md.largest = kbuf;
+        }
+    }
+    Ok(md)
+}
+
+fn log_file_name(db: &Path, num: FileNum) -> PathBuf {
+    db.join(format!("{:06}.log", num))
+}
+
+fn lock_file_name(db: &Path) -> PathBuf {
+    db.join("LOCK")
+}
+
+/// Destroys the database at the given path, deleting all files that belong to it.
+///
+/// Acquires the database lock to ensure no other process or instance is using the database, then
+/// deletes all recognized database files (log
+/// files, table files, descriptor/manifest files, the CURRENT file, temp files, and info log
+/// files). The lock file is deleted last, after unlocking. Finally, the directory itself is
+/// removed.
+///
+/// If the directory does not exist (i.e. `children()` fails), `Ok(())` is returned — there is
+/// nothing to destroy. If the lock cannot be acquired (another instance holds it), the lock
+/// error is returned and no files are deleted.
+///
+/// The first deletion error encountered is tracked and returned at the end, but deletion
+/// continues for the remaining files.
+pub fn destroy_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
+    let dir = name.as_ref();
+    let env = opt.env.as_ref();
+
+    // List directory children. If the directory doesn't exist, return Ok(()).
+    let children = match env.children(dir) {
+        Ok(c) => c,
+        Err(_) => return Ok(()),
+    };
+
+    // Acquire the DB file lock. If another process/instance holds it, return the error.
+    let lockname = lock_file_name(dir);
+    let lock = env.lock(&lockname)?;
+
+    let mut first_error: Option<crate::util::error::Status> = None;
+
+    // Delete all recognized DB files except the lock file.
+    for child in &children {
+        if let Ok((_num, typ)) = parse_file_name(child) {
+            if typ == FileType::DBLock {
+                // Lock file is deleted last.
+                continue;
+            }
+            let full_path = dir.join(child);
+            if let Err(e) = env.delete(&full_path) {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+        }
+        // Files that don't parse as DB files are skipped (not deleted).
+    }
+
+    // Unlock and delete the lock file, then remove the directory.
+    // Ignore errors from unlock/lock-delete/rmdir — the state is already gone.
+    let _ = env.unlock(lock);
+    let _ = env.delete(&lockname);
+    let _ = env.rmdir(dir);
+
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Repairs a LevelDB database at the given path, recovering as much data as possible.
+///
+/// The repair process:
+/// 1. **Find files**: scans the directory for log files, table files, and manifest files,
+///    tracking the maximum file number seen.
+/// 2. **Convert logs to tables**: replays each WAL log file into a memtable and writes it out
+///    as a new SSTable, then archives the log file.
+/// 3. **Extract metadata**: opens every table file (pre-existing + newly converted from logs),
+///    iterates it to determine smallest/largest internal keys and the maximum sequence number.
+///    Tables that cannot be read are archived (moved to a `lost/` subdirectory).
+/// 4. **Write descriptor**: writes a brand-new MANIFEST containing all recovered tables at
+///    level 0, sets CURRENT to point at it, and archives old manifests.
+///
+/// After `repair_db`, a subsequent `DB::open` should succeed and see the recovered data.
+/// Some data may be lost if files were irrecoverably corrupted.
+pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
+    let dbname = name.as_ref().to_owned();
+    let env = opt.env.clone();
+
+    // Ensure the directory exists.
+    let _ = env.mkdir(&dbname);
+
+    // -- Phase 1: find files --
+    let filenames = env.children(&dbname)?;
+    if filenames.is_empty() {
+        return err(StatusCode::IOError, "repair found no files");
+    }
+
+    let mut log_numbers: Vec<FileNum> = Vec::new();
+    let mut table_numbers: Vec<FileNum> = Vec::new();
+    let mut manifests: Vec<PathBuf> = Vec::new();
+    let mut next_file_number: FileNum = 1;
+
+    for file in &filenames {
+        if let Ok((num, typ)) = parse_file_name(file) {
+            match typ {
+                FileType::Descriptor => {
+                    manifests.push(file.clone());
+                }
+                _ => {
+                    if num + 1 > next_file_number {
+                        next_file_number = num + 1;
+                    }
+                    match typ {
+                        FileType::Log => log_numbers.push(num),
+                        FileType::Table => table_numbers.push(num),
+                        _ => {} // Ignore other files
+                    }
+                }
+            }
+        }
+    }
+
+    // -- Phase 2: convert log files to tables --
+    for &log_num in &log_numbers {
+        let log_path = log_file_name(&dbname, log_num);
+        match convert_log_to_table(&dbname, &opt, log_num, &mut next_file_number) {
+            Ok(Some(table_num)) => {
+                table_numbers.push(table_num);
+            }
+            Ok(None) => {
+                // Empty log, no table produced.
+            }
+            Err(e) => {
+                log!(
+                    opt.log,
+                    "Log #{}: ignoring conversion error: {}",
+                    log_num,
+                    e
+                );
+            }
+        }
+        archive_file(env.as_ref(), &dbname, &log_path);
+    }
+
+    // -- Phase 3: extract metadata --
+    // For each table file, open it, scan its entries, and build FileMetaData.
+    let cache = share(TableCache::new(
+        &dbname,
+        opt.clone(),
+        share(Cache::new(opt.block_cache_capacity_bytes)),
+        10, // Small cache since we open each table once.
+    ));
+
+    let mut tables: Vec<RepairTableInfo> = Vec::new();
+    for &num in &table_numbers {
+        match scan_table(&dbname, &opt, &cache, num) {
+            Ok(info) => {
+                tables.push(info);
+            }
+            Err(e) => {
+                log!(opt.log, "Table #{}: dropped: {}", num, e);
+                archive_file(env.as_ref(), &dbname, &table_file_name(&dbname, num));
+            }
+        }
+    }
+
+    // -- Phase 4: write descriptor --
+    // Compute the maximum sequence number across all tables.
+    let mut max_sequence: SequenceNumber = 0;
+    for t in &tables {
+        if t.max_sequence > max_sequence {
+            max_sequence = t.max_sequence;
+        }
+    }
+
+    // Build a VersionEdit with all recovered tables at level 0.
+    let mut edit = VersionEdit::new();
+    edit.set_comparator_name(opt.cmp.id());
+    edit.set_log_num(0);
+    edit.set_next_file(next_file_number);
+    edit.set_last_seq(max_sequence);
+
+    for t in &tables {
+        edit.add_file(0, t.meta.clone());
+    }
+
+    // Write the edit as a new MANIFEST file (descriptor number 1).
+    let tmp = dbname.join(format!("{:06}.dbtmp", 1));
+    {
+        let manifest_file = env.open_writable_file(Path::new(&tmp))?;
+        let mut lw = LogWriter::new(manifest_file);
+        lw.add_record(&edit.encode())?;
+        lw.flush()?;
+        lw.sync()?;
+    }
+
+    // Archive old manifests.
+    for manifest in &manifests {
+        archive_file(env.as_ref(), &dbname, &dbname.join(manifest));
+    }
+
+    // Install new manifest: rename temp to MANIFEST-000001.
+    let new_manifest = manifest_file_name(&dbname, 1);
+    env.rename(Path::new(&tmp), Path::new(&new_manifest))?;
+
+    // Set CURRENT to point at the new manifest.
+    set_current_file(env.as_ref(), &dbname, 1)?;
+
+    Ok(())
+}
+
+/// Replays a single WAL log file into a memtable and writes it as a new SSTable.
+/// Returns the table number of the new table, or None if the log was empty.
+fn convert_log_to_table(
+    dbname: &Path,
+    opt: &Options,
+    log_num: FileNum,
+    next_file_number: &mut FileNum,
+) -> Result<Option<FileNum>> {
+    let filename = log_file_name(dbname, log_num);
+    let logfile = opt.env.open_sequential_file(Path::new(&filename))?;
+    let cmp: Arc<dyn Cmp + Send + Sync> = opt.cmp.clone();
+
+    let mut logreader = LogReader::new(logfile, true);
+    let mut scratch = vec![];
+    let mem = MemTable::new(cmp);
+    let mut batch = WriteBatch::new();
+
+    loop {
+        let len = match logreader.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(len) => len,
+            Err(e) => {
+                log!(
+                    opt.log,
+                    "Log #{}: stopping replay at corruption: {}",
+                    log_num,
+                    e
+                );
+                break;
+            }
+        };
+        if len < 12 {
+            log!(
+                opt.log,
+                "Log #{}: record shorter than 12B, skipping",
+                log_num
+            );
+            continue;
+        }
+
+        batch.set_contents(&scratch);
+        if let Err(e) = batch.insert_into_memtable(batch.sequence(), &mem) {
+            log!(opt.log, "Log #{}: ignoring insert error: {}", log_num, e);
+            // Keep going with the rest of the file.
+        }
+        batch.clear();
+    }
+
+    if mem.len() == 0 {
+        return Ok(None);
+    }
+
+    // Write the memtable out as a new table file.
+    let table_num = *next_file_number;
+    *next_file_number += 1;
+
+    let fmd = build_table(dbname, opt, mem.iter(), table_num)?;
+    if fmd.size == 0 {
+        return Ok(None);
+    }
+
+    Ok(Some(table_num))
+}
+
+/// Metadata extracted from scanning a single table file.
+struct RepairTableInfo {
+    meta: FileMetaData,
+    max_sequence: SequenceNumber,
+}
+
+/// Opens and scans a table file to extract its metadata (smallest/largest key, max sequence).
+fn scan_table(
+    dbname: &Path,
+    opt: &Options,
+    cache: &Shared<TableCache>,
+    num: FileNum,
+) -> Result<RepairTableInfo> {
+    // Get file size.
+    let fname = table_file_name(dbname, num);
+    let file_size = opt.env.size_of(Path::new(&fname))?;
+
+    // Open the table through the cache and iterate.
+    let tbl = cache.write().get_table(num)?;
+    let mut iter = tbl.iter();
+
+    let mut smallest: Option<Vec<u8>> = None;
+    let mut largest: Option<Vec<u8>> = None;
+    let mut max_sequence: SequenceNumber = 0;
+
+    while iter.advance() {
+        if let Some((key, _val)) = iter.current() {
+            let (_, seq, _) = parse_internal_key(&key);
+
+            if smallest.is_none() {
+                smallest = Some(key.clone());
+            }
+            largest = Some(key);
+
+            if seq > max_sequence {
+                max_sequence = seq;
+            }
+        }
+    }
+
+    match (smallest, largest) {
+        (Some(s), Some(l)) => Ok(RepairTableInfo {
+            meta: FileMetaData {
+                num,
+                size: file_size,
+                smallest: s,
+                largest: l,
+                ..Default::default()
+            },
+            max_sequence,
+        }),
+        _ => err(StatusCode::Corruption, "table is empty"),
+    }
+}
+
+/// Archives a file by moving it into a `lost/` subdirectory within the database directory.
+/// If the move fails, the file is left in place (no data is destroyed).
+fn archive_file(env: &dyn Env, dbname: &Path, file_path: &Path) {
+    let lost_dir = dbname.join("lost");
+    let _ = env.mkdir(&lost_dir); // Ignore error (may already exist).
+    if let Some(file_name) = file_path.file_name() {
+        let new_path = lost_dir.join(file_name);
+        // Best-effort rename; if it fails the file stays in place (safe).
+        let _ = env.rename(file_path, &new_path);
+    }
+}
+
+/// open_info_log opens an info log file in the given database. It transparently returns a
+/// /dev/null logger in case the open fails.
+fn open_info_log<E: Env + ?Sized, P: AsRef<Path>>(env: &E, db: P) -> Logger {
+    let db = db.as_ref();
+    let logfilename = db.join("LOG");
+    let oldlogfilename = db.join("LOG.old");
+    let _ = env.mkdir(Path::new(db));
+    if let Ok(e) = env.exists(Path::new(&logfilename)) {
+        if e {
+            let _ = env.rename(Path::new(&logfilename), Path::new(&oldlogfilename));
+        }
+    }
+    if let Ok(w) = env.open_writable_file(Path::new(&logfilename)) {
+        Logger(w)
+    } else {
+        Logger(Box::new(io::sink()))
+    }
+}
+
+#[cfg(test)]
+pub mod testutil {
+    use super::*;
+
+    use crate::db::version::testutil::make_version;
+
+    /// build_db creates a database filled with the tables created by make_version().
+    pub fn build_db() -> (DB, Options) {
+        let name = "db";
+        let (v, mut opt) = make_version();
+        opt.reuse_logs = false;
+        opt.reuse_manifest = false;
+        let mut ve = VersionEdit::new();
+        ve.set_comparator_name(opt.cmp.id());
+        ve.set_log_num(0);
+        // 9 files + 1 manifest we write below.
+        ve.set_next_file(11);
+        // 30 entries in these tables.
+        ve.set_last_seq(30);
+
+        for l in 0..NUM_LEVELS {
+            for f in &v.files[l] {
+                ve.add_file(l, f.read().clone());
+            }
+        }
+
+        let manifest = manifest_file_name(name, 10);
+        let manifest_file = opt.env.open_writable_file(Path::new(&manifest)).unwrap();
+        let mut lw = LogWriter::new(manifest_file);
+        lw.add_record(&ve.encode()).unwrap();
+        lw.flush().unwrap();
+        set_current_file(opt.env.as_ref(), name, 10).unwrap();
+
+        (DB::open(name, opt.clone()).unwrap(), opt)
+    }
+
+    /// set_file_to_compact ensures that the specified table file will be compacted next.
+    pub fn set_file_to_compact(db: &mut DB, num: FileNum) {
+        let v = db.current();
+        let mut v = v.write();
+
+        let mut ftc = None;
+        for l in 0..NUM_LEVELS {
+            for f in &v.files[l] {
+                if f.read().num == num {
+                    ftc = Some((f.clone(), l));
+                }
+            }
+        }
+        if let Some((f, l)) = ftc {
+            v.file_to_compact = Some(f);
+            v.file_to_compact_lvl = l;
+        } else {
+            panic!("file number not found");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testutil::{build_db, set_file_to_compact};
+    use super::*;
+
+    use crate::db::version::testutil::make_version;
+    use crate::env::mem_env::MemEnv;
+    use crate::options;
+    use crate::util::error::Status;
+    use crate::util::key_types::LookupKey;
+    use crate::util::test_util::LdbIteratorIter;
+
+    #[test]
+    fn test_db_impl_open_info_log() {
+        let e = MemEnv::new();
+        let first_log_size;
+        {
+            let l = Some(share(open_info_log(&e, "abc")));
+            assert!(e.exists(&Path::new("abc").join("LOG")).unwrap());
+            log!(l, "hello {}", "world");
+            first_log_size = e.size_of(&Path::new("abc").join("LOG")).unwrap();
+            // "hello world" + newline + timestamp prefix
+            assert!(first_log_size > 12);
+        }
+        {
+            let l = Some(share(open_info_log(&e, "abc")));
+            assert!(e.exists(&Path::new("abc").join("LOG.old")).unwrap());
+            assert!(e.exists(&Path::new("abc").join("LOG")).unwrap());
+            assert_eq!(
+                first_log_size,
+                e.size_of(&Path::new("abc").join("LOG.old")).unwrap()
+            );
+            assert_eq!(0, e.size_of(&Path::new("abc").join("LOG")).unwrap());
+            log!(l, "something else");
+            log!(l, "and another {}", 1);
+
+            let mut s = String::new();
+            let mut r = e
+                .open_sequential_file(&Path::new("abc").join("LOG"))
+                .unwrap();
+            r.read_to_string(&mut s).unwrap();
+            // Each line is prefixed with a timestamp like "YYYY/MM/DD-HH:MM:SS.ffffff "
+            assert!(s.contains("something else\n"));
+            assert!(s.contains("and another 1\n"));
+            // Verify timestamp prefix format (digits, slashes, colons, dot)
+            assert!(s.starts_with("20"));
+        }
+    }
+
+    fn build_memtable() -> MemTable {
+        let mt = MemTable::new(options::for_test().cmp);
+        let mut i = 1;
+        for k in ["abc", "def", "ghi", "jkl", "mno", "aabc", "test123"].iter() {
+            mt.add(i, ValueType::TypeValue, k.as_bytes(), b"looooongval");
+            i += 1;
+        }
+        mt
+    }
+
+    /// wait_for_quiescence blocks (up to `timeout_ms`) until the background compaction thread has no
+    /// scheduled work and no immutable memtable pending -- i.e. all background compaction has drained.
+    /// Returns true on quiescence, false on timeout. Used by tests that trigger background work and
+    /// then assert on the resulting state.
+    fn wait_for_quiescence(db: &DB, timeout_ms: u64) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        let mut core = db.core.lock();
+        loop {
+            if !core.bg_compaction_scheduled && core.imm.is_none() {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let res = db.bg_cv.wait_for(&mut core, deadline - now);
+            if res.timed_out() && core.bg_compaction_scheduled {
+                // fall through to re-check at loop top
+            }
+        }
+    }
+
+    #[test]
+    fn test_options_default_reuse_is_false() {
+        // Documents that the public default matches upstream LevelDB: reuse is opt-in.
+        let opt = Options::default();
+        assert!(!opt.reuse_logs, "reuse_logs should default to false");
+        assert!(
+            !opt.reuse_manifest,
+            "reuse_manifest should default to false"
+        );
+
+        // for_test() and in_memory() inherit from Options::default().
+        let opt = options::for_test();
+        assert!(!opt.reuse_logs);
+        assert!(!opt.reuse_manifest);
+        let opt = options::in_memory();
+        assert!(!opt.reuse_logs);
+        assert!(!opt.reuse_manifest);
+    }
+
+    #[test]
+    fn test_db_nonreuse_recovery() {
+        // Verify that the default (non-reuse) recovery path works: open, write, close, reopen.
+        let opt = options::for_test();
+        assert!(!opt.reuse_logs);
+        assert!(!opt.reuse_manifest);
+
+        let dbname = "nonreuse_recovery";
+        {
+            let db = DB::open(dbname, opt.clone()).unwrap();
+            db.put(b"k1", b"v1").unwrap();
+            db.put(b"k2", b"v2").unwrap();
+        }
+        {
+            let db = DB::open(dbname, opt.clone()).unwrap();
+            assert_eq!(b"v1", db.get(b"k1").unwrap().as_slice());
+            assert_eq!(b"v2", db.get(b"k2").unwrap().as_slice());
+            db.put(b"k3", b"v3").unwrap();
+        }
+        {
+            let db = DB::open(dbname, opt).unwrap();
+            assert_eq!(b"v1", db.get(b"k1").unwrap().as_slice());
+            assert_eq!(b"v2", db.get(b"k2").unwrap().as_slice());
+            assert_eq!(b"v3", db.get(b"k3").unwrap().as_slice());
+        }
+    }
+
+    #[test]
+    fn test_db_impl_init() {
+        // A sanity check for recovery and basic persistence.
+        let opt = options::for_test();
+        let env = opt.env.clone();
+
+        // Several test cases with different options follow. The printlns can eventually be
+        // removed.
+
+        {
+            let mut opt = opt.clone();
+            opt.reuse_manifest = false;
+            let _ = DB::open("otherdb", opt.clone()).unwrap();
+
+            eprintln!(
+                "children after: {:?}",
+                env.children(Path::new("otherdb")).unwrap()
+            );
+            assert!(env.exists(&Path::new("otherdb").join("CURRENT")).unwrap());
+            // Database is initialized and initial manifest reused.
+            assert!(!env
+                .exists(&Path::new("otherdb").join("MANIFEST-000001"))
+                .unwrap());
+            assert!(env
+                .exists(&Path::new("otherdb").join("MANIFEST-000002"))
+                .unwrap());
+            assert!(env
+                .exists(&Path::new("otherdb").join("000003.log"))
+                .unwrap());
+        }
+
+        {
+            let mut opt = opt.clone();
+            opt.reuse_manifest = true;
+            let db = DB::open("db", opt.clone()).unwrap();
+
+            eprintln!(
+                "children after: {:?}",
+                env.children(&Path::new("db").join("")).unwrap()
+            );
+            assert!(env.exists(&Path::new("db").join("CURRENT")).unwrap());
+            // Database is initialized and initial manifest reused.
+            assert!(env
+                .exists(&Path::new("db").join("MANIFEST-000001"))
+                .unwrap());
+            assert!(env.exists(&Path::new("db").join("LOCK")).unwrap());
+            assert!(env.exists(&Path::new("db").join("000003.log")).unwrap());
+
+            db.put(b"abc", b"def").unwrap();
+            db.put(b"abd", b"def").unwrap();
+        }
+
+        {
+            eprintln!(
+                "children before: {:?}",
+                env.children(&Path::new("db").join("")).unwrap()
+            );
+            let mut opt = opt.clone();
+            opt.reuse_manifest = false;
+            opt.reuse_logs = false;
+            let db = DB::open("db", opt.clone()).unwrap();
+
+            eprintln!(
+                "children after: {:?}",
+                env.children(&Path::new("db").join("")).unwrap()
+            );
+            // Obsolete manifest is deleted.
+            assert!(!env
+                .exists(&Path::new("db").join("MANIFEST-000001"))
+                .unwrap());
+            // New manifest is created.
+            assert!(env
+                .exists(&Path::new("db").join("MANIFEST-000002"))
+                .unwrap());
+            // Obsolete log file is deleted.
+            assert!(!env.exists(&Path::new("db").join("000003.log")).unwrap());
+            // New L0 table has been added.
+            assert!(env.exists(&Path::new("db").join("000003.ldb")).unwrap());
+            assert!(env.exists(&Path::new("db").join("000004.log")).unwrap());
+            // Check that entry exists and is correct. Phew, long call chain!
+            let current = db.current();
+            log!(opt.log, "files: {:?}", current.read().files);
+            assert_eq!(
+                b"def",
+                current
+                    .write()
+                    .get(LookupKey::new(b"abc", 1).internal_key())
+                    .unwrap()
+                    .unwrap()
+                    .0
+                    .as_slice()
+            );
+            db.put(b"abe", b"def").unwrap();
+        }
+
+        {
+            eprintln!(
+                "children before: {:?}",
+                env.children(Path::new("db")).unwrap()
+            );
+            // reuse_manifest above causes the old manifest to be deleted as obsolete, but no new
+            // manifest is written. CURRENT becomes stale.
+            let mut opt = opt.clone();
+            opt.reuse_logs = true;
+            opt.reuse_manifest = true;
+            let db = DB::open("db", opt).unwrap();
+
+            eprintln!(
+                "children after: {:?}",
+                env.children(Path::new("db")).unwrap()
+            );
+            assert!(!env
+                .exists(&Path::new("db").join("MANIFEST-000001"))
+                .unwrap());
+            assert!(env
+                .exists(&Path::new("db").join("MANIFEST-000002"))
+                .unwrap());
+            assert!(!env
+                .exists(&Path::new("db").join("MANIFEST-000005"))
+                .unwrap());
+            assert!(env.exists(&Path::new("db").join("000004.log")).unwrap());
+            // 000004 should be reused, no new log file should be created.
+            assert!(!env.exists(&Path::new("db").join("000006.log")).unwrap());
+            // Log is reused, so memtable should contain last written entry from above.
+            let core = db.core.lock();
+            assert_eq!(1, core.mem.len());
+            assert_eq!(
+                b"def",
+                &*core.mem.get(&LookupKey::new(b"abe", 3)).0.unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn test_db_impl_compact_range() {
+        let (db, opt) = build_db();
+        let env = &opt.env;
+
+        eprintln!(
+            "children before: {:?}",
+            env.children(&Path::new("db").join("")).unwrap()
+        );
+        db.compact_range(b"aaa", b"dba").unwrap();
+        eprintln!(
+            "children after: {:?}",
+            env.children(&Path::new("db").join("")).unwrap()
+        );
+
+        assert_eq!(
+            250,
+            opt.env
+                .size_of(&Path::new("db").join("000007.ldb"))
+                .unwrap()
+        );
+        assert_eq!(
+            200,
+            opt.env
+                .size_of(&Path::new("db").join("000008.ldb"))
+                .unwrap()
+        );
+        assert_eq!(
+            200,
+            opt.env
+                .size_of(&Path::new("db").join("000009.ldb"))
+                .unwrap()
+        );
+        assert_eq!(
+            435,
+            opt.env
+                .size_of(&Path::new("db").join("000015.ldb"))
+                .unwrap()
+        );
+
+        assert!(!opt.env.exists(&Path::new("db").join("000001.ldb")).unwrap());
+        assert!(!opt.env.exists(&Path::new("db").join("000002.ldb")).unwrap());
+        assert!(!opt.env.exists(&Path::new("db").join("000004.ldb")).unwrap());
+        assert!(!opt.env.exists(&Path::new("db").join("000005.ldb")).unwrap());
+        assert!(!opt.env.exists(&Path::new("db").join("000006.ldb")).unwrap());
+        assert!(!opt.env.exists(&Path::new("db").join("000013.ldb")).unwrap());
+        assert!(!opt.env.exists(&Path::new("db").join("000014.ldb")).unwrap());
+
+        assert_eq!(b"val1".to_vec(), db.get(b"aaa").unwrap());
+        assert_eq!(b"val2".to_vec(), db.get(b"cab").unwrap());
+        assert_eq!(b"val3".to_vec(), db.get(b"aba").unwrap());
+        assert_eq!(b"val3".to_vec(), db.get(b"fab").unwrap());
+    }
+
+    #[test]
+    fn test_db_impl_compact_range_memtable() {
+        let (db, opt) = build_db();
+        let env = &opt.env;
+
+        db.put(b"xxx", b"123").unwrap();
+
+        eprintln!(
+            "children before: {:?}",
+            env.children(Path::new("db")).unwrap()
+        );
+        db.compact_range(b"aaa", b"dba").unwrap();
+        eprintln!(
+            "children after: {:?}",
+            env.children(Path::new("db")).unwrap()
+        );
+
+        assert_eq!(
+            250,
+            opt.env
+                .size_of(&Path::new("db").join("000007.ldb"))
+                .unwrap()
+        );
+        assert_eq!(
+            200,
+            opt.env
+                .size_of(&Path::new("db").join("000008.ldb"))
+                .unwrap()
+        );
+        assert_eq!(
+            200,
+            opt.env
+                .size_of(&Path::new("db").join("000009.ldb"))
+                .unwrap()
+        );
+        assert_eq!(
+            182,
+            opt.env
+                .size_of(&Path::new("db").join("000014.ldb"))
+                .unwrap()
+        );
+        assert_eq!(
+            435,
+            opt.env
+                .size_of(&Path::new("db").join("000017.ldb"))
+                .unwrap()
+        );
+
+        assert!(!opt.env.exists(&Path::new("db").join("000001.ldb")).unwrap());
+        assert!(!opt.env.exists(&Path::new("db").join("000002.ldb")).unwrap());
+        assert!(!opt.env.exists(&Path::new("db").join("000003.ldb")).unwrap());
+        assert!(!opt.env.exists(&Path::new("db").join("000004.ldb")).unwrap());
+        assert!(!opt.env.exists(&Path::new("db").join("000005.ldb")).unwrap());
+        assert!(!opt.env.exists(&Path::new("db").join("000006.ldb")).unwrap());
+        assert!(!opt.env.exists(&Path::new("db").join("000015.ldb")).unwrap());
+        assert!(!opt.env.exists(&Path::new("db").join("000016.ldb")).unwrap());
+
+        assert_eq!(b"val1".to_vec(), db.get(b"aaa").unwrap());
+        assert_eq!(b"val2".to_vec(), db.get(b"cab").unwrap());
+        assert_eq!(b"val3".to_vec(), db.get(b"aba").unwrap());
+        assert_eq!(b"val3".to_vec(), db.get(b"fab").unwrap());
+        assert_eq!(b"123".to_vec(), db.get(b"xxx").unwrap());
+    }
+
+    #[allow(unused_variables)]
+    #[test]
+    fn test_db_impl_locking() {
+        let opt = options::for_test();
+        let db = DB::open("db", opt.clone()).unwrap();
+        let want_err = Status::new(
+            StatusCode::LockError,
+            "database lock is held by another instance",
+        );
+        assert_eq!(want_err, DB::open("db", opt.clone()).err().unwrap());
+    }
+
+    #[test]
+    fn test_db_impl_build_table() {
+        let mut opt = options::for_test();
+        opt.block_size = 128;
+        let mt = build_memtable();
+
+        let f = build_table("db", &opt, mt.iter(), 123).unwrap();
+        let path = &Path::new("db").join("000123.ldb");
+
+        assert_eq!(LookupKey::new(b"aabc", 6).internal_key(), &f.smallest);
+        assert_eq!(LookupKey::new(b"test123", 7).internal_key(), &f.largest);
+        assert_eq!(379, f.size);
+        assert_eq!(123, f.num);
+        assert!(opt.env.exists(path).unwrap());
+
+        {
+            // Read table back in.
+            let mut tc = TableCache::new("db", opt.clone(), share(Cache::new(128)), 100);
+            let tbl = tc.get_table(123).unwrap();
+            assert_eq!(mt.len(), LdbIteratorIter::wrap(&mut tbl.iter()).count());
+        }
+
+        {
+            // Corrupt table; make sure it doesn't load fully.
+            let mut buf = vec![];
+            opt.env
+                .open_sequential_file(path)
+                .unwrap()
+                .read_to_end(&mut buf)
+                .unwrap();
+            buf[150] += 1;
+            opt.env
+                .open_writable_file(path)
+                .unwrap()
+                .write_all(&buf)
+                .unwrap();
+
+            let mut tc = TableCache::new("db", opt.clone(), share(Cache::new(128)), 100);
+            let tbl = tc.get_table(123).unwrap();
+            // The last two entries are skipped due to the corruption above.
+            assert_eq!(
+                5,
+                LdbIteratorIter::wrap(&mut tbl.iter())
+                    .map(|v| eprintln!("{:?}", v))
+                    .count()
+            );
+        }
+    }
+
+    #[allow(unused_variables)]
+    #[test]
+    fn test_db_impl_build_db_sanity() {
+        let db = build_db().0;
+        let env = &db.opt.env;
+        let name = &db.name;
+
+        assert!(env.exists(Path::new(&log_file_name(name, 12))).unwrap());
+    }
+
+    #[test]
+    fn test_db_impl_sync_write() {
+        // A sync write must drive the WAL sync() path end to end without error.
+        // On MemEnv sync() is a no-op success, so this exercises the wiring (and
+        // the WritableFile::sync trait object dispatch) rather than real fsync.
+        let db = build_db().0;
+        let seq_before = db.vset.read().last_seq;
+
+        let mut wb = WriteBatch::new();
+        wb.put(b"sync-key", b"sync-val");
+        // sync = true takes the log.sync() branch in write().
+        db.write(wb, true).unwrap();
+
+        assert_eq!(db.vset.read().last_seq, seq_before + 1);
+        assert_eq!(b"sync-val", db.get(b"sync-key").unwrap().as_slice());
+    }
+
+    #[test]
+    fn test_db_impl_get_from_table_with_snapshot() {
+        let db = build_db().0;
+
+        assert_eq!(30, db.vset.read().last_seq);
+
+        // seq = 31
+        db.put(b"xyy", b"123").unwrap();
+        let old_ss = db.get_snapshot();
+        // seq = 32
+        db.put(b"xyz", b"123").unwrap();
+        db.flush().unwrap();
+        assert!(db.get_at(&old_ss, b"xyy").unwrap().is_some());
+        assert!(db.get_at(&old_ss, b"xyz").unwrap().is_none());
+
+        // memtable get
+        assert_eq!(b"123", db.get(b"xyz").unwrap().as_slice());
+        assert!(db.get_internal(31, b"xyy").unwrap().is_some());
+        assert!(db.get_internal(32, b"xyy").unwrap().is_some());
+
+        assert!(db.get_internal(31, b"xyz").unwrap().is_none());
+        assert!(db.get_internal(32, b"xyz").unwrap().is_some());
+
+        // table get
+        assert_eq!(b"val2", db.get(b"eab").unwrap().as_slice());
+        assert!(db.get_internal(3, b"eab").unwrap().is_none());
+        assert!(db.get_internal(32, b"eab").unwrap().is_some());
+
+        {
+            let ss = db.get_snapshot();
+            assert_eq!(b"val2", db.get_at(&ss, b"eab").unwrap().unwrap().as_slice());
+        }
+
+        // from table.
+        assert_eq!(b"val2", db.get(b"cab").unwrap().as_slice());
+    }
+
+    #[test]
+    fn test_db_impl_delete() {
+        let db = build_db().0;
+
+        db.put(b"xyy", b"123").unwrap();
+        db.put(b"xyz", b"123").unwrap();
+
+        assert!(db.get(b"xyy").is_some());
+        assert!(db.get(b"gaa").is_some());
+
+        // Delete one memtable entry and one table entry.
+        db.delete(b"xyy").unwrap();
+        db.delete(b"gaa").unwrap();
+
+        assert!(db.get(b"xyy").is_none());
+        assert!(db.get(b"gaa").is_none());
+        assert!(db.get(b"xyz").is_some());
+    }
+
+    #[test]
+    fn test_db_impl_compact_single_file() {
+        let mut db = build_db().0;
+        set_file_to_compact(&mut db, 4);
+        db.maybe_do_compaction().unwrap();
+
+        let env = &db.opt.env;
+        let name = &db.name;
+        assert!(!env.exists(Path::new(&table_file_name(name, 3))).unwrap());
+        assert!(!env.exists(Path::new(&table_file_name(name, 4))).unwrap());
+        assert!(!env.exists(Path::new(&table_file_name(name, 5))).unwrap());
+        assert!(env.exists(Path::new(&table_file_name(name, 13))).unwrap());
+    }
+
+    #[test]
+    fn test_db_impl_record_read_sample_schedules_compaction() {
+        // When a read sample charges a file whose allowed_seeks have run out, record_read_sample
+        // marks a seek-compaction candidate and SCHEDULES a background compaction, so the candidate
+        // file is compacted away. This runs on the background thread, so the test waits for
+        // quiescence before asserting the candidate was consumed.
+        let db = build_db().0;
+
+        // Exhaust allowed_seeks on every file so the first charge marks a candidate.
+        {
+            let v = db.current();
+            let v = v.read();
+            for l in 0..NUM_LEVELS {
+                for f in &v.files[l] {
+                    f.read()
+                        .allowed_seeks
+                        .store(0, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+
+        // "aab" overlaps more than one file (L0 files 1 and 2), so record_read_sample charges the
+        // first file read and -- with allowed_seeks already 0 -- warrants a compaction.
+        let key = LookupKey::new(b"aab", MAX_SEQUENCE_NUMBER);
+        db.record_read_sample(key.internal_key());
+
+        // Wait for the background thread to run the scheduled compaction.
+        assert!(
+            wait_for_quiescence(&db, 5000),
+            "background compaction did not quiesce"
+        );
+
+        // After the background compaction the marked candidate has been consumed.
+        assert!(!db.current().read().file_to_compact.is_some());
+        assert!(!db.vset.read().needs_compaction());
+    }
+
+    #[test]
+    fn test_db_impl_compaction_trivial_move() {
+        let db = DB::open("db", options::for_test()).unwrap();
+
+        db.put(b"abc", b"xyz").unwrap();
+        db.put(b"ab3", b"xyz").unwrap();
+        db.put(b"ab0", b"xyz").unwrap();
+        db.put(b"abz", b"xyz").unwrap();
+        {
+            let mut core = db.core.lock();
+            assert_eq!(4, core.mem.len());
+            let imm = mem::replace(&mut core.mem, MemTable::new(db.opt.cmp.clone()));
+            core.imm = Some(imm);
+            db.compact_memtable(&mut core).unwrap();
+        }
+
+        eprintln!(
+            "children after: {:?}",
+            db.opt.env.children(Path::new("db")).unwrap()
+        );
+        assert!(db
+            .opt
+            .env
+            .exists(&Path::new("db").join("000004.ldb"))
+            .unwrap());
+
+        {
+            let v = db.current();
+            let mut v = v.write();
+            v.file_to_compact = Some(v.files[2][0].clone());
+            v.file_to_compact_lvl = 2;
+        }
+
+        db.maybe_do_compaction().unwrap();
+
+        {
+            let v = db.current();
+            let v = v.write();
+            assert_eq!(1, v.files[3].len());
+        }
+    }
+
+    #[test]
+    fn test_db_impl_l0_backpressure_keeps_l0_bounded() {
+        // Drive a large number of writes with a tiny write buffer so that each batch of writes
+        // flushes a new L0 file. Without L0 backpressure in make_room_for_write, L0 would grow
+        // without bound. With it, the stop trigger drives synchronous compaction and keeps L0 from
+        // exceeding the stop limit, while all writes remain readable.
+        let mut opt = options::for_test();
+        // Small enough that nearly every write rotates the memtable into a new L0 file.
+        opt.write_buffer_size = 32;
+        let db = DB::open("db", opt).unwrap();
+
+        let n = 200;
+        for i in 0..n {
+            let k = format!("key{:04}", i);
+            db.put(k.as_bytes(), b"value").unwrap();
+            // L0 must never blow past the stop trigger by more than a small slack (a single write
+            // can add one file before backpressure runs on the next write).
+            let l0 = db.current().read().num_level_files(0);
+            assert!(
+                l0 <= super::L0_STOP_WRITES_TRIGGER + 1,
+                "L0 grew unbounded: {} files",
+                l0
+            );
+        }
+
+        // All writes are still present.
+        for i in 0..n {
+            let k = format!("key{:04}", i);
+            assert_eq!(
+                db.get(k.as_bytes()).as_deref(),
+                Some(&b"value"[..]),
+                "missing key {}",
+                k
+            );
+        }
+    }
+
+    #[test]
+    fn test_db_impl_memtable_compaction() {
+        let mut opt = options::for_test();
+        opt.write_buffer_size = 25;
+        let db = DB::new("db", opt);
+
+        // Fill up memtable.
+        db.core.lock().mem = build_memtable();
+
+        // Trigger a memtable rotation. make_room_for_write does not flush synchronously -- it
+        // rotates `mem` into `imm` and schedules the background thread. This DB was built with
+        // `DB::new`, which has NO background thread, so drive the flush synchronously via
+        // maybe_do_compaction instead.
+        {
+            let core = db.core.lock();
+            let (_core, r) = db.make_room_for_write(core, true);
+            r.unwrap();
+        }
+        db.maybe_do_compaction().unwrap();
+        assert_eq!(0, db.core.lock().mem.len());
+        assert!(db
+            .opt
+            .env
+            .exists(&Path::new("db").join("000002.log"))
+            .unwrap());
+        assert!(db
+            .opt
+            .env
+            .exists(&Path::new("db").join("000003.ldb"))
+            .unwrap());
+        assert_eq!(
+            351,
+            db.opt
+                .env
+                .size_of(&Path::new("db").join("000003.ldb"))
+                .unwrap()
+        );
+        assert_eq!(
+            7,
+            LdbIteratorIter::wrap(&mut db.cache.write().get_table(3).unwrap().iter()).count()
+        );
+    }
+
+    #[test]
+    fn test_db_impl_compaction() {
+        let db = build_db().0;
+        {
+            let v = db.current();
+            v.write().compaction_score = Some(2.0);
+            v.write().compaction_level = Some(1);
+        }
+        // `v` must be dropped before compacting: holding a Shared<Version> legitimately keeps that
+        // version's files alive, so 000003.ldb would not be deleted while a strong reference to the
+        // pre-compaction version is still in scope.
+
+        db.maybe_do_compaction().unwrap();
+
+        assert!(!db
+            .opt
+            .env
+            .exists(&Path::new("db").join("000003.ldb"))
+            .unwrap());
+        assert!(db
+            .opt
+            .env
+            .exists(&Path::new("db").join("000013.ldb"))
+            .unwrap());
+        assert_eq!(
+            345,
+            db.opt
+                .env
+                .size_of(&Path::new("db").join("000013.ldb"))
+                .unwrap()
+        );
+
+        // New current version.
+        let v = db.current();
+        assert_eq!(0, v.read().files[1].len());
+        assert_eq!(2, v.read().files[2].len());
+    }
+
+    #[test]
+    fn test_db_impl_compaction_trivial() {
+        let (mut v, opt) = make_version();
+
+        let to_compact = v.files[2][0].clone();
+        v.file_to_compact = Some(to_compact);
+        v.file_to_compact_lvl = 2;
+
+        let db = DB::new("db", opt.clone());
+        db.vset.write().add_version(v);
+        db.vset.write().next_file_num = 10;
+
+        db.maybe_do_compaction().unwrap();
+
+        assert!(opt.env.exists(&Path::new("db").join("000006.ldb")).unwrap());
+        assert!(!opt.env.exists(&Path::new("db").join("000010.ldb")).unwrap());
+        assert_eq!(
+            218,
+            opt.env
+                .size_of(&Path::new("db").join("000006.ldb"))
+                .unwrap()
+        );
+
+        let v = db.current();
+        assert_eq!(1, v.read().files[2].len());
+        assert_eq!(3, v.read().files[3].len());
+    }
+
+    #[test]
+    fn test_db_impl_compaction_state_cleanup() {
+        let env: Box<dyn Env> = Box::new(MemEnv::new());
+        let name = "db";
+
+        let stuff = b"abcdefghijkl";
+        env.open_writable_file(&Path::new("db").join("000001.ldb"))
+            .unwrap()
+            .write_all(stuff)
+            .unwrap();
+        let fmd = FileMetaData {
+            num: 1,
+            ..Default::default()
+        };
+
+        let mut cs = CompactionState::new(Compaction::new(&options::for_test(), 2, None), 12);
+        cs.outputs = vec![fmd];
+        cs.cleanup(env.as_ref(), name);
+
+        assert!(!env.exists(&Path::new("db").join("000001.ldb")).unwrap());
+    }
+
+    #[test]
+    fn test_db_impl_open_close_reopen() {
+        let opt;
+        {
+            let db = build_db().0;
+            opt = db.opt.clone();
+            db.put(b"xx1", b"111").unwrap();
+            db.put(b"xx2", b"112").unwrap();
+            db.put(b"xx3", b"113").unwrap();
+            db.put(b"xx4", b"114").unwrap();
+            db.put(b"xx5", b"115").unwrap();
+            db.delete(b"xx2").unwrap();
+        }
+
+        {
+            let db = DB::open("db", opt.clone()).unwrap();
+            db.delete(b"xx5").unwrap();
+        }
+
+        {
+            let db = DB::open("db", opt.clone()).unwrap();
+
+            assert_eq!(None, db.get(b"xx5"));
+
+            let ss = db.get_snapshot();
+            db.put(b"xx4", b"222").unwrap();
+            let ss2 = db.get_snapshot();
+
+            assert_eq!(
+                Some(b"113".to_vec()),
+                db.get_at(&ss, b"xx3").unwrap().map(|b| b.to_vec())
+            );
+            assert_eq!(None, db.get_at(&ss, b"xx2").unwrap());
+            assert_eq!(None, db.get_at(&ss, b"xx5").unwrap());
+
+            assert_eq!(
+                Some(b"114".to_vec()),
+                db.get_at(&ss, b"xx4").unwrap().map(|b| b.to_vec())
+            );
+            assert_eq!(
+                Some(b"222".to_vec()),
+                db.get_at(&ss2, b"xx4").unwrap().map(|b| b.to_vec())
+            );
+        }
+
+        {
+            let db = DB::open("db", opt).unwrap();
+
+            let ss = db.get_snapshot();
+            assert_eq!(
+                Some(b"113".to_vec()),
+                db.get_at(&ss, b"xx3").unwrap().map(|b| b.to_vec())
+            );
+            assert_eq!(
+                Some(b"222".to_vec()),
+                db.get_at(&ss, b"xx4").unwrap().map(|b| b.to_vec())
+            );
+            assert_eq!(None, db.get_at(&ss, b"xx2").unwrap());
+        }
+    }
+
+    #[test]
+    fn test_db_impl_get_approximate_sizes() {
+        let (db, _opt) = build_db();
+
+        // build_db creates a DB with SSTable files spanning keys from "aaa" to "gda"
+        // across multiple levels. These are on-disk tables so approximate_offset should
+        // report non-zero sizes.
+
+        // A range covering all keys should have a non-zero approximate size.
+        let sizes = db.get_approximate_sizes(&[(b"aaa", b"zzz")]);
+        assert_eq!(sizes.len(), 1);
+        assert!(
+            sizes[0] > 0,
+            "expected non-zero size for range covering all data, got {}",
+            sizes[0]
+        );
+
+        // A range well before all data should return 0.
+        let sizes = db.get_approximate_sizes(&[(b"000", b"000")]);
+        assert_eq!(sizes.len(), 1);
+        assert_eq!(sizes[0], 0);
+
+        // Multiple expanding ranges: each successive range covers more data, so the
+        // approximate sizes should be monotonically non-decreasing.
+        let sizes = db.get_approximate_sizes(&[
+            (b"aaa" as &[u8], b"bbb" as &[u8]),
+            (b"aaa", b"eee"),
+            (b"aaa", b"zzz"),
+        ]);
+        assert_eq!(sizes.len(), 3);
+        assert!(
+            sizes[0] <= sizes[1],
+            "expected monotonic sizes: {} <= {}",
+            sizes[0],
+            sizes[1]
+        );
+        assert!(
+            sizes[1] <= sizes[2],
+            "expected monotonic sizes: {} <= {}",
+            sizes[1],
+            sizes[2]
+        );
+
+        // Empty ranges (start == limit) should return 0.
+        let sizes = db.get_approximate_sizes(&[(b"ccc", b"ccc")]);
+        assert_eq!(sizes.len(), 1);
+        assert_eq!(sizes[0], 0);
+
+        // Passing an empty slice of ranges should return an empty vector.
+        let sizes = db.get_approximate_sizes(&[]);
+        assert!(sizes.is_empty());
+    }
+
+    #[test]
+    fn test_drop_memtable() {
+        let db = DB::open("db", options::for_test()).unwrap();
+        let mut cnt = 0;
+        let mut buf: Vec<u8> = Vec::with_capacity(8);
+        let entries_per_batch = 1;
+        let max_num = 100000;
+        while cnt < max_num {
+            let mut write_batch = WriteBatch::new();
+            for i in 0..entries_per_batch {
+                buf.clear();
+                buf.extend_from_slice(format!("{}-{}", cnt, i).as_bytes());
+                write_batch.put(buf.as_slice(), buf.as_slice());
+            }
+            db.write(write_batch, false).unwrap();
+            cnt += entries_per_batch;
+        }
+    }
+
+    #[test]
+    fn test_destroy_db_after_close() {
+        // Create a DB, write data, flush to produce SST + MANIFEST + CURRENT + LOG files,
+        // close it (drop), then destroy_db and verify no DB files remain.
+        let opt = options::for_test();
+        let env = opt.env.clone();
+        let dbname = "destroy_test";
+
+        {
+            let db = DB::open(dbname, opt.clone()).unwrap();
+            db.put(b"key1", b"val1").unwrap();
+            db.put(b"key2", b"val2").unwrap();
+            db.put(b"key3", b"val3").unwrap();
+            db.flush().unwrap();
+            // Force a memtable compaction to produce an SST file.
+            db.compact_range(b"key1", b"key3").unwrap();
+        }
+
+        // Verify files exist before destroy.
+        let children_before = env.children(Path::new(dbname)).unwrap();
+        assert!(
+            !children_before.is_empty(),
+            "DB should have files before destroy"
+        );
+
+        // Destroy the DB.
+        destroy_db(dbname, opt.clone()).unwrap();
+
+        // After destroy, the directory should have no recognized DB files.
+        // With MemEnv, children() may return an empty list or error.
+        let children_after = env.children(Path::new(dbname));
+        match children_after {
+            Ok(c) => assert!(
+                c.is_empty(),
+                "Expected no files after destroy, got: {:?}",
+                c
+            ),
+            Err(_) => {} // directory gone, also fine
+        }
+
+        // Re-opening should create a fresh empty DB.
+        {
+            let db = DB::open(dbname, opt.clone()).unwrap();
+            assert!(
+                db.get(b"key1").is_none(),
+                "Expected empty DB after destroy + reopen"
+            );
+            assert!(db.get(b"key2").is_none());
+            assert!(db.get(b"key3").is_none());
+        }
+    }
+
+    #[test]
+    fn test_destroy_db_nonexistent_returns_ok() {
+        // destroy_db on a non-existent path should return Ok(()).
+        let opt = options::for_test();
+        assert!(destroy_db("nonexistent_db_path", opt).is_ok());
+    }
+
+    #[test]
+    fn test_destroy_db_while_open_returns_lock_error() {
+        // Opening a DB holds the lock. Calling destroy_db on the same path should fail
+        // with a lock error and NOT delete any files.
+        let opt = options::for_test();
+        let env = opt.env.clone();
+        let dbname = "destroy_lock_test";
+
+        let db = DB::open(dbname, opt.clone()).unwrap();
+        db.put(b"key1", b"val1").unwrap();
+        db.flush().unwrap();
+
+        let children_before = env.children(Path::new(dbname)).unwrap();
+
+        // destroy_db should fail because the lock is held.
+        let result = destroy_db(dbname, opt.clone());
+        assert!(result.is_err(), "Expected lock error, got Ok");
+        assert_eq!(result.err().unwrap().code, StatusCode::LockError);
+
+        // Files should still be intact.
+        let children_after = env.children(Path::new(dbname)).unwrap();
+        assert_eq!(
+            children_before.len(),
+            children_after.len(),
+            "Files should not be deleted when lock is held"
+        );
+
+        // DB should still be usable.
+        assert_eq!(b"val1", db.get(b"key1").unwrap().as_slice());
+    }
+
+    #[test]
+    fn test_repair_db_recovers_sst_and_wal_data() {
+        // Create a DB, write some keys that get flushed to SST files, then write
+        // more keys that remain only in the WAL. Drop the DB, delete CURRENT and
+        // MANIFEST to simulate a lost descriptor, then repair and reopen.
+        let mut opt = options::for_test();
+        opt.reuse_logs = false;
+        opt.reuse_manifest = false;
+        let env = opt.env.clone();
+        let dbname = "repair_test";
+
+        // Keys that will be in SST files after flush.
+        let sst_keys: Vec<(&[u8], &[u8])> = vec![
+            (b"key_sst_1", b"val_sst_1"),
+            (b"key_sst_2", b"val_sst_2"),
+            (b"key_sst_3", b"val_sst_3"),
+        ];
+        // Keys that will only be in the WAL (written after flush, no subsequent flush).
+        let wal_keys: Vec<(&[u8], &[u8])> =
+            vec![(b"key_wal_1", b"val_wal_1"), (b"key_wal_2", b"val_wal_2")];
+
+        {
+            let db = DB::open(dbname, opt.clone()).unwrap();
+            for &(k, v) in &sst_keys {
+                db.put(k, v).unwrap();
+            }
+            // Force a compaction to flush the memtable to an SST file.
+            db.compact_range(b"key_sst_1", b"key_sst_3").unwrap();
+
+            // Write WAL-only keys (no flush after these).
+            for &(k, v) in &wal_keys {
+                db.put(k, v).unwrap();
+            }
+            db.flush_wal().unwrap(); // Flush the WAL writer buffer, but don't compact.
+                                     // DB is dropped here; WAL data persists on disk but is not in any SST.
+        }
+
+        // Verify the DB has files before we break it.
+        let children = env.children(Path::new(dbname)).unwrap();
+        assert!(!children.is_empty());
+
+        // Delete CURRENT and MANIFEST files to simulate a lost descriptor.
+        for child in &children {
+            if let Ok((_, typ)) = parse_file_name(child) {
+                match typ {
+                    FileType::Current | FileType::Descriptor => {
+                        let _ = env.delete(&Path::new(dbname).join(child));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Verify that normal open fails now (with create_if_missing=false).
+        {
+            let mut fail_opt = opt.clone();
+            fail_opt.create_if_missing = false;
+            assert!(
+                DB::open(dbname, fail_opt).is_err(),
+                "DB::open should fail with missing CURRENT/MANIFEST"
+            );
+        }
+
+        // Repair the database.
+        repair_db(dbname, opt.clone()).unwrap();
+
+        // Reopen and verify ALL data is recovered (both SST and WAL keys).
+        {
+            let db = DB::open(dbname, opt.clone()).unwrap();
+
+            for &(k, v) in &sst_keys {
+                assert_eq!(
+                    db.get(k).as_deref(),
+                    Some(v),
+                    "SST key {:?} not found after repair",
+                    std::str::from_utf8(k).unwrap()
+                );
+            }
+
+            for &(k, v) in &wal_keys {
+                assert_eq!(
+                    db.get(k).as_deref(),
+                    Some(v),
+                    "WAL key {:?} not found after repair",
+                    std::str::from_utf8(k).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_log_rotation_on_db_open() {
+        // Opening a DB creates a LOG file. Closing and re-opening should rotate
+        // LOG -> LOG.old and create a fresh LOG.
+        let env = Arc::new(MemEnv::new());
+        let dbname = "rotation_test_db";
+        let log_path = Path::new(dbname).join("LOG");
+        let old_log_path = Path::new(dbname).join("LOG.old");
+
+        // First open: LOG is created, no LOG.old yet.
+        {
+            let opt = Options {
+                env: env.clone(),
+                create_if_missing: true,
+                ..Options::default()
+            };
+            let mut db = DB::open(dbname, opt).unwrap();
+            db.put(b"k1", b"v1").unwrap();
+            assert!(env.exists(&log_path).unwrap());
+            // LOG.old should not exist on first open (nothing to rotate).
+            assert!(!env.exists(&old_log_path).unwrap_or(false));
+            db.close().unwrap();
+        }
+
+        let first_log_size = env.size_of(&log_path).unwrap();
+        assert!(
+            first_log_size > 0,
+            "LOG should have content after first open"
+        );
+
+        // Second open: LOG should be rotated to LOG.old, fresh LOG created.
+        {
+            let opt = Options {
+                env: env.clone(),
+                create_if_missing: false,
+                ..Options::default()
+            };
+            let mut db = DB::open(dbname, opt).unwrap();
+            assert!(
+                env.exists(&old_log_path).unwrap(),
+                "LOG.old should exist after second open"
+            );
+            assert!(env.exists(&log_path).unwrap(), "Fresh LOG should exist");
+            db.close().unwrap();
+        }
+
+        // Third open: LOG.old should be overwritten (rotated again).
+        {
+            let second_log_size = env.size_of(&log_path).unwrap();
+            let opt = Options {
+                env: env.clone(),
+                create_if_missing: false,
+                ..Options::default()
+            };
+            let mut db = DB::open(dbname, opt).unwrap();
+            assert!(env.exists(&old_log_path).unwrap());
+            // LOG.old now contains the second open's LOG, not the first.
+            let old_size = env.size_of(&old_log_path).unwrap();
+            assert_eq!(
+                old_size, second_log_size,
+                "LOG.old should match the previous LOG"
+            );
+            db.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_log_rotation_new_db_no_rename_error() {
+        // Opening a brand-new DB (no existing LOG) should not fail due to
+        // a missing rename source.
+        let env = Arc::new(MemEnv::new());
+        let dbname = "new_db_no_rename";
+        let log_path = Path::new(dbname).join("LOG");
+
+        let opt = Options {
+            env: env.clone(),
+            create_if_missing: true,
+            ..Options::default()
+        };
+        let mut db = DB::open(dbname, opt).unwrap();
+        assert!(env.exists(&log_path).unwrap());
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn test_log_timestamp_prefix() {
+        // Log lines should be prefixed with a timestamp in
+        // "YYYY/MM/DD-HH:MM:SS.ffffff" format.
+        let e = MemEnv::new();
+        let l = Some(share(open_info_log(&e, "ts_test")));
+        log!(l, "test message");
+
+        let mut s = String::new();
+        let mut r = e
+            .open_sequential_file(&Path::new("ts_test").join("LOG"))
+            .unwrap();
+        r.read_to_string(&mut s).unwrap();
+
+        // The line should start with a 4-digit year (20xx).
+        assert!(
+            s.starts_with("20"),
+            "Log line should start with year prefix, got: {}",
+            &s[..std::cmp::min(30, s.len())]
+        );
+        // Check the timestamp format: YYYY/MM/DD-HH:MM:SS.ffffff
+        assert!(
+            s.len() > 27,
+            "Line too short to contain timestamp + message"
+        );
+        let ts = &s[..27];
+        // Verify structural characters.
+        assert_eq!(&ts[4..5], "/");
+        assert_eq!(&ts[7..8], "/");
+        assert_eq!(&ts[10..11], "-");
+        assert_eq!(&ts[13..14], ":");
+        assert_eq!(&ts[16..17], ":");
+        assert_eq!(&ts[19..20], ".");
+        assert_eq!(&ts[26..27], " ");
+        // The message itself should follow the timestamp.
+        assert!(
+            s.contains("test message"),
+            "Message not found in log output: {}",
+            s
+        );
+    }
+
+    // Static assertions: DB, Options, and the key shared types are Send + Sync.
+    const _: () = {
+        fn assert_send_sync<T: Send + Sync>() {}
+        fn assertions() {
+            assert_send_sync::<DB>();
+            assert_send_sync::<Options>();
+        }
+    };
+
+    /// Because get() is `&self` and holds no DB-wide lock across the table-cache/disk I/O, a
+    /// populated DB can be shared via a bare `Arc<DB>` (no Mutex!) and read concurrently from
+    /// several threads. The data is first compacted into on-disk tables so the reads exercise the
+    /// Version::get / table-cache path, not just the lock-free memtable.
+    #[test]
+    fn test_db_impl_concurrent_readers() {
+        use std::thread;
+
+        let db = DB::open("concurrent_readers", options::for_test()).unwrap();
+        let n = 100;
+        for i in 0..n {
+            let k = format!("key{:04}", i);
+            let v = format!("value{:04}", i);
+            db.put(k.as_bytes(), v.as_bytes()).unwrap();
+        }
+        // Push the data down into SSTables so gets go through the version/table-cache I/O path.
+        db.compact_range(b"key0000", b"key0099").unwrap();
+
+        let db = Arc::new(db);
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let db = Arc::clone(&db);
+            handles.push(thread::spawn(move || {
+                for _ in 0..5 {
+                    for i in 0..n {
+                        let k = format!("key{:04}", i);
+                        let want = format!("value{:04}", i);
+                        let got = db.get(k.as_bytes());
+                        assert_eq!(
+                            got.as_deref(),
+                            Some(want.as_bytes()),
+                            "concurrent read mismatch for {}",
+                            k
+                        );
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("reader thread panicked");
+        }
+    }
+
+    /// Proof test: DB wrapped in Arc<Mutex<DB>> can be used from multiple threads.
+    #[test]
+    fn test_db_send_sync_threaded() {
+        use std::sync::Mutex;
+        use std::thread;
+
+        let opt = options::for_test();
+        let db = DB::open("send_sync_proof", opt).unwrap();
+        let db = Arc::new(Mutex::new(db));
+
+        let mut handles = Vec::new();
+        for t in 0..4u8 {
+            let db = Arc::clone(&db);
+            handles.push(thread::spawn(move || {
+                for i in 0..50u8 {
+                    let key = vec![t, i];
+                    let val = vec![t, i, t.wrapping_add(i)];
+                    db.lock().unwrap().put(&key, &val).unwrap();
+                }
+                for i in 0..50u8 {
+                    let key = vec![t, i];
+                    let got = db.lock().unwrap().get(&key);
+                    assert!(got.is_some(), "thread {} key {} missing", t, i);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+        // Verify from the main thread.
+        let db = db.lock().unwrap();
+        for t in 0..4u8 {
+            for i in 0..50u8 {
+                assert!(db.get(&vec![t, i]).is_some());
+            }
+        }
+    }
+
+    // Concurrent writers through &self. Four threads each write N disjoint keys through a
+    // shared bare Arc<DB> (NO outer Mutex) at the same time; the internal writer queue + group
+    // commit serializes them. Afterwards every key must be present and last_seq must equal the total
+    // number of entries written (each put is one entry), proving no writes were lost or double-
+    // counted by the group-commit sequence assignment.
+    #[test]
+    fn test_db_impl_concurrent_writers() {
+        use std::thread;
+
+        let db = Arc::new(DB::open("concurrent_writers", options::for_test()).unwrap());
+        let threads = 4u64;
+        let per_thread = 200u64;
+
+        let mut handles = Vec::new();
+        for t in 0..threads {
+            let db = Arc::clone(&db);
+            handles.push(thread::spawn(move || {
+                for i in 0..per_thread {
+                    let k = format!("t{}-k{:05}", t, i);
+                    let v = format!("t{}-v{:05}", t, i);
+                    // &self write: no lock held by the caller.
+                    db.put(k.as_bytes(), v.as_bytes()).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread panicked");
+        }
+
+        // Every key is present with the right value.
+        for t in 0..threads {
+            for i in 0..per_thread {
+                let k = format!("t{}-k{:05}", t, i);
+                let v = format!("t{}-v{:05}", t, i);
+                assert_eq!(
+                    db.get(k.as_bytes()).as_deref(),
+                    Some(v.as_bytes()),
+                    "missing key {}",
+                    k
+                );
+            }
+        }
+
+        // last_seq accounts for exactly one entry per put -- no gaps, no double counts.
+        let total = threads * per_thread;
+        assert_eq!(db.vset.read().last_seq, total);
+    }
+
+    // Mixed concurrent readers and writers on a shared Arc<DB>. Two writer threads and two
+    // reader threads run simultaneously for a bounded number of iterations. The test asserts there
+    // is no panic or deadlock (it must finish well within the harness timeout) and that, at the end,
+    // all written keys are readable (final consistency). Readers during the run may or may not see a
+    // given key depending on timing, which is fine; they must never crash or observe torn data.
+    #[test]
+    fn test_db_impl_mixed_readers_writers() {
+        use std::thread;
+
+        let db = Arc::new(DB::open("mixed_rw", options::for_test()).unwrap());
+        let per_writer = 300u64;
+
+        let mut handles = Vec::new();
+        // Writers.
+        for t in 0..2u64 {
+            let db = Arc::clone(&db);
+            handles.push(thread::spawn(move || {
+                for i in 0..per_writer {
+                    let k = format!("w{}-{:05}", t, i);
+                    db.put(k.as_bytes(), b"v").unwrap();
+                }
+            }));
+        }
+        // Readers: hammer gets concurrently; must never panic or see a malformed value.
+        for _ in 0..2 {
+            let db = Arc::clone(&db);
+            handles.push(thread::spawn(move || {
+                for _ in 0..2000 {
+                    for t in 0..2u64 {
+                        let k = format!("w{}-{:05}", t, 0);
+                        if let Some(v) = db.get(k.as_bytes()) {
+                            assert_eq!(v.as_slice(), b"v");
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join()
+                .expect("thread panicked (possible deadlock/torn read)");
+        }
+
+        // Final consistency: every written key is readable.
+        for t in 0..2u64 {
+            for i in 0..per_writer {
+                let k = format!("w{}-{:05}", t, i);
+                assert_eq!(
+                    db.get(k.as_bytes()).as_deref(),
+                    Some(&b"v"[..]),
+                    "missing {}",
+                    k
+                );
+            }
+        }
+    }
+
+    // Group-commit smoke test. Many threads are released simultaneously (via a Barrier) so
+    // that several writers pile into the queue at once, which is exactly the condition under which
+    // the front writer merges followers' batches via build_batch_group. This asserts every write
+    // landed AND that at least one commit actually grouped >1 writer (the `grouped_commits` stat),
+    // proving the group-commit path is exercised, not just the single-writer fast path.
+    #[test]
+    fn test_db_impl_group_commit_merges() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let db = Arc::new(DB::open("group_commit", options::for_test()).unwrap());
+        let threads = 8u64;
+        let per_thread = 250u64;
+        let barrier = Arc::new(Barrier::new(threads as usize));
+
+        let mut handles = Vec::new();
+        for t in 0..threads {
+            let db = Arc::clone(&db);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for i in 0..per_thread {
+                    let k = format!("g{}-{:05}", t, i);
+                    db.put(k.as_bytes(), b"x").unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread panicked");
+        }
+
+        // All entries accounted for.
+        assert_eq!(db.vset.read().last_seq, threads * per_thread);
+        // Grouping actually happened under contention.
+        let grouped = db.core.lock().grouped_commits;
+        assert!(
+            grouped > 0,
+            "expected at least one grouped commit, got {}",
+            grouped
+        );
+    }
+
+    // A sync write interleaved with concurrent non-sync writes must still succeed and be
+    // durable-ordered. build_batch_group must never fold a sync follower into a non-sync leader's
+    // group; this asserts correctness and completion under that mix.
+    #[test]
+    fn test_db_impl_sync_write_among_async() {
+        use std::thread;
+
+        let db = Arc::new(DB::open("sync_among_async", options::for_test()).unwrap());
+
+        let mut handles = Vec::new();
+        // Non-sync writers.
+        for t in 0..3u64 {
+            let db = Arc::clone(&db);
+            handles.push(thread::spawn(move || {
+                for i in 0..150u64 {
+                    let mut wb = WriteBatch::new();
+                    let k = format!("a{}-{:05}", t, i);
+                    wb.put(k.as_bytes(), b"async");
+                    db.write(wb, false).unwrap();
+                }
+            }));
+        }
+        // A sync writer running concurrently.
+        {
+            let db = Arc::clone(&db);
+            handles.push(thread::spawn(move || {
+                for i in 0..150u64 {
+                    let mut wb = WriteBatch::new();
+                    let k = format!("s-{:05}", i);
+                    wb.put(k.as_bytes(), b"sync");
+                    db.write(wb, true).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread panicked");
+        }
+
+        for i in 0..150u64 {
+            let k = format!("s-{:05}", i);
+            assert_eq!(
+                db.get(k.as_bytes()).as_deref(),
+                Some(&b"sync"[..]),
+                "missing {}",
+                k
+            );
+        }
+        for t in 0..3u64 {
+            for i in 0..150u64 {
+                let k = format!("a{}-{:05}", t, i);
+                assert_eq!(
+                    db.get(k.as_bytes()).as_deref(),
+                    Some(&b"async"[..]),
+                    "missing {}",
+                    k
+                );
+            }
+        }
+    }
+
+    // Writes proceed WHILE background compaction runs. With a tiny write buffer, a burst of
+    // puts rotates many memtables into L0 and keeps the background thread busy compacting. Because
+    // the background thread releases the core lock across its file I/O, foreground puts must keep
+    // making progress and the whole burst must finish well within a generous timeout (no unbounded
+    // stall / deadlock).
+    #[test]
+    fn test_db_impl_writes_during_bg_compaction() {
+        use std::time::{Duration, Instant};
+
+        let mut opt = options::for_test();
+        opt.write_buffer_size = 64; // rotate very frequently -> lots of L0 flushes + compactions
+        let db = DB::open("writes_during_bg", opt).unwrap();
+
+        let n = 400u64;
+        let start = Instant::now();
+        for i in 0..n {
+            let k = format!("k{:06}", i);
+            db.put(k.as_bytes(), b"v").unwrap();
+            // No single put should block anywhere near this long; if compaction stalled writers by
+            // holding the core lock across I/O, this would blow up.
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "writes stalled behind background compaction"
+            );
+        }
+
+        // Everything is still readable.
+        for i in 0..n {
+            let k = format!("k{:06}", i);
+            assert_eq!(
+                db.get(k.as_bytes()).as_deref(),
+                Some(&b"v"[..]),
+                "missing {}",
+                k
+            );
+        }
+    }
+
+    // A latched background error makes the next write fail fast. The latch is injected directly
+    // (there is no clean I/O-failure hook in the mem env), then put() is asserted to return that
+    // error rather than succeeding or hanging.
+    #[test]
+    fn test_db_impl_bg_error_fails_writes() {
+        let db = DB::open("bg_error_latch", options::for_test()).unwrap();
+        db.put(b"before", b"ok").unwrap();
+
+        // Latch a background error directly (test-only; same field RecordBackgroundError sets).
+        {
+            let mut core = db.core.lock();
+            core.bg_error = Some(Status::new(StatusCode::IOError, "injected bg failure"));
+        }
+
+        // The next write must fail fast with the latched error.
+        let r = db.put(b"after", b"nope");
+        assert!(r.is_err(), "write should fail fast on latched bg_error");
+        assert_eq!(r.unwrap_err().code, StatusCode::IOError);
+    }
+
+    // A WAL fsync failure leaves the on-disk log state indeterminate (the just-appended record may
+    // or may not survive a reopen). Like the original -- which latches a background error on a
+    // failed WAL sync -- it must POISON the DB:
+    // the failing sync write returns an error AND every subsequent write fails fast on the latched
+    // bg_error, even after the underlying fault clears. Injected through a wrapper Env whose
+    // WritableFile::sync() fails while armed.
+    #[test]
+    fn test_db_impl_wal_sync_failure_poisons_db() {
+        use crate::env::RandomAccess;
+        use std::io::{Read, Write};
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SyncFaultFile {
+            inner: Box<dyn WritableFile + Send + Sync>,
+            armed: Arc<AtomicBool>,
+        }
+        impl Write for SyncFaultFile {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.inner.write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.inner.flush()
+            }
+        }
+        impl WritableFile for SyncFaultFile {
+            fn sync(&mut self) -> Result<()> {
+                if self.armed.load(Ordering::SeqCst) {
+                    return err(StatusCode::IOError, "injected WAL sync fault");
+                }
+                self.inner.sync()
+            }
+        }
+
+        struct SyncFaultEnv {
+            inner: Arc<dyn Env + Send + Sync>,
+            armed: Arc<AtomicBool>,
+        }
+        impl Env for SyncFaultEnv {
+            fn open_sequential_file(&self, p: &Path) -> Result<Box<dyn Read + Send>> {
+                self.inner.open_sequential_file(p)
+            }
+            fn open_random_access_file(
+                &self,
+                p: &Path,
+            ) -> Result<Box<dyn RandomAccess + Send + Sync>> {
+                self.inner.open_random_access_file(p)
+            }
+            fn open_writable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
+                let f = self.inner.open_writable_file(p)?;
+                Ok(Box::new(SyncFaultFile {
+                    inner: f,
+                    armed: self.armed.clone(),
+                }))
+            }
+            fn open_appendable_file(
+                &self,
+                p: &Path,
+            ) -> Result<Box<dyn WritableFile + Send + Sync>> {
+                let f = self.inner.open_appendable_file(p)?;
+                Ok(Box::new(SyncFaultFile {
+                    inner: f,
+                    armed: self.armed.clone(),
+                }))
+            }
+            fn exists(&self, p: &Path) -> Result<bool> {
+                self.inner.exists(p)
+            }
+            fn children(&self, p: &Path) -> Result<Vec<PathBuf>> {
+                self.inner.children(p)
+            }
+            fn size_of(&self, p: &Path) -> Result<usize> {
+                self.inner.size_of(p)
+            }
+            fn delete(&self, p: &Path) -> Result<()> {
+                self.inner.delete(p)
+            }
+            fn mkdir(&self, p: &Path) -> Result<()> {
+                self.inner.mkdir(p)
+            }
+            fn rmdir(&self, p: &Path) -> Result<()> {
+                self.inner.rmdir(p)
+            }
+            fn rename(&self, a: &Path, b: &Path) -> Result<()> {
+                self.inner.rename(a, b)
+            }
+            fn sync_directory(&self, p: &Path) -> Result<()> {
+                self.inner.sync_directory(p)
+            }
+            fn lock(&self, p: &Path) -> Result<FileLock> {
+                self.inner.lock(p)
+            }
+            fn unlock(&self, l: FileLock) -> Result<()> {
+                self.inner.unlock(l)
+            }
+            fn new_logger(&self, p: &Path) -> Result<crate::env::Logger> {
+                self.inner.new_logger(p)
+            }
+            fn micros(&self) -> u64 {
+                self.inner.micros()
+            }
+            fn sleep_for(&self, micros: u32) {
+                self.inner.sleep_for(micros)
+            }
+        }
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let mut opt = options::for_test();
+        opt.env = Arc::new(SyncFaultEnv {
+            inner: Arc::new(MemEnv::new()),
+            armed: armed.clone(),
+        });
+        let db = DB::open("wal_sync_fault", opt).unwrap();
+
+        // A sync write succeeds while the fault is disarmed.
+        let mut wb = WriteBatch::new();
+        wb.put(b"a", b"1");
+        db.write(wb, true).unwrap();
+
+        // Arm the fault: the next sync write's WAL fsync fails, so the write returns an error.
+        armed.store(true, Ordering::SeqCst);
+        let mut wb = WriteBatch::new();
+        wb.put(b"b", b"2");
+        let r = db.write(wb, true);
+        assert!(
+            r.is_err(),
+            "a sync write must fail when the WAL fsync fails"
+        );
+        assert_eq!(r.unwrap_err().code, StatusCode::IOError);
+
+        // Disarm the fault -- sync() would now succeed -- but the DB must STAY poisoned: a WAL sync
+        // failure latches bg_error, so every later write (even a non-sync one) fails fast.
+        armed.store(false, Ordering::SeqCst);
+        let mut wb = WriteBatch::new();
+        wb.put(b"c", b"3");
+        let r2 = db.write(wb, false);
+        assert!(
+            r2.is_err(),
+            "DB must stay poisoned after a WAL sync failure (bg_error latched)"
+        );
+        assert_eq!(r2.unwrap_err().code, StatusCode::IOError);
+    }
+
+    // Dropping the DB while background compaction work is pending/active must not hang. This fills
+    // aggressively to keep the background thread busy, then drops immediately. The drop joins the
+    // background thread, which re-checks shutting_down after every wait and inside long
+    // compactions, so the join returns promptly. A watchdog thread bounds the whole test.
+    #[test]
+    fn test_db_impl_drop_during_bg_compaction_no_hang() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut opt = options::for_test();
+            opt.write_buffer_size = 64;
+            let db = DB::open("drop_during_bg", opt).unwrap();
+            for i in 0..300u64 {
+                let k = format!("k{:06}", i);
+                db.put(k.as_bytes(), b"v").unwrap();
+            }
+            // Drop immediately while compaction is very likely still scheduled/running.
+            drop(db);
+            let _ = tx.send(());
+        });
+
+        // The drop (and thus the background-thread join) must complete promptly.
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(()) => {}
+            Err(_) => panic!("Drop hung waiting for the background compaction thread"),
+        }
+        worker.join().expect("worker thread panicked");
+    }
+
+    // flush() pushes the current memtable all the way down to an L0 SSTable and waits for the
+    // background thread to complete that flush. Afterwards the memtable is empty, no immutable
+    // memtable is pending, and at least one on-disk table file exists holding the data.
+    #[test]
+    fn test_db_impl_flush_moves_memtable_to_l0() {
+        let db = DB::open("flush_to_l0", options::for_test()).unwrap();
+
+        for i in 0..20u64 {
+            let k = format!("fk{:04}", i);
+            db.put(k.as_bytes(), b"v").unwrap();
+        }
+        // Data is in the memtable, not yet on disk.
+        assert!(db.core.lock().mem.len() > 0);
+
+        db.flush().unwrap();
+
+        // The memtable has been drained to L0 and no imm is pending.
+        assert_eq!(0, db.core.lock().mem.len());
+        assert!(db.core.lock().imm.is_none());
+
+        // At least one SSTable file exists on disk now.
+        let table_files = db
+            .opt
+            .env
+            .children(Path::new("flush_to_l0"))
+            .unwrap()
+            .into_iter()
+            .filter(|f| {
+                parse_file_name(f)
+                    .map(|(_, t)| t == FileType::Table)
+                    .unwrap_or(false)
+            })
+            .count();
+        assert!(table_files >= 1, "flush did not produce an SSTable");
+
+        // And the data is still readable (now from the table).
+        for i in 0..20u64 {
+            let k = format!("fk{:04}", i);
+            assert_eq!(
+                db.get(k.as_bytes()).as_deref(),
+                Some(&b"v"[..]),
+                "missing {}",
+                k
+            );
+        }
+    }
+
+    // ---- CompactionMode: Inline ----------------------------------------------------------------
+
+    fn inline_opts() -> Options {
+        let mut opt = options::for_test();
+        opt.compaction_mode = CompactionMode::Inline;
+        opt
+    }
+
+    fn manual_opts() -> Options {
+        let mut opt = options::for_test();
+        opt.compaction_mode = CompactionMode::Manual;
+        opt
+    }
+
+    // Inline mode spawns NO background thread, yet a heavy write workload (tiny write buffer, like
+    // the l0_backpressure test) completes with L0 kept bounded by inline compaction, and every
+    // write is readable. The compaction runs synchronously on the writer's own thread.
+    #[test]
+    fn test_db_impl_inline_no_thread_and_l0_bounded() {
+        let mut opt = inline_opts();
+        opt.write_buffer_size = 32;
+        let db = DB::open("inline_l0", opt).unwrap();
+        // No background thread was spawned.
+        assert!(
+            db.bg_thread.is_none(),
+            "Inline mode must not spawn a thread"
+        );
+
+        let n = 200;
+        for i in 0..n {
+            let k = format!("key{:04}", i);
+            db.put(k.as_bytes(), b"value").unwrap();
+            let l0 = db.current().read().num_level_files(0);
+            assert!(
+                l0 <= L0_STOP_WRITES_TRIGGER + 1,
+                "L0 grew unbounded in Inline mode: {} files",
+                l0
+            );
+        }
+        for i in 0..n {
+            let k = format!("key{:04}", i);
+            assert_eq!(
+                db.get(k.as_bytes()).as_deref(),
+                Some(&b"value"[..]),
+                "missing key {}",
+                k
+            );
+        }
+    }
+
+    // Inline mode: flush(), compact_range(), maybe_compact() and reopen all work end to end without
+    // a background thread.
+    #[test]
+    fn test_db_impl_inline_flush_compact_reopen() {
+        let opt = inline_opts();
+        {
+            let db = DB::open("inline_frc", opt.clone()).unwrap();
+            assert!(db.bg_thread.is_none());
+            for i in 0..50u64 {
+                let k = format!("k{:04}", i);
+                db.put(k.as_bytes(), b"v1").unwrap();
+            }
+            db.flush().unwrap();
+            // After an inline flush, imm is drained and the memtable is empty.
+            assert_eq!(0, db.core.lock().mem.len());
+            assert!(db.core.lock().imm.is_none());
+
+            db.put(b"zzz", b"late").unwrap();
+            db.compact_range(b"k0000", b"k0049").unwrap();
+            // maybe_compact runs to quiescence inline.
+            db.maybe_compact().unwrap();
+            assert!(!db.vset.read().needs_compaction());
+
+            for i in 0..50u64 {
+                let k = format!("k{:04}", i);
+                assert_eq!(db.get(k.as_bytes()).as_deref(), Some(&b"v1"[..]));
+            }
+            assert_eq!(db.get(b"zzz").as_deref(), Some(&b"late"[..]));
+        }
+        // Reopen (also Inline) and confirm everything persisted.
+        {
+            let db = DB::open("inline_frc", opt).unwrap();
+            assert!(db.bg_thread.is_none());
+            for i in 0..50u64 {
+                let k = format!("k{:04}", i);
+                assert_eq!(db.get(k.as_bytes()).as_deref(), Some(&b"v1"[..]));
+            }
+            assert_eq!(db.get(b"zzz").as_deref(), Some(&b"late"[..]));
+        }
+    }
+
+    // Inline mode: a compaction error latched into bg_error surfaces to the next write (same
+    // fail-fast semantics as Background), proving the latch is honored without a thread.
+    #[test]
+    fn test_db_impl_inline_bg_error_fails_writes() {
+        let db = DB::open("inline_bg_error", inline_opts()).unwrap();
+        db.put(b"before", b"ok").unwrap();
+        {
+            let mut core = db.core.lock();
+            core.bg_error = Some(Status::new(StatusCode::IOError, "injected inline failure"));
+        }
+        let r = db.put(b"after", b"nope");
+        assert!(r.is_err(), "write should fail fast on latched bg_error");
+        assert_eq!(r.unwrap_err().code, StatusCode::IOError);
+        // maybe_compact also surfaces the latched error.
+        assert!(db.maybe_compact().is_err());
+    }
+
+    // ---- CompactionMode: Manual ----------------------------------------------------------------
+
+    // Manual mode: automatic level compaction NEVER runs, so a heavy write workload lets L0 grow
+    // past the stop trigger WITHOUT stalling. Reads stay correct throughout. Then maybe_compact()
+    // drains the backlog (L0 drops, needs_compaction clears) and the data is intact.
+    #[test]
+    fn test_db_impl_manual_l0_grows_then_drains() {
+        let mut opt = manual_opts();
+        opt.write_buffer_size = 32;
+        let db = DB::open("manual_l0", opt).unwrap();
+        assert!(
+            db.bg_thread.is_none(),
+            "Manual mode must not spawn a thread"
+        );
+
+        // A small key pool written over and over: every flushed memtable OVERLAPS the previous L0
+        // files (same user keys), so each flush is forced into L0 rather than pushed to a deeper
+        // level. In Manual mode nothing compacts these away, so L0 grows past the stop trigger
+        // WITHOUT any write ever stalling.
+        let pool: &[&[u8]] = &[b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h"];
+        let n = 300;
+        for i in 0..n {
+            let k = pool[i % pool.len()];
+            let v = format!("v{:04}", i);
+            db.put(k, v.as_bytes()).unwrap();
+        }
+        // L0 was allowed to grow past the stop trigger (no throttling in Manual mode).
+        let l0_before = db.current().read().num_level_files(0);
+        assert!(
+            l0_before > L0_STOP_WRITES_TRIGGER,
+            "expected L0 to exceed the stop trigger in Manual mode, got {}",
+            l0_before
+        );
+        // Reads are correct despite the large L0: each key holds its last-written value.
+        let last: std::collections::HashMap<&[u8], String> = {
+            let mut m = std::collections::HashMap::new();
+            for i in 0..n {
+                m.insert(pool[i % pool.len()], format!("v{:04}", i));
+            }
+            m
+        };
+        for (k, v) in &last {
+            assert_eq!(db.get(k).as_deref(), Some(v.as_bytes()));
+        }
+
+        // The user drives compaction to quiescence.
+        db.maybe_compact().unwrap();
+        assert!(!db.vset.read().needs_compaction());
+        let l0_after = db.current().read().num_level_files(0);
+        assert!(
+            l0_after < l0_before,
+            "maybe_compact should have reduced L0: {} -> {}",
+            l0_before,
+            l0_after
+        );
+        // Data still intact after the drain.
+        for (k, v) in &last {
+            assert_eq!(db.get(k).as_deref(), Some(v.as_bytes()));
+        }
+    }
+
+    // Manual mode: compact_range runs inline, and reopen works.
+    #[test]
+    fn test_db_impl_manual_compact_range_and_reopen() {
+        let opt = manual_opts();
+        {
+            let db = DB::open("manual_cr", opt.clone()).unwrap();
+            for i in 0..40u64 {
+                let k = format!("m{:04}", i);
+                db.put(k.as_bytes(), b"v").unwrap();
+            }
+            db.compact_range(b"m0000", b"m0039").unwrap();
+            for i in 0..40u64 {
+                let k = format!("m{:04}", i);
+                assert_eq!(db.get(k.as_bytes()).as_deref(), Some(&b"v"[..]));
+            }
+        }
+        {
+            let db = DB::open("manual_cr", opt).unwrap();
+            assert!(db.bg_thread.is_none());
+            for i in 0..40u64 {
+                let k = format!("m{:04}", i);
+                assert_eq!(db.get(k.as_bytes()).as_deref(), Some(&b"v"[..]));
+            }
+        }
+    }
+
+    // ---- maybe_compact in Background mode -----------------------------------------------------
+
+    // maybe_compact in Background mode schedules + waits for quiescence without racing the bg
+    // thread. Run it concurrently with a bounded burst of writes; it must return once the DB is
+    // quiescent, and all data must be present. Bounded by a watchdog via the harness timeout.
+    #[test]
+    fn test_db_impl_maybe_compact_background_quiescence() {
+        use std::thread;
+
+        let mut opt = options::for_test(); // default = Background
+        opt.write_buffer_size = 64;
+        let db = Arc::new(DB::open("maybe_compact_bg", opt).unwrap());
+        assert!(db.bg_thread.is_some(), "default mode spawns a thread");
+
+        let writer = {
+            let db = Arc::clone(&db);
+            thread::spawn(move || {
+                for i in 0..300u64 {
+                    let k = format!("k{:06}", i);
+                    db.put(k.as_bytes(), b"v").unwrap();
+                }
+            })
+        };
+        // Call maybe_compact a few times concurrently with writes; each must return.
+        for _ in 0..3 {
+            db.maybe_compact().unwrap();
+        }
+        writer.join().expect("writer panicked");
+        // Final drain to full quiescence.
+        db.maybe_compact().unwrap();
+        {
+            let core = db.core.lock();
+            assert!(!core.bg_compaction_scheduled);
+            assert!(core.imm.is_none());
+        }
+        assert!(!db.vset.read().needs_compaction());
+
+        for i in 0..300u64 {
+            let k = format!("k{:06}", i);
+            assert_eq!(
+                db.get(k.as_bytes()).as_deref(),
+                Some(&b"v"[..]),
+                "missing {}",
+                k
+            );
+        }
+    }
+
+    // ---- concurrent compact_range() in Background mode ----------------------------------------
+
+    // REGRESSION (now fixed): two concurrent compact_range() calls in Background mode share a
+    // single `DbCore::manual` slot. The old code blindly overwrote it on install and blindly
+    // cleared it on exit, so a second caller could clobber `core.manual` with its own request
+    // before the background thread serviced the first one; the first caller's wait loop then
+    // observed the SECOND request's `done` flag and returned `Ok(())` even though its own range was
+    // never compacted. The fix mirrors the original: a caller WAITS until the slot is
+    // idle before installing, stamps its request with a unique `id`, and only clears the slot when
+    // it still holds THAT request (request-identity check). This serializes concurrent callers so
+    // every requested range is fully compacted.
+    //
+    // Uses the standard `build_db()` fixture (2 overlapping L0 files spanning "aaa".."bba", plus
+    // L1/L2 files further out) and fires two compact_range() calls from a Barrier: one covering
+    // the L0 range, one covering a disjoint L1-only range ("daa".."dba", which never touches L0).
+    // Both calls must return Ok AND both ranges must be fully compacted, so L0 ends empty. Because
+    // the fix serializes the two requests (whichever installs first runs to completion before the
+    // other installs), the outcome is the same under every interleaving -- the test is
+    // deterministic.
+    #[test]
+    fn test_db_impl_concurrent_compact_range_background() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let (db, _opt) = build_db();
+        assert!(db.bg_thread.is_some(), "build_db uses Background mode");
+        assert_eq!(
+            2,
+            db.vset.read().current().read().num_level_files(0),
+            "fixture should start with exactly the 2 known L0 files"
+        );
+
+        let db = Arc::new(db);
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        // Range A overlaps both L0 files; Range B is disjoint, L1-only (see make_version()).
+        for (lo, hi) in [(&b"aaa"[..], &b"bba"[..]), (&b"daa"[..], &b"dba"[..])] {
+            let db = Arc::clone(&db);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                db.compact_range(lo, hi)
+            }));
+        }
+        for h in handles {
+            h.join().expect("compact_range thread panicked").unwrap();
+        }
+
+        assert_eq!(
+            0,
+            db.vset.read().current().read().num_level_files(0),
+            "both compact_range calls reported success, but the L0-overlapping range's files \
+             were never compacted away -- core.manual was clobbered by the concurrent caller"
+        );
+    }
+
+    // Filename construction for this module's private log_file_name/lock_file_name helpers;
+    // manifest/temp/CURRENT are covered in version_set.rs, table/legacy-sst in table_cache.rs.
+    #[test]
+    fn test_cpp_port_filename_construction_log_lock() {
+        use crate::util::types::parse_file_name;
+
+        let fname = log_file_name(Path::new("foo"), 192);
+        assert_eq!(fname.parent().unwrap(), Path::new("foo"));
+        let (num, typ) = parse_file_name(fname.file_name().unwrap()).unwrap();
+        assert_eq!(num, 192);
+        assert_eq!(typ, crate::util::types::FileType::Log);
+
+        let fname = lock_file_name(Path::new("foo"));
+        assert_eq!(fname.parent().unwrap(), Path::new("foo"));
+        let (num, typ) = parse_file_name(fname.file_name().unwrap()).unwrap();
+        assert_eq!(num, 0);
+        assert_eq!(typ, crate::util::types::FileType::DBLock);
+    }
+}

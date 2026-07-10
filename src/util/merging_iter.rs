@@ -1,0 +1,361 @@
+use crate::util::cmp::Cmp;
+use crate::util::types::{current_key_val, Direction, LdbIterator};
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+// Note: update_direction uses the real seek_to_last() primitive to reposition a child iterator
+// whose keys are all below the pivot when switching from forward to reverse, rather than driving
+// it to INVALID via repeated advance(). prev() at the very beginning of a merging iterator may
+// still not be meaningful (there is nothing before the first element), but a valid reverse scan
+// started via seek/seek_to_last works correctly.
+
+#[derive(PartialEq)]
+enum SL {
+    Smallest,
+    Largest,
+}
+
+pub struct MergingIter {
+    iters: Vec<Box<dyn LdbIterator + Send>>,
+    current: Option<usize>,
+    direction: Direction,
+    cmp: Arc<dyn Cmp + Send + Sync>,
+}
+
+impl MergingIter {
+    /// Construct a new merging iterator.
+    pub fn new(
+        cmp: Arc<dyn Cmp + Send + Sync>,
+        iters: Vec<Box<dyn LdbIterator + Send>>,
+    ) -> MergingIter {
+        MergingIter {
+            iters,
+            current: None,
+            direction: Direction::Forward,
+            cmp,
+        }
+    }
+
+    fn init(&mut self) {
+        for i in 0..self.iters.len() {
+            self.iters[i].reset();
+            self.iters[i].advance();
+            if !self.iters[i].valid() {
+                self.iters[i].reset()
+            }
+        }
+        self.find_smallest();
+    }
+
+    /// Adjusts the direction of the iterator depending on whether the last
+    /// call was next() or prev(). This basically sets all iterators to one
+    /// entry after (Forward) or one entry before (Reverse) the current() entry.
+    fn update_direction(&mut self, d: Direction) {
+        if self.direction == d {
+            return;
+        }
+
+        if let Some((key, _)) = current_key_val(self) {
+            if let Some(current) = self.current {
+                match d {
+                    Direction::Forward if self.direction == Direction::Reverse => {
+                        self.direction = Direction::Forward;
+                        for i in 0..self.iters.len() {
+                            if i != current {
+                                self.iters[i].seek(&key);
+                                // This doesn't work if two iterators are returning the exact same
+                                // keys. However, in reality, two entries will always have differing
+                                // sequence numbers.
+                                if let Some((current_key, _)) = self.iters[i].current() {
+                                    if self.cmp.cmp(&current_key, &key) == Ordering::Equal {
+                                        self.iters[i].advance();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Direction::Reverse if self.direction == Direction::Forward => {
+                        self.direction = Direction::Reverse;
+                        for i in 0..self.iters.len() {
+                            if i != current {
+                                // Seek to the pivot key; if the child landed on an entry, step it
+                                // back one (prev), otherwise the key is past the child's end, so
+                                // position it at its last entry via seek_to_last(). This keeps a
+                                // child whose keys are all below the pivot in the reverse merge
+                                // instead of dropping it.
+                                self.iters[i].seek(&key);
+                                if self.iters[i].valid() {
+                                    self.iters[i].prev();
+                                } else {
+                                    self.iters[i].seek_to_last();
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn find_smallest(&mut self) {
+        self.find(SL::Smallest)
+    }
+    fn find_largest(&mut self) {
+        self.find(SL::Largest)
+    }
+
+    fn find(&mut self, direction: SL) {
+        if self.iters.is_empty() {
+            // Iterator stays invalid.
+            return;
+        }
+
+        let ord = if direction == SL::Smallest {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+
+        let mut next_ix = 0;
+
+        for i in 1..self.iters.len() {
+            if let Some((current_key, _)) = self.iters[i].current() {
+                if let Some((smallest_key, _)) = self.iters[next_ix].current() {
+                    if self.cmp.cmp(&current_key, &smallest_key) == ord {
+                        next_ix = i;
+                    }
+                } else {
+                    next_ix = i;
+                }
+            }
+        }
+
+        self.current = Some(next_ix);
+    }
+}
+
+impl LdbIterator for MergingIter {
+    fn advance(&mut self) -> bool {
+        if let Some(current) = self.current {
+            self.update_direction(Direction::Forward);
+            if !self.iters[current].advance() {
+                // Take this iterator out of rotation; this will return false
+                // for every call to current() and thus it will be ignored
+                // from here on.
+                self.iters[current].reset();
+            }
+            self.find_smallest();
+        } else {
+            self.init();
+        }
+        self.valid()
+    }
+    fn valid(&self) -> bool {
+        if let Some(ix) = self.current {
+            self.iters[ix].valid()
+        } else {
+            false
+        }
+    }
+    fn seek(&mut self, key: &[u8]) {
+        for i in 0..self.iters.len() {
+            self.iters[i].seek(key);
+        }
+        self.find_smallest();
+    }
+    fn reset(&mut self) {
+        for i in 0..self.iters.len() {
+            self.iters[i].reset();
+        }
+        self.current = None;
+    }
+    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        if let Some(ix) = self.current {
+            self.iters[ix].current()
+        } else {
+            None
+        }
+    }
+    fn prev(&mut self) -> bool {
+        if let Some(current) = self.current {
+            if self.iters[current].valid() {
+                self.update_direction(Direction::Reverse);
+                self.iters[current].prev();
+                self.find_largest();
+                self.valid()
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    }
+    fn seek_to_last(&mut self) {
+        // Position every child at its last entry, pick the largest as the current one, and
+        // switch to reverse direction.
+        for i in 0..self.iters.len() {
+            self.iters[i].seek_to_last();
+        }
+        self.find_largest();
+        self.direction = Direction::Reverse;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::util::cmp::DefaultCmp;
+    use crate::util::skipmap::tests;
+    use crate::util::test_util::{test_iterator_properties, LdbIteratorIter, TestLdbIter};
+    use crate::util::types::{current_key_val, LdbIterator};
+
+    #[test]
+    fn test_merging_one() {
+        let skm = tests::make_skipmap();
+        let iter = skm.iter();
+        let mut iter2 = skm.iter();
+
+        let mut miter = MergingIter::new(Arc::new(DefaultCmp), vec![Box::new(iter)]);
+
+        while let Some((k, v)) = miter.next() {
+            if let Some((k2, v2)) = iter2.next() {
+                assert_eq!(k, k2);
+                assert_eq!(v, v2);
+            } else {
+                panic!("Expected element from iter2");
+            }
+        }
+    }
+
+    #[test]
+    fn test_merging_two() {
+        let skm = tests::make_skipmap();
+        let iter = skm.iter();
+        let iter2 = skm.iter();
+
+        let mut miter =
+            MergingIter::new(Arc::new(DefaultCmp), vec![Box::new(iter), Box::new(iter2)]);
+
+        while let Some((k, v)) = miter.next() {
+            if let Some((k2, v2)) = miter.next() {
+                assert_eq!(k, k2);
+                assert_eq!(v, v2);
+            } else {
+                panic!("Odd number of elements");
+            }
+        }
+    }
+
+    #[test]
+    fn test_merging_zero() {
+        let mut miter = MergingIter::new(Arc::new(DefaultCmp), vec![]);
+        assert_eq!(0, LdbIteratorIter::wrap(&mut miter).count());
+    }
+
+    #[test]
+    fn test_merging_behavior() {
+        let val = b"def";
+        let iter = TestLdbIter::new(vec![(b("aba"), val), (b("abc"), val)]);
+        let iter2 = TestLdbIter::new(vec![(b("abb"), val), (b("abd"), val)]);
+        let miter = MergingIter::new(Arc::new(DefaultCmp), vec![Box::new(iter), Box::new(iter2)]);
+        test_iterator_properties(miter);
+    }
+
+    #[test]
+    fn test_merging_forward_backward() {
+        let val = b"def";
+        let iter = TestLdbIter::new(vec![(b("aba"), val), (b("abc"), val), (b("abe"), val)]);
+        let iter2 = TestLdbIter::new(vec![(b("abb"), val), (b("abd"), val)]);
+
+        let mut miter =
+            MergingIter::new(Arc::new(DefaultCmp), vec![Box::new(iter), Box::new(iter2)]);
+
+        // miter should return the following sequence: [aba, abb, abc, abd, abe]
+
+        // -> aba
+        let first = miter.next();
+        // -> abb
+        let second = miter.next();
+        // -> abc
+        let third = miter.next();
+        eprintln!("{:?} {:?} {:?}", first, second, third);
+
+        assert!(first != third);
+        // abb <-
+        assert!(miter.prev());
+        assert_eq!(second, current_key_val(&miter));
+        // aba <-
+        assert!(miter.prev());
+        assert_eq!(first, current_key_val(&miter));
+        // -> abb
+        assert!(miter.advance());
+        assert_eq!(second, current_key_val(&miter));
+        // -> abc
+        assert!(miter.advance());
+        assert_eq!(third, current_key_val(&miter));
+        // -> abd
+        assert!(miter.advance());
+        assert_eq!(
+            Some((b("abd").to_vec(), val.to_vec())),
+            current_key_val(&miter)
+        );
+    }
+
+    fn b(s: &'static str) -> &'static [u8] {
+        s.as_bytes()
+    }
+
+    #[test]
+    fn test_merging_real() {
+        let val = b"def";
+
+        let it1 = TestLdbIter::new(vec![(b("aba"), val), (b("abc"), val), (b("abe"), val)]);
+        let it2 = TestLdbIter::new(vec![(b("abb"), val), (b("abd"), val)]);
+        let expected = [b("aba"), b("abb"), b("abc"), b("abd"), b("abe")];
+
+        let mut iter = MergingIter::new(Arc::new(DefaultCmp), vec![Box::new(it1), Box::new(it2)]);
+
+        for (i, (k, _)) in LdbIteratorIter::wrap(&mut iter).enumerate() {
+            assert_eq!(k, expected[i]);
+        }
+    }
+
+    #[test]
+    fn test_merging_seek_reset() {
+        let val = b"def";
+
+        let it1 = TestLdbIter::new(vec![(b("aba"), val), (b("abc"), val), (b("abe"), val)]);
+        let it2 = TestLdbIter::new(vec![(b("abb"), val), (b("abd"), val)]);
+
+        let mut iter = MergingIter::new(Arc::new(DefaultCmp), vec![Box::new(it1), Box::new(it2)]);
+
+        assert!(!iter.valid());
+        iter.advance();
+        assert!(iter.valid());
+        assert!(current_key_val(&iter).is_some());
+
+        iter.seek(b"abc");
+        assert_eq!(
+            current_key_val(&iter),
+            Some((b("abc").to_vec(), val.to_vec()))
+        );
+        iter.seek(b"ab0");
+        assert_eq!(
+            current_key_val(&iter),
+            Some((b("aba").to_vec(), val.to_vec()))
+        );
+        iter.seek(b"abx");
+        assert_eq!(current_key_val(&iter), None);
+
+        iter.reset();
+        assert!(!iter.valid());
+        iter.next();
+        assert_eq!(
+            current_key_val(&iter),
+            Some((b("aba").to_vec(), val.to_vec()))
+        );
+    }
+}

@@ -1,4 +1,4 @@
-use rusty_leveldb::{AsyncDB, Options, Status, StatusCode};
+use rusty_leveldb::{AsyncDB, Options};
 
 #[async_std::main]
 async fn main() {
@@ -18,20 +18,17 @@ async fn main() {
         .expect("delete()");
 
     // A snapshot allows us to travel back in time before the deletion.
-    let r2 = adb.get_at(snapshot, "Hello".as_bytes().to_owned()).await;
+    let r2 = adb
+        .get_at(snapshot.clone(), "Hello".as_bytes().to_owned())
+        .await;
     assert_eq!(r2, Ok(Some("World".as_bytes().to_owned())));
 
-    // Once dropped, a snapshot cannot be used anymore.
+    // Snapshots are RAII handles: releasing the last clone unpins the snapshot state.
     adb.drop_snapshot(snapshot).await.expect("drop_snapshot()");
 
-    let r3 = adb.get_at(snapshot, "Hello".as_bytes().to_owned()).await;
-    assert_eq!(
-        r3,
-        Err(Status {
-            code: StatusCode::AsyncError,
-            err: "Unknown snapshot reference: this is a bug".to_string()
-        })
-    );
+    // Without the snapshot, the deletion is visible.
+    let r3 = adb.get("Hello".as_bytes().to_owned()).await;
+    assert_eq!(r3, Ok(None));
 
     adb.flush().await.expect("flush()");
     adb.close().await.expect("close()");

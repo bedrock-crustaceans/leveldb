@@ -1,0 +1,308 @@
+use crate::util::cmp::{Cmp, DefaultCmp};
+use crate::util::types::{current_key_val, LdbIterator};
+
+use std::cmp::Ordering;
+
+/// TestLdbIter is an LdbIterator over a vector, to be used for testing purposes.
+pub struct TestLdbIter<'a> {
+    v: Vec<(&'a [u8], &'a [u8])>,
+    ix: usize,
+    init: bool,
+}
+
+impl<'a> TestLdbIter<'a> {
+    pub fn new(c: Vec<(&'a [u8], &'a [u8])>) -> TestLdbIter<'a> {
+        TestLdbIter {
+            v: c,
+            ix: 0,
+            init: false,
+        }
+    }
+}
+
+impl LdbIterator for TestLdbIter<'_> {
+    fn advance(&mut self) -> bool {
+        if self.ix == self.v.len() - 1 {
+            self.ix += 1;
+            false
+        } else if !self.init {
+            self.init = true;
+            true
+        } else {
+            self.ix += 1;
+            true
+        }
+    }
+    fn reset(&mut self) {
+        self.ix = 0;
+        self.init = false;
+    }
+    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        if self.init && self.ix < self.v.len() {
+            Some((self.v[self.ix].0.to_vec(), self.v[self.ix].1.to_vec()))
+        } else {
+            None
+        }
+    }
+    fn valid(&self) -> bool {
+        self.init && self.ix < self.v.len()
+    }
+    fn seek(&mut self, k: &[u8]) {
+        self.ix = 0;
+        self.init = true;
+        while self.ix < self.v.len() && DefaultCmp.cmp(self.v[self.ix].0, k) == Ordering::Less {
+            self.ix += 1;
+        }
+    }
+    fn prev(&mut self) -> bool {
+        if !self.init || self.ix == 0 {
+            self.init = false;
+            false
+        } else {
+            self.ix -= 1;
+            true
+        }
+    }
+    fn seek_to_last(&mut self) {
+        if self.v.is_empty() {
+            self.reset();
+        } else {
+            self.init = true;
+            self.ix = self.v.len() - 1;
+        }
+    }
+}
+
+/// LdbIteratorIter implements std::iter::Iterator for an LdbIterator.
+pub struct LdbIteratorIter<'a, It: 'a> {
+    inner: &'a mut It,
+}
+
+impl<'a, It: LdbIterator> LdbIteratorIter<'a, It> {
+    pub fn wrap(it: &'a mut It) -> LdbIteratorIter<'a, It> {
+        LdbIteratorIter { inner: it }
+    }
+}
+
+impl<It: LdbIterator> Iterator for LdbIteratorIter<'_, It> {
+    type Item = (Vec<u8>, Vec<u8>);
+    fn next(&mut self) -> Option<Self::Item> {
+        LdbIterator::next(self.inner)
+    }
+}
+
+/// This shared test takes an iterator with exactly four elements and tests that it fulfills the
+/// generic iterator properties. Every iterator defined in this code base should pass this test.
+pub fn test_iterator_properties<It: LdbIterator>(mut it: It) {
+    assert!(!it.valid());
+    assert!(it.advance());
+    assert!(it.valid());
+    let first = current_key_val(&it);
+    assert!(it.advance());
+    let second = current_key_val(&it);
+    assert!(it.advance());
+    let third = current_key_val(&it);
+    // fourth (last) element
+    assert!(it.advance());
+    assert!(it.valid());
+    let fourth = current_key_val(&it);
+    // past end is invalid
+    assert!(!it.advance());
+    assert!(!it.valid());
+
+    it.reset();
+    it.seek(&fourth.as_ref().unwrap().0);
+    assert!(it.valid());
+    it.seek(&second.as_ref().unwrap().0);
+    assert!(it.valid());
+    it.prev();
+    assert_eq!(first, current_key_val(&it));
+
+    it.reset();
+    assert!(!it.valid());
+    assert!(it.advance());
+    assert_eq!(first, current_key_val(&it));
+    assert!(it.advance());
+    assert_eq!(second, current_key_val(&it));
+    assert!(it.advance());
+    assert_eq!(third, current_key_val(&it));
+    assert!(it.prev());
+    assert_eq!(second, current_key_val(&it));
+    assert!(it.prev());
+    assert_eq!(first, current_key_val(&it));
+    assert!(!it.prev());
+    assert!(!it.valid());
+
+    // seek_to_last lands on the greatest element, and a full reverse scan from there visits
+    // fourth, third, second, first (this exercises the seek_to_last primitive on every impl).
+    it.reset();
+    it.seek_to_last();
+    assert!(it.valid());
+    assert_eq!(fourth, current_key_val(&it));
+    assert!(it.prev());
+    assert_eq!(third, current_key_val(&it));
+    assert!(it.prev());
+    assert_eq!(second, current_key_val(&it));
+    assert!(it.prev());
+    assert_eq!(first, current_key_val(&it));
+    assert!(!it.prev());
+    assert!(!it.valid());
+}
+
+/// Checks an `LdbIterator` implementation against a sorted `BTreeMap` model via a forward scan, a
+/// backward scan, and 200 randomized Next/SeekToFirst/Seek/Prev/SeekToLast-equivalent operations,
+/// asserting the iterator's position always matches the model's. `make_iter` must return a fresh
+/// iterator over the same underlying data on each call. This is the shared model-checking core
+/// used for both `Block` and `Table` iterator tests.
+///
+/// Only existing keys are seeked (not the gaps between them), which still exercises the
+/// Seek/lower_bound-equivalence at every present key.
+pub fn test_iterator_matches_model<It: LdbIterator>(
+    model: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+    mut make_iter: impl FnMut() -> It,
+    rnd: &mut crate::rand::rngs::StdRng,
+) {
+    use crate::rand::RngCore;
+
+    fn check_pos<It: LdbIterator>(
+        it: &It,
+        keys: &[Vec<u8>],
+        model: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+        model_pos: usize,
+    ) {
+        if model_pos >= keys.len() {
+            assert!(!it.valid(), "expected invalid at model_pos {}", model_pos);
+        } else {
+            assert!(it.valid(), "expected valid at model_pos {}", model_pos);
+            let (ik, iv) = current_key_val(it).unwrap();
+            assert_eq!(ik, keys[model_pos]);
+            assert_eq!(&iv, model.get(&keys[model_pos]).unwrap());
+        }
+    }
+
+    // Forward scan.
+    {
+        let mut it = make_iter();
+        assert!(!it.valid());
+        it.seek_to_first();
+        for (k, v) in model.iter() {
+            assert!(it.valid());
+            let (ik, iv) = current_key_val(&it).unwrap();
+            assert_eq!(&ik, k);
+            assert_eq!(&iv, v);
+            it.advance();
+        }
+        assert!(!it.valid());
+    }
+
+    // Backward scan: land on the last key (if any) then walk Prev to the front.
+    {
+        let mut it = make_iter();
+        assert!(!it.valid());
+        if let Some((last_key, _)) = model.iter().next_back() {
+            it.seek(last_key);
+            for (k, v) in model.iter().rev() {
+                assert!(it.valid());
+                let (ik, iv) = current_key_val(&it).unwrap();
+                assert_eq!(&ik, k);
+                assert_eq!(&iv, v);
+                it.prev();
+            }
+        }
+        assert!(!it.valid());
+    }
+
+    // Randomized access.
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let mut it = make_iter();
+    // Index into `keys`; `keys.len()` represents "off the end" / invalid (matching `data.end()`).
+    let mut model_pos: usize = keys.len();
+    assert!(!it.valid());
+
+    for _ in 0..200 {
+        match rnd.next_u32() % 5 {
+            0 => {
+                // Next.
+                if it.valid() {
+                    it.advance();
+                    model_pos += 1;
+                    check_pos(&it, &keys, model, model_pos);
+                }
+            }
+            1 => {
+                // SeekToFirst.
+                it.reset();
+                it.advance();
+                model_pos = 0;
+                check_pos(&it, &keys, model, model_pos);
+            }
+            2 => {
+                // Seek to an existing key.
+                if !keys.is_empty() {
+                    let idx = (rnd.next_u32() as usize) % keys.len();
+                    let key = keys[idx].clone();
+                    it.seek(&key);
+                    model_pos = keys.partition_point(|k| k < &key);
+                    check_pos(&it, &keys, model, model_pos);
+                }
+            }
+            3 => {
+                // Prev.
+                if it.valid() {
+                    it.prev();
+                    model_pos = if model_pos == 0 {
+                        keys.len()
+                    } else {
+                        model_pos - 1
+                    };
+                    check_pos(&it, &keys, model, model_pos);
+                }
+            }
+            _ => {
+                // SeekToLast-equivalent: seek directly to the last key.
+                if let Some(last) = keys.last().cloned() {
+                    it.seek(&last);
+                    model_pos = keys.len() - 1;
+                } else {
+                    it.reset();
+                    model_pos = keys.len();
+                }
+                check_pos(&it, &keys, model, model_pos);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_test_util_basic() {
+        let v = vec![
+            ("abc".as_bytes(), "def".as_bytes()),
+            ("abd".as_bytes(), "deg".as_bytes()),
+        ];
+        let mut iter = TestLdbIter::new(v);
+        assert_eq!(
+            iter.next(),
+            Some((Vec::from("abc".as_bytes()), Vec::from("def".as_bytes())))
+        );
+    }
+
+    #[test]
+    fn test_test_util_ldbiter_properties() {
+        time_test!();
+        let v;
+        {
+            time_test!("init");
+            v = vec![
+                ("abc".as_bytes(), "def".as_bytes()),
+                ("abd".as_bytes(), "deg".as_bytes()),
+                ("abe".as_bytes(), "deg".as_bytes()),
+                ("abf".as_bytes(), "deg".as_bytes()),
+            ];
+        }
+        test_iterator_properties(TestLdbIter::new(v));
+    }
+}

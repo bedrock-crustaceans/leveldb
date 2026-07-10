@@ -18,31 +18,40 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 crc32c = "0.6.8"
 integer-encoding = "3.0"
-bytes = "1.10.1"
+parking_lot = "0.12"
 rand = "0.8.5"
 snap = "1.0"
 
 errno = { optional = true, version = "0.2" }
 fs2 = { optional = true, version = "0.4.3" }
+zstd = { optional = true, version = "0.13" }
 
 tokio = { optional = true, features = ["rt", "sync"], version = "1.39.3" }
 async-std = { optional = true, version = "1.12.0" }
+async-channel = { optional = true, version = "2.3" }
 
 [features]
 default = ["fs"]
 async = ["asyncdb-tokio"]
 asyncdb-tokio = ["tokio"]
 asyncdb-async-std = ["async-std"]
+asyncdb-agnostic = ["async-channel"]
 fs = ["errno", "fs2"]
+zstd = ["dep:zstd"]
 
 [dev-dependencies]
 time-test = "0.3"
-bencher = "0.1"
+futures-lite = "2.3"
+proptest = "1.6"
+criterion = "0.5"
 
 [[bench]]
 name = "maps_bench"
 harness = false
-path = "src/benches/maps_bench.rs"
+
+[[bench]]
+name = "db_bench"
+harness = false
 
 [workspace]
 members = [

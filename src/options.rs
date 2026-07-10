@@ -1,33 +1,81 @@
-use crate::cmp::{Cmp, DefaultCmp};
-use crate::compressor::{self, Compressor, CompressorId};
+use crate::db::infolog::{self, Logger};
+use crate::env::mem_env::MemEnv;
 use crate::env::Env;
-use crate::infolog::{self, Logger};
-use crate::mem_env::MemEnv;
-use crate::types::{share, Shared};
+use crate::table::filter;
+use crate::util::cmp::{Cmp, DefaultCmp};
+use crate::util::compressor::{self, Compressor, CompressorId};
+use crate::util::types::{share, Shared};
 use crate::Result;
-use crate::{filter, Status, StatusCode};
+use crate::{Status, StatusCode};
 
 use std::default::Default;
-use std::rc::Rc;
+use std::sync::Arc;
 
 const KB: usize = 1 << 10;
 const MB: usize = KB * KB;
 
 const BLOCK_MAX_SIZE: usize = 4 * KB;
+/// Default byte budget for the block cache (`Options::block_cache_capacity_bytes`). This is the
+/// single source of truth for the default block cache capacity, matching canonical LevelDB's
+/// 8 MiB default.
 const BLOCK_CACHE_CAPACITY: usize = 8 * MB;
 const WRITE_BUFFER_SIZE: usize = 4 * MB;
 const DEFAULT_BITS_PER_KEY: u32 = 10; // NOTE: This may need to be optimized.
+
+/// Controls how and where compaction work is performed. This is a deliberate, documented
+/// extension over upstream LevelDB, which always schedules compaction on a background thread
+/// via the `Env`. Most users should keep the default (`Background`); the other modes exist for
+/// deterministic / single-threaded or fully user-driven operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactionMode {
+    /// Default. `DB::open` spawns a dedicated background compaction thread (joined on `Drop`).
+    /// Automatic memtable flushes and level compactions run on that thread, overlapping
+    /// foreground reads and writes: a write only pauses when it hits the L0 slowdown/stop
+    /// backpressure and must wait for the background thread to catch up. This is the only mode
+    /// that matches upstream LevelDB.
+    Background,
+
+    /// No background thread is spawned. All automatic compaction work — memtable flushes AND
+    /// level compactions — runs *synchronously on the calling thread*, inside the write path
+    /// (`make_room_for_write`). This is deterministic and single-threaded-friendly: nothing
+    /// compacts unless a foreground call drives it. The trade-off is that a write may pause while it runs
+    /// the compaction its own memtable rotation triggered. L0 backpressure (slowdown/stop) is
+    /// still honored, but instead of *waiting* for a background thread the write *does the work*
+    /// to bring L0 back under the stop trigger. `compact_range` / `flush` / `maybe_compact` also
+    /// run their work inline on the caller.
+    Inline,
+
+    /// No background thread is spawned and NO automatic level compaction is ever performed. The
+    /// user is fully in control: call [`DB::compact_range`] and/or [`DB::maybe_compact`] to drive
+    /// compaction. Memtable flushes still happen inline when the write path *must* rotate the
+    /// memtable (otherwise, once the memtable filled, writes could never proceed) — this is the
+    /// one piece of compaction that Manual mode cannot avoid.
+    ///
+    /// IMPORTANT: the L0 slowdown/stop write throttles are DISABLED in this mode. L0 files grow
+    /// **unbounded** until the user compacts. Reads remain correct at all times, but get slower as
+    /// L0 accumulates (every L0 file may have to be consulted). It is the user's responsibility to
+    /// call [`DB::maybe_compact`] (or [`DB::compact_range`]) periodically to keep L0 in check.
+    Manual,
+}
 
 /// Options contains general parameters for a LevelDB instance. Most of the names are
 /// self-explanatory; the defaults are defined in the `Default` implementation.
 #[derive(Clone)]
 pub struct Options {
-    pub cmp: Rc<dyn Cmp>,
-    pub env: Rc<dyn Env>,
+    pub cmp: Arc<dyn Cmp + Send + Sync>,
+    pub env: Arc<dyn Env + Send + Sync>,
     pub log: Option<Shared<Logger>>,
     pub create_if_missing: bool,
     pub error_if_exists: bool,
     pub paranoid_checks: bool,
+    /// If true, the CRC of every block read from a table is verified before the block is used.
+    ///
+    /// NOTE on default semantics: in canonical LevelDB this flag lives on a separate
+    /// `ReadOptions` and defaults to `false`, with `paranoid_checks` driving checksum
+    /// verification at open/compaction time instead. rusty-leveldb has a single combined
+    /// `Options` struct with no separate `ReadOptions`, so this field defaults to `true` here:
+    /// every block read is verified unless the caller opts out by setting it to `false`.
+    pub verify_checksums: bool,
     pub write_buffer_size: usize,
     pub max_open_files: usize,
     pub max_file_size: usize,
@@ -37,38 +85,47 @@ pub struct Options {
     /// Compressor id in CompressorList
     pub compressor: u8,
 
-    pub compressor_list: Rc<CompressorList>,
+    pub compressor_list: Arc<CompressorList>,
     pub reuse_logs: bool,
     pub reuse_manifest: bool,
     pub filter_policy: filter::BoxedFilterPolicy,
+    /// How compaction is scheduled and run. Defaults to [`CompactionMode::Background`] (a
+    /// dedicated compaction thread). See [`CompactionMode`] for the deterministic (`Inline`) and
+    /// user-driven (`Manual`) alternatives.
+    pub compaction_mode: CompactionMode,
 }
 
 #[cfg(feature = "fs")]
-type DefaultEnv = crate::disk_env::PosixDiskEnv;
+type DefaultEnv = crate::env::disk_env::PosixDiskEnv;
 
 #[cfg(not(feature = "fs"))]
-type DefaultEnv = crate::mem_env::MemEnv;
+type DefaultEnv = crate::env::mem_env::MemEnv;
 
 impl Default for Options {
     fn default() -> Options {
         Options {
-            cmp: Rc::new(DefaultCmp),
-            env: Rc::new(DefaultEnv::new()),
+            cmp: Arc::new(DefaultCmp),
+            env: Arc::new(DefaultEnv::new()),
             log: None,
             create_if_missing: true,
             error_if_exists: false,
             paranoid_checks: false,
+            // Defaults to true (see the field docs on `Options::verify_checksums`): a deliberate
+            // divergence from canonical LevelDB's `ReadOptions` default of `false`, so the DB is
+            // not made less safe by default.
+            verify_checksums: true,
             write_buffer_size: WRITE_BUFFER_SIZE,
             max_open_files: 1 << 10,
             max_file_size: 2 << 20,
-            block_cache_capacity_bytes: BLOCK_MAX_SIZE * 1024,
+            block_cache_capacity_bytes: BLOCK_CACHE_CAPACITY,
             block_size: BLOCK_MAX_SIZE,
             block_restart_interval: 16,
-            reuse_logs: true,
-            reuse_manifest: true,
+            reuse_logs: false,
+            reuse_manifest: false,
             compressor: 0,
-            compressor_list: Rc::new(CompressorList::default()),
-            filter_policy: Rc::new(Box::new(filter::BloomPolicy::new(DEFAULT_BITS_PER_KEY))),
+            compressor_list: Arc::new(CompressorList::default()),
+            filter_policy: Arc::new(filter::BloomPolicy::new(DEFAULT_BITS_PER_KEY)),
+            compaction_mode: CompactionMode::Background,
         }
     }
 }
@@ -82,25 +139,25 @@ impl Default for Options {
 /// list.set(compressor::NoneCompressor);
 /// list.set(compressor::SnappyCompressor);
 /// ```
-pub struct CompressorList([Option<Box<dyn Compressor>>; 256]);
+pub struct CompressorList([Option<Box<dyn Compressor + Send + Sync>>; 256]);
 
 impl CompressorList {
     /// Create a **Empty** compressor list
     pub fn new() -> Self {
-        const INIT: Option<Box<dyn Compressor>> = None;
+        const INIT: Option<Box<dyn Compressor + Send + Sync>> = None;
         Self([INIT; 256])
     }
 
     /// Set compressor with the id in `CompressorId` trait
     pub fn set<T>(&mut self, compressor: T)
     where
-        T: Compressor + CompressorId + 'static,
+        T: Compressor + CompressorId + Send + Sync + 'static,
     {
         self.set_with_id(T::ID, compressor)
     }
 
     /// Set compressor with id
-    pub fn set_with_id(&mut self, id: u8, compressor: impl Compressor + 'static) {
+    pub fn set_with_id(&mut self, id: u8, compressor: impl Compressor + Send + Sync + 'static) {
         self.0[id as usize] = Some(Box::new(compressor));
     }
 
@@ -108,7 +165,7 @@ impl CompressorList {
         self.0[id as usize].is_some()
     }
 
-    pub fn get(&self, id: u8) -> Result<&dyn Compressor> {
+    pub fn get(&self, id: u8) -> Result<&(dyn Compressor + Send + Sync)> {
         self.0[id as usize]
             .as_ref()
             .map(AsRef::as_ref)
@@ -124,6 +181,8 @@ impl Default for CompressorList {
         let mut list = Self::new();
         list.set(compressor::NoneCompressor);
         list.set(compressor::SnappyCompressor);
+        #[cfg(feature = "zstd")]
+        list.set(compressor::ZstdCompressor);
         list
     }
 }
@@ -132,14 +191,14 @@ impl Default for CompressorList {
 /// disk. This is useful for testing or ephemeral databases.
 pub fn in_memory() -> Options {
     Options {
-        env: Rc::new(MemEnv::new()),
+        env: Arc::new(MemEnv::new()),
         ..Options::default()
     }
 }
 
 pub fn for_test() -> Options {
     Options {
-        env: Rc::new(MemEnv::new()),
+        env: Arc::new(MemEnv::new()),
         log: Some(share(infolog::stderr())),
         ..Options::default()
     }

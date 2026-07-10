@@ -37,77 +37,63 @@ extern crate snap;
 #[macro_use]
 extern crate time_test;
 
-#[macro_use]
-pub mod infolog;
+// Exactly one async backend may be active at a time: the shared `asyncdb` module refers to the
+// per-backend `AsyncDB` type (with its `offload`/`db_handle` primitives) by unqualified path, so
+// two backends would produce conflicting definitions. Fail with a clear message rather than a
+// cryptic error.
+#[cfg(any(
+    all(feature = "asyncdb-tokio", feature = "asyncdb-async-std"),
+    all(feature = "asyncdb-tokio", feature = "asyncdb-agnostic"),
+    all(feature = "asyncdb-async-std", feature = "asyncdb-agnostic"),
+))]
+compile_error!(
+    "Only one async backend may be enabled at a time: choose exactly one of \
+     `asyncdb-tokio` (default `async`), `asyncdb-async-std`, or `asyncdb-agnostic`."
+);
 
-#[cfg(any(feature = "asyncdb-tokio", feature = "asyncdb-async-std"))]
+#[cfg(any(
+    feature = "asyncdb-tokio",
+    feature = "asyncdb-async-std",
+    feature = "asyncdb-agnostic"
+))]
 mod asyncdb;
+#[cfg(any(
+    feature = "asyncdb-tokio",
+    feature = "asyncdb-async-std",
+    feature = "asyncdb-agnostic"
+))]
+pub use asyncdb::{AsyncIter, SnapshotRef};
 
-#[cfg(feature = "asyncdb-tokio")]
-mod asyncdb_tokio;
-#[cfg(feature = "asyncdb-tokio")]
-use asyncdb_tokio::{send_response, send_response_result, Message};
-
-#[cfg(feature = "asyncdb-async-std")]
-mod asyncdb_async_std;
-#[cfg(feature = "asyncdb-async-std")]
-use asyncdb_async_std::{send_response, send_response_result, Message};
-
-mod block;
-mod block_builder;
-mod blockhandle;
-mod cache;
-mod cmp;
-mod crc;
-
-#[cfg(feature = "fs")]
-mod disk_env;
-
-mod env_common;
-mod error;
-mod filter;
-mod filter_block;
-mod key_types;
+mod db;
 mod log;
-mod mem_env;
-mod memtable;
-mod merging_iter;
 mod options;
-mod skipmap;
-mod snapshot;
-mod table_block;
-mod table_builder;
-mod table_cache;
-mod table_reader;
-mod test_util;
-mod types;
-mod version;
-mod version_edit;
-mod version_set;
-mod write_batch;
+mod table;
+mod util;
 
-mod db_impl;
-mod db_iter;
-
-pub mod compressor;
 pub mod env;
 
+pub use db::infolog;
+pub use util::compressor;
+
+#[cfg(feature = "asyncdb-agnostic")]
+pub use asyncdb::agnostic::AsyncDB;
 #[cfg(feature = "asyncdb-async-std")]
-pub use asyncdb_async_std::AsyncDB;
+pub use asyncdb::async_std::AsyncDB;
 #[cfg(feature = "asyncdb-tokio")]
-pub use asyncdb_tokio::AsyncDB;
-pub use cmp::{Cmp, DefaultCmp};
-pub use compressor::{Compressor, CompressorId};
-pub use db_impl::DB;
-pub use db_iter::DBIterator;
+pub use asyncdb::tokio::AsyncDB;
+pub use db::db_impl::{destroy_db, repair_db, DB};
+pub use db::db_iter::DBIterator;
+pub use db::snapshot::Snapshot;
+pub use db::write_batch::WriteBatch;
+pub use util::compressor::{Compressor, CompressorId};
 
 #[cfg(feature = "fs")]
-pub use disk_env::PosixDiskEnv;
+pub use env::disk_env::PosixDiskEnv;
 
-pub use error::{Result, Status, StatusCode};
-pub use filter::{BloomPolicy, FilterPolicy};
-pub use mem_env::MemEnv;
-pub use options::{in_memory, CompressorList, Options};
-pub use skipmap::SkipMap;
-pub use types::LdbIterator;
-pub use write_batch::WriteBatch;
+pub use env::mem_env::MemEnv;
+pub use options::{in_memory, CompactionMode, CompressorList, Options};
+pub use table::filter::{BloomPolicy, FilterPolicy};
+pub use util::cmp::{Cmp, DefaultCmp};
+pub use util::error::{Result, Status, StatusCode};
+pub use util::skipmap::SkipMap;
+pub use util::types::LdbIterator;

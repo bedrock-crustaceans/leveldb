@@ -1,0 +1,328 @@
+//! A collection of fundamental and/or simple types used by other modules
+
+use crate::util::error::{err, Result, StatusCode};
+
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use parking_lot::RwLock;
+
+pub const NUM_LEVELS: usize = 7;
+
+/// Level-0 compaction is started when we hit this many files.
+pub const L0_COMPACTION_TRIGGER: usize = 4;
+
+/// Soft limit on number of level-0 files. We slow down writes at this point.
+pub const L0_SLOWDOWN_WRITES_TRIGGER: usize = 8;
+
+/// Maximum number of level-0 files. We stop writes at this point.
+pub const L0_STOP_WRITES_TRIGGER: usize = 12;
+
+/// Represents a sequence number of a single entry.
+pub type SequenceNumber = u64;
+
+pub const MAX_SEQUENCE_NUMBER: SequenceNumber = (1 << 56) - 1;
+
+/// A shared thingy with interior mutability.
+///
+/// `Arc<RwLock<T>>` rather than `Rc<RefCell<T>>` so that types containing `Shared<T>` are
+/// `Send + Sync` when `T: Send + Sync`. RwLock is chosen over Mutex because many access sites are
+/// read-only and RwLock allows concurrent readers, mirroring RefCell's multi-immutable-borrow
+/// semantics.
+pub type Shared<T> = Arc<RwLock<T>>;
+
+pub fn share<T>(t: T) -> Arc<RwLock<T>> {
+    Arc::new(RwLock::new(t))
+}
+
+#[derive(PartialEq)]
+pub enum Direction {
+    Forward,
+    Reverse,
+}
+
+/// Denotes a key range
+pub struct Range<'a> {
+    pub start: &'a [u8],
+    pub limit: &'a [u8],
+}
+
+/// An extension of the standard `Iterator` trait that supports some methods necessary for LevelDB.
+/// This works because the iterators used are stateful and keep the last returned element.
+///
+/// Note: Implementing types are expected to hold `!valid()` before the first call to `advance()`.
+///
+/// test_util::test_iterator_properties() verifies that all properties hold.
+pub trait LdbIterator {
+    /// Advances the position of the iterator by one element (which can be retrieved using
+    /// current(). If no more elements are available, advance() returns false, and the iterator
+    /// becomes invalid (i.e. as if reset() had been called).
+    fn advance(&mut self) -> bool;
+    /// Return the current item (i.e. the item most recently returned by `next()`).
+    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)>;
+    /// Seek the iterator to `key` or the next bigger key. If the seek is invalid (past last
+    /// element, or before first element), the iterator is `reset()` and not valid.
+    fn seek(&mut self, key: &[u8]);
+    /// Resets the iterator to be `!valid()`, i.e. positioned before the first element.
+    fn reset(&mut self);
+    /// Returns true if the iterator is not positioned before the first or after the last element,
+    /// i.e. if `current()` would succeed.
+    fn valid(&self) -> bool;
+    /// Go to the previous item; if the iterator is moved beyond the first element, `prev()`
+    /// returns false and it will be `!valid()`. This is inefficient for most iterator
+    /// implementations.
+    fn prev(&mut self) -> bool;
+
+    /// Seek to the last element. After this call the iterator is positioned at the greatest
+    /// element (i.e. `current()` returns it), or `!valid()` if the source is empty. This is the
+    /// reverse-iteration counterpart of `seek_to_first`; it exists because `advance()` invalidates
+    /// the iterator at the end by design, so there is no way to reach the last element via the
+    /// forward primitives. Mirrors canonical LevelDB's `Iterator::SeekToLast`.
+    ///
+    /// NOTE: this method has no default implementation. A generic default is impossible: reaching
+    /// the last element requires either back-links, a real seek-to-last primitive on the source, or
+    /// cloning the iterator to remember the last-valid position -- none of which `LdbIterator`
+    /// exposes. (A `reset(); while advance() {}` "default" would leave the iterator invalid, which
+    /// is exactly the bug this method fixes.) Adding it is therefore a breaking change for any
+    /// out-of-crate `LdbIterator` implementor, who must supply their own `seek_to_last`.
+    fn seek_to_last(&mut self);
+
+    // default implementations.
+
+    /// next is like Iterator::next(). It's implemented here because Rust disallows implementing a
+    /// foreign trait for any type, thus we can't do `impl<T: LdbIterator> Iterator<Item=Vec<u8>>
+    /// for T {}`.
+    fn next(&mut self) -> Option<(Vec<u8>, Vec<u8>)> {
+        if !self.advance() {
+            return None;
+        }
+        self.current()
+    }
+
+    /// seek_to_first seeks to the first element.
+    fn seek_to_first(&mut self) {
+        self.reset();
+        self.advance();
+    }
+}
+
+/// current_key_val is a helper allocating two vectors and filling them with the current key/value
+/// of the specified iterator.
+pub fn current_key_val<It: LdbIterator + ?Sized>(it: &It) -> Option<(Vec<u8>, Vec<u8>)> {
+    it.current()
+}
+
+impl LdbIterator for Box<dyn LdbIterator + Send> {
+    fn advance(&mut self) -> bool {
+        self.as_mut().advance()
+    }
+    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        self.as_ref().current()
+    }
+    fn seek(&mut self, key: &[u8]) {
+        self.as_mut().seek(key)
+    }
+    fn reset(&mut self) {
+        self.as_mut().reset()
+    }
+    fn valid(&self) -> bool {
+        self.as_ref().valid()
+    }
+    fn prev(&mut self) -> bool {
+        self.as_mut().prev()
+    }
+    fn seek_to_last(&mut self) {
+        self.as_mut().seek_to_last()
+    }
+}
+
+/// The unique (sequential) number of a file.
+pub type FileNum = u64;
+
+/// Describes a file on disk.
+///
+/// `allowed_seeks` is an `AtomicUsize`: a seek can be charged against a file through a shared
+/// reference (`FileMetaHandle` read lock + the atomic) during a lock-free concurrent read, so a
+/// lookup never needs a Version write lock across its table-cache/disk I/O just to record a read
+/// sample. Clone and PartialEq are hand-written because `AtomicUsize` is neither `Clone` nor
+/// `PartialEq`; Debug and Default are still derived (`AtomicUsize` implements both).
+#[derive(Debug, Default)]
+pub struct FileMetaData {
+    // default: size / 16384.
+    pub allowed_seeks: AtomicUsize,
+    pub num: FileNum,
+    pub size: usize,
+    // these are in InternalKey format:
+    pub smallest: Vec<u8>,
+    pub largest: Vec<u8>,
+}
+
+impl Clone for FileMetaData {
+    fn clone(&self) -> Self {
+        FileMetaData {
+            // Relaxed everywhere on allowed_seeks: it is a self-contained seek-budget counter --
+            // no other memory is published through it, and the seek-compaction candidacy it feeds
+            // is re-validated under the Version write lock before being acted on.
+            allowed_seeks: AtomicUsize::new(self.allowed_seeks.load(Ordering::Relaxed)),
+            num: self.num,
+            size: self.size,
+            smallest: self.smallest.clone(),
+            largest: self.largest.clone(),
+        }
+    }
+}
+
+impl PartialEq for FileMetaData {
+    fn eq(&self, other: &Self) -> bool {
+        self.allowed_seeks.load(Ordering::Relaxed) == other.allowed_seeks.load(Ordering::Relaxed)
+            && self.num == other.num
+            && self.size == other.size
+            && self.smallest == other.smallest
+            && self.largest == other.largest
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FileType {
+    Log,
+    DBLock,
+    Table,
+    Descriptor,
+    Current,
+    Temp,
+    InfoLog,
+}
+
+pub fn parse_file_name<P: AsRef<Path>>(ff: P) -> Result<(FileNum, FileType)> {
+    let f = ff.as_ref().to_str().unwrap();
+    if f == "CURRENT" {
+        return Ok((0, FileType::Current));
+    } else if f == "LOCK" {
+        return Ok((0, FileType::DBLock));
+    } else if f == "LOG" || f == "LOG.old" {
+        return Ok((0, FileType::InfoLog));
+    } else if f.starts_with("MANIFEST-") {
+        if let Some(ix) = f.find('-') {
+            if let Ok(num) = FileNum::from_str_radix(&f[ix + 1..], 10) {
+                return Ok((num, FileType::Descriptor));
+            }
+            return err(
+                StatusCode::InvalidArgument,
+                "manifest file number is invalid",
+            );
+        }
+        return err(StatusCode::InvalidArgument, "manifest file has no dash");
+    } else if let Some(ix) = f.find('.') {
+        // 00012345.log 00123.sst ...
+        if let Ok(num) = FileNum::from_str_radix(&f[0..ix], 10) {
+            let typ = match &f[ix + 1..] {
+                "log" => FileType::Log,
+                "sst" | "ldb" => FileType::Table,
+                "dbtmp" => FileType::Temp,
+                _ => {
+                    return err(
+                        StatusCode::InvalidArgument,
+                        "unknown numbered file extension",
+                    )
+                }
+            };
+            return Ok((num, typ));
+        }
+        return err(
+            StatusCode::InvalidArgument,
+            "invalid file number for table or temp file",
+        );
+    }
+    err(StatusCode::InvalidArgument, "unknown file type")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_types_parse_file_name() {
+        for c in &[
+            ("CURRENT", (0, FileType::Current)),
+            ("LOCK", (0, FileType::DBLock)),
+            ("LOG", (0, FileType::InfoLog)),
+            ("LOG.old", (0, FileType::InfoLog)),
+            ("MANIFEST-01234", (1234, FileType::Descriptor)),
+            ("001122.sst", (1122, FileType::Table)),
+            ("001122.ldb", (1122, FileType::Table)),
+            ("001122.dbtmp", (1122, FileType::Temp)),
+        ] {
+            assert_eq!(parse_file_name(c.0).unwrap(), c.1);
+        }
+        assert!(parse_file_name("xyz.LOCK").is_err());
+        assert!(parse_file_name("01a.sst").is_err());
+        assert!(parse_file_name("0011.abc").is_err());
+        assert!(parse_file_name("MANIFEST-trolol").is_err());
+    }
+
+    // Parses a range of well-formed file names, then checks that malformed variants are rejected.
+    #[test]
+    fn test_cpp_port_filename_parse() {
+        // Successful parses.
+        let cases: &[(&str, u64, FileType)] = &[
+            ("100.log", 100, FileType::Log),
+            ("0.log", 0, FileType::Log),
+            ("0.sst", 0, FileType::Table),
+            ("0.ldb", 0, FileType::Table),
+            ("CURRENT", 0, FileType::Current),
+            ("LOCK", 0, FileType::DBLock),
+            ("MANIFEST-2", 2, FileType::Descriptor),
+            ("MANIFEST-7", 7, FileType::Descriptor),
+            ("LOG", 0, FileType::InfoLog),
+            ("LOG.old", 0, FileType::InfoLog),
+            (
+                "18446744073709551615.log",
+                18446744073709551615u64,
+                FileType::Log,
+            ),
+        ];
+        for (fname, num, typ) in cases {
+            let (n, t) =
+                parse_file_name(fname).unwrap_or_else(|_| panic!("failed to parse {fname}"));
+            assert_eq!(t, *typ, "type mismatch for {fname}");
+            assert_eq!(n, *num, "number mismatch for {fname}");
+        }
+
+        // Errors.
+        //
+        //  - "" (empty) and "100" and "100." are rejected via the generic "unknown file type" /
+        //    no-dot-found path.
+        //  - "MANIFEST-" (empty number) and "MANIFEST-3x" (trailing garbage) are rejected because
+        //    `FileNum::from_str_radix` fails on empty/non-numeric input.
+        //  - "18446744073709551616.log" (2^64, one past u64::MAX) and
+        //    "184467440737095516150.log" (overflows even more) are rejected because
+        //    `from_str_radix` fails to fit them in a u64.
+        let errors = [
+            "",
+            "foo",
+            "foo-dx-100.log",
+            ".log",
+            "manifest",
+            "CURREN",
+            "CURRENTX",
+            "MANIFES",
+            "MANIFEST",
+            "MANIFEST-",
+            "XMANIFEST-3",
+            "MANIFEST-3x",
+            "LOC",
+            "LOCKx",
+            "LO",
+            "LOGx",
+            "18446744073709551616.log",
+            "184467440737095516150.log",
+            "100",
+            "100.",
+            "100.lop",
+        ];
+        for f in errors {
+            assert!(parse_file_name(f).is_err(), "expected error for {f:?}");
+        }
+    }
+}

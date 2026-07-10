@@ -1,0 +1,1153 @@
+use crate::rand::rngs::StdRng;
+use crate::rand::{RngCore, SeedableRng};
+use crate::util::cmp::{Cmp, MemtableKeyCmp};
+use crate::util::types::LdbIterator;
+
+use std::cmp::Ordering;
+use std::mem::size_of;
+use std::sync::atomic::{self, AtomicPtr, AtomicUsize};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+
+const MAX_HEIGHT: usize = 12;
+const BRANCHING_FACTOR: u32 = 4;
+
+/// A node in a skipmap. `skips[i]` is the forward link at level `i`; `skips[0]` is the immediate
+/// successor (level-0 link) used for iteration and ownership traversal in `Drop`. A null pointer
+/// means "no successor at this level".
+///
+/// The forward links are `AtomicPtr`s so that a single writer can publish freshly-linked nodes to
+/// concurrent, lock-free readers using release/acquire ordering. Everything else in a `Node`
+/// (`key`, `value`, and the *length* of `skips`) is immutable after construction, so readers may
+/// dereference a node the instant they observe its pointer through an acquire load.
+struct Node {
+    // One atomic forward pointer per level; length == this node's height.
+    skips: Vec<AtomicPtr<Node>>,
+    key: Box<[u8]>,
+    value: Box<[u8]>,
+}
+
+impl Node {
+    /// Acquire-load of the level-`level` successor. Pairs with `set_next`'s release store so that
+    /// observing the pointer guarantees observing a fully-initialized target node.
+    #[inline]
+    fn next(&self, level: usize) -> *mut Node {
+        self.skips[level].load(atomic::Ordering::Acquire)
+    }
+
+    /// Release-store publishing `x` as the level-`level` successor.
+    #[inline]
+    fn set_next(&self, level: usize, x: *mut Node) {
+        self.skips[level].store(x, atomic::Ordering::Release);
+    }
+
+    /// Relaxed load, safe on the (externally-synchronized) writer path where no happens-before
+    /// with a concurrent publish is required.
+    #[inline]
+    fn no_barrier_next(&self, level: usize) -> *mut Node {
+        self.skips[level].load(atomic::Ordering::Relaxed)
+    }
+
+    /// Relaxed store, used to initialize a new node's links *before* it is published; the
+    /// subsequent release store in `set_next` on the predecessor provides the barrier.
+    #[inline]
+    fn no_barrier_set_next(&self, level: usize, x: *mut Node) {
+        self.skips[level].store(x, atomic::Ordering::Relaxed);
+    }
+}
+
+/// Random height for a new node, biased towards small heights. Runs only on the writer path,
+/// under the writer mutex, so the `StdRng` sequence is deterministic.
+fn random_height(rand: &mut StdRng) -> usize {
+    let mut height = 1;
+    while height < MAX_HEIGHT && rand.next_u32().is_multiple_of(BRANCHING_FACTOR) {
+        height += 1;
+    }
+    height
+}
+
+/// Implements the backing store for a `MemTable`. The important methods are `insert()` and
+/// `contains()`; in order to get full key and value for an entry, use a `SkipMapIter` instance,
+/// `seek()` to the key to look up (this is as fast as any lookup in a skip map), and then call
+/// `current()`.
+///
+/// # Concurrency model
+///
+/// This structure supports ONE writer and MANY concurrent lock-free readers:
+///
+/// * Writes take the internal `writer` mutex, so there is only ever a single writer. Inserts find
+///   the insertion point with relaxed loads and publish the new node with a release store on the
+///   predecessor's link.
+/// * Readers take no lock. They traverse forward links with acquire loads, so observing a link
+///   implies observing the fully-initialized node it points to.
+/// * Nodes are heap-allocated via `Box::into_raw` and are NEVER freed or moved while the map lives;
+///   the whole list is freed exactly once in `Drop`, walking the level-0 chain. This guarantees a
+///   reader's node pointer stays valid for as long as it holds an `Arc<InnerSkipMap>`.
+struct InnerSkipMap {
+    // Owning raw pointer to the sentinel head node (`Box::into_raw`). Freed in `Drop` along with
+    // the rest of the chain.
+    head: *mut Node,
+    // The single-writer lock. Also owns the RNG used to pick node heights (writer-only state).
+    writer: Mutex<StdRng>,
+    // Height of the entire list; modified only by the writer, read racily (relaxed) by readers.
+    // A stale value is harmless: a reader that misses a just-raised level simply drops down a
+    // level and still finds the node via its lower links.
+    max_height: AtomicUsize,
+    len: AtomicUsize,
+    // Approximation of memory used.
+    approx_mem: AtomicUsize,
+    cmp: Arc<dyn Cmp + Send + Sync>,
+}
+
+// SAFETY: `InnerSkipMap` contains raw `*mut Node` pointers, which make it `!Send`/`!Sync` by
+// default. Sending/sharing it across threads is nonetheless sound because:
+//   * all forward links are atomics accessed with correct release(publish)/acquire(read) ordering;
+//   * there is at most one writer at a time (the `writer` mutex), while readers are lock-free;
+//   * nodes are never freed or moved while the map is alive (only dropped, once, in `Drop`), so a
+//     pointer observed by any thread stays valid;
+//   * `key`/`value`/height are immutable after a node is published.
+// The `cmp` trait object is itself `Send + Sync`.
+unsafe impl Send for InnerSkipMap {}
+unsafe impl Sync for InnerSkipMap {}
+
+impl Drop for InnerSkipMap {
+    // Free every node exactly once by walking the level-0 chain iteratively (avoids the stack
+    // overflow a recursive `Box` drop would cause for long lists).
+    fn drop(&mut self) {
+        let mut p = self.head;
+        while !p.is_null() {
+            // SAFETY: `p` was produced by `Box::into_raw` and is reachable exactly once via the
+            // level-0 links. We take ownership, read its successor, then drop it. No other
+            // references exist during `Drop`.
+            let boxed = unsafe { Box::from_raw(p) };
+            let next = boxed.skips[0].load(atomic::Ordering::Relaxed);
+            drop(boxed);
+            p = next;
+        }
+    }
+}
+
+/// A handle to a skip map. Cloning shares the underlying storage (`Arc<InnerSkipMap>`); all clones
+/// see each other's inserts. Iterators likewise share the same storage and traverse it lock-free.
+#[derive(Clone)]
+pub struct SkipMap {
+    map: Arc<InnerSkipMap>,
+}
+
+impl SkipMap {
+    /// Returns a SkipMap that wraps the comparator inside a MemtableKeyCmp.
+    pub fn new_memtable_map(cmp: Arc<dyn Cmp + Send + Sync>) -> SkipMap {
+        SkipMap::new(Arc::new(MemtableKeyCmp(cmp)))
+    }
+
+    /// Returns a SkipMap that uses the specified comparator.
+    pub fn new(cmp: Arc<dyn Cmp + Send + Sync>) -> SkipMap {
+        // Sentinel head node with the maximum number of levels, all initially null.
+        let head = Box::into_raw(Box::new(Node {
+            skips: (0..MAX_HEIGHT).map(|_| AtomicPtr::default()).collect(),
+            key: Box::default(),
+            value: Box::default(),
+        }));
+
+        SkipMap {
+            map: Arc::new(InnerSkipMap {
+                head,
+                writer: Mutex::new(StdRng::seed_from_u64(0xdeadbeef)),
+                max_height: AtomicUsize::new(1),
+                len: AtomicUsize::new(0),
+                approx_mem: AtomicUsize::new(
+                    size_of::<InnerSkipMap>() + MAX_HEIGHT * size_of::<AtomicPtr<Node>>(),
+                ),
+                cmp,
+            }),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len.load(atomic::Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn approx_memory(&self) -> usize {
+        self.map.approx_mem.load(atomic::Ordering::Relaxed)
+    }
+
+    pub fn contains(&self, key: &[u8]) -> bool {
+        self.map.contains(key)
+    }
+
+    /// inserts a key into the table. key may not be empty.
+    ///
+    /// Takes `&self`: writes are serialized by an internal mutex, so a `SkipMap` can be shared
+    /// (e.g. via `Clone`) and written from one thread while others read concurrently.
+    pub fn insert(&self, key: Vec<u8>, val: Vec<u8>) {
+        assert!(!key.is_empty());
+        self.map.insert(key, val);
+    }
+
+    pub fn iter(&self) -> SkipMapIter {
+        SkipMapIter {
+            current: self.map.head,
+            map: self.map.clone(),
+        }
+    }
+}
+
+impl InnerSkipMap {
+    /// Returns true iff `key` is greater than the key stored in node `n` (a null `n` is treated as
+    /// +infinity).
+    #[inline]
+    fn key_is_after_node(&self, key: &[u8], n: *mut Node) -> bool {
+        // SAFETY: a non-null `n` observed here was published with a release store and its `key` is
+        // immutable; the node is never freed while `self` (the Arc) lives.
+        !n.is_null() && self.cmp.cmp(&unsafe { &*n }.key, key) == Ordering::Less
+    }
+
+    /// Reader-side search: returns the earliest node whose key is >= `key`, or null if none.
+    /// Traverses with acquire loads.
+    fn find_greater_or_equal(&self, key: &[u8]) -> *mut Node {
+        let mut x = self.head;
+        let mut level = self.max_height.load(atomic::Ordering::Relaxed) - 1;
+        loop {
+            // SAFETY: `x` is head or a published node; both are valid for the map's lifetime.
+            let next = unsafe { &*x }.next(level);
+            if self.key_is_after_node(key, next) {
+                x = next;
+            } else if level == 0 {
+                return next;
+            } else {
+                level -= 1;
+            }
+        }
+    }
+
+    /// Writer-side search: like `find_greater_or_equal` but also records, for every level, the last
+    /// node before the search position into `prev`. Uses relaxed (`no_barrier`) loads, which is
+    /// sound because inserts are externally synchronized by the writer mutex.
+    fn find_greater_or_equal_with_prev(
+        &self,
+        key: &[u8],
+        prev: &mut [*mut Node; MAX_HEIGHT],
+    ) -> *mut Node {
+        let mut x = self.head;
+        let mut level = self.max_height.load(atomic::Ordering::Relaxed) - 1;
+        loop {
+            // SAFETY: `x` is head or a published node.
+            let next = unsafe { &*x }.no_barrier_next(level);
+            if self.key_is_after_node(key, next) {
+                x = next;
+            } else {
+                prev[level] = x;
+                if level == 0 {
+                    return next;
+                }
+                level -= 1;
+            }
+        }
+    }
+
+    /// Reader-side search: returns the latest node with a key strictly less than `key`, or the head
+    /// node if there is none.
+    fn find_less_than(&self, key: &[u8]) -> *mut Node {
+        let mut x = self.head;
+        let mut level = self.max_height.load(atomic::Ordering::Relaxed) - 1;
+        loop {
+            // SAFETY: `x` is head or a published node.
+            let next = unsafe { &*x }.next(level);
+            if next.is_null() || self.cmp.cmp(&unsafe { &*next }.key, key) != Ordering::Less {
+                if level == 0 {
+                    return x;
+                }
+                level -= 1;
+            } else {
+                x = next;
+            }
+        }
+    }
+
+    /// Reader-side search: returns the last (greatest) node in the list, or the head node if the
+    /// list is empty. Traverses the max-level links, dropping a level whenever the next pointer is
+    /// null.
+    fn find_last(&self) -> *mut Node {
+        let mut x = self.head;
+        let mut level = self.max_height.load(atomic::Ordering::Relaxed) - 1;
+        loop {
+            // SAFETY: `x` is head or a published node; both valid for the map's lifetime.
+            let next = unsafe { &*x }.next(level);
+            if next.is_null() {
+                if level == 0 {
+                    return x;
+                }
+                level -= 1;
+            } else {
+                x = next;
+            }
+        }
+    }
+
+    fn contains(&self, key: &[u8]) -> bool {
+        let x = self.find_greater_or_equal(key);
+        // SAFETY: `x`, if non-null, is a valid published node.
+        !x.is_null() && unsafe { &*x }.key.as_ref() == key
+    }
+
+    /// Returns the node with key or the next greater one.
+    /// Returns None if the given key lies past the greatest key in the table.
+    fn get_greater_or_equal(&self, key: &[u8]) -> Option<&Node> {
+        let x = self.find_greater_or_equal(key);
+        if x.is_null() {
+            None
+        } else {
+            // SAFETY: valid published node, never freed while `self` lives.
+            Some(unsafe { &*x })
+        }
+    }
+
+    /// Finds the node immediately before the node with key.
+    /// Returns None if no smaller key was found.
+    fn get_next_smaller(&self, key: &[u8]) -> Option<&Node> {
+        let x = self.find_less_than(key);
+        if x == self.head {
+            None
+        } else {
+            // SAFETY: `x != head` means it is a valid published data node whose key is < `key`.
+            Some(unsafe { &*x })
+        }
+    }
+
+    /// Inserts a new key/value. Requires the caller-provided invariant that nothing equal to `key`
+    /// is already present (asserted). Single-writer: serialized by `writer`.
+    fn insert(&self, key: Vec<u8>, val: Vec<u8>) {
+        assert!(!key.is_empty());
+
+        // Acquire the single-writer lock; also gives us the RNG.
+        let mut rand = self.writer.lock();
+
+        // Levels above the current height default to head.
+        let mut prev: [*mut Node; MAX_HEIGHT] = [self.head; MAX_HEIGHT];
+        let x = self.find_greater_or_equal_with_prev(&key, &mut prev);
+
+        // Our data structure does not allow duplicate insertion.
+        // SAFETY: `x`, if non-null, is a valid published node.
+        assert!(
+            x.is_null() || self.cmp.cmp(&unsafe { &*x }.key, &key) != Ordering::Equal,
+            "No duplicates allowed"
+        );
+
+        let height = random_height(&mut rand);
+        let cur_max = self.max_height.load(atomic::Ordering::Relaxed);
+        if height > cur_max {
+            // It is ok to mutate max_height without synchronizing with readers: a reader observing
+            // the new value will either see the new head links set below, or the old null links (in
+            // which case it just drops to the next level).
+            for p in prev.iter_mut().take(height).skip(cur_max) {
+                *p = self.head;
+            }
+            self.max_height.store(height, atomic::Ordering::Relaxed);
+        }
+
+        // Construct the new node with all links null; not yet visible to readers.
+        let new = Box::into_raw(Box::new(Node {
+            skips: (0..height).map(|_| AtomicPtr::default()).collect(),
+            key: key.into_boxed_slice(),
+            value: val.into_boxed_slice(),
+        }));
+
+        // SAFETY: `new` was just allocated and is not yet published.
+        let new_ref = unsafe { &*new };
+        let added_mem = size_of::<Node>()
+            + size_of::<AtomicPtr<Node>>() * height
+            + new_ref.key.len()
+            + new_ref.value.len();
+
+        for i in 0..height {
+            // SAFETY: `prev[i]` is head or a published node, valid for the map's lifetime. First set
+            // the new node's outgoing link with a relaxed store (still private), then publish the
+            // node into the list with a release store on the predecessor.
+            unsafe {
+                new_ref.no_barrier_set_next(i, (*prev[i]).no_barrier_next(i));
+                (*prev[i]).set_next(i, new);
+            }
+        }
+
+        self.len.fetch_add(1, atomic::Ordering::Relaxed);
+        self.approx_mem
+            .fetch_add(added_mem, atomic::Ordering::Relaxed);
+    }
+
+    /// Runs through the skipmap and prints everything including addresses.
+    #[allow(dead_code)]
+    fn dbg_print(&self) {
+        let mut current = self.head;
+        loop {
+            // SAFETY: `current` is head or a published node.
+            let node = unsafe { &*current };
+            eprintln!("{:?} {:?}/{:?}", current, node.key, node.value);
+            let next = node.next(0);
+            if next.is_null() {
+                break;
+            }
+            current = next;
+        }
+    }
+}
+
+/// A lock-free iterator over a `SkipMap`. It keeps the map alive via an `Arc<InnerSkipMap>` and a
+/// raw pointer into it; because nodes are never freed while that Arc lives, the pointer stays valid
+/// for the iterator's whole life, even while a writer concurrently inserts.
+pub struct SkipMapIter {
+    map: Arc<InnerSkipMap>,
+    // Points at head (== "not valid / before first") or at a published data node.
+    current: *const Node,
+}
+
+// SAFETY: the only `!Send`/`!Sync` field is the `current` raw pointer. It always points at head or
+// at a node owned by `map` (an `Arc<InnerSkipMap>`), which keeps the node alive and never frees or
+// moves it while the iterator exists. All traversal goes through the atomic links with acquire
+// ordering. Thus moving/sharing the iterator across threads is sound.
+unsafe impl Send for SkipMapIter {}
+unsafe impl Sync for SkipMapIter {}
+
+impl LdbIterator for SkipMapIter {
+    fn advance(&mut self) -> bool {
+        // Move to the level-0 successor; starting from head this yields the first element (skipping
+        // the head sentinel). Reaching the end resets to "before first" and returns false.
+        // SAFETY: `current` is head or a valid published node.
+        let next = unsafe { &*self.current }.next(0);
+        if next.is_null() {
+            self.reset();
+            false
+        } else {
+            self.current = next;
+            true
+        }
+    }
+    fn reset(&mut self) {
+        self.current = self.map.head;
+    }
+    fn seek(&mut self, key: &[u8]) {
+        let node = self.map.find_greater_or_equal(key);
+        if node.is_null() {
+            self.reset();
+        } else {
+            self.current = node;
+        }
+    }
+    fn valid(&self) -> bool {
+        !self.current.is_null() && self.current != self.map.head as *const Node
+    }
+    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        if self.valid() {
+            // SAFETY: `valid()` implies `current` is a published data node, valid for the map's
+            // lifetime; its key/value are immutable.
+            let node = unsafe { &*self.current };
+            Some((node.key.to_vec(), node.value.to_vec()))
+        } else {
+            None
+        }
+    }
+    fn seek_to_last(&mut self) {
+        // Jump straight to the greatest node via the list's max-level links. An empty list leaves
+        // the iterator invalid (points at head).
+        let last = self.map.find_last();
+        if last == self.map.head {
+            self.reset();
+        } else {
+            self.current = last;
+        }
+    }
+    fn prev(&mut self) -> bool {
+        // There are no back links, so seek to the node before the current key.
+        if self.valid() {
+            // SAFETY: `valid()` implies `current` is a valid published node.
+            let key = &unsafe { &*self.current }.key;
+            if let Some(prev) = self.map.get_next_smaller(key) {
+                self.current = prev as *const Node;
+                if !prev.key.is_empty() {
+                    return true;
+                }
+            }
+        }
+        self.reset();
+        false
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::options;
+    use crate::util::cmp::MemtableKeyCmp;
+    use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
+    use crate::util::types::current_key_val;
+
+    pub fn make_skipmap() -> SkipMap {
+        let skm = SkipMap::new(options::for_test().cmp);
+        let keys = vec![
+            "aba", "abb", "abc", "abd", "abe", "abf", "abg", "abh", "abi", "abj", "abk", "abl",
+            "abm", "abn", "abo", "abp", "abq", "abr", "abs", "abt", "abu", "abv", "abw", "abx",
+            "aby", "abz",
+        ];
+
+        for k in keys {
+            skm.insert(k.as_bytes().to_vec(), "def".as_bytes().to_vec());
+        }
+        skm
+    }
+
+    #[test]
+    fn test_insert() {
+        let skm = make_skipmap();
+        assert_eq!(skm.len(), 26);
+        skm.map.dbg_print();
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_no_dupes() {
+        let skm = make_skipmap();
+        // this should panic
+        skm.insert("abc".as_bytes().to_vec(), "def".as_bytes().to_vec());
+        skm.insert("abf".as_bytes().to_vec(), "def".as_bytes().to_vec());
+    }
+
+    #[test]
+    fn test_contains() {
+        let skm = make_skipmap();
+        assert!(skm.contains(b"aby"));
+        assert!(skm.contains(b"abc"));
+        assert!(skm.contains(b"abz"));
+        assert!(!skm.contains(b"ab{"));
+        assert!(!skm.contains(b"123"));
+        assert!(!skm.contains(b"aaa"));
+        assert!(!skm.contains(b"456"));
+    }
+
+    #[test]
+    fn test_find() {
+        let skm = make_skipmap();
+        assert_eq!(&*skm.map.get_greater_or_equal(b"abf").unwrap().key, b"abf");
+        assert!(skm.map.get_greater_or_equal(b"ab{").is_none());
+        assert_eq!(&*skm.map.get_greater_or_equal(b"aaa").unwrap().key, b"aba");
+        assert_eq!(&*skm.map.get_greater_or_equal(b"ab").unwrap().key, b"aba");
+        assert_eq!(&*skm.map.get_greater_or_equal(b"abc").unwrap().key, b"abc");
+        assert!(skm.map.get_next_smaller(b"ab0").is_none());
+        assert_eq!(&*skm.map.get_next_smaller(b"abd").unwrap().key, b"abc");
+        assert_eq!(&*skm.map.get_next_smaller(b"ab{").unwrap().key, b"abz");
+    }
+
+    #[test]
+    fn test_empty_skipmap_find_memtable_cmp() {
+        // Regression test: Make sure comparator isn't called with empty key.
+        let cmp: Arc<dyn Cmp + Send + Sync> = Arc::new(MemtableKeyCmp(options::for_test().cmp));
+        let skm = SkipMap::new(cmp);
+
+        let mut it = skm.iter();
+        it.seek(b"abc");
+        assert!(!it.valid());
+    }
+
+    #[test]
+    fn test_skipmap_iterator_0() {
+        let skm = SkipMap::new(options::for_test().cmp);
+        let mut i = 0;
+
+        for (_, _) in LdbIteratorIter::wrap(&mut skm.iter()) {
+            i += 1;
+        }
+
+        assert_eq!(i, 0);
+        assert!(!skm.iter().valid());
+    }
+
+    #[test]
+    fn test_skipmap_iterator_init() {
+        let skm = make_skipmap();
+        let mut iter = skm.iter();
+
+        assert!(!iter.valid());
+        iter.next();
+        assert!(iter.valid());
+        iter.reset();
+        assert!(!iter.valid());
+
+        iter.next();
+        assert!(iter.valid());
+        iter.prev();
+        assert!(!iter.valid());
+    }
+
+    #[test]
+    fn test_skipmap_iterator() {
+        let skm = make_skipmap();
+        let mut i = 0;
+
+        for (k, v) in LdbIteratorIter::wrap(&mut skm.iter()) {
+            assert!(!k.is_empty());
+            assert!(!v.is_empty());
+            i += 1;
+        }
+        assert_eq!(i, 26);
+    }
+
+    #[test]
+    fn test_skipmap_iterator_seek_valid() {
+        let skm = make_skipmap();
+        let mut iter = skm.iter();
+
+        iter.next();
+        assert!(iter.valid());
+        assert_eq!(current_key_val(&iter).unwrap().0, "aba".as_bytes().to_vec());
+        iter.seek(b"abz");
+        assert_eq!(
+            current_key_val(&iter).unwrap(),
+            ("abz".as_bytes().to_vec(), "def".as_bytes().to_vec())
+        );
+        // go back to beginning
+        iter.seek(b"aba");
+        assert_eq!(
+            current_key_val(&iter).unwrap(),
+            (b"aba".to_vec(), b"def".to_vec())
+        );
+
+        iter.seek(b"");
+        assert!(iter.valid());
+        iter.prev();
+        assert!(!iter.valid());
+
+        while iter.advance() {}
+        assert!(!iter.valid());
+        assert!(!iter.prev());
+        assert_eq!(current_key_val(&iter), None);
+    }
+
+    #[test]
+    fn test_skipmap_behavior() {
+        let skm = SkipMap::new(options::for_test().cmp);
+        let keys = vec!["aba", "abb", "abc", "abd"];
+        for k in keys {
+            skm.insert(k.as_bytes().to_vec(), "def".as_bytes().to_vec());
+        }
+        test_iterator_properties(skm.iter());
+    }
+
+    #[test]
+    fn test_skipmap_iterator_prev() {
+        let skm = make_skipmap();
+        let mut iter = skm.iter();
+
+        iter.next();
+        assert!(iter.valid());
+        iter.prev();
+        assert!(!iter.valid());
+        iter.seek(b"abc");
+        iter.prev();
+        assert_eq!(
+            current_key_val(&iter).unwrap(),
+            ("abb".as_bytes().to_vec(), "def".as_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn test_skipmap_iterator_concurrent_insert() {
+        time_test!();
+        // Asserts that the map can be mutated while an iterator exists; this is intentional.
+        let skm = make_skipmap();
+        let mut iter = skm.iter();
+
+        assert!(iter.advance());
+        skm.insert("abccc".as_bytes().to_vec(), "defff".as_bytes().to_vec());
+        // Assert that value inserted after obtaining iterator is present.
+        for (k, _) in LdbIteratorIter::wrap(&mut iter) {
+            if k == "abccc".as_bytes() {
+                return;
+            }
+        }
+        panic!("abccc not found in map.");
+    }
+
+    /// Concurrency stress test: a single writer inserts N keys while several reader threads iterate
+    /// and seek concurrently, with NO locking on the read path. This exercises the release/acquire
+    /// publish protocol. Readers must never crash and must only ever observe a strictly-sorted
+    /// sequence of well-formed entries (i.e. a valid, monotonically-growing prefix of the map).
+    #[test]
+    fn test_skipmap_concurrent_readers_single_writer() {
+        use std::sync::atomic::{AtomicBool, Ordering as O};
+        use std::thread;
+
+        let skm = SkipMap::new(options::for_test().cmp);
+        let n: u32 = 20_000;
+        let done = Arc::new(AtomicBool::new(false));
+
+        let mut readers = Vec::new();
+        for _ in 0..3 {
+            let skm = skm.clone();
+            let done = done.clone();
+            readers.push(thread::spawn(move || {
+                let cmp = options::for_test().cmp;
+                let mut iterations = 0u64;
+                while !done.load(O::Relaxed) {
+                    // Full forward scan: assert every entry is well-formed and strictly greater
+                    // than the previous one.
+                    let mut it = skm.iter();
+                    let mut last: Option<Vec<u8>> = None;
+                    let mut count = 0usize;
+                    while it.advance() {
+                        let (k, v) = it.current().unwrap();
+                        assert!(!k.is_empty(), "reader saw an empty key");
+                        assert_eq!(v, b"val", "reader saw a malformed value");
+                        if let Some(prev) = &last {
+                            assert_eq!(
+                                cmp.cmp(prev, &k),
+                                Ordering::Less,
+                                "reader saw keys out of order (unsound publish!)"
+                            );
+                        }
+                        last = Some(k);
+                        count += 1;
+                    }
+                    assert!(count <= n as usize);
+
+                    // Concurrent seek to a middle key; result (if any) must be well-formed.
+                    let mid = format!("{:08}", n / 2).into_bytes();
+                    let mut it2 = skm.iter();
+                    it2.seek(&mid);
+                    if let Some((k, v)) = it2.current() {
+                        assert!(!k.is_empty());
+                        assert_eq!(v, b"val");
+                    }
+                    iterations += 1;
+                }
+                iterations
+            }));
+        }
+
+        // Single writer thread of control: insert 0..n in ascending order.
+        for i in 0..n {
+            skm.insert(format!("{:08}", i).into_bytes(), b"val".to_vec());
+        }
+        done.store(true, O::Relaxed);
+
+        for r in readers {
+            r.join().expect("reader thread panicked");
+        }
+
+        // Final state: complete and sorted.
+        assert_eq!(skm.len(), n as usize);
+        let mut it = skm.iter();
+        let mut count = 0usize;
+        let mut last: Option<Vec<u8>> = None;
+        while it.advance() {
+            let (k, _) = it.current().unwrap();
+            if let Some(prev) = &last {
+                assert!(prev < &k);
+            }
+            last = Some(k);
+            count += 1;
+        }
+        assert_eq!(count, n as usize);
+    }
+
+    // Empty-map behavior is already covered by test_skipmap_iterator_0 /
+    // test_empty_skipmap_find_memtable_cmp (empty map: !contains, iterator invalid
+    // after seek-to-first/seek/seek-to-last-equivalent operations).
+
+    // Random insertion cross-checked against a `BTreeSet` model: membership for
+    // every key in the key space, forward iteration from every start point (a few
+    // steps), and a full backward scan. Keys are encoded as big-endian u32 bytes
+    // so byte-lexicographic comparison matches numeric order.
+    #[test]
+    fn test_cpp_port_skiplist_insert_and_lookup() {
+        use std::collections::BTreeSet;
+
+        const N: u32 = 2000;
+        const R: u32 = 5000;
+
+        fn enc(k: u32) -> Vec<u8> {
+            k.to_be_bytes().to_vec()
+        }
+
+        let mut rnd = StdRng::seed_from_u64(1000);
+        let mut keys: BTreeSet<u32> = BTreeSet::new();
+        let skm = SkipMap::new(options::for_test().cmp);
+
+        for _ in 0..N {
+            let key = rnd.next_u32() % R;
+            if keys.insert(key) {
+                skm.insert(enc(key), b"v".to_vec());
+            }
+        }
+
+        for i in 0..R {
+            assert_eq!(skm.contains(&enc(i)), keys.contains(&i));
+        }
+
+        // Simple iterator tests.
+        {
+            let mut iter = skm.iter();
+            assert!(!iter.valid());
+
+            iter.seek(&enc(0));
+            assert!(iter.valid());
+            assert_eq!(iter.current().unwrap().0, enc(*keys.iter().next().unwrap()));
+
+            iter.reset();
+            iter.advance();
+            assert!(iter.valid());
+            assert_eq!(iter.current().unwrap().0, enc(*keys.iter().next().unwrap()));
+        }
+
+        // Forward iteration test: for every start point i, compare a few steps of
+        // the skiplist iterator against the model (BTreeSet) iterator.
+        for i in 0..R {
+            let mut iter = skm.iter();
+            iter.seek(&enc(i));
+
+            let mut model_iter = keys.range(i..);
+            for _ in 0..3 {
+                match model_iter.next() {
+                    None => {
+                        assert!(!iter.valid());
+                        break;
+                    }
+                    Some(&mk) => {
+                        assert!(iter.valid());
+                        assert_eq!(iter.current().unwrap().0, enc(mk));
+                        iter.advance();
+                    }
+                }
+            }
+        }
+
+        // Backward iteration test: full scan from the last entry down to the
+        // first, cross-checked against the model in reverse.
+        {
+            let mut iter = skm.iter();
+            iter.seek(&enc(R)); // past the end
+            if !iter.valid() {
+                // seek(R) may land past the last key; go to the true last entry
+                // via reset+advance-to-end.
+                iter.reset();
+                while iter.advance() {}
+            }
+            // Position iterator at the actual last entry.
+            let mut last = None;
+            let mut it2 = skm.iter();
+            while it2.advance() {
+                last = it2.current();
+            }
+            let mut cur = last;
+            for &mk in keys.iter().rev() {
+                let (k, _) = cur.expect("iterator ran out before model");
+                assert_eq!(k, enc(mk));
+                cur = if k == enc(*keys.iter().next().unwrap()) {
+                    None
+                } else {
+                    let mut pit = skm.iter();
+                    pit.seek(&k);
+                    pit.prev();
+                    pit.current()
+                };
+            }
+        }
+    }
+
+    // Concurrency stress-test harness: multi-part keys <key,gen,hash> where key is
+    // in [0,K), gen is a per-key generation counter, and hash validates the key was
+    // constructed by this harness (guards against reading garbage/torn writes).
+    // A single writer increments a key's generation and inserts; readers snapshot
+    // the per-key generation counters, then scan/seek, asserting every key
+    // encountered is well-formed and that no generation known-to-exist at
+    // snapshot time is missing.
+    mod concurrent_test_harness {
+        use super::*;
+        use std::sync::atomic::{AtomicU32, Ordering as O};
+
+        pub const K: u32 = 4;
+
+        fn key_part(k: u64) -> u64 {
+            k >> 40
+        }
+        fn gen_part(k: u64) -> u64 {
+            (k >> 8) & 0xffff_ffffu64
+        }
+        fn hash_part(k: u64) -> u64 {
+            k & 0xff
+        }
+
+        // Deterministic FNV-1a-style mix over (k, g); only needs to be a stable
+        // function of its inputs so is_valid_key can detect corruption/mis-decoding.
+        fn hash_numbers(k: u64, g: u64) -> u64 {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for &b in k.to_be_bytes().iter().chain(g.to_be_bytes().iter()) {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h
+        }
+
+        fn make_key(k: u64, g: u64) -> u64 {
+            assert!(k <= K as u64);
+            assert!(g <= 0xffff_ffffu64);
+            (k << 40) | (g << 8) | (hash_numbers(k, g) & 0xff)
+        }
+
+        fn is_valid_key(k: u64) -> bool {
+            hash_part(k) == (hash_numbers(key_part(k), gen_part(k)) & 0xff)
+        }
+
+        fn enc(k: u64) -> Vec<u8> {
+            k.to_be_bytes().to_vec()
+        }
+        fn dec(b: &[u8]) -> u64 {
+            u64::from_be_bytes(b.try_into().unwrap())
+        }
+
+        fn random_target(rnd: &mut StdRng) -> u64 {
+            match rnd.next_u32() % 10 {
+                0 => make_key(0, 0),
+                1 => make_key(K as u64, 0),
+                _ => make_key((rnd.next_u32() % K) as u64, 0),
+            }
+        }
+
+        pub struct State {
+            generation: Vec<AtomicU32>,
+        }
+
+        impl State {
+            fn new() -> State {
+                State {
+                    generation: (0..K).map(|_| AtomicU32::new(0)).collect(),
+                }
+            }
+            fn set(&self, k: u32, v: u32) {
+                self.generation[k as usize].store(v, O::Release);
+            }
+            fn get(&self, k: u32) -> u32 {
+                self.generation[k as usize].load(O::Acquire)
+            }
+        }
+
+        pub struct ConcurrentTest {
+            current: State,
+            list: SkipMap,
+        }
+
+        impl ConcurrentTest {
+            pub fn new() -> ConcurrentTest {
+                ConcurrentTest {
+                    current: State::new(),
+                    list: SkipMap::new(options::for_test().cmp),
+                }
+            }
+
+            // REQUIRES: external synchronization (single writer).
+            pub fn write_step(&self, rnd: &mut StdRng) {
+                let k = rnd.next_u32() % K;
+                let g = self.current.get(k) as u64 + 1;
+                let key = make_key(k as u64, g);
+                self.list.insert(enc(key), vec![]);
+                self.current.set(k, g as u32);
+            }
+
+            pub fn read_step(&self, rnd: &mut StdRng) {
+                // Snapshot the initial committed state.
+                let initial_state = State::new();
+                for k in 0..K {
+                    initial_state.set(k, self.current.get(k));
+                }
+
+                let mut pos = random_target(rnd);
+                let mut iter = self.list.iter();
+                iter.seek(&enc(pos));
+                loop {
+                    let current = if !iter.valid() {
+                        make_key(K as u64, 0)
+                    } else {
+                        let (k, _) = iter.current().unwrap();
+                        let cur = dec(&k);
+                        assert!(is_valid_key(cur), "invalid key {:#x}", cur);
+                        cur
+                    };
+                    assert!(pos <= current, "should not go backwards");
+
+                    // Everything in [pos, current) must not have been present at
+                    // snapshot time.
+                    while pos < current {
+                        assert!(key_part(pos) < K as u64, "pos={:#x}", pos);
+                        assert!(
+                            gen_part(pos) == 0
+                                || gen_part(pos) > initial_state.get(key_part(pos) as u32) as u64,
+                            "key: {}; gen: {}; initgen: {}",
+                            key_part(pos),
+                            gen_part(pos),
+                            initial_state.get(key_part(pos) as u32)
+                        );
+
+                        if key_part(pos) < key_part(current) {
+                            pos = make_key(key_part(pos) + 1, 0);
+                        } else {
+                            pos = make_key(key_part(pos), gen_part(pos) + 1);
+                        }
+                    }
+
+                    if !iter.valid() {
+                        break;
+                    }
+
+                    if rnd.next_u32() % 2 != 0 {
+                        iter.advance();
+                        pos = make_key(key_part(pos), gen_part(pos) + 1);
+                    } else {
+                        let new_target = random_target(rnd);
+                        if new_target > pos {
+                            pos = new_target;
+                            iter.seek(&enc(new_target));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_cpp_port_skiplist_concurrent_without_threads() {
+        use concurrent_test_harness::ConcurrentTest;
+
+        let test = ConcurrentTest::new();
+        let mut rnd = StdRng::seed_from_u64(0xC0FFEE);
+        // Bounded to keep this fast; still exercises the full read/write-step
+        // state machine many times.
+        for _ in 0..2000 {
+            test.read_step(&mut rnd);
+            test.write_step(&mut rnd);
+        }
+    }
+
+    // Single writer thread + 3 concurrent reader threads, no locking on the read
+    // path beyond the harness's own atomics. Run 3 times for stability, as with
+    // any concurrency stress test.
+    /// Exercises the (undocumented but mutex-guaranteed) case of *multiple concurrent writer
+    /// threads* calling `insert` on the same `SkipMap`, interleaved with concurrent lock-free
+    /// readers. The memtable itself never does this (writes are serialized upstream by the DB's
+    /// core lock), but `SkipMap::insert` takes `&self` and is exposed on a `Clone`-able handle, so
+    /// nothing at the type level stops a caller from doing this; the internal `writer: Mutex<StdRng>`
+    /// must serialize such racing inserts without losing or corrupting nodes. Each writer thread
+    /// inserts a disjoint key range so the final contents are fully predictable.
+    #[test]
+    fn test_skipmap_concurrent_multi_writer() {
+        use std::sync::atomic::{AtomicBool, Ordering as O};
+        use std::thread;
+
+        let skm = SkipMap::new(options::for_test().cmp);
+        let writers = 4u32;
+        let per_writer = 5_000u32;
+        let done = Arc::new(AtomicBool::new(false));
+
+        // Concurrent lock-free readers running throughout the multi-writer insert phase.
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let skm = skm.clone();
+            let done = done.clone();
+            readers.push(thread::spawn(move || {
+                let cmp = options::for_test().cmp;
+                while !done.load(O::Relaxed) {
+                    let mut it = skm.iter();
+                    let mut last: Option<Vec<u8>> = None;
+                    while it.advance() {
+                        let (k, _) = it.current().unwrap();
+                        assert!(!k.is_empty());
+                        if let Some(prev) = &last {
+                            assert_eq!(
+                                cmp.cmp(prev, &k),
+                                Ordering::Less,
+                                "reader saw keys out of order under concurrent multi-writer insert"
+                            );
+                        }
+                        last = Some(k);
+                    }
+                }
+            }));
+        }
+
+        // `writers` threads each insert a disjoint key range (encoded so ranges never overlap
+        // and there are no duplicate keys across threads, satisfying SkipMap::insert's no-dupes
+        // requirement) via the *same* SkipMap handle, racing on the internal writer mutex.
+        let mut writer_handles = Vec::new();
+        for w in 0..writers {
+            let skm = skm.clone();
+            writer_handles.push(thread::spawn(move || {
+                for i in 0..per_writer {
+                    let key = w * per_writer + i;
+                    skm.insert(key.to_be_bytes().to_vec(), b"val".to_vec());
+                }
+            }));
+        }
+        for h in writer_handles {
+            h.join().expect("writer thread panicked");
+        }
+        done.store(true, O::Relaxed);
+        for r in readers {
+            r.join().expect("reader thread panicked");
+        }
+
+        // No node was lost or duplicated despite the racing inserts, and the final chain is
+        // sorted and complete.
+        let total = (writers * per_writer) as usize;
+        assert_eq!(skm.len(), total);
+        let mut it = skm.iter();
+        let mut count = 0usize;
+        let mut last: Option<Vec<u8>> = None;
+        while it.advance() {
+            let (k, _) = it.current().unwrap();
+            if let Some(prev) = &last {
+                assert!(prev < &k, "final chain not sorted / has a duplicate");
+            }
+            last = Some(k);
+            count += 1;
+        }
+        assert_eq!(count, total);
+    }
+
+    #[test]
+    fn test_cpp_port_skiplist_concurrent_threads() {
+        use concurrent_test_harness::ConcurrentTest;
+        use std::sync::atomic::{AtomicBool, Ordering as O};
+        use std::sync::Arc as StdArc;
+        use std::thread;
+
+        for run in 0..3 {
+            let test = StdArc::new(ConcurrentTest::new());
+            let quit = StdArc::new(AtomicBool::new(false));
+
+            let mut readers = Vec::new();
+            for t in 0..3 {
+                let test = test.clone();
+                let quit = quit.clone();
+                readers.push(thread::spawn(move || {
+                    let mut rnd = StdRng::seed_from_u64(0xF00D + run * 10 + t);
+                    while !quit.load(O::Relaxed) {
+                        test.read_step(&mut rnd);
+                    }
+                }));
+            }
+
+            let mut wrnd = StdRng::seed_from_u64(0xBEEF + run);
+            // Bounded to keep the whole 3-run test fast (< 5s total).
+            for _ in 0..2000 {
+                test.write_step(&mut wrnd);
+            }
+            quit.store(true, O::Relaxed);
+
+            for r in readers {
+                r.join().expect("reader thread panicked");
+            }
+        }
+    }
+}
