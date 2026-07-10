@@ -201,6 +201,73 @@ mod tests {
     }
 
     #[test]
+    fn test_cancelled_next_poisons_iterator() {
+        // Exercises the cancellation contract documented on `AsyncIter`/`AsyncIter::next()`:
+        // the `iter` field is only restored once its offloaded future resolves, so if that future
+        // is dropped mid-flight (e.g. via `JoinHandle::abort()`, or any executor-level
+        // cancellation such as `select!`/`timeout`), the in-flight spawn_blocking task still runs
+        // to completion on its own thread, but its result (the restored iterator) is discarded
+        // because nothing is polling for it anymore. The AsyncIter is left with `iter: None`
+        // permanently, so every subsequent `next()` call returns an error instead of hanging or
+        // panicking. This test confirms that documented behavior explicitly.
+        block_on(async {
+            let db = new_db();
+            for i in 0..64u8 {
+                db.put(vec![i], vec![i]).await.unwrap();
+            }
+            let mut iter = db.new_iter().await.unwrap();
+
+            // Prime the pump: consume the first batch so the *second* call to next() is the one we
+            // cancel (it will need to offload again since ITER_BATCH_SIZE == 32 < 64 keys).
+            for _ in 0..ITER_BATCH_SIZE_FOR_TEST {
+                iter.next().await.unwrap();
+            }
+
+            // Cancel a fresh next() call while its offload is (probably) still in flight. This is
+            // inherently timing-dependent for actually landing mid-flight, but the poisoning
+            // outcome below holds regardless of exactly when the abort happens, since `next()`
+            // never partially restores `iter`.
+            let mut fut = Box::pin(iter.next());
+            use std::future::Future;
+            use std::task::{Context, Poll};
+            let waker = futures_noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            let _ = fut.as_mut().poll(&mut cx); // poll once to kick off the offload, then abandon it
+            drop(fut);
+
+            // The iterator is now poisoned: every further call fails cleanly rather than hanging.
+            let res = iter.next().await;
+            assert!(
+                res.is_err(),
+                "expected poisoned iterator to error, got {:?}",
+                res
+            );
+            let res2 = iter.next().await;
+            assert!(res2.is_err(), "poisoning must be permanent, not one-shot");
+
+            drop(iter);
+            db.close().await.unwrap();
+        });
+    }
+
+    // Small constant mirroring the crate-private ITER_BATCH_SIZE, kept local to this test so it
+    // doesn't need to reach into `asyncdb::mod`'s private constant.
+    const ITER_BATCH_SIZE_FOR_TEST: usize = 32;
+
+    fn futures_noop_waker() -> std::task::Waker {
+        use std::task::{RawWaker, RawWakerVTable, Waker};
+        fn no_op(_: *const ()) {}
+        fn clone(_: *const ()) -> RawWaker {
+            raw_waker()
+        }
+        fn raw_waker() -> RawWaker {
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, no_op, no_op, no_op);
+            RawWaker::new(std::ptr::null(), &VTABLE)
+        }
+        unsafe { Waker::from_raw(raw_waker()) }
+    }
+
+    #[test]
     fn test_concurrent_gets_run_in_parallel() {
         // Many concurrent async gets over a populated DB all complete correctly, executing across
         // tokio's blocking pool rather than being serialized by a single database thread. Only

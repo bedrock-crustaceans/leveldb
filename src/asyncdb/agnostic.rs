@@ -29,6 +29,13 @@ struct BlockingPool {
     send: async_channel::Sender<Job>,
     recv: async_channel::Receiver<Job>,
     spawned: AtomicUsize,
+    // Sticky: set exactly once a `thread::Builder::spawn` call has actually succeeded, and never
+    // cleared afterwards. Unlike `spawned` (which is incremented as a *reservation* before the
+    // spawn attempt and decremented again if it fails), this is the only source of truth for "a
+    // worker really exists". Needed because, under concurrent first-time submitters, one caller's
+    // in-flight-but-not-yet-failed reservation could otherwise make `spawned` look nonzero to
+    // another caller that then wrongly concludes a worker exists.
+    any_spawned: std::sync::atomic::AtomicBool,
     max_threads: usize,
 }
 
@@ -43,17 +50,26 @@ impl BlockingPool {
             send,
             recv,
             spawned: AtomicUsize::new(0),
+            any_spawned: std::sync::atomic::AtomicBool::new(false),
             max_threads,
         }
     }
 
     /// Spawn one more detached worker thread if the cap allows. Workers exit when the job channel
     /// is closed and drained (i.e. when the last `AsyncDB` handle is gone).
-    fn maybe_spawn_worker(&self) {
+    ///
+    /// Returns `true` if it is safe to assume a submitted job will eventually be picked up: either
+    /// a worker has already been successfully spawned (by this call or an earlier one), or the cap
+    /// is reached and at least one prior spawn is confirmed to have succeeded. Returns `false`
+    /// otherwise -- including while the cap is reached but every reservation up to it is still
+    /// in-flight or has failed -- which is the signal for the submitter to not enqueue and wait,
+    /// since nothing may ever come along to drain the queue. This errs toward spurious rejection
+    /// over a silent hang.
+    fn maybe_spawn_worker(&self) -> bool {
         let mut cur = self.spawned.load(Ordering::Relaxed);
         loop {
             if cur >= self.max_threads {
-                return;
+                return self.any_spawned.load(Ordering::Relaxed);
             }
             match self.spawned.compare_exchange_weak(
                 cur,
@@ -88,12 +104,25 @@ impl BlockingPool {
         if spawn_result.is_err() {
             // Undo the reservation; a later submission may retry.
             self.spawned.fetch_sub(1, Ordering::Relaxed);
+            self.any_spawned.load(Ordering::Relaxed)
+        } else {
+            self.any_spawned.store(true, Ordering::Relaxed);
+            true
         }
     }
 
     /// Submit a job, spawning a worker if needed. The send future is executor-agnostic.
+    ///
+    /// If no worker has ever been successfully spawned and this call's own spawn attempt also
+    /// fails (e.g. the OS is out of threads), the job is rejected immediately instead of being
+    /// enqueued: with zero workers and no guarantee another submitter will ever come along to
+    /// retry the spawn, enqueueing it could wait on the channel forever.
     async fn submit(&self, job: Job) -> Result<()> {
-        self.maybe_spawn_worker();
+        if !self.maybe_spawn_worker() {
+            return Err(async_err(
+                "blocking pool has no workers and failed to spawn one",
+            ));
+        }
         self.send
             .send(job)
             .await
@@ -340,6 +369,48 @@ mod tests {
             }
             db.close().await.unwrap();
         });
+    }
+
+    #[test]
+    fn test_concurrent_drop_of_last_clones_is_sound() {
+        // Stress the `Arc::try_unwrap` race explicitly documented in `Drop for AsyncDB`: spawn many
+        // clones of the same AsyncDB and drop them all at (as close to) the same instant from
+        // separate OS threads. Exactly one dropper must observe `try_unwrap` succeed and hand the DB
+        // off to a detached teardown thread; every other dropper must take the cheap "still shared"
+        // path. If the reasoning in the Drop impl were wrong (e.g. a naive strong_count()==1 check
+        // instead of try_unwrap), two threads could race to decrement from count==2 and both think
+        // they're last, or — the more dangerous failure mode — DB::drop could run twice or run
+        // inline on a thread that expected it never would. This test doesn't assert on internal
+        // counters (they're private), but it does assert the *outcome*: this must never panic, hang,
+        // or double-free, across many repetitions, which is the only externally observable proxy for
+        // soundness available from outside the module.
+        for _ in 0..20 {
+            let db = new_db();
+            const N: usize = 8;
+            // N-1 extra clones plus the original `db` itself: N owners total, all dropped
+            // concurrently below so the *last* decrement (whichever thread wins it) is genuinely
+            // racing against the others, rather than the original outstanding in the main thread.
+            let clones: Vec<_> = (0..N - 1).map(|_| db.clone()).collect();
+            let barrier = Arc::new(std::sync::Barrier::new(N));
+            let mut handles = vec![];
+            for c in clones {
+                let barrier = barrier.clone();
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    drop(c);
+                }));
+            }
+            {
+                let barrier = barrier.clone();
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    drop(db);
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        }
     }
 
     #[test]

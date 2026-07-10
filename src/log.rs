@@ -725,6 +725,50 @@ mod tests {
     }
 
     #[test]
+    fn test_reader_with_offset_drops_full_record_starting_before_offset() {
+        // Regression/documentation test: this reader's `record_start_offset < self.initial_offset`
+        // check in `read_physical_record` discards ANY physical record (including FULL/FIRST)
+        // whose start precedes `initial_offset`, even when the block-boundary seek in
+        // `new_with_off` lands inside a record rather than exactly at its start. This matches
+        // upstream: the equivalent check runs unconditionally for every record type before the
+        // type is even inspected, so a FULL record starting before the requested offset is dropped
+        // there too. Pin this behavior so a future change doesn't silently alter it without a
+        // conscious decision. (This code path is not currently exercised by any production caller
+        // -- only `LogWriter::new_with_off` is used in db_impl.rs/version_set.rs.)
+        let records: Vec<&[u8]> = vec![b"first-record", b"second-record"];
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(records[0]).unwrap();
+        let first_record_start = 0usize;
+        let second_record_start = lw.current_block_offset;
+        lw.add_record(records[1]).unwrap();
+        let buf = lw.dst;
+
+        // Seek to a couple of bytes INTO the second record's header/payload (still within the
+        // same block as its start, so SkipToInitialBlock-equivalent logic lands in that block).
+        let mid_offset = second_record_start + 2;
+        assert!(mid_offset > second_record_start && mid_offset < lw.current_block_offset);
+        let mut lr = LogReader::new_with_off(Cursor::new(buf.clone()), true, mid_offset).unwrap();
+        let mut dst = Vec::new();
+        let mut recovered = Vec::new();
+        loop {
+            match lr.read(&mut dst) {
+                Ok(0) => break,
+                Ok(_) => recovered.push(dst.clone()),
+                Err(e) => panic!("unexpected error: {}", e),
+            }
+        }
+        // The second record's physical start (< mid_offset) is dropped by the initial-offset
+        // check, even though it's a FULL record within the same seeked-to block. Nothing is
+        // returned, matching upstream.
+        assert!(
+            recovered.is_empty(),
+            "expected the FULL record starting before initial_offset to be dropped, got {:?}",
+            recovered
+        );
+        let _ = first_record_start;
+    }
+
+    #[test]
     fn test_reader_with_offset_at_record_boundary() {
         // Write several records with default BLOCK_SIZE, note the byte offset of
         // each record boundary, then open a LogReader at that offset and verify

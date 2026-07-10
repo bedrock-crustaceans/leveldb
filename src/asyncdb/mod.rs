@@ -188,6 +188,16 @@ const ITER_BATCH_SIZE: usize = 32;
 ///
 /// Holding an `AsyncIter` keeps the database open (it holds an `AsyncDB` clone). Dropping it is
 /// non-blocking: the `DBIterator` merely releases its snapshot and shared version/table handles.
+///
+/// **Cancellation contract**: while a `next()` call has offloaded the cursor onto the blocking
+/// pool, dropping that call's future (e.g. via `tokio::time::timeout`, `select!`, or an explicit
+/// abort) before it resolves leaves the `AsyncIter` permanently unusable. The in-flight
+/// pool-thread work still runs to completion, but nothing is left to receive it, so the iterator
+/// state can't be restored. Every subsequent `next()` call on that same `AsyncIter` returns
+/// `Err`. This is a property of a value that must move to another thread and back to make
+/// progress: there is no partial/resumable state to fall back to. Callers who need to bound a
+/// `next()` call's latency must be prepared to discard the whole `AsyncIter` (not just retry
+/// `next()`) if the call is cancelled.
 pub struct AsyncIter {
     db: AsyncDB,
     // `Some` except transiently while a `next()` call has moved the iterator onto the pool. It is
@@ -206,6 +216,9 @@ pub struct AsyncIter {
 impl AsyncIter {
     /// Returns the next key/value pair in order, or `Ok(None)` when the iterator is exhausted.
     /// Returns `Err(_)` if the blocking-offload machinery fails (e.g. the pool has shut down).
+    ///
+    /// If this call's future is dropped before it resolves (cancellation), the `AsyncIter`
+    /// becomes permanently unusable -- see the cancellation contract on [`AsyncIter`] itself.
     pub async fn next(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         if let Some(kv) = self.buf.pop_front() {
             return Ok(Some(kv));

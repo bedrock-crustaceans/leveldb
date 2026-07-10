@@ -106,8 +106,8 @@ impl Cmp for DefaultCmp {
                 return result;
             }
         }
-        // Rare path
-        result.push(255);
+        // `a` is a run of 0xff bytes (or empty): it can't be shortened, so leave it unchanged
+        // rather than growing it.
         result
     }
 }
@@ -160,7 +160,8 @@ impl Cmp for InternalKeyCmp {
         // Only replace the key when the successor is both shorter AND still compares greater than
         // the original user key -- in that case retag it with the max sequence number (matching
         // find_shortest_sep's analogous guard above). Otherwise (e.g. the all-0xff case, where the
-        // successor is *longer*), leave the original internal key completely unchanged.
+        // key can't be shortened and comes back unchanged), leave the original internal key
+        // completely unchanged.
         let (_, _, key) = key_types::parse_internal_key(a);
         let succ: Vec<u8> = self.0.find_short_succ(key);
         if succ.len() < key.len() && self.0.cmp(key, &succ) == Ordering::Less {
@@ -264,10 +265,12 @@ mod tests {
             DefaultCmp.find_short_succ("zzzz".as_bytes()),
             "{".as_bytes()
         );
-        assert_eq!(DefaultCmp.find_short_succ(&[]), &[0xff]);
+        // A key that can't be shortened (empty, or a run of 0xff bytes) is left unchanged,
+        // matching the upstream comparator.
+        assert_eq!(DefaultCmp.find_short_succ(&[]), &[] as &[u8]);
         assert_eq!(
             DefaultCmp.find_short_succ(&[0xff, 0xff, 0xff]),
-            &[0xff, 0xff, 0xff, 0xff]
+            &[0xff, 0xff, 0xff]
         );
     }
 

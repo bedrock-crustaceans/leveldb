@@ -12,8 +12,11 @@ pub type BlockContents = Arc<Vec<u8>>;
 
 /// Decode a LEB128 varint into a usize from the front of `buf`, returning (value, bytes_consumed).
 /// Returns None if the varint is truncated (continuation bit set with no following byte) within
-/// `buf`. This is an inlined fast path replacing the generic `integer_encoding` decoder, which the
-/// profile showed at ~10% of read-path instructions; the common single-byte case is branch-light.
+/// `buf`, or if the decoded value doesn't fit in a `usize` (only reachable on 32-bit targets, where
+/// silently truncating a value from a larger/corrupt block would produce a wrong offset instead of
+/// failing). This is an inlined fast path replacing the generic `integer_encoding` decoder, which
+/// the profile showed at ~10% of read-path instructions; the common single-byte case is
+/// branch-light.
 #[inline(always)]
 fn decode_varint_usize(buf: &[u8]) -> Option<(usize, usize)> {
     let mut result: u64 = 0;
@@ -24,7 +27,7 @@ fn decode_varint_usize(buf: &[u8]) -> Option<(usize, usize)> {
         result |= ((b & 0x7f) as u64) << shift;
         i += 1;
         if b & 0x80 == 0 {
-            return Some((result as usize, i));
+            return usize::try_from(result).ok().map(|v| (v, i));
         }
         shift += 7;
         if shift >= 64 {

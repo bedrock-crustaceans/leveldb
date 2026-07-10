@@ -291,7 +291,7 @@ impl InnerSkipMap {
     fn contains(&self, key: &[u8]) -> bool {
         let x = self.find_greater_or_equal(key);
         // SAFETY: `x`, if non-null, is a valid published node.
-        !x.is_null() && unsafe { &*x }.key.starts_with(key)
+        !x.is_null() && unsafe { &*x }.key.as_ref() == key
     }
 
     /// Returns the node with key or the next greater one.
@@ -1031,6 +1031,88 @@ pub mod tests {
     // Single writer thread + 3 concurrent reader threads, no locking on the read
     // path beyond the harness's own atomics. Run 3 times for stability, as with
     // any concurrency stress test.
+    /// Exercises the (undocumented but mutex-guaranteed) case of *multiple concurrent writer
+    /// threads* calling `insert` on the same `SkipMap`, interleaved with concurrent lock-free
+    /// readers. The memtable itself never does this (writes are serialized upstream by the DB's
+    /// core lock), but `SkipMap::insert` takes `&self` and is exposed on a `Clone`-able handle, so
+    /// nothing at the type level stops a caller from doing this; the internal `writer: Mutex<StdRng>`
+    /// must serialize such racing inserts without losing or corrupting nodes. Each writer thread
+    /// inserts a disjoint key range so the final contents are fully predictable.
+    #[test]
+    fn test_skipmap_concurrent_multi_writer() {
+        use std::sync::atomic::{AtomicBool, Ordering as O};
+        use std::thread;
+
+        let skm = SkipMap::new(options::for_test().cmp);
+        let writers = 4u32;
+        let per_writer = 5_000u32;
+        let done = Arc::new(AtomicBool::new(false));
+
+        // Concurrent lock-free readers running throughout the multi-writer insert phase.
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let skm = skm.clone();
+            let done = done.clone();
+            readers.push(thread::spawn(move || {
+                let cmp = options::for_test().cmp;
+                while !done.load(O::Relaxed) {
+                    let mut it = skm.iter();
+                    let mut last: Option<Vec<u8>> = None;
+                    while it.advance() {
+                        let (k, _) = it.current().unwrap();
+                        assert!(!k.is_empty());
+                        if let Some(prev) = &last {
+                            assert_eq!(
+                                cmp.cmp(prev, &k),
+                                Ordering::Less,
+                                "reader saw keys out of order under concurrent multi-writer insert"
+                            );
+                        }
+                        last = Some(k);
+                    }
+                }
+            }));
+        }
+
+        // `writers` threads each insert a disjoint key range (encoded so ranges never overlap
+        // and there are no duplicate keys across threads, satisfying SkipMap::insert's no-dupes
+        // requirement) via the *same* SkipMap handle, racing on the internal writer mutex.
+        let mut writer_handles = Vec::new();
+        for w in 0..writers {
+            let skm = skm.clone();
+            writer_handles.push(thread::spawn(move || {
+                for i in 0..per_writer {
+                    let key = w * per_writer + i;
+                    skm.insert(key.to_be_bytes().to_vec(), b"val".to_vec());
+                }
+            }));
+        }
+        for h in writer_handles {
+            h.join().expect("writer thread panicked");
+        }
+        done.store(true, O::Relaxed);
+        for r in readers {
+            r.join().expect("reader thread panicked");
+        }
+
+        // No node was lost or duplicated despite the racing inserts, and the final chain is
+        // sorted and complete.
+        let total = (writers * per_writer) as usize;
+        assert_eq!(skm.len(), total);
+        let mut it = skm.iter();
+        let mut count = 0usize;
+        let mut last: Option<Vec<u8>> = None;
+        while it.advance() {
+            let (k, _) = it.current().unwrap();
+            if let Some(prev) = &last {
+                assert!(prev < &k, "final chain not sorted / has a duplicate");
+            }
+            last = Some(k);
+            count += 1;
+        }
+        assert_eq!(count, total);
+    }
+
     #[test]
     fn test_cpp_port_skiplist_concurrent_threads() {
         use concurrent_test_harness::ConcurrentTest;
