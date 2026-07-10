@@ -2,12 +2,12 @@
 //! read-through cache, meaning that non-present tables are read from disk and cached before being
 //! returned.
 
+use crate::options::Options;
 use crate::table::block::Block;
+use crate::table::table_reader::Table;
 use crate::util::cache::{self, Cache};
 use crate::util::error::{err, Result, StatusCode};
 use crate::util::key_types::InternalKey;
-use crate::options::Options;
-use crate::table::table_reader::Table;
 use crate::util::types::{FileNum, Shared};
 
 use integer_encoding::FixedIntWriter;
@@ -117,10 +117,10 @@ impl TableCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::cache;
     use crate::env::mem_env::MemEnv;
     use crate::options;
     use crate::table::table_builder::TableBuilder;
+    use crate::util::cache;
     use crate::util::test_util::LdbIteratorIter;
     use crate::util::types::share;
 

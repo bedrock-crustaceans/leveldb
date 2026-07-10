@@ -268,7 +268,6 @@ impl BlockIter {
                 .extend_from_slice(&block_slice_ref[off..off + non_shared]);
         }
     }
-
 }
 
 impl LdbIterator for BlockIter {
@@ -439,8 +438,8 @@ impl LdbIterator for BlockIter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::table::block_builder::BlockBuilder;
     use crate::options;
+    use crate::table::block_builder::BlockBuilder;
     use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
     use crate::util::types::{current_key_val, LdbIterator};
 
@@ -809,8 +808,8 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     use super::*;
-    use crate::table::block_builder::BlockBuilder;
     use crate::options;
+    use crate::table::block_builder::BlockBuilder;
     use crate::util::types::LdbIterator;
     use proptest::prelude::*;
 

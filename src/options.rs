@@ -1,11 +1,11 @@
-use crate::util::cmp::{Cmp, DefaultCmp};
-use crate::util::compressor::{self, Compressor, CompressorId};
-use crate::env::Env;
 use crate::db::infolog::{self, Logger};
 use crate::env::mem_env::MemEnv;
+use crate::env::Env;
+use crate::table::filter;
+use crate::util::cmp::{Cmp, DefaultCmp};
+use crate::util::compressor::{self, Compressor, CompressorId};
 use crate::util::types::{share, Shared};
 use crate::Result;
-use crate::table::filter;
 use crate::{Status, StatusCode};
 
 use std::default::Default;

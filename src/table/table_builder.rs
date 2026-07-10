@@ -1,15 +1,15 @@
+use crate::log::mask_crc;
+use crate::options::Options;
 use crate::table::block::BlockContents;
 use crate::table::block_builder::BlockBuilder;
 use crate::table::blockhandle::BlockHandle;
+use crate::table::filter::{InternalFilterPolicy, NoFilterPolicy};
+use crate::table::filter_block::FilterBlockBuilder;
 use crate::util::cmp::InternalKeyCmp;
 use crate::util::compressor::{self, Compressor, CompressorId};
 use crate::util::crc;
 use crate::util::error::{err, Result, StatusCode};
-use crate::table::filter::{InternalFilterPolicy, NoFilterPolicy};
-use crate::table::filter_block::FilterBlockBuilder;
 use crate::util::key_types::InternalKey;
-use crate::log::mask_crc;
-use crate::options::Options;
 
 use std::cmp::Ordering;
 use std::io::Write;
@@ -318,8 +318,8 @@ impl<Dst: Write> TableBuilder<Dst> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::table::blockhandle::BlockHandle;
     use crate::options;
+    use crate::table::blockhandle::BlockHandle;
 
     #[test]
     fn test_footer() {

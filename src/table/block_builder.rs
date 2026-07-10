@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
-use crate::table::block::BlockContents;
 use crate::options::Options;
+use crate::table::block::BlockContents;
 
 use integer_encoding::{FixedIntWriter, VarIntWriter};
 use std::sync::Arc;

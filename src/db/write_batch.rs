@@ -1,7 +1,7 @@
-use crate::util::error::{err, Result, StatusCode};
-use crate::integer_encoding::{FixedInt, VarInt, VarIntWriter};
-use crate::util::key_types::ValueType;
 use crate::db::memtable::MemTable;
+use crate::integer_encoding::{FixedInt, VarInt, VarIntWriter};
+use crate::util::error::{err, Result, StatusCode};
+use crate::util::key_types::ValueType;
 use crate::util::types::SequenceNumber;
 
 use std::io::Write;
