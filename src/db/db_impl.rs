@@ -122,12 +122,21 @@ struct DbCore {
     /// thread prioritizes it (after any memtable flush) and advances `begin`/`level` piece by piece
     /// until `done`.
     manual: Option<ManualCompaction>,
+    /// Monotonic source of unique ids stamped onto each `ManualCompaction` request. Lets a
+    /// `compact_range` caller tell ITS OWN installed request apart from a later caller's (mirrors
+    /// the request-identity check the original uses on its single manual-compaction slot), so a
+    /// caller only ever observes/clears its own request and never clobbers a concurrent one.
+    next_manual_id: u64,
 }
 
 /// A manual range-compaction request submitted by `compact_range` and serviced by the background
 /// thread. `begin` carries across pieces AND across levels (not reset between levels), so
 /// file-number allocation order is preserved. `begin`/`end` are encoded internal keys.
 struct ManualCompaction {
+    /// Unique per-request identity (see `DbCore::next_manual_id`). Used by `compact_range` in
+    /// Background mode to recognize its own installed request and to clear the slot only when it
+    /// still holds that request.
+    id: u64,
     level: usize,
     max_level: usize,
     begin: Vec<u8>,
@@ -343,6 +352,7 @@ impl DBInner {
                 shutting_down: false,
                 bg_error: None,
                 manual: None,
+                next_manual_id: 0,
             }),
             write_cv: Condvar::new(),
             bg_cv: Condvar::new(),
@@ -643,7 +653,14 @@ impl DBInner {
 
     /// release_lock releases the lock file, if it's currently held.
     fn release_lock(&self) -> Result<()> {
-        let l = self.core.lock().unwrap().file_lock.take();
+        // Runs on the Drop/close teardown path: recover a poisoned guard rather than panicking, so
+        // a prior panic-under-lock cannot escalate into a double-panic/abort during teardown.
+        let l = self
+            .core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .file_lock
+            .take();
         if let Some(l) = l {
             self.opt.env.unlock(l)
         } else {
@@ -740,7 +757,8 @@ impl DBInner {
             drop(core);
 
             let wal_bytes = group.encode_with_seq(seq_start);
-            status = self.append_to_log(&wal_bytes, sync);
+            let (append_status, sync_error) = self.append_to_log(&wal_bytes, sync);
+            status = append_status;
             if status.is_ok() {
                 // WAL-before-memtable: the record is durable (or at least buffered/fsynced) before
                 // it becomes visible.
@@ -748,6 +766,12 @@ impl DBInner {
             }
 
             core = self.core.lock().unwrap();
+            if sync_error {
+                // A WAL fsync failed: the on-disk log state is indeterminate, so poison the DB the
+                // way the original does -- every subsequent write then fails
+                // fast rather than trusting a WAL that may or may not contain this record.
+                self.record_background_error(&mut core, status.clone().unwrap_err());
+            }
             if status.is_ok() {
                 // Advance last_seq ONLY after the whole group is in the memtable, and under the core
                 // lock, so a concurrent reader capturing last_seq never observes half a group.
@@ -843,16 +867,26 @@ impl DBInner {
     /// append_to_log writes `bytes` to the WAL and, when `sync` is set, fsyncs it. Called by the
     /// front writer with the CORE lock released; the log's own mutex (uncontended, since only the
     /// front writer touches the log) provides exclusion.
-    fn append_to_log(&self, bytes: &[u8], sync: bool) -> Result<()> {
+    ///
+    /// The returned bool distinguishes a SYNC failure from an append failure: a failed `sync()`
+    /// leaves the on-disk WAL state indeterminate (the just-added record may or may not survive a
+    /// reopen), so the original poisons the whole DB via its background-error latch. The caller uses the
+    /// flag to route a sync fault through the background-error latch. A plain add_record failure
+    /// (bool = false) surfaces to just this write.
+    fn append_to_log(&self, bytes: &[u8], sync: bool) -> (Result<()>, bool) {
         let mut ls = self.log.lock().unwrap();
         let log = ls.log.as_mut().expect("write() without an open log");
-        log.add_record(bytes)?;
+        if let Err(e) = log.add_record(bytes) {
+            return (Err(e), false);
+        }
         if sync {
             // A sync write must be durable before we acknowledge it: flush the buffer into the file
-            // and fsync.
-            log.sync()?;
+            // and fsync. A failure here poisons the DB (indeterminate WAL state).
+            if let Err(e) = log.sync() {
+                return (Err(e), true);
+            }
         }
-        Ok(())
+        (Ok(()), false)
     }
 
     /// force_memtable_compaction rotates the current memtable and compacts it, taking a turn as
@@ -897,7 +931,9 @@ impl DBInner {
     /// does NOT compact the memtable, so data written since the last L0 flush stays recoverable only
     /// via the WAL. Used by `Drop` and by tests that specifically exercise WAL recovery.
     fn flush_wal(&self) -> Result<()> {
-        let mut ls = self.log.lock().unwrap();
+        // Also on the Drop teardown path: tolerate a poisoned `log` mutex so teardown never
+        // double-panics.
+        let mut ls = self.log.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref mut log) = ls.log.as_mut() {
             log.flush()?;
         }
@@ -1267,7 +1303,7 @@ impl DBInner {
                 continue;
             }
 
-            if !force && core.mem.approx_mem_usage() < self.opt.write_buffer_size
+            if !force && core.mem.approx_mem_usage() <= self.opt.write_buffer_size
                 || core.mem.len() == 0
             {
                 // There is room in the current memtable (or it is empty). An empty memtable is never
@@ -1788,7 +1824,10 @@ impl DBInner {
             // background_compaction rounds until it flushes any `imm` and reports the manual done.
             let core = self.core.lock().unwrap();
             let mut core = self.acquire_driver_lease(core);
+            let id = core.next_manual_id;
+            core.next_manual_id = core.next_manual_id.wrapping_add(1);
             core.manual = Some(ManualCompaction {
+                id,
                 level: 0,
                 max_level,
                 begin: ifrom,
@@ -1819,34 +1858,57 @@ impl DBInner {
         }
 
         let mut core = self.core.lock().unwrap();
-        core.manual = Some(ManualCompaction {
-            level: 0,
-            max_level,
-            begin: ifrom,
-            end: iend,
-            done: false,
-        });
-        self.maybe_schedule_compaction(&mut core);
+        // The single `core.manual` slot must be shared by concurrent callers. Mirror the
+        // original: WAIT until the slot is free (idle) before installing our own request,
+        // and only ever clear the slot when it still holds OUR request (request-identity check via
+        // `id`). Blindly clobbering or clearing would let a second caller either overwrite the
+        // first's in-flight request or return Ok() while its own range was never compacted.
+        let my_id = core.next_manual_id;
+        core.next_manual_id = core.next_manual_id.wrapping_add(1);
 
-        // Wait until the background thread has driven the manual compaction to completion.
-        loop {
+        let result = loop {
             if let Some(e) = &core.bg_error {
-                let e = e.clone();
-                core.manual = None;
-                return Err(e);
+                break Err(e.clone());
             }
             if core.shutting_down {
-                core.manual = None;
-                return err(StatusCode::IOError, "database is shutting down");
+                break err(StatusCode::IOError, "database is shutting down");
             }
-            let done = core.manual.as_ref().map_or(true, |m| m.done);
-            if done {
-                break;
+            match core.manual.as_ref() {
+                // Our request is installed and the background thread reported it done.
+                Some(m) if m.id == my_id => {
+                    if m.done {
+                        break Ok(());
+                    }
+                    // Ours is still running; wait for the background thread to make progress.
+                    core = self.bg_cv.wait(core).unwrap();
+                }
+                // The slot is idle: install our request and kick the background thread.
+                None => {
+                    core.manual = Some(ManualCompaction {
+                        id: my_id,
+                        level: 0,
+                        max_level,
+                        begin: ifrom.clone(),
+                        end: iend.clone(),
+                        done: false,
+                    });
+                    self.maybe_schedule_compaction(&mut core);
+                }
+                // Another caller's request occupies the slot; wait for it to free.
+                Some(_) => {
+                    core = self.bg_cv.wait(core).unwrap();
+                }
             }
-            core = self.bg_cv.wait(core).unwrap();
+        };
+
+        // Clear the slot only if it still holds OUR request, then wake the next waiting caller so
+        // it can install its own. If we aborted on bg_error/shutdown before ever installing (or the
+        // slot now belongs to someone else), leave it untouched for its owner to clear.
+        if core.manual.as_ref().map_or(false, |m| m.id == my_id) {
+            core.manual = None;
+            self.bg_cv.notify_all();
         }
-        core.manual = None;
-        Ok(())
+        result
     }
 
     /// maybe_compact runs pending compaction work to quiescence: it flushes the immutable memtable
@@ -2276,7 +2338,10 @@ impl Drop for DB {
         // long compaction (do_compaction_work bg check), so the join never waits behind a huge
         // compaction.
         {
-            let mut core = self.inner.core.lock().unwrap();
+            // Teardown must not double-panic: if another thread panicked while holding `core`, the
+            // mutex is poisoned. Recover the guard (into_inner) instead of unwrapping, so Drop can
+            // still signal shutdown rather than turning a prior panic into a process abort.
+            let mut core = self.inner.core.lock().unwrap_or_else(|e| e.into_inner());
             core.shutting_down = true;
         }
         self.inner.bg_cv.notify_all();
@@ -4392,6 +4457,149 @@ mod tests {
         assert_eq!(r.unwrap_err().code, StatusCode::IOError);
     }
 
+    // A WAL fsync failure leaves the on-disk log state indeterminate (the just-appended record may
+    // or may not survive a reopen). Like the original -- which latches a background error on a
+    // failed WAL sync -- it must POISON the DB:
+    // the failing sync write returns an error AND every subsequent write fails fast on the latched
+    // bg_error, even after the underlying fault clears. Injected through a wrapper Env whose
+    // WritableFile::sync() fails while armed.
+    #[test]
+    fn test_db_impl_wal_sync_failure_poisons_db() {
+        use crate::env::RandomAccess;
+        use std::io::{Read, Write};
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SyncFaultFile {
+            inner: Box<dyn WritableFile + Send + Sync>,
+            armed: Arc<AtomicBool>,
+        }
+        impl Write for SyncFaultFile {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.inner.write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.inner.flush()
+            }
+        }
+        impl WritableFile for SyncFaultFile {
+            fn sync(&mut self) -> Result<()> {
+                if self.armed.load(Ordering::SeqCst) {
+                    return err(StatusCode::IOError, "injected WAL sync fault");
+                }
+                self.inner.sync()
+            }
+        }
+
+        struct SyncFaultEnv {
+            inner: Arc<dyn Env + Send + Sync>,
+            armed: Arc<AtomicBool>,
+        }
+        impl Env for SyncFaultEnv {
+            fn open_sequential_file(&self, p: &Path) -> Result<Box<dyn Read + Send>> {
+                self.inner.open_sequential_file(p)
+            }
+            fn open_random_access_file(
+                &self,
+                p: &Path,
+            ) -> Result<Box<dyn RandomAccess + Send + Sync>> {
+                self.inner.open_random_access_file(p)
+            }
+            fn open_writable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
+                let f = self.inner.open_writable_file(p)?;
+                Ok(Box::new(SyncFaultFile {
+                    inner: f,
+                    armed: self.armed.clone(),
+                }))
+            }
+            fn open_appendable_file(
+                &self,
+                p: &Path,
+            ) -> Result<Box<dyn WritableFile + Send + Sync>> {
+                let f = self.inner.open_appendable_file(p)?;
+                Ok(Box::new(SyncFaultFile {
+                    inner: f,
+                    armed: self.armed.clone(),
+                }))
+            }
+            fn exists(&self, p: &Path) -> Result<bool> {
+                self.inner.exists(p)
+            }
+            fn children(&self, p: &Path) -> Result<Vec<PathBuf>> {
+                self.inner.children(p)
+            }
+            fn size_of(&self, p: &Path) -> Result<usize> {
+                self.inner.size_of(p)
+            }
+            fn delete(&self, p: &Path) -> Result<()> {
+                self.inner.delete(p)
+            }
+            fn mkdir(&self, p: &Path) -> Result<()> {
+                self.inner.mkdir(p)
+            }
+            fn rmdir(&self, p: &Path) -> Result<()> {
+                self.inner.rmdir(p)
+            }
+            fn rename(&self, a: &Path, b: &Path) -> Result<()> {
+                self.inner.rename(a, b)
+            }
+            fn sync_directory(&self, p: &Path) -> Result<()> {
+                self.inner.sync_directory(p)
+            }
+            fn lock(&self, p: &Path) -> Result<FileLock> {
+                self.inner.lock(p)
+            }
+            fn unlock(&self, l: FileLock) -> Result<()> {
+                self.inner.unlock(l)
+            }
+            fn new_logger(&self, p: &Path) -> Result<crate::env::Logger> {
+                self.inner.new_logger(p)
+            }
+            fn micros(&self) -> u64 {
+                self.inner.micros()
+            }
+            fn sleep_for(&self, micros: u32) {
+                self.inner.sleep_for(micros)
+            }
+        }
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let mut opt = options::for_test();
+        opt.env = Arc::new(SyncFaultEnv {
+            inner: Arc::new(MemEnv::new()),
+            armed: armed.clone(),
+        });
+        let db = DB::open("wal_sync_fault", opt).unwrap();
+
+        // A sync write succeeds while the fault is disarmed.
+        let mut wb = WriteBatch::new();
+        wb.put(b"a", b"1");
+        db.write(wb, true).unwrap();
+
+        // Arm the fault: the next sync write's WAL fsync fails, so the write returns an error.
+        armed.store(true, Ordering::SeqCst);
+        let mut wb = WriteBatch::new();
+        wb.put(b"b", b"2");
+        let r = db.write(wb, true);
+        assert!(
+            r.is_err(),
+            "a sync write must fail when the WAL fsync fails"
+        );
+        assert_eq!(r.unwrap_err().code, StatusCode::IOError);
+
+        // Disarm the fault -- sync() would now succeed -- but the DB must STAY poisoned: a WAL sync
+        // failure latches bg_error, so every later write (even a non-sync one) fails fast.
+        armed.store(false, Ordering::SeqCst);
+        let mut wb = WriteBatch::new();
+        wb.put(b"c", b"3");
+        let r2 = db.write(wb, false);
+        assert!(
+            r2.is_err(),
+            "DB must stay poisoned after a WAL sync failure (bg_error latched)"
+        );
+        assert_eq!(r2.unwrap_err().code, StatusCode::IOError);
+    }
+
     // Dropping the DB while background compaction work is pending/active must not hang. This fills
     // aggressively to keep the background thread busy, then drops immediately. The drop joins the
     // background thread, which re-checks shutting_down after every wait and inside long
@@ -4711,6 +4919,74 @@ mod tests {
                 k
             );
         }
+    }
+
+    // ---- concurrent compact_range() in Background mode ----------------------------------------
+
+    // REGRESSION (now fixed): two concurrent compact_range() calls in Background mode share a
+    // single `DbCore::manual` slot. The old code blindly overwrote it on install and blindly
+    // cleared it on exit, so a second caller could clobber `core.manual` with its own request
+    // before the background thread serviced the first one; the first caller's wait loop then
+    // observed the SECOND request's `done` flag and returned `Ok(())` even though its own range was
+    // never compacted. The fix mirrors the original: a caller WAITS until the slot is
+    // idle before installing, stamps its request with a unique `id`, and only clears the slot when
+    // it still holds THAT request (request-identity check). This serializes concurrent callers so
+    // every requested range is fully compacted.
+    //
+    // Uses the standard `build_db()` fixture (2 overlapping L0 files spanning "aaa".."bba", plus
+    // L1/L2 files further out) and fires two compact_range() calls from a Barrier: one covering
+    // the L0 range, one covering a disjoint L1-only range ("daa".."dba", which never touches L0).
+    // Both calls must return Ok AND both ranges must be fully compacted, so L0 ends empty. Because
+    // the fix serializes the two requests (whichever installs first runs to completion before the
+    // other installs), the outcome is the same under every interleaving -- the test is
+    // deterministic.
+    #[test]
+    fn test_db_impl_concurrent_compact_range_background() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let (db, _opt) = build_db();
+        assert!(db.bg_thread.is_some(), "build_db uses Background mode");
+        assert_eq!(
+            2,
+            db.vset
+                .read()
+                .unwrap()
+                .current()
+                .read()
+                .unwrap()
+                .num_level_files(0),
+            "fixture should start with exactly the 2 known L0 files"
+        );
+
+        let db = Arc::new(db);
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        // Range A overlaps both L0 files; Range B is disjoint, L1-only (see make_version()).
+        for (lo, hi) in [(&b"aaa"[..], &b"bba"[..]), (&b"daa"[..], &b"dba"[..])] {
+            let db = Arc::clone(&db);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                db.compact_range(lo, hi)
+            }));
+        }
+        for h in handles {
+            h.join().expect("compact_range thread panicked").unwrap();
+        }
+
+        assert_eq!(
+            0,
+            db.vset
+                .read()
+                .unwrap()
+                .current()
+                .read()
+                .unwrap()
+                .num_level_files(0),
+            "both compact_range calls reported success, but the L0-overlapping range's files \
+             were never compacted away -- core.manual was clobbered by the concurrent caller"
+        );
     }
 
     // Filename construction for this module's private log_file_name/lock_file_name helpers;
