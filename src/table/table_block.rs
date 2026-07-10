@@ -1,13 +1,13 @@
-use crate::table::block::Block;
-use crate::table::blockhandle::BlockHandle;
-use crate::util::crc;
 use crate::env::RandomAccess;
-use crate::util::error::{err, Result, StatusCode};
-use crate::table::filter;
-use crate::table::filter_block::FilterBlockReader;
 use crate::log::unmask_crc;
 use crate::options::Options;
+use crate::table::block::Block;
+use crate::table::blockhandle::BlockHandle;
+use crate::table::filter;
+use crate::table::filter_block::FilterBlockReader;
 use crate::table::table_builder;
+use crate::util::crc;
+use crate::util::error::{err, Result, StatusCode};
 
 use integer_encoding::FixedInt;
 use std::sync::Arc;
@@ -44,15 +44,41 @@ pub fn read_filter_block(
 /// Reads a table block from a random-access source.
 /// A table block consists of [bytes..., compress (1B), checksum (4B)]; the handle only refers to
 /// the location and length of [bytes...].
+///
+/// `source_size` is the total size of the underlying file/buffer; it bounds the handle so a
+/// corrupt (but non-overflowing) size can't trigger an unbounded allocation before the
+/// short-read check below ever runs.
 pub fn read_table_block(
     opt: Options,
     f: &dyn RandomAccess,
     location: &BlockHandle,
+    source_size: usize,
 ) -> Result<Block> {
     let data_size = location.size();
     let trailer_size =
         table_builder::TABLE_BLOCK_COMPRESS_LEN + table_builder::TABLE_BLOCK_CKSUM_LEN;
-    let total_read_size = data_size + trailer_size;
+    let total_read_size = match data_size.checked_add(trailer_size) {
+        Some(sz) => sz,
+        None => {
+            return err(
+                StatusCode::Corruption,
+                &format!("block handle size overflow at offset {}", location.offset()),
+            )
+        }
+    };
+    match location.offset().checked_add(total_read_size) {
+        Some(end) if end <= source_size => {}
+        _ => {
+            return err(
+                StatusCode::Corruption,
+                &format!(
+                    "block handle at offset {} with size {} extends past the end of the source",
+                    location.offset(),
+                    data_size
+                ),
+            )
+        }
+    }
 
     let mut combined_buf = vec![0; total_read_size];
     let bytes_read = f.read_at(location.offset(), &mut combined_buf)?;
@@ -101,4 +127,52 @@ fn verify_table_block(data: &[u8], compression: u8, want: u32) -> bool {
     digest.update(data);
     digest.update(&[compression; 1]);
     digest.finalize() == want
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options;
+    use crate::table::blockhandle::BlockHandle;
+
+    // A corrupt on-disk footer/index/metaindex entry can claim a `BlockHandle` size near
+    // `usize::MAX`. `read_table_block` must reject this with `Err(Corruption)` rather than
+    // overflowing the `data_size + trailer_size` addition (panicking in debug, wrapping silently
+    // in release and then slicing out of bounds).
+    #[test]
+    fn test_read_table_block_huge_size_errors() {
+        let backing: Vec<u8> = vec![0u8; 64];
+        let opt = options::for_test();
+        // A BlockHandle whose size is astronomically large, as if decoded from a corrupt footer
+        // or index entry.
+        let handle = BlockHandle::new(0, usize::MAX - 2);
+
+        let res = read_table_block(
+            opt,
+            &backing as &dyn crate::env::RandomAccess,
+            &handle,
+            backing.len(),
+        );
+        assert!(res.is_err());
+    }
+
+    // A corrupt handle can also claim a size that is large but doesn't overflow the
+    // `data_size + trailer_size` addition; it must still be rejected up front instead of driving
+    // an unbounded allocation (which would abort the process rather than return an error) or
+    // slicing past the actual source length.
+    #[test]
+    fn test_read_table_block_oversize_non_overflowing_errors() {
+        let backing: Vec<u8> = vec![0u8; 64];
+        let opt = options::for_test();
+        // Doesn't overflow when adding the trailer size, but is far larger than `backing`.
+        let handle = BlockHandle::new(0, 10_000_000_000);
+
+        let res = read_table_block(
+            opt,
+            &backing as &dyn crate::env::RandomAccess,
+            &handle,
+            backing.len(),
+        );
+        assert!(res.is_err());
+    }
 }

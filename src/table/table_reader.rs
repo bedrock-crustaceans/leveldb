@@ -1,15 +1,15 @@
+use crate::env::RandomAccess;
+use crate::options::Options;
 use crate::table::block::{Block, BlockIter};
 use crate::table::blockhandle::BlockHandle;
-use crate::util::cache::{self, Cache};
-use crate::util::cmp::InternalKeyCmp;
-use crate::env::RandomAccess;
-use crate::util::error::{self, err, Result};
 use crate::table::filter;
 use crate::table::filter_block::FilterBlockReader;
-use crate::util::key_types::InternalKey;
-use crate::options::Options;
 use crate::table::table_block;
 use crate::table::table_builder::{self, Footer};
+use crate::util::cache::{self, Cache};
+use crate::util::cmp::InternalKeyCmp;
+use crate::util::error::{self, err, Result};
+use crate::util::key_types::InternalKey;
 use crate::util::types::{current_key_val, LdbIterator, Shared};
 
 use std::cmp::Ordering;
@@ -53,7 +53,7 @@ impl Table {
         size: usize,
     ) -> Result<Table> {
         let footer = read_footer(&*file, size)?;
-        let indexblock = table_block::read_table_block(opt.clone(), &*file, &footer.index)?;
+        let indexblock = table_block::read_table_block(opt.clone(), &*file, &footer.index, size)?;
         // The metaindex block's keys are raw strings ("filter.<name>"), NOT internal keys, and
         // must always be compared bytewise regardless of the table's comparator. Reading it with
         // the table's InternalKeyCmp would strip the last 8 bytes as a fake tag and feed the rest
@@ -63,7 +63,8 @@ impl Table {
             cmp: Arc::new(crate::util::cmp::DefaultCmp),
             ..opt.clone()
         };
-        let metaindexblock = table_block::read_table_block(metaopt, &*file, &footer.meta_index)?;
+        let metaindexblock =
+            table_block::read_table_block(metaopt, &*file, &footer.meta_index, size)?;
 
         let filter_block_reader = Table::read_filter_block(&metaindexblock, &*file, &opt)?;
         let cache_id = block_cache.write().unwrap().new_cache_id();
@@ -150,7 +151,8 @@ impl Table {
             return Ok(block.clone());
         }
 
-        let b = table_block::read_table_block(self.opt.clone(), &*self.file, location)?;
+        let b =
+            table_block::read_table_block(self.opt.clone(), &*self.file, location, self.file_size)?;
 
         // insert a cheap copy (Rc). Charge the block its byte size.
         let charge = b.len();
@@ -214,7 +216,15 @@ impl Table {
         let handle;
         if let Some((last_in_block, h)) = current_key_val(&index_iter) {
             if self.opt.cmp.cmp(key, &last_in_block) != Ordering::Greater {
-                handle = BlockHandle::decode(&h).unwrap().0;
+                handle = match BlockHandle::decode(&h) {
+                    Some((h, _)) => h,
+                    None => {
+                        return err(
+                            error::StatusCode::Corruption,
+                            &format!("Couldn't decode corrupt blockhandle {:?}", &h),
+                        )
+                    }
+                };
             } else {
                 return Ok(None);
             }
@@ -412,13 +422,13 @@ impl LdbIterator for TableIterator {
 
 #[cfg(test)]
 mod tests {
-    use crate::util::compressor::CompressorId;
+    use crate::table::block;
     use crate::table::filter::BloomPolicy;
-    use crate::util::key_types::LookupKey;
     use crate::table::table_builder::TableBuilder;
+    use crate::util::compressor::CompressorId;
+    use crate::util::key_types::LookupKey;
     use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
     use crate::util::types::{current_key_val, share, LdbIterator};
-    use crate::table::block;
     use crate::{compressor, options};
 
     use super::*;
@@ -590,6 +600,30 @@ mod tests {
         // Must fall back to the metaindex offset rather than panicking on the corrupt handle.
         let fallback = table.footer.meta_index.offset();
         assert_eq!(table.approx_offset_of(b"abc"), fallback);
+    }
+
+    // Like `approx_offset_of` and `TableIterator::load_block`, `Table::get` must handle a
+    // non-decodable index-block BlockHandle gracefully rather than panicking: a corrupt on-disk
+    // index block whose entry value isn't a valid varint-encoded BlockHandle should surface as
+    // `Result::Err(Corruption)`.
+    #[test]
+    fn test_table_get_corrupt_index_errors() {
+        use crate::table::block_builder::BlockBuilder;
+
+        let (src, size) = build_table(build_data());
+        let bc = share(Cache::new(128));
+        let mut opt = options::for_test();
+        opt.block_size = 32;
+        let mut table = Table::new_raw(opt.clone(), bc, wrap_buffer(src), size).unwrap();
+
+        // Same corruption as `test_table_approx_offset_corrupt_index`: an index entry whose value
+        // is an unterminated varint, i.e. not a decodable BlockHandle.
+        let mut bb = BlockBuilder::new(opt.clone());
+        bb.add(b"zzz", &[0xff]);
+        let corrupt_index = block::Block::new(opt, bb.finish().into());
+        table.indexblock = corrupt_index;
+
+        assert!(table.get(b"abc").is_err());
     }
 
     #[test]
@@ -924,8 +958,12 @@ mod tests {
         let mut opt_verify = options::for_test();
         assert!(opt_verify.verify_checksums);
         opt_verify.compressor = compressor::SnappyCompressor::ID;
-        let res =
-            table_block::read_table_block(opt_verify, &src as &dyn RandomAccess, &index_handle);
+        let res = table_block::read_table_block(
+            opt_verify,
+            &src as &dyn RandomAccess,
+            &index_handle,
+            size,
+        );
         match res {
             Err(s) => assert_eq!(s.code, StatusCode::Corruption),
             Ok(_) => panic!("expected Corruption with verify_checksums enabled"),
@@ -935,8 +973,12 @@ mod tests {
         let mut opt_noverify = options::for_test();
         opt_noverify.verify_checksums = false;
         opt_noverify.compressor = compressor::SnappyCompressor::ID;
-        let res =
-            table_block::read_table_block(opt_noverify, &src as &dyn RandomAccess, &index_handle);
+        let res = table_block::read_table_block(
+            opt_noverify,
+            &src as &dyn RandomAccess,
+            &index_handle,
+            size,
+        );
         assert!(
             res.is_ok(),
             "with verify_checksums disabled the corrupted block must still be read: {:?}",
@@ -955,7 +997,8 @@ mod tests {
         // (NoneCompression-aware) block reader.
         let opt = options::for_test();
         let ix_block =
-            table_block::read_table_block(opt, src as &dyn RandomAccess, &footer.index).unwrap();
+            table_block::read_table_block(opt, src as &dyn RandomAccess, &footer.index, src.len())
+                .unwrap();
         let mut it = ix_block.iter();
         it.advance();
         let (_, val) = current_key_val(&it).unwrap();

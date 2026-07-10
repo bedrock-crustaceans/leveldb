@@ -1,16 +1,16 @@
-use crate::util::cmp::{Cmp, InternalKeyCmp};
+use crate::db::table_cache::TableCache;
+use crate::db::version::{new_version_iter, total_size, FileMetaHandle, Version};
+use crate::db::version_edit::VersionEdit;
 use crate::env::{Env, WritableFile};
+use crate::log::{LogReader, LogWriter};
+use crate::options::Options;
+use crate::util::cmp::{Cmp, InternalKeyCmp};
 use crate::util::error::{err, Result, StatusCode};
 use crate::util::key_types::{parse_internal_key, InternalKey, UserKey};
-use crate::log::{LogReader, LogWriter};
 use crate::util::merging_iter::MergingIter;
-use crate::options::Options;
-use crate::db::table_cache::TableCache;
 use crate::util::types::{
     parse_file_name, share, FileMetaData, FileNum, FileType, LdbIterator, Shared, NUM_LEVELS,
 };
-use crate::db::version::{new_version_iter, total_size, FileMetaHandle, Version};
-use crate::db::version_edit::VersionEdit;
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -131,7 +131,7 @@ impl Compaction {
         } else {
             inputs_size = 0;
         }
-        self.num_inputs(0) == 1 && self.num_inputs(1) == 0 && inputs_size < 10 * self.max_file_size
+        self.num_inputs(0) == 1 && self.num_inputs(1) == 0 && inputs_size <= 10 * self.max_file_size
     }
 
     pub fn should_stop_before(&mut self, k: InternalKey<'_>) -> bool {
@@ -586,7 +586,7 @@ impl VersionSet {
         {
             let mut builder = Builder::new();
             builder.apply(&edit, &mut self.compaction_ptrs);
-            builder.save_to(&self.cmp, self.current.as_ref().unwrap(), &mut v);
+            builder.save_to(&self.cmp, self.current.as_ref().unwrap(), &mut v)?;
         }
         self.finalize(&mut v);
 
@@ -796,7 +796,7 @@ impl VersionSet {
         }
 
         let mut v = Version::new(self.cache.clone(), self.opt.cmp.clone());
-        builder.save_to(&self.cmp, self.current.as_ref().unwrap(), &mut v);
+        builder.save_to(&self.cmp, self.current.as_ref().unwrap(), &mut v)?;
         self.finalize(&mut v);
         self.add_version(v);
         self.manifest_num = self.next_file_num - 1;
@@ -944,20 +944,23 @@ impl Builder {
     }
 
     /// maybe_add_file adds a file f at level to version v, if it's not already marked as deleted
-    /// in this edit. It also asserts that the ordering of files is preserved.
+    /// in this edit. It also checks that the ordering of files is preserved: the MANIFEST is
+    /// on-disk, trusted-but-unvalidated input, so a violation here means a corrupt/malicious
+    /// MANIFEST rather than an internal bug, and must surface as `Err(Corruption)` instead of
+    /// aborting the process.
     fn maybe_add_file(
         &mut self,
         cmp: &InternalKeyCmp,
         v: &mut Version,
         level: usize,
         f: FileMetaHandle,
-    ) {
+    ) -> Result<()> {
         // Only add file if it's not already deleted.
         if self.deleted[level]
             .iter()
             .any(|d| *d == f.read().unwrap().num)
         {
-            return;
+            return Ok(());
         }
         {
             let files = &v.files[level];
@@ -965,15 +968,28 @@ impl Builder {
                 // File must be after last file in level.
                 let prev_largest = files[files.len() - 1].read().unwrap().largest.clone();
                 let f_smallest = f.read().unwrap().smallest.clone();
-                assert_eq!(cmp.cmp(&prev_largest, &f_smallest), Ordering::Less);
+                if cmp.cmp(&prev_largest, &f_smallest) != Ordering::Less {
+                    return err(
+                        StatusCode::Corruption,
+                        "corrupt MANIFEST: files at the same level are not in order or overlap",
+                    );
+                }
             }
         }
         v.files[level].push(f);
+        Ok(())
     }
 
     /// save_to saves the edits applied to the builder to v, adding all non-deleted files from
-    /// Version base to v.
-    fn save_to(&mut self, cmp: &InternalKeyCmp, base: &Shared<Version>, v: &mut Version) {
+    /// Version base to v. Returns `Err(Corruption)` if the resulting files violate the
+    /// no-overlap invariant for level>0, since that state can only be reached via a corrupt
+    /// MANIFEST.
+    fn save_to(
+        &mut self,
+        cmp: &InternalKeyCmp,
+        base: &Shared<Version>,
+        v: &mut Version,
+    ) -> Result<()> {
         for level in 0..NUM_LEVELS {
             sort_files_by_smallest(cmp, &mut self.added[level]);
             // The base version should already have sorted files.
@@ -991,7 +1007,7 @@ impl Builder {
                 cmp.cmp(&a_smallest, &b_smallest)
             });
             for m in merged {
-                self.maybe_add_file(cmp, v, level, m);
+                self.maybe_add_file(cmp, v, level, m)?;
             }
 
             // Make sure that there is no overlap in higher levels.
@@ -1001,9 +1017,15 @@ impl Builder {
             for i in 1..v.files[level].len() {
                 let prev_end = v.files[level][i - 1].read().unwrap().largest.clone();
                 let this_begin = v.files[level][i].read().unwrap().smallest.clone();
-                assert!(cmp.cmp(&prev_end, &this_begin) < Ordering::Equal);
+                if cmp.cmp(&prev_end, &this_begin) >= Ordering::Equal {
+                    return err(
+                        StatusCode::Corruption,
+                        "corrupt MANIFEST: overlapping files at the same level",
+                    );
+                }
             }
         }
+        Ok(())
     }
 }
 
@@ -1217,13 +1239,13 @@ fn add_boundary_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::version::testutil::make_version;
+    use crate::options;
     use crate::util::cache::Cache;
     use crate::util::cmp::DefaultCmp;
     use crate::util::key_types::LookupKey;
-    use crate::options;
     use crate::util::test_util::LdbIteratorIter;
     use crate::util::types::FileMetaData;
-    use crate::db::version::testutil::make_version;
 
     fn example_files() -> Vec<FileMetaHandle> {
         let f1 = FileMetaData {
@@ -1399,7 +1421,8 @@ mod tests {
             )),
             opt.cmp.clone(),
         );
-        b.save_to(&InternalKeyCmp(opt.cmp.clone()), &v, &mut v2);
+        b.save_to(&InternalKeyCmp(opt.cmp.clone()), &v, &mut v2)
+            .unwrap();
         // Second file in L0 was removed.
         assert_eq!(1, v2.files[0].len());
         // File was added to L1.
@@ -1774,5 +1797,54 @@ mod tests {
         let (num, typ) = parse_file_name(fname.file_name().unwrap()).unwrap();
         assert_eq!(num, 0);
         assert_eq!(typ, crate::util::types::FileType::Current);
+    }
+
+    // A MANIFEST is trusted, unvalidated input -- corruption (bit rot, truncation, a
+    // hand-edited/malicious file) can describe two files at the same level>0 whose ranges
+    // overlap. Applying such an edit must surface `Result::Err(Corruption)` rather than
+    // panicking the process.
+    #[test]
+    fn test_corrupt_manifest_overlapping_files_errors() {
+        let (_, opt) = make_version();
+        let mut vs = VersionSet::new(
+            "corrupt-manifest-db",
+            opt.clone(),
+            share(TableCache::new(
+                "corrupt-manifest-db",
+                opt.clone(),
+                share(Cache::new(128)),
+                100,
+            )),
+        );
+
+        // Two files at level 1 whose ranges overlap -- not producible by a correct compaction,
+        // but perfectly representable (and hence possible after corruption) in a VersionEdit.
+        let f_a = FileMetaData {
+            num: 100,
+            size: 10,
+            smallest: LookupKey::new(b"a", 5).internal_key().to_vec(),
+            largest: LookupKey::new(b"m", 5).internal_key().to_vec(),
+            ..Default::default()
+        };
+        let f_b = FileMetaData {
+            num: 101,
+            size: 10,
+            smallest: LookupKey::new(b"c", 5).internal_key().to_vec(),
+            largest: LookupKey::new(b"z", 5).internal_key().to_vec(),
+            ..Default::default()
+        };
+
+        let mut ve = VersionEdit::new();
+        ve.add_file(1, f_a);
+        ve.add_file(1, f_b);
+
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vs.log_and_apply(ve)));
+
+        assert!(
+            result.is_ok() && result.unwrap().is_err(),
+            "corrupt manifest with overlapping same-level files must surface a Corruption error, \
+             not panic or be silently accepted as Ok"
+        );
     }
 }
