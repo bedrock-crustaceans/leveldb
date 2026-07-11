@@ -104,7 +104,10 @@ impl Version {
                 // entry's user key must be checked against the target (get() just returns the
                 // next-bigger key).
                 let f_num = f.read().num;
-                if let Ok(Some((k, v))) = self.table_cache.write().get(f_num, ikey) {
+                // A read error (corrupt block, checksum mismatch, failed decompression) must
+                // propagate; only a genuine miss (`Ok(None)`) continues the search, otherwise
+                // undecodable data would masquerade as an absent key.
+                if let Some((k, v)) = self.table_cache.write().get(f_num, ikey)? {
                     // No need to check the sequence number; get() will not return an entry with a
                     // higher sequence number than the one in the supplied key.
                     let (typ, _, foundkey) = parse_internal_key(&k);
