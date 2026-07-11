@@ -1041,7 +1041,10 @@ impl DBInner {
         let mut candidate = None;
         {
             let v = current.read();
-            if let Ok(Some((value, stats))) = v.get(lkey.internal_key()) {
+            // A read error (corrupt block, checksum mismatch, failed decompression) must propagate
+            // to the caller; only a genuine miss (`Ok(None)`) leaves `result` unset. Swallowing the
+            // error here would turn undecodable data into a silent "key not found".
+            if let Some((value, stats)) = v.get(lkey.internal_key())? {
                 result = Some(value);
                 candidate = crate::db::version::charge_seek(stats);
             }
