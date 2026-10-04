@@ -38,6 +38,7 @@ use std::ops::{Deref, Drop};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -214,6 +215,9 @@ pub struct DBInner {
     /// Every state change that could satisfy any waiter's predicate is made under `core` and
     /// followed by `notify_all`, so there are no missed wakeups.
     bg_cv: Condvar,
+    /// A compaction `compact_step` paused when its time budget ran out. Every other compaction
+    /// driver finishes it before picking new work, so it never overlaps another compaction.
+    stepped: Mutex<Option<SteppedCompaction>>,
 }
 
 /// DB is the public database handle. It owns the shared [`DBInner`] plus the join handle of the
@@ -358,6 +362,7 @@ impl DBInner {
             }),
             write_cv: Condvar::new(),
             bg_cv: Condvar::new(),
+            stepped: Mutex::new(None),
         }
     }
 
@@ -1524,6 +1529,11 @@ impl DBInner {
         if core.imm.is_some() {
             return self.bg_compact_memtable(core);
         }
+        // A compaction paused by `compact_step` must finish before anything else is picked.
+        let stepped = self.stepped.lock().take();
+        if let Some(stepped) = stepped {
+            return self.run_stepped_compaction(core, stepped, None);
+        }
         // Manual (compact_range) has priority over automatic size/seek compactions.
         let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
         if manual_pending {
@@ -1611,9 +1621,20 @@ impl DBInner {
         // Release the core lock for the heavy compaction I/O. Writers and readers run meanwhile.
         drop(core);
         let work = self.do_compaction_work(&mut state, true);
-        let output_nums: Vec<FileNum> = state.outputs.iter().map(|o| o.num).collect();
-        let mut core = self.core.lock();
+        let core = self.core.lock();
+        self.complete_compaction(core, state, level, work)
+    }
 
+    /// complete_compaction installs the results of a finished compaction (or cleans up after a
+    /// failed one) and deletes the files it made obsolete. Runs with the core lock held.
+    fn complete_compaction<'a>(
+        &'a self,
+        mut core: MutexGuard<'a, DbCore>,
+        mut state: CompactionState,
+        level: usize,
+        work: Result<CompactionStats>,
+    ) -> MutexGuard<'a, DbCore> {
+        let output_nums: Vec<FileNum> = state.outputs.iter().map(|o| o.num).collect();
         match work {
             Ok(stats) => {
                 core.cstats[level].add(stats);
@@ -1942,18 +1963,20 @@ impl DBInner {
         }
     }
 
-    /// compact_step runs at most ONE compaction round and returns whether more compaction work is
-    /// still pending. It is the incremental counterpart of `maybe_compact`: callers that cannot
-    /// afford to block until quiescence (e.g. a single-threaded game loop) can call it repeatedly,
-    /// one round at a time, until it returns `false`. A round is one memtable flush, one manual
-    /// range step or one automatic level compaction, and the core lock is released across its file
-    /// I/O just like on the background thread.
+    /// compact_step does compaction work for roughly `budget` and returns whether more is still
+    /// pending. It is the incremental counterpart of `maybe_compact`: callers that cannot afford to
+    /// block until quiescence (e.g. a single-threaded game loop) can call it repeatedly until it
+    /// returns `false`. An automatic level compaction that outlives the budget is paused mid-merge
+    /// and resumed by the next call; every other driver (`maybe_compact`, `compact_range`, the
+    /// write path) finishes a paused compaction before picking new work. A memtable flush or a
+    /// manual range piece is not split, so a single call can overrun the budget by one of those.
+    /// The core lock is released across all file I/O, as on the background thread.
     ///
     /// Semantics per mode:
-    ///   * `Inline` / `Manual`: runs the round INLINE on the calling thread under the driver lease.
+    ///   * `Inline` / `Manual`: runs the work INLINE on the calling thread under the driver lease.
     ///   * `Background`: never runs inline; it only makes sure the background thread is scheduled
     ///     and reports whether work is outstanding.
-    pub fn compact_step(&self) -> Result<bool> {
+    pub fn compact_step(&self, budget: Duration) -> Result<bool> {
         let mut core = self.core.lock();
         if self.opt.compaction_mode == CompactionMode::Background {
             if let Some(e) = &core.bg_error {
@@ -1963,9 +1986,26 @@ impl DBInner {
             return Ok(self.compaction_pending(&core) || core.bg_compaction_scheduled);
         }
 
+        let deadline = Instant::now() + budget;
         core = self.acquire_driver_lease(core);
-        if core.bg_error.is_none() && !core.shutting_down && self.compaction_pending(&core) {
-            core = self.background_compaction(core);
+        while core.bg_error.is_none() && !core.shutting_down {
+            let stepped = self.stepped.lock().take();
+            let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
+            if let Some(stepped) = stepped {
+                core = self.run_stepped_compaction(core, stepped, Some(deadline));
+            } else if core.imm.is_some() || manual_pending {
+                core = self.background_compaction(core);
+            } else if self.vset.read().needs_compaction() {
+                let Some(c) = self.vset.write().pick_compaction() else {
+                    break;
+                };
+                core = self.start_stepped_compaction(core, c, deadline);
+            } else {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
         }
         let more = self.compaction_pending(&core);
         self.release_driver_lease(&mut core);
@@ -1983,7 +2023,72 @@ impl DBInner {
     /// compaction is outstanding.
     fn compaction_pending(&self, core: &DbCore) -> bool {
         let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
-        core.imm.is_some() || manual_pending || self.vset.read().needs_compaction()
+        core.imm.is_some()
+            || manual_pending
+            || self.stepped.lock().is_some()
+            || self.vset.read().needs_compaction()
+    }
+
+    /// start_stepped_compaction begins an automatic compaction for `compact_step`, running it until
+    /// `deadline`. Trivial moves are metadata-only and complete immediately.
+    fn start_stepped_compaction<'a>(
+        &'a self,
+        mut core: MutexGuard<'a, DbCore>,
+        compaction: Compaction,
+        deadline: Instant,
+    ) -> MutexGuard<'a, DbCore> {
+        if compaction.is_trivial_move() {
+            if let Err(e) = self.apply_trivial_move(compaction) {
+                self.record_background_error(&mut core, e);
+            }
+            return core;
+        }
+        let smallest = if core.snaps.empty() {
+            self.vset.read().last_seq
+        } else {
+            core.snaps.oldest()
+        };
+        let level = compaction.level();
+        let state = CompactionState::new(compaction, smallest);
+
+        drop(core);
+        let cursor = self.start_compaction_work(&state);
+        let core = self.core.lock();
+        match cursor {
+            Ok(cursor) => self.run_stepped_compaction(
+                core,
+                SteppedCompaction { state, cursor },
+                Some(deadline),
+            ),
+            Err(e) => self.complete_compaction(core, state, level, Err(e)),
+        }
+    }
+
+    /// run_stepped_compaction continues a paused compaction until `deadline` (or to the end when
+    /// there is none) with the core lock released, then either parks it again or installs it.
+    fn run_stepped_compaction<'a>(
+        &'a self,
+        core: MutexGuard<'a, DbCore>,
+        mut stepped: SteppedCompaction,
+        deadline: Option<Instant>,
+    ) -> MutexGuard<'a, DbCore> {
+        let level = stepped.state.compaction.level();
+        drop(core);
+        let work = match self.continue_compaction_work(
+            &mut stepped.state,
+            &mut stepped.cursor,
+            true,
+            deadline,
+        ) {
+            Ok(false) => {
+                *self.stepped.lock() = Some(stepped);
+                return self.core.lock();
+            }
+            Ok(true) => self.finish_compaction_work(&mut stepped.state, &stepped.cursor),
+            Err(e) => Err(e),
+        };
+        let core = self.core.lock();
+        self.complete_compaction(core, stepped.state, level, work)
     }
 
     /// start_compaction dispatches the different kinds of compactions depending on the current
@@ -2141,6 +2246,13 @@ impl DBInner {
     /// (b) flush a newly-frozen memtable so writers don't stall during a long compaction. Returns
     /// the compaction's stats; the caller adds them to `cstats` under the core lock.
     fn do_compaction_work(&self, cs: &mut CompactionState, bg: bool) -> Result<CompactionStats> {
+        let mut cursor = self.start_compaction_work(cs)?;
+        self.continue_compaction_work(cs, &mut cursor, bg, None)?;
+        self.finish_compaction_work(cs, &cursor)
+    }
+
+    /// start_compaction_work opens the merged input iterator of a compaction.
+    fn start_compaction_work(&self, cs: &CompactionState) -> Result<MergeCursor> {
         {
             let current = self.vset.read().current();
             assert!(current.read().num_level_files(cs.compaction.level()) > 0);
@@ -2159,16 +2271,45 @@ impl DBInner {
         let mut input = self.vset.read().make_input_iterator(&cs.compaction)?;
         input.seek_to_first();
 
-        let mut last_seq_for_key = MAX_SEQUENCE_NUMBER;
+        Ok(MergeCursor {
+            input,
+            last_seq_for_key: MAX_SEQUENCE_NUMBER,
+            have_ukey: false,
+            current_ukey: vec![],
+            start_ts,
+        })
+    }
 
-        let mut have_ukey = false;
-        let mut current_ukey = vec![];
+    /// continue_compaction_work runs the merge loop from `cursor`. It returns `true` once the input
+    /// is exhausted, or `false` when `deadline` passed first; the cursor then holds where to resume.
+    /// It always merges a few entries before checking the deadline, so every call makes progress.
+    fn continue_compaction_work(
+        &self,
+        cs: &mut CompactionState,
+        cursor: &mut MergeCursor,
+        bg: bool,
+        deadline: Option<Instant>,
+    ) -> Result<bool> {
+        let MergeCursor {
+            input,
+            last_seq_for_key,
+            have_ukey,
+            current_ukey,
+            ..
+        } = cursor;
+        let mut merged: u32 = 0;
 
         // Periodic background bookkeeping counter, checked every 1024 iterations of the merge loop
         // to re-check shutdown and flush a newly-frozen memtable. Only used when `bg` is true.
         let mut since_check: u32 = 0;
 
         while input.valid() {
+            if let Some(deadline) = deadline {
+                merged += 1;
+                if merged % 64 == 0 && Instant::now() >= deadline {
+                    return Ok(false);
+                }
+            }
             if bg {
                 since_check += 1;
                 if since_check >= 1024 {
@@ -2200,24 +2341,24 @@ impl DBInner {
             if seq == 0 {
                 // Parsing failed.
                 log!(self.opt.log, "Encountered seq=0 in key: {:?}", &key_bytes);
-                last_seq_for_key = MAX_SEQUENCE_NUMBER;
-                have_ukey = false;
+                *last_seq_for_key = MAX_SEQUENCE_NUMBER;
+                *have_ukey = false;
                 current_ukey.clear();
                 input.advance();
                 continue;
             }
 
-            if !have_ukey || self.opt.cmp.cmp(ukey, &current_ukey) != Ordering::Equal {
+            if !*have_ukey || self.opt.cmp.cmp(ukey, current_ukey) != Ordering::Equal {
                 // First occurrence of this key.
                 current_ukey.clear();
                 current_ukey.extend_from_slice(ukey);
-                have_ukey = true;
-                last_seq_for_key = MAX_SEQUENCE_NUMBER;
+                *have_ukey = true;
+                *last_seq_for_key = MAX_SEQUENCE_NUMBER;
             }
 
             // We can omit the key under the following conditions:
-            if last_seq_for_key <= cs.smallest_seq {
-                last_seq_for_key = seq;
+            if *last_seq_for_key <= cs.smallest_seq {
+                *last_seq_for_key = seq;
                 input.advance();
                 continue;
             }
@@ -2227,12 +2368,12 @@ impl DBInner {
                 && seq <= cs.smallest_seq
                 && cs.compaction.is_base_level_for(ukey)
             {
-                last_seq_for_key = seq;
+                *last_seq_for_key = seq;
                 input.advance();
                 continue;
             }
 
-            last_seq_for_key = seq;
+            *last_seq_for_key = seq;
 
             if cs.builder.is_none() {
                 let fnum = {
@@ -2269,13 +2410,21 @@ impl DBInner {
 
             input.advance();
         }
+        Ok(true)
+    }
 
+    /// finish_compaction_work closes the last output table of a fully merged compaction.
+    fn finish_compaction_work(
+        &self,
+        cs: &mut CompactionState,
+        cursor: &MergeCursor,
+    ) -> Result<CompactionStats> {
         if cs.builder.is_some() {
             self.finish_compaction_output(cs)?;
         }
 
         let mut stats = CompactionStats {
-            micros: self.opt.env.micros() - start_ts,
+            micros: self.opt.env.micros() - cursor.start_ts,
             ..Default::default()
         };
         for parent in 0..2 {
@@ -2364,11 +2513,27 @@ impl Drop for DB {
     }
 }
 
+/// Where a compaction's merge loop stopped, so it can be resumed later.
+struct MergeCursor {
+    input: Box<dyn LdbIterator + Send>,
+    last_seq_for_key: SequenceNumber,
+    have_ukey: bool,
+    current_ukey: Vec<u8>,
+    start_ts: u64,
+}
+
+/// A compaction `compact_step` runs a slice at a time. The input files stay alive through the
+/// compaction's input version until its results are installed.
+struct SteppedCompaction {
+    state: CompactionState,
+    cursor: MergeCursor,
+}
+
 struct CompactionState {
     compaction: Compaction,
     smallest_seq: SequenceNumber,
     outputs: Vec<FileMetaData>,
-    builder: Option<TableBuilder<Box<dyn Write>>>,
+    builder: Option<TableBuilder<Box<dyn Write + Send>>>,
     total_bytes: usize,
 }
 
@@ -4851,44 +5016,84 @@ mod tests {
         }
     }
 
-    // Manual mode: compact_step drains the same backlog one round per call. Every call returns
-    // after a single round, the backlog shrinks monotonically to quiescence and the data is intact.
+    // Writes enough distinct keys in Manual mode that an L0 compaction has far more than one
+    // budget slice of entries to merge. Returns the expected value of every key.
+    fn manual_step_backlog(db: &DB) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut expected = vec![];
+        for round in 0..20 {
+            for k in 0..200 {
+                let key = format!("key{:05}", k).into_bytes();
+                let value = format!("v{}-{}", round, k).into_bytes();
+                db.put(&key, &value).unwrap();
+                if round == 19 {
+                    expected.push((key, value));
+                }
+            }
+            db.flush().unwrap();
+        }
+        assert!(db.current().read().num_level_files(0) > L0_STOP_WRITES_TRIGGER);
+        expected
+    }
+
+    // Manual mode: compact_step with a zero budget pauses every merge after a few entries and
+    // resumes it on the next call, so the backlog drains over many calls with the data intact
+    // throughout.
     #[test]
     fn test_db_impl_manual_compact_step_drains_incrementally() {
-        let mut opt = manual_opts();
-        opt.write_buffer_size = 32;
-        let db = DB::open("manual_step", opt).unwrap();
-
-        let pool: &[&[u8]] = &[b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h"];
-        let n = 300;
-        for i in 0..n {
-            db.put(pool[i % pool.len()], format!("v{:04}", i).as_bytes())
-                .unwrap();
-        }
+        let db = DB::open("manual_step", manual_opts()).unwrap();
+        let expected = manual_step_backlog(&db);
         let l0_before = db.current().read().num_level_files(0);
-        assert!(l0_before > L0_STOP_WRITES_TRIGGER);
 
         let mut steps = 0;
-        while db.compact_step().unwrap() {
+        while db.compact_step(Duration::ZERO).unwrap() {
             steps += 1;
-            assert!(steps < 1000, "compact_step never reached quiescence");
+            assert!(steps < 100_000, "compact_step never reached quiescence");
+            if steps % 7 == 0 {
+                let (key, value) = &expected[steps % expected.len()];
+                assert_eq!(db.get(key).as_deref(), Some(value.as_slice()));
+            }
         }
         assert!(
-            steps >= 1,
-            "a backlog this large needs at least one more round"
+            steps > 1,
+            "a zero budget should have split the merge, took {} steps",
+            steps
         );
+        assert!(db.stepped.lock().is_none());
         assert!(!db.vset.read().needs_compaction());
         assert!(db.current().read().num_level_files(0) < l0_before);
+        assert!(!db.compact_step(Duration::ZERO).unwrap());
+
+        for (key, value) in &expected {
+            assert_eq!(db.get(key).as_deref(), Some(value.as_slice()));
+        }
+    }
+
+    // A compaction paused by compact_step is finished by maybe_compact before it picks anything
+    // else, and the database reopens with every value intact.
+    #[test]
+    fn test_db_impl_manual_maybe_compact_finishes_paused_step() {
+        let mut opt = manual_opts();
+        opt.env = Arc::new(MemEnv::new());
+        let db = DB::open("manual_step_finish", opt.clone()).unwrap();
+        let expected = manual_step_backlog(&db);
+
+        assert!(db.compact_step(Duration::ZERO).unwrap());
         assert!(
-            !db.compact_step().unwrap(),
-            "a quiescent database has nothing left to do"
+            db.stepped.lock().is_some(),
+            "a zero budget should leave the merge paused"
         );
 
-        for i in n - pool.len()..n {
-            assert_eq!(
-                db.get(pool[i % pool.len()]).as_deref(),
-                Some(format!("v{:04}", i).as_bytes())
-            );
+        db.maybe_compact().unwrap();
+        assert!(db.stepped.lock().is_none());
+        assert!(!db.vset.read().needs_compaction());
+        for (key, value) in &expected {
+            assert_eq!(db.get(key).as_deref(), Some(value.as_slice()));
+        }
+
+        drop(db);
+        let db = DB::open("manual_step_finish", opt).unwrap();
+        for (key, value) in &expected {
+            assert_eq!(db.get(key).as_deref(), Some(value.as_slice()));
         }
     }
 
