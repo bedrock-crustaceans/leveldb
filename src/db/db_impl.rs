@@ -1458,9 +1458,7 @@ impl DBInner {
             if core.bg_error.is_some() || core.shutting_down {
                 break;
             }
-            let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
-            let more = core.imm.is_some() || manual_pending || self.vset.read().needs_compaction();
-            if !more {
+            if !self.compaction_pending(&core) {
                 break;
             }
             core = self.background_compaction(core);
@@ -1942,6 +1940,50 @@ impl DBInner {
             self.maybe_schedule_compaction(&mut core);
             self.bg_cv.wait(&mut core);
         }
+    }
+
+    /// compact_step runs at most ONE compaction round and returns whether more compaction work is
+    /// still pending. It is the incremental counterpart of `maybe_compact`: callers that cannot
+    /// afford to block until quiescence (e.g. a single-threaded game loop) can call it repeatedly,
+    /// one round at a time, until it returns `false`. A round is one memtable flush, one manual
+    /// range step or one automatic level compaction, and the core lock is released across its file
+    /// I/O just like on the background thread.
+    ///
+    /// Semantics per mode:
+    ///   * `Inline` / `Manual`: runs the round INLINE on the calling thread under the driver lease.
+    ///   * `Background`: never runs inline; it only makes sure the background thread is scheduled
+    ///     and reports whether work is outstanding.
+    pub fn compact_step(&self) -> Result<bool> {
+        let mut core = self.core.lock();
+        if self.opt.compaction_mode == CompactionMode::Background {
+            if let Some(e) = &core.bg_error {
+                return Err(e.clone());
+            }
+            self.maybe_schedule_compaction(&mut core);
+            return Ok(self.compaction_pending(&core) || core.bg_compaction_scheduled);
+        }
+
+        core = self.acquire_driver_lease(core);
+        if core.bg_error.is_none() && !core.shutting_down && self.compaction_pending(&core) {
+            core = self.background_compaction(core);
+        }
+        let more = self.compaction_pending(&core);
+        self.release_driver_lease(&mut core);
+
+        if let Some(e) = &core.bg_error {
+            return Err(e.clone());
+        }
+        if core.shutting_down {
+            return err(StatusCode::IOError, "database is shutting down");
+        }
+        Ok(more)
+    }
+
+    /// compaction_pending reports whether a memtable flush, a manual range or an automatic level
+    /// compaction is outstanding.
+    fn compaction_pending(&self, core: &DbCore) -> bool {
+        let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
+        core.imm.is_some() || manual_pending || self.vset.read().needs_compaction()
     }
 
     /// start_compaction dispatches the different kinds of compactions depending on the current
@@ -4806,6 +4848,47 @@ mod tests {
         // Data still intact after the drain.
         for (k, v) in &last {
             assert_eq!(db.get(k).as_deref(), Some(v.as_bytes()));
+        }
+    }
+
+    // Manual mode: compact_step drains the same backlog one round per call. Every call returns
+    // after a single round, the backlog shrinks monotonically to quiescence and the data is intact.
+    #[test]
+    fn test_db_impl_manual_compact_step_drains_incrementally() {
+        let mut opt = manual_opts();
+        opt.write_buffer_size = 32;
+        let db = DB::open("manual_step", opt).unwrap();
+
+        let pool: &[&[u8]] = &[b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h"];
+        let n = 300;
+        for i in 0..n {
+            db.put(pool[i % pool.len()], format!("v{:04}", i).as_bytes())
+                .unwrap();
+        }
+        let l0_before = db.current().read().num_level_files(0);
+        assert!(l0_before > L0_STOP_WRITES_TRIGGER);
+
+        let mut steps = 0;
+        while db.compact_step().unwrap() {
+            steps += 1;
+            assert!(steps < 1000, "compact_step never reached quiescence");
+        }
+        assert!(
+            steps >= 1,
+            "a backlog this large needs at least one more round"
+        );
+        assert!(!db.vset.read().needs_compaction());
+        assert!(db.current().read().num_level_files(0) < l0_before);
+        assert!(
+            !db.compact_step().unwrap(),
+            "a quiescent database has nothing left to do"
+        );
+
+        for i in n - pool.len()..n {
+            assert_eq!(
+                db.get(pool[i % pool.len()]).as_deref(),
+                Some(format!("v{:04}", i).as_bytes())
+            );
         }
     }
 
