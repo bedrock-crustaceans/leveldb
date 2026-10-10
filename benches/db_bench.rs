@@ -35,7 +35,7 @@ use rusty_leveldb::{in_memory, WriteBatch, DB};
 /// Number of keys used for the write benchmarks (fillseq/fillrandom/fillbatch/overwrite/delete*).
 /// Small enough to keep `cargo bench` runtime sane (criterion repeats each benchmark ~100 times by
 /// default), large enough to touch memtable rotation and sstable flush at least once given the
-/// default 4 MiB write_buffer_size.
+/// default 4 MiB `write_buffer_size`.
 const N: usize = 2_000;
 
 /// Entries per batch for `fillbatch`, matching upstream's `FLAGS_entries_per_batch = 1000`.
@@ -54,7 +54,7 @@ const VALUE_SIZE: usize = 100;
 const READ_N: usize = 5_000;
 
 fn key_for(i: usize) -> Vec<u8> {
-    format!("{:016}", i).into_bytes()
+    format!("{i:016}").into_bytes()
 }
 
 fn gen_value(rng: &mut impl Rng, len: usize) -> Vec<u8> {
@@ -96,7 +96,7 @@ fn fillseq(c: &mut Criterion) {
                 criterion::black_box(&db);
             },
             BatchSize::LargeInput,
-        )
+        );
     });
 }
 
@@ -117,7 +117,7 @@ fn fillrandom(c: &mut Criterion) {
                 criterion::black_box(&db);
             },
             BatchSize::LargeInput,
-        )
+        );
     });
 }
 
@@ -141,7 +141,7 @@ fn fillbatch(c: &mut Criterion) {
                 criterion::black_box(&db);
             },
             BatchSize::LargeInput,
-        )
+        );
     });
 }
 
@@ -158,7 +158,7 @@ fn fill100k(c: &mut Criterion) {
                 criterion::black_box(&db);
             },
             BatchSize::LargeInput,
-        )
+        );
     });
 }
 
@@ -179,7 +179,7 @@ fn overwrite(c: &mut Criterion) {
                 criterion::black_box(&db);
             },
             BatchSize::LargeInput,
-        )
+        );
     });
 }
 
@@ -196,7 +196,7 @@ fn deleteseq(c: &mut Criterion) {
                 criterion::black_box(&db);
             },
             BatchSize::LargeInput,
-        )
+        );
     });
 }
 
@@ -215,7 +215,7 @@ fn deleterandom(c: &mut Criterion) {
                 criterion::black_box(&db);
             },
             BatchSize::LargeInput,
-        )
+        );
     });
 }
 
@@ -236,7 +236,7 @@ fn readseq(c: &mut Criterion) {
                 bytes += it.key().unwrap().len() + it.value().unwrap().len();
             }
             criterion::black_box(bytes);
-        })
+        });
     });
 }
 
@@ -252,7 +252,7 @@ fn readreverse(c: &mut Criterion) {
                 it.prev();
             }
             criterion::black_box(bytes);
-        })
+        });
     });
 }
 
@@ -266,7 +266,7 @@ fn readrandom(c: &mut Criterion) {
                 criterion::black_box(db.get(&key_for(i)));
             },
             BatchSize::SmallInput,
-        )
+        );
     });
 }
 
@@ -281,14 +281,14 @@ fn readmissing(c: &mut Criterion) {
                 criterion::black_box(db.get(&key_for(i)));
             },
             BatchSize::SmallInput,
-        )
+        );
     });
 }
 
 fn readhot(c: &mut Criterion) {
     let db = filled_db(READ_N, VALUE_SIZE);
     // Matches upstream: reads confined to the first 1% of the keyspace (rounded up).
-    let hot_range = (READ_N + 99) / 100;
+    let hot_range = READ_N.div_ceil(100);
     let mut rng = StdRng::seed_from_u64(31);
     c.bench_function("readhot", |b| {
         b.iter_batched(
@@ -297,7 +297,7 @@ fn readhot(c: &mut Criterion) {
                 criterion::black_box(db.get(&key_for(i)));
             },
             BatchSize::SmallInput,
-        )
+        );
     });
 }
 
@@ -314,7 +314,7 @@ fn seekrandom(c: &mut Criterion) {
                 criterion::black_box(found);
             },
             BatchSize::SmallInput,
-        )
+        );
     });
 }
 

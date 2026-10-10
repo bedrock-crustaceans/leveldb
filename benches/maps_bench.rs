@@ -1,4 +1,4 @@
-//! Compare different implementations of bytestring->bytestring maps (SkipMap vs. the standard
+//! Compare different implementations of bytestring->bytestring maps (`SkipMap` vs. the standard
 //! library's HashMap/BTreeMap). Ported from the old `bencher`-based `src/benches/maps_bench.rs`
 //! to `criterion`.
 
@@ -27,9 +27,9 @@ fn gen_key_val<R: Rng>(gen: &mut R, keylen: usize, vallen: usize) -> (Vec<u8>, V
 
 /// Insert 10 keys (derived from one random key/value pair by bumping the last byte) into `insert`
 /// on every iteration -- this mirrors the shape of the original bencher benchmarks.
-fn insert_10<F: FnMut(Vec<u8>, Vec<u8>)>(mut insert: F, mut k: Vec<u8>, v: Vec<u8>) {
+fn insert_10<F: FnMut(Vec<u8>, Vec<u8>)>(mut insert: F, mut k: Vec<u8>, v: &[u8]) {
     for _ in 0..10 {
-        insert(k.clone(), v.clone());
+        insert(k.clone(), v.to_vec());
         *k.last_mut().unwrap() = k.last().unwrap().wrapping_add(1);
     }
 }
@@ -40,7 +40,7 @@ fn bench_gen_key_val(c: &mut Criterion) {
         b.iter(|| {
             let (k, _v) = gen_key_val(&mut gen, 10, 10);
             criterion::black_box(k.len());
-        })
+        });
     });
 }
 
@@ -56,9 +56,9 @@ fn bench_skipmap_insert(c: &mut Criterion) {
                     let _ = skm.insert(k, v);
                 },
                 k,
-                v,
+                &v,
             );
-        })
+        });
     });
 }
 
@@ -74,9 +74,9 @@ fn bench_hashmap_insert(c: &mut Criterion) {
                     hm.insert(k, v);
                 },
                 k,
-                v,
+                &v,
             );
-        })
+        });
     });
 }
 
@@ -92,13 +92,13 @@ fn bench_btree_insert(c: &mut Criterion) {
                     btm.insert(k, v);
                 },
                 k,
-                v,
+                &v,
             );
-        })
+        });
     });
 }
 
-/// Compare SkipMap vs. HashMap vs. BTreeMap lookups on a pre-populated map of `N` entries.
+/// Compare `SkipMap` vs. `HashMap` vs. `BTreeMap` lookups on a pre-populated map of `N` entries.
 fn bench_lookup(c: &mut Criterion) {
     const N: usize = 10_000;
     let mut gen = rand::thread_rng();
@@ -123,7 +123,7 @@ fn bench_lookup(c: &mut Criterion) {
             let k = &keys[i % keys.len()];
             criterion::black_box(skm.contains(k));
             i += 1;
-        })
+        });
     });
     group.bench_function("hashmap", |b| {
         let mut i = 0;
@@ -131,7 +131,7 @@ fn bench_lookup(c: &mut Criterion) {
             let k = &keys[i % keys.len()];
             criterion::black_box(hm.get(k));
             i += 1;
-        })
+        });
     });
     group.bench_function("btreemap", |b| {
         let mut i = 0;
@@ -139,7 +139,7 @@ fn bench_lookup(c: &mut Criterion) {
             let k = &keys[i % keys.len()];
             criterion::black_box(btm.get(k));
             i += 1;
-        })
+        });
     });
     group.finish();
 }
