@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::iter::FromIterator;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -73,16 +74,52 @@ impl WritableFile for DiskWritableFile {
     }
 }
 
+/// Maps the raw lock path (as used for `FileLock::id`) to the held OS file
+/// handle plus the EXACT key that was inserted into the process-wide
+/// `LOCKED_FILES` table at lock time. Storing the key (rather than
+/// re-deriving it with `lock_key` at unlock) guarantees the global entry is
+/// always removed, even if the lock file no longer exists or the process cwd
+/// changed since locking, either of which would make `lock_key` fall back to
+/// a different (mismatching) path and leak the reservation forever.
+struct HeldLocks(HashMap<String, (File, PathBuf)>);
+
+impl Deref for HeldLocks {
+    type Target = HashMap<String, (File, PathBuf)>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for HeldLocks {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+// Dropping the file handles releases the OS locks, so the process-wide
+// reservations must go too. This lives on the map shared by all clones of a
+// `PosixDiskEnv` rather than on the env itself, so it runs exactly when the
+// handles close and not while a clone still holds them.
+impl Drop for HeldLocks {
+    fn drop(&mut self) {
+        let mut globally_locked = LOCKED_FILES.lock();
+        for (_, (f, key)) in self.drain() {
+            release(f, &key, &mut globally_locked);
+        }
+    }
+}
+
+/// Closes a held lock file, releasing its OS lock, and then frees its
+/// process-wide reservation. Freeing the reservation first would let another
+/// thread reserve the path and then fail to take the still-held OS lock.
+fn release(f: File, key: &Path, globally_locked: &mut HashSet<PathBuf>) {
+    drop(f);
+    globally_locked.remove(key);
+}
+
 #[derive(Clone)]
 pub struct PosixDiskEnv {
-    // Maps the raw lock path (as used for `FileLock::id`) to the held OS file
-    // handle plus the EXACT key that was inserted into the process-wide
-    // `LOCKED_FILES` table at lock time. Storing the key (rather than
-    // re-deriving it with `lock_key` at unlock) guarantees the global entry is
-    // always removed, even if the lock file no longer exists or the process cwd
-    // changed since locking, either of which would make `lock_key` fall back to
-    // a different (mismatching) path and leak the reservation forever.
-    locks: Shared<HashMap<String, (File, PathBuf)>>,
+    locks: Shared<HeldLocks>,
 }
 
 impl Default for PosixDiskEnv {
@@ -94,7 +131,7 @@ impl Default for PosixDiskEnv {
 impl PosixDiskEnv {
     pub fn new() -> PosixDiskEnv {
         PosixDiskEnv {
-            locks: share(HashMap::new()),
+            locks: share(HeldLocks(HashMap::new())),
         }
     }
 }
@@ -269,12 +306,12 @@ impl Env for PosixDiskEnv {
             )
         } else {
             let (f, key) = locks.remove(&l.id).unwrap();
-            // Release the process-wide reservation as well as the OS lock. We
-            // remove the EXACT key stored at lock time rather than re-deriving
-            // it, so the entry is always found even if the lock file was
-            // removed or the cwd changed in the meantime.
-            LOCKED_FILES.lock().remove(&key);
-            if f.unlock().is_err() {
+            let unlocked = f.unlock();
+            // We remove the EXACT key stored at lock time rather than
+            // re-deriving it, so the entry is always found even if the lock
+            // file was removed or the cwd changed in the meantime.
+            release(f, &key, &mut LOCKED_FILES.lock());
+            if unlocked.is_err() {
                 return err(StatusCode::LockError, &format!("unlock failed: {}", l.id));
             }
             Ok(())
@@ -419,6 +456,29 @@ mod tests {
         env.unlock(lock).unwrap();
         env.delete(&path).unwrap();
         env.rmdir(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_dropping_env_releases_its_locks() {
+        let dir = unique_temp_dir("drop-releases-locks");
+        let env = PosixDiskEnv::new();
+        env.mkdir(&dir).unwrap();
+        let path = dir.join("LOCK");
+
+        let _lock = env.lock(&path).unwrap();
+        let clone = env.clone();
+        drop(env);
+        assert!(
+            PosixDiskEnv::new().lock(&path).is_err(),
+            "a live clone still holds the lock"
+        );
+        drop(clone);
+
+        let other = PosixDiskEnv::new();
+        let lock = other.lock(&path).unwrap();
+        other.unlock(lock).unwrap();
+        other.delete(&path).unwrap();
+        other.rmdir(&dir).unwrap();
     }
 
     #[test]
