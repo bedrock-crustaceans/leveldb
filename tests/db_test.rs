@@ -162,6 +162,16 @@ impl Harness {
         self.db().compact_range(start, limit).unwrap();
     }
 
+    /// C++ `FillLevels`: one overlapping table per level so later flushes land in level 0.
+    fn fill_levels(&self, smallest: &[u8], largest: &[u8]) {
+        const NUM_LEVELS: usize = 7;
+        for _ in 0..NUM_LEVELS {
+            self.put(smallest, b"begin");
+            self.put(largest, b"end");
+            self.compact_mem();
+        }
+    }
+
     fn total_table_files(&self) -> usize {
         self.env
             .children(Path::new(&self.name))
@@ -404,11 +414,16 @@ fn iterate_over_empty_snapshot() {
 #[test]
 fn hidden_values_are_removed() {
     let h = Harness::new("dbt_hidden_values");
+    h.fill_levels(b"a", b"z");
+    // A table outside the filled range lands at level 2, so compact_range (which stops above
+    // the deepest populated level) still rewrites the levels holding "foo". C++ compacts
+    // levels 0 and 1 explicitly instead.
+    h.put(b"~", b"v");
+    h.compact_mem();
     h.put(b"foo", &vec![b'x'; 100_000]);
     let snapshot = h.db().get_snapshot();
     h.put(b"foo", b"tiny");
     h.compact_mem();
-    h.compact(b"", b"\xff");
 
     let hidden = h.db().get_at(&snapshot, b"foo").unwrap().unwrap();
     assert_eq!(hidden.len(), 100_000);
