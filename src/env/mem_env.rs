@@ -100,21 +100,20 @@ impl RandomAccess for MemFile {
     }
 }
 
-struct MemFSEntry {
-    f: MemFile,
-    locked: bool,
-}
-
 /// MemFS implements a completely in-memory file system, both for testing and temporary in-memory
 /// databases. It supports full concurrency.
 pub struct MemFS {
-    store: Arc<Mutex<HashMap<String, MemFSEntry>>>,
+    store: Arc<Mutex<HashMap<String, MemFile>>>,
+    /// The token of the `FileLock` held on each locked path. Independent of `store`: deleting or
+    /// renaming a locked file does not release its lock.
+    locks: Mutex<HashMap<PathBuf, u64>>,
 }
 
 impl MemFS {
     fn new() -> MemFS {
         MemFS {
             store: Arc::new(Mutex::new(HashMap::new())),
+            locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -124,7 +123,7 @@ impl MemFS {
         let name = path_to_string(p)?;
         let mut fs = self.store.lock();
         match fs.entry(name) {
-            Entry::Occupied(o) => Ok(o.get().f.clone()),
+            Entry::Occupied(o) => Ok(o.get().clone()),
             Entry::Vacant(v) => {
                 if !create {
                     return err(
@@ -132,12 +131,7 @@ impl MemFS {
                         &format!("open: file not found: {}", v.key()),
                     );
                 }
-                let f = MemFile::new();
-                v.insert(MemFSEntry {
-                    f: f.clone(),
-                    locked: false,
-                });
-                Ok(f)
+                Ok(v.insert(MemFile::new()).clone())
             }
         }
     }
@@ -173,7 +167,7 @@ impl MemFS {
     fn size_of_(&self, p: &Path) -> Result<usize> {
         let name = path_to_str(p)?;
         match self.store.lock().get(name) {
-            Some(e) => Ok(e.f.0.lock().len()),
+            Some(f) => Ok(f.0.lock().len()),
             None => err(
                 StatusCode::NotFound,
                 &format!("size_of: file not found: {}", name),
@@ -206,45 +200,30 @@ impl MemFS {
         }
     }
     fn lock_(&self, p: &Path) -> Result<FileLock> {
-        let id = path_to_string(p)?;
-        let mut fs = self.store.lock();
-        match fs.entry(id.clone()) {
-            Entry::Occupied(mut o) => {
-                if o.get().locked {
-                    err(StatusCode::LockError, &format!("already locked: {}", id))
-                } else {
-                    o.get_mut().locked = true;
-                    Ok(FileLock { id })
-                }
-            }
+        let mut locks = self.locks.lock();
+        match locks.entry(p.to_path_buf()) {
+            Entry::Occupied(_) => err(
+                StatusCode::LockError,
+                &format!("already locked: {}", p.display()),
+            ),
             Entry::Vacant(v) => {
-                let f = MemFile::new();
-                v.insert(MemFSEntry {
-                    f: f.clone(),
-                    locked: true,
-                });
-                Ok(FileLock { id })
+                // Like a lock file on disk, the locked file exists while it is locked.
+                self.open(p, true)?;
+                let lock = FileLock::new(p);
+                v.insert(lock.token());
+                Ok(lock)
             }
         }
     }
     fn unlock_(&self, l: FileLock) -> Result<()> {
-        let mut fs = self.store.lock();
-        let id = l.id.clone();
-        match fs.entry(l.id) {
-            Entry::Occupied(mut o) => {
-                if !o.get().locked {
-                    err(
-                        StatusCode::LockError,
-                        &format!("unlocking unlocked file: {}", id),
-                    )
-                } else {
-                    o.get_mut().locked = false;
-                    Ok(())
-                }
+        match self.locks.lock().entry(l.path().to_path_buf()) {
+            Entry::Occupied(o) if *o.get() == l.token() => {
+                o.remove();
+                Ok(())
             }
             _ => err(
-                StatusCode::NotFound,
-                &format!("unlock: file not found: {}", id),
+                StatusCode::LockError,
+                &format!("unlock: not locked by this lock: {}", l.path().display()),
             ),
         }
     }
@@ -339,7 +318,6 @@ impl Env for MemEnv {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::env;
 
     fn new_memfile(v: Vec<u8>) -> MemFile {
         MemFile(Arc::new(Mutex::new(v)))
@@ -568,20 +546,43 @@ mod tests {
         assert!(fs.unlock_(lock).is_ok());
 
         // Rogue operation.
-        assert!(fs
-            .unlock_(env::FileLock {
-                id: "/a/lock".to_string(),
-            })
-            .is_err());
+        assert!(fs.unlock_(FileLock::new(p)).is_err());
 
         // Non-existent files.
         let p2 = Path::new("/a/lock2");
-        assert!(fs.lock_(p2).is_ok());
-        assert!(fs
-            .unlock_(env::FileLock {
-                id: "/a/lock2".to_string(),
-            })
-            .is_ok());
+        let lock = fs.lock_(p2).unwrap();
+        assert!(fs.exists_(p2).unwrap());
+        assert!(fs.unlock_(lock).is_ok());
+    }
+
+    #[test]
+    fn test_mem_fs_forged_lock_does_not_unlock() {
+        let fs = MemFS::new();
+        let p = Path::new("/db/LOCK");
+        let held = fs.lock_(p).unwrap();
+
+        let e = fs.unlock_(FileLock::new(p)).unwrap_err();
+        assert_eq!(e.code, StatusCode::LockError);
+        assert_eq!(fs.lock_(p).unwrap_err().code, StatusCode::LockError);
+
+        // A lock handed out by another MemFS does not unlock this one either.
+        let other = MemFS::new().lock_(p).unwrap();
+        assert_eq!(fs.unlock_(other).unwrap_err().code, StatusCode::LockError);
+
+        fs.unlock_(held).unwrap();
+        fs.unlock_(fs.lock_(p).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn test_mem_fs_deleting_a_locked_file_keeps_it_locked() {
+        let fs = MemFS::new();
+        let p = Path::new("/db/LOCK");
+        let held = fs.lock_(p).unwrap();
+        fs.delete_(p).unwrap();
+
+        assert_eq!(fs.lock_(p).unwrap_err().code, StatusCode::LockError);
+        fs.unlock_(held).unwrap();
+        fs.unlock_(fs.lock_(p).unwrap()).unwrap();
     }
 
     #[cfg(unix)]

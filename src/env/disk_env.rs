@@ -1,4 +1,4 @@
-use crate::env::{path_to_string, Env, FileLock, Logger, RandomAccess, WritableFile};
+use crate::env::{Env, FileLock, Logger, RandomAccess, WritableFile};
 use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::types::{share, Shared};
 use fs2::FileExt;
@@ -73,17 +73,24 @@ impl WritableFile for DiskWritableFile {
     }
 }
 
-/// Maps the raw lock path (as used for `FileLock::id`) to the held OS file
-/// handle plus the EXACT key that was inserted into the process-wide
-/// `LOCKED_FILES` table at lock time. Storing the key (rather than
+/// A lock held by a `PosixDiskEnv`: the open lock file, the EXACT key that was
+/// inserted into the process-wide `LOCKED_FILES` table at lock time, and the
+/// token of the `FileLock` handed out for it. Storing the key (rather than
 /// re-deriving it with `lock_key` at unlock) guarantees the global entry is
 /// always removed, even if the lock file no longer exists or the process cwd
 /// changed since locking, either of which would make `lock_key` fall back to
 /// a different (mismatching) path and leak the reservation forever.
-struct HeldLocks(HashMap<String, (File, PathBuf)>);
+struct HeldLock {
+    file: File,
+    key: PathBuf,
+    token: u64,
+}
+
+/// The locks held by a `PosixDiskEnv`, by the path passed to `lock`.
+struct HeldLocks(HashMap<PathBuf, HeldLock>);
 
 impl Deref for HeldLocks {
-    type Target = HashMap<String, (File, PathBuf)>;
+    type Target = HashMap<PathBuf, HeldLock>;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -102,8 +109,8 @@ impl DerefMut for HeldLocks {
 impl Drop for HeldLocks {
     fn drop(&mut self) {
         let mut globally_locked = LOCKED_FILES.lock();
-        for (_, (f, key)) in self.drain() {
-            release(f, &key, &mut globally_locked);
+        for (_, held) in self.drain() {
+            release(held.file, &held.key, &mut globally_locked);
         }
     }
 }
@@ -251,10 +258,9 @@ impl Env for PosixDiskEnv {
     }
 
     fn lock(&self, p: &Path) -> Result<FileLock> {
-        let id = path_to_string(p)?;
         let mut locks = self.locks.write();
 
-        if let std::collections::hash_map::Entry::Vacant(e) = locks.entry(id.clone()) {
+        if let std::collections::hash_map::Entry::Vacant(e) = locks.entry(p.to_path_buf()) {
             // Open (and create) the lock file before reserving it in the
             // process-wide table.
             let f = fs::OpenOptions::new()
@@ -297,31 +303,42 @@ impl Env for PosixDiskEnv {
 
             // Remember the exact global key so unlock() removes precisely what
             // was inserted, without re-deriving it via canonicalize().
-            e.insert((f, key));
-            Ok(FileLock { id })
+            let lock = FileLock::new(p);
+            e.insert(HeldLock {
+                file: f,
+                key,
+                token: lock.token(),
+            });
+            Ok(lock)
         } else {
             Err(held_by_this_process())
         }
     }
     fn unlock(&self, l: FileLock) -> Result<()> {
         let mut locks = self.locks.write();
-        if !locks.contains_key(&l.id) {
-            err(
-                StatusCode::LockError,
-                &format!("unlocking a file that is not locked: {}", l.id),
-            )
-        } else {
-            let (f, key) = locks.remove(&l.id).unwrap();
-            let unlocked = f.unlock();
-            // We remove the EXACT key stored at lock time rather than
-            // re-deriving it, so the entry is always found even if the lock
-            // file was removed or the cwd changed in the meantime.
-            release(f, &key, &mut LOCKED_FILES.lock());
-            if unlocked.is_err() {
-                return err(StatusCode::LockError, &format!("unlock failed: {}", l.id));
+        let held = match locks.entry(l.path().to_path_buf()) {
+            std::collections::hash_map::Entry::Occupied(o) if o.get().token == l.token() => {
+                o.remove()
             }
-            Ok(())
+            _ => {
+                return err(
+                    StatusCode::LockError,
+                    &format!("unlock: not locked by this lock: {}", l.path().display()),
+                )
+            }
+        };
+        let unlocked = held.file.unlock();
+        // We remove the EXACT key stored at lock time rather than
+        // re-deriving it, so the entry is always found even if the lock
+        // file was removed or the cwd changed in the meantime.
+        release(held.file, &held.key, &mut LOCKED_FILES.lock());
+        if unlocked.is_err() {
+            return err(
+                StatusCode::LockError,
+                &format!("unlock failed: {}", l.path().display()),
+            );
         }
+        Ok(())
     }
 
     fn new_logger(&self, p: &Path) -> Result<Logger> {
@@ -576,10 +593,37 @@ mod tests {
             e.err
         );
 
-        // A lock is identified by its path as a String, so the path must be UTF-8.
-        let e = env.lock(&p).err().unwrap();
-        assert_eq!(StatusCode::InvalidArgument, e.code);
-        assert!(!env.exists(&p).unwrap());
+        env.mkdir(p.parent().unwrap()).unwrap();
+        let lock = env.lock(&p).unwrap();
+        assert!(env.exists(&p).unwrap());
+        env.unlock(lock).unwrap();
+        env.delete(&p).unwrap();
+        env.rmdir(p.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn test_forged_or_foreign_lock_does_not_unlock() {
+        let env = PosixDiskEnv::new();
+        let dir = unique_temp_dir("forged-lock");
+        env.mkdir(&dir).unwrap();
+        let path = dir.join("LOCK");
+
+        let held = env.lock(&path).unwrap();
+        let e = env.unlock(FileLock::new(&path)).unwrap_err();
+        assert_eq!(e.code, StatusCode::LockError);
+        assert!(PosixDiskEnv::new().lock(&path).is_err(), "lock was stolen");
+
+        let other = PosixDiskEnv::new();
+        let other_path = dir.join("OTHER");
+        let foreign = other.lock(&other_path).unwrap();
+        assert_eq!(env.unlock(foreign).unwrap_err().code, StatusCode::LockError);
+
+        env.unlock(held).unwrap();
+        drop(other);
+        for p in [&path, &other_path] {
+            env.delete(p).unwrap();
+        }
+        env.rmdir(&dir).unwrap();
     }
 
     // The util/env_test.cc ports run against both Envs in tests/env.rs.

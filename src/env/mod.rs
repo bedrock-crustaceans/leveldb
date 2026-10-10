@@ -15,6 +15,7 @@ use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// A file that can be read at arbitrary offsets through a shared reference, from any thread.
@@ -57,8 +58,36 @@ impl RandomAccess for File {
     }
 }
 
+/// A lock on a file, returned by [`Env::lock`] and released by passing it to [`Env::unlock`] of
+/// the same Env.
+///
+/// Every `FileLock` carries a token that is unique within the process, so a lock cannot be
+/// forged: one made with [`FileLock::new`] does not match any lock an Env handed out, and an Env
+/// refuses to release a path for a lock whose token it did not issue for that path.
+#[derive(Debug)]
 pub struct FileLock {
-    pub id: String,
+    path: PathBuf,
+    token: u64,
+}
+
+impl FileLock {
+    /// Mints a lock on `path` with a fresh token. For `Env` implementations: an Env records the
+    /// token of each lock it hands out and checks it in `unlock`.
+    pub fn new(path: impl Into<PathBuf>) -> FileLock {
+        static NEXT_TOKEN: AtomicU64 = AtomicU64::new(0);
+        FileLock {
+            path: path.into(),
+            token: NEXT_TOKEN.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn token(&self) -> u64 {
+        self.token
+    }
 }
 
 /// A writable file handle that, in addition to being a `Write`, can be flushed
@@ -126,7 +155,11 @@ pub trait Env: Send + Sync {
     /// turn it into a no-op by forgetting to forward it.
     fn sync_directory(&self, _: &Path) -> Result<()>;
 
+    /// Takes an exclusive lock on the file, creating it if necessary. Fails with `LockError` if
+    /// the file is already locked.
     fn lock(&self, _: &Path) -> Result<FileLock>;
+    /// Releases a lock this Env handed out. Fails with `LockError`, releasing nothing, for any
+    /// other `FileLock`.
     fn unlock(&self, l: FileLock) -> Result<()>;
 
     fn new_logger(&self, _: &Path) -> Result<Logger>;
