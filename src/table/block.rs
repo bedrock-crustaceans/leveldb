@@ -189,12 +189,6 @@ impl BlockIter {
             return None;
         }
         self.assemble_key(off + head_len, shared, non_shared);
-        if !self.valid() {
-            // A corrupt restart entry can assemble an empty key / zero value range; bail out
-            // safely instead of asserting.
-            self.reset();
-            return None;
-        }
         Some(())
     }
 
@@ -387,8 +381,10 @@ impl LdbIterator for BlockIter {
         }
     }
 
+    /// An entry's value always follows its non-empty header, so `val_offset` is 0 exactly when the
+    /// iterator isn't positioned on an entry. (The key can't tell: an empty key is legal.)
     fn valid(&self) -> bool {
-        !self.key.is_empty() && self.val_offset > 0 && self.val_offset <= self.restarts_off
+        self.val_offset > 0
     }
 
     fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
@@ -679,6 +675,26 @@ mod tests {
     }
 
     #[test]
+    fn test_block_empty_key_is_valid_entry() {
+        let o = options::for_test();
+        let mut builder = BlockBuilder::new(o.clone());
+        builder.add(b"", b"v0");
+        builder.add(b"a", b"v1");
+        let block = Block::new(o, builder.finish());
+        let mut it = block.iter();
+
+        assert_eq!(it.next(), Some((b"".to_vec(), b"v0".to_vec())));
+        assert_eq!(it.next(), Some((b"a".to_vec(), b"v1".to_vec())));
+        assert_eq!(it.next(), None);
+
+        it.seek(b"");
+        assert_eq!(it.current(), Some((b"".to_vec(), b"v0".to_vec())));
+        it.seek_to_last();
+        assert!(it.prev());
+        assert_eq!(it.current(), Some((b"".to_vec(), b"v0".to_vec())));
+    }
+
+    #[test]
     fn test_block_iterate_reverse() {
         let mut o = options::for_test();
         o.block_restart_interval = 3;
@@ -957,7 +973,9 @@ mod proptests {
                         it.advance();
                     }
                     1 => {
-                        it.prev();
+                        if it.prev() {
+                            assert!(it.valid());
+                        }
                     }
                     2 => it.seek(&key),
                     3 => it.seek_to_last(),
