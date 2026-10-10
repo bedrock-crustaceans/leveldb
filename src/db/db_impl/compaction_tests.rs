@@ -600,15 +600,14 @@ fn compact_level(db: &DB, level: usize, begin: Option<&[u8]>, end: Option<&[u8]>
     let mut result = Ok(());
     let core = db.core.lock();
     let _core = db.with_driver_lease(core, |mut core| {
-        let mut manual = ManualCompaction::new(core.next_manual_id, level, begin, end);
-        manual.level = level;
+        let manual = ManualCompaction::new(core.next_manual_id, level, level, begin, end);
         core.next_manual_id += 1;
         core.manual = Some(manual);
         result = loop {
             if let Some(e) = &core.bg_error {
                 break Err(e.clone());
             }
-            if core.manual.as_ref().map_or(true, |m| m.done) {
+            if !core.manual_pending() {
                 break Ok(());
             }
             core = db.background_compaction(core);

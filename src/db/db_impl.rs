@@ -144,8 +144,8 @@ struct DbCore {
     /// never silently keep accepting writes it can never compact.
     bg_error: Option<Status>,
     /// A pending manual (range) compaction request, driven by `compact_range`. The background
-    /// thread prioritizes it (after any memtable flush) and advances `begin`/`level` piece by piece
-    /// until `done`.
+    /// thread prioritizes it (after any memtable flush) and advances its progress piece by piece
+    /// until it is done.
     manual: Option<ManualCompaction>,
     /// Monotonic source of unique ids stamped onto each `ManualCompaction` request. Lets a
     /// `compact_range` caller tell ITS OWN installed request apart from a later caller's (mirrors
@@ -166,42 +166,94 @@ impl DbCore {
         }
         Ok(())
     }
+
+    /// manual_pending reports whether a manual range compaction still has pieces to run.
+    fn manual_pending(&self) -> bool {
+        self.manual.as_ref().map_or(false, |m| !m.is_done())
+    }
 }
 
 /// A manual range-compaction request submitted by `compact_range` and serviced by the background
-/// thread. Levels `0..=last_level` are compacted in turn, each over the whole requested range.
-/// `range_begin`/`begin`/`end` are encoded internal keys; `None` leaves that end unbounded.
+/// thread. Levels `first_level..=last_level` are compacted in turn, each over the whole requested
+/// range. `range_begin`/`end` are encoded internal keys; `None` leaves that end unbounded.
 struct ManualCompaction {
     /// Unique per-request identity (see `DbCore::next_manual_id`). Used by `compact_range` in
     /// Background mode to recognize its own installed request and to clear the slot only when it
     /// still holds that request.
     id: u64,
-    level: usize,
     last_level: usize,
     /// Start of the requested range; every level pass restarts from here.
     range_begin: Option<Vec<u8>>,
-    /// Where the current level pass resumes: `range_begin`, then the largest key of each
-    /// compacted piece.
-    begin: Option<Vec<u8>>,
     end: Option<Vec<u8>>,
-    done: bool,
+    progress: ManualProgress,
+}
+
+enum ManualProgress {
+    /// Compacting `level`, from `resume` on.
+    Level {
+        level: usize,
+        resume: ManualResume,
+    },
+    Done,
+}
+
+/// Where a level pass of a manual compaction continues.
+enum ManualResume {
+    FromRangeStart,
+    /// At the largest key of the piece compacted last.
+    After(Vec<u8>),
 }
 
 impl ManualCompaction {
     fn new(
         id: u64,
+        first_level: usize,
         last_level: usize,
         range_begin: Option<Vec<u8>>,
         end: Option<Vec<u8>>,
     ) -> ManualCompaction {
         ManualCompaction {
             id,
-            level: 0,
             last_level,
-            begin: range_begin.clone(),
             range_begin,
             end,
-            done: false,
+            progress: ManualProgress::Level {
+                level: first_level,
+                resume: ManualResume::FromRangeStart,
+            },
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        matches!(self.progress, ManualProgress::Done)
+    }
+
+    /// The level and start key of the next piece, or `None` once every level is done.
+    fn next_piece(&self) -> Option<(usize, Option<&[u8]>)> {
+        match &self.progress {
+            ManualProgress::Level { level, resume } => {
+                let begin = match resume {
+                    ManualResume::FromRangeStart => self.range_begin.as_deref(),
+                    ManualResume::After(key) => Some(key.as_slice()),
+                };
+                Some((*level, begin))
+            }
+            ManualProgress::Done => None,
+        }
+    }
+
+    /// finish_level moves on to the next level, from the start of the range, or to `Done` after
+    /// the last one.
+    fn finish_level(&mut self) {
+        if let ManualProgress::Level { level, .. } = self.progress {
+            self.progress = if level < self.last_level {
+                ManualProgress::Level {
+                    level: level + 1,
+                    resume: ManualResume::FromRangeStart,
+                }
+            } else {
+                ManualProgress::Done
+            };
         }
     }
 }
@@ -1709,8 +1761,8 @@ impl DBInner {
         if core.bg_scheduled || core.shutting_down || core.bg_error.is_some() {
             return;
         }
-        let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
-        let needs = core.imm.is_some() || manual_pending || self.vset.read().needs_compaction();
+        let needs =
+            core.imm.is_some() || core.manual_pending() || self.vset.read().needs_compaction();
         if !needs {
             return;
         }
@@ -1867,8 +1919,7 @@ impl DBInner {
             return self.run_stepped_compaction(core, stepped, None);
         }
         // Manual (compact_range) has priority over automatic size/seek compactions.
-        let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
-        if manual_pending {
+        if core.manual_pending() {
             return self.bg_manual_compaction(core);
         }
         // Automatic compaction.
@@ -1883,33 +1934,25 @@ impl DBInner {
     }
 
     /// bg_manual_compaction runs the next piece of the pending manual range compaction, advancing
-    /// its `begin`/`level` cursor.
+    /// its progress.
     fn bg_manual_compaction<'a>(
         &'a self,
         mut core: MutexGuard<'a, DbCore>,
     ) -> MutexGuard<'a, DbCore> {
-        // Find the next compaction piece, advancing the level cursor past empty levels.
-        let compaction = loop {
-            let (level, begin, end) = {
-                let m = core.manual.as_ref().unwrap();
-                (m.level, m.begin.clone(), m.end.clone())
+        // Find the next compaction piece, advancing past levels with nothing left to compact.
+        let (id, compaction) = loop {
+            let m = core.manual.as_mut().expect("no manual compaction pending");
+            let Some((level, begin)) = m.next_piece() else {
+                self.bg_cv.notify_all();
+                return core;
             };
             let c = self
                 .vset
                 .write()
-                .compact_range(level, begin.as_deref(), end.as_deref());
+                .compact_range(level, begin, m.end.as_deref());
             match c {
-                Some(c) => break c,
-                None => {
-                    let m = core.manual.as_mut().unwrap();
-                    m.level += 1;
-                    m.begin.clone_from(&m.range_begin);
-                    if m.level > m.last_level {
-                        m.done = true;
-                        self.bg_cv.notify_all();
-                        return core;
-                    }
-                }
+                Some(c) => break (m.id, c),
+                None => m.finish_level(),
             }
         };
         // The next piece starts at this piece's largest key (that of its last L0-side input file).
@@ -1919,11 +1962,12 @@ impl DBInner {
         core = self.run_compaction_bg(core, compaction);
 
         let has_err = core.bg_error.is_some();
-        if let Some(m) = core.manual.as_mut() {
+        // The core lock was released for the run; only advance the request this piece belongs to.
+        if let Some(m) = core.manual.as_mut().filter(|m| m.id == id) {
             if has_err {
-                m.done = true;
-            } else {
-                m.begin = Some(new_begin);
+                m.progress = ManualProgress::Done;
+            } else if let ManualProgress::Level { resume, .. } = &mut m.progress {
+                *resume = ManualResume::After(new_begin);
             }
         }
         self.bg_cv.notify_all();
@@ -2178,14 +2222,13 @@ impl DBInner {
             let _core = self.with_driver_lease(core, |mut core| {
                 let id = core.next_manual_id;
                 core.next_manual_id = core.next_manual_id.wrapping_add(1);
-                core.manual = Some(ManualCompaction::new(id, last_level, ifrom, iend));
+                core.manual = Some(ManualCompaction::new(id, 0, last_level, ifrom, iend));
                 let mut rounds: u32 = 0;
                 result = loop {
                     if let Err(e) = core.check_usable() {
                         break Err(e);
                     }
-                    let done = core.manual.as_ref().map_or(true, |m| m.done);
-                    if done && core.imm.is_none() {
+                    if !core.manual_pending() && core.imm.is_none() {
                         break Ok(());
                     }
                     core = self.background_compaction(core);
@@ -2216,7 +2259,7 @@ impl DBInner {
             match core.manual.as_ref() {
                 // Our request is installed and the background thread reported it done.
                 Some(m) if m.id == my_id => {
-                    if m.done {
+                    if m.is_done() {
                         break Ok(());
                     }
                     // Ours is still running; wait for the background thread to make progress.
@@ -2226,6 +2269,7 @@ impl DBInner {
                 None => {
                     core.manual = Some(ManualCompaction::new(
                         my_id,
+                        0,
                         last_level,
                         ifrom.clone(),
                         iend.clone(),
@@ -2274,10 +2318,9 @@ impl DBInner {
         let mut core = self.core.lock();
         loop {
             core.check_usable()?;
-            let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
             let busy = core.bg_scheduled
                 || core.imm.is_some()
-                || manual_pending
+                || core.manual_pending()
                 || self.vset.read().needs_compaction();
             if !busy {
                 return Ok(());
@@ -2315,10 +2358,9 @@ impl DBInner {
         core = self.with_driver_lease(core, |mut core| {
             while core.bg_error.is_none() && !core.shutting_down {
                 let stepped = self.stepped.lock().take();
-                let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
                 if let Some(stepped) = stepped {
                     core = self.run_stepped_compaction(core, stepped, Some(deadline));
-                } else if core.imm.is_some() || manual_pending {
+                } else if core.imm.is_some() || core.manual_pending() {
                     core = self.background_compaction(core);
                 } else if self.vset.read().needs_compaction() {
                     let Some(c) = self.vset.write().pick_compaction() else {
@@ -2343,9 +2385,8 @@ impl DBInner {
     /// compaction_pending reports whether a memtable flush, a manual range or an automatic level
     /// compaction is outstanding.
     fn compaction_pending(&self, core: &DbCore) -> bool {
-        let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
         core.imm.is_some()
-            || manual_pending
+            || core.manual_pending()
             || self.stepped.lock().is_some()
             || self.vset.read().needs_compaction()
     }
