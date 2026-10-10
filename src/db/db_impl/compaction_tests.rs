@@ -148,6 +148,20 @@ fn test_compact_range_keeps_deepest_level_in_place() {
     assert_eq!(files_per_level_string(&db), "0,0,1");
 }
 
+/// C++ charges a compaction's stats to the level it writes, not the level it starts from.
+#[test]
+fn test_compaction_stats_charged_to_output_level() {
+    let db = DB::open("cstats", small_file_options(CompactionMode::Manual)).unwrap();
+    make_tables(&db, 2, b"a", b"z");
+    assert_eq!(files_per_level_string(&db), "0,1,1");
+
+    db.compact_range(None, None).unwrap();
+    assert_eq!(files_per_level_string(&db), "0,0,1");
+    let core = db.core.lock();
+    assert_eq!(core.cstats[1].read, 0, "{:?}", core.cstats);
+    assert!(core.cstats[2].read > 0, "{:?}", core.cstats);
+}
+
 /// Port of db_test.cc `FilesDeletedAfterCompaction`.
 #[test]
 fn test_compact_range_deletes_obsolete_files() {

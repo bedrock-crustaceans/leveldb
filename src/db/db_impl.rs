@@ -1892,7 +1892,8 @@ impl DBInner {
         let output_nums: Vec<FileNum> = state.outputs.iter().map(|o| o.num).collect();
         match work {
             Ok(stats) => {
-                core.cstats[level].add(stats);
+                // Charged to the level written, as LevelDB does.
+                Self::add_stats(&mut core, level + 1, stats);
                 if let Err(e) = self.install_compaction_results(state) {
                     self.clear_pending_outputs(&output_nums);
                     self.record_background_error(&mut core, e);
@@ -2379,7 +2380,8 @@ impl DBInner {
                     Err(e)
                 }
                 Ok(stats) => {
-                    core.cstats[level].add(stats);
+                    // Charged to the level written, as LevelDB does.
+                    Self::add_stats(core, level + 1, stats);
                     let install = self.install_compaction_results(state);
                     self.clear_pending_outputs(&output_nums);
                     install?;
