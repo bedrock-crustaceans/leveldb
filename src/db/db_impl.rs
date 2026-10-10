@@ -561,16 +561,10 @@ impl DBInner {
             let Some(len) = read? else {
                 break;
             };
-            if len < 12 {
-                self.report_log_corruption(
-                    &filename,
-                    len,
-                    Status::new(StatusCode::Corruption, "log record too small"),
-                )?;
+            if let Err(e) = batch.set_contents(&scratch) {
+                self.report_log_corruption(&filename, len, e)?;
                 continue;
             }
-
-            batch.set_contents(&scratch);
             // The batch bytes come straight off disk and may be corrupt. A malformed batch
             // surfaces a Corruption error here, which fails recovery with paranoid_checks.
             // Otherwise, as in LevelDB, the error is logged and replay continues. The entries
@@ -2954,9 +2948,9 @@ fn convert_log_to_table(
                 dropped.reason
             );
         }
-        let len = match read {
+        match read {
             Ok(None) => break,
-            Ok(Some(len)) => len,
+            Ok(Some(_)) => {}
             Err(e) => {
                 log!(
                     opt.log,
@@ -2966,17 +2960,11 @@ fn convert_log_to_table(
                 );
                 break;
             }
-        };
-        if len < 12 {
-            log!(
-                opt.log,
-                "Log #{}: record shorter than 12B, skipping",
-                log_num
-            );
+        }
+        if let Err(e) = batch.set_contents(&scratch) {
+            log!(opt.log, "Log #{}: skipping record: {}", log_num, e);
             continue;
         }
-
-        batch.set_contents(&scratch);
         if let Err(e) = batch.insert_into_memtable(batch.sequence(), &mem) {
             log!(opt.log, "Log #{}: ignoring insert error: {}", log_num, e);
             // Keep going with the rest of the file.

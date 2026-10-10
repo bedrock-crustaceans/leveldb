@@ -14,7 +14,10 @@ const HEADER_SIZE: usize = 12;
 ///
 /// The storage format is (with the respective length in bytes)
 ///
+/// [seq: 8, count: 4] followed by `count` records of
 /// [tag: 1, keylen: ~var, key: keylen, vallen: ~var, val: vallen]
+///
+/// The 12-byte header is always present.
 pub struct WriteBatch {
     entries: Vec<u8>,
 }
@@ -28,9 +31,17 @@ impl WriteBatch {
     }
 
     /// Initializes a WriteBatch with a serialized WriteBatch.
-    pub fn set_contents(&mut self, from: &[u8]) {
+    ///
+    /// Contents too short to hold the 12-byte header are rejected with `Corruption` and leave the
+    /// batch unchanged. The records themselves are not checked here; `insert_into_memtable`
+    /// reports a malformed one as `Corruption`.
+    pub fn set_contents(&mut self, from: &[u8]) -> Result<()> {
+        if from.len() < HEADER_SIZE {
+            return err(StatusCode::Corruption, "malformed WriteBatch (too small)");
+        }
         self.entries.clear();
         self.entries.extend_from_slice(from);
+        Ok(())
     }
 
     /// Adds an entry to a WriteBatch, to be added to the database.
@@ -84,15 +95,7 @@ impl WriteBatch {
     }
 
     /// Returns how many operations are in a batch.
-    ///
-    /// The count lives in a fixed header slot. On a buffer too short to contain
-    /// the header (only possible for an externally-supplied, corrupt batch) this
-    /// returns 0 rather than panicking; the iterate path additionally
-    /// cross-checks this value and surfaces a `Corruption` error.
     pub fn count(&self) -> u32 {
-        if self.entries.len() < HEADER_SIZE {
-            return 0;
-        }
         u32::decode_fixed(&self.entries[COUNT_OFFSET..COUNT_OFFSET + 4])
     }
 
@@ -101,13 +104,7 @@ impl WriteBatch {
     }
 
     /// Returns the sequence number stored in the batch header.
-    ///
-    /// As with `count()`, a buffer too short to contain the header yields 0
-    /// instead of panicking.
     pub fn sequence(&self) -> SequenceNumber {
-        if self.entries.len() < HEADER_SIZE {
-            return 0;
-        }
         u64::decode_fixed(&self.entries[SEQNUM_OFFSET..SEQNUM_OFFSET + 8])
     }
 
@@ -127,10 +124,6 @@ impl WriteBatch {
     /// replayed log that repeats a record. Re-inserting it would change nothing, so it is
     /// skipped; the number of skipped entries is returned.
     pub fn insert_into_memtable(&self, mut seq: SequenceNumber, mt: &MemTable) -> Result<u32> {
-        if self.entries.len() < HEADER_SIZE {
-            return err(StatusCode::Corruption, "malformed WriteBatch (too small)");
-        }
-
         let mut found: u32 = 0;
         let mut duplicates: u32 = 0;
         for entry in self.iter() {
@@ -171,7 +164,6 @@ impl WriteBatch {
     /// group batch. The resulting header count equals the sum of both batches' counts, so a
     /// subsequent `insert_into_memtable` / WAL append sees the correct number of entries.
     pub(crate) fn append_batch(&mut self, src: &WriteBatch) {
-        debug_assert!(src.entries.len() >= HEADER_SIZE);
         let total = self.count() + src.count();
         self.entries.extend_from_slice(&src.entries[HEADER_SIZE..]);
         self.set_count(total);
@@ -341,20 +333,22 @@ mod tests {
         assert_eq!(mt.len(), 3);
     }
 
-    /// (a) A too-short batch (< HEADER_SIZE bytes) reports Corruption instead of
-    /// panicking, and count()/sequence() don't panic on it either.
+    /// (a) Contents shorter than the 12-byte header are rejected and leave the batch as it was,
+    /// so its own methods keep working.
     #[test]
-    fn test_short_batch_no_panic() {
+    fn test_set_contents_rejects_short_header() {
         let mut b = WriteBatch::new();
-        b.set_contents(&[0u8; 4]); // shorter than the 12-byte header
-        assert_eq!(b.count(), 0);
-        assert_eq!(b.sequence(), 0);
-
-        let mt = memtable_for_test();
-        let r = b.insert_into_memtable(1, &mt);
-        assert!(r.is_err());
+        b.put(b"k", b"v");
+        let r = b.set_contents(&[0u8; 5]);
         assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
-        assert_eq!(mt.len(), 0);
+        assert_eq!(b.count(), 1);
+
+        b.put(b"k2", b"v2");
+        b.delete(b"k");
+        assert_eq!(b.count(), 3);
+        let mt = memtable_for_test();
+        b.insert_into_memtable(1, &mt).unwrap();
+        assert_eq!(mt.len(), 3);
     }
 
     /// (b) A batch with a bad tag byte reports Corruption and does NOT insert a
@@ -373,7 +367,7 @@ mod tests {
             // count still 1 in header; raise it so we exercise the tag check, not
             // the count check.
             let mut b2 = WriteBatch::new();
-            b2.set_contents(&bytes);
+            b2.set_contents(&bytes).unwrap();
             b2.set_count(2);
 
             let mt = memtable_for_test();
@@ -415,7 +409,7 @@ mod tests {
         bytes.write_varint(usize::MAX).unwrap();
         bytes.extend_from_slice(b"x");
         let mut b2 = WriteBatch::new();
-        b2.set_contents(&bytes);
+        b2.set_contents(&bytes).unwrap();
         b2.set_count(1);
 
         let mt = memtable_for_test();
@@ -505,7 +499,7 @@ mod tests {
         b.set_sequence(200);
         // Truncate the last byte of the encoded contents.
         let contents = b.entries.clone();
-        b.set_contents(&contents[0..contents.len() - 1]);
+        b.set_contents(&contents[0..contents.len() - 1]).unwrap();
         // The first record ("foo"/"bar") is still fully parseable and gets
         // inserted before the truncated second record ("box") triggers Corruption.
         assert_eq!(print_contents(&b), "Put(foo, bar)@200ParseError()");
@@ -568,7 +562,7 @@ mod tests {
         bytes.truncate(bytes.len() - 3);
 
         let mut b2 = WriteBatch::new();
-        b2.set_contents(&bytes);
+        b2.set_contents(&bytes).unwrap();
 
         let mt = memtable_for_test();
         let r = b2.insert_into_memtable(1, &mt);
@@ -592,14 +586,14 @@ mod proptests {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
         /// Arbitrary bytes fed into a WriteBatch via set_contents must never
-        /// panic. count(), sequence(), iterate, and insert_into_memtable may
-        /// return errors but must not panic.
+        /// panic. count(), sequence(), iterate, insert_into_memtable, and
+        /// further puts/deletes may return errors but must not panic.
         #[test]
         fn write_batch_arbitrary_bytes_no_panic(
             data in proptest::collection::vec(any::<u8>(), 0..512),
         ) {
             let mut b = WriteBatch::new();
-            b.set_contents(&data);
+            let _ = b.set_contents(&data);
 
             // These accessors must not panic on short/corrupt data.
             let _ = b.count();
@@ -613,6 +607,9 @@ mod proptests {
             // insert_into_memtable: Ok or Err, never panics.
             let mt = memtable_for_test();
             let _ = b.insert_into_memtable(1, &mt);
+
+            b.put(b"k", b"v");
+            b.delete(b"k");
         }
 
         /// Roundtrip: build a batch from arbitrary key-value puts and deletes,
@@ -643,7 +640,7 @@ mod proptests {
             let encoded = b.encode(42);
 
             let mut b2 = WriteBatch::new();
-            b2.set_contents(&encoded);
+            b2.set_contents(&encoded).unwrap();
             assert_eq!(b2.count() as usize, expected.len());
             assert_eq!(b2.sequence(), 42);
 
