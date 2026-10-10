@@ -8,7 +8,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use rusty_leveldb::env::{Env, FileLock, Logger, RandomAccess, WritableFile};
-use rusty_leveldb::{MemEnv, Options, Result, StatusCode, WriteBatch, DB};
+use rusty_leveldb::{CompactionMode, MemEnv, Options, Result, StatusCode, WriteBatch, DB};
 
 fn options(env: Arc<dyn Env + Send + Sync>) -> Options {
     Options {
@@ -18,24 +18,31 @@ fn options(env: Arc<dyn Env + Send + Sync>) -> Options {
     }
 }
 
-/// A `MemEnv` whose WAL (`.log`) files can be made to fail their next write.
+/// A `MemEnv` whose WAL (`.log`) files can be made to fail their next write or sync.
 #[derive(Default)]
 struct FaultyEnv {
     inner: MemEnv,
     fail_next_wal_write: Arc<AtomicBool>,
+    fail_next_wal_sync: Arc<AtomicBool>,
 }
 
 struct FaultyFile {
     inner: Box<dyn WritableFile + Send + Sync>,
     fail_next_write: Option<Arc<AtomicBool>>,
+    fail_next_sync: Option<Arc<AtomicBool>>,
+}
+
+/// Consumes a pending one-shot fault.
+fn take_fault(fault: &Option<Arc<AtomicBool>>) -> bool {
+    fault
+        .as_ref()
+        .is_some_and(|f| f.swap(false, Ordering::SeqCst))
 }
 
 impl Write for FaultyFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if let Some(fail) = &self.fail_next_write {
-            if fail.swap(false, Ordering::SeqCst) {
-                return Err(io::Error::other("injected WAL write failure"));
-            }
+        if take_fault(&self.fail_next_write) {
+            return Err(io::Error::other("injected WAL write failure"));
         }
         self.inner.write(buf)
     }
@@ -46,6 +53,9 @@ impl Write for FaultyFile {
 
 impl WritableFile for FaultyFile {
     fn sync(&mut self) -> Result<()> {
+        if take_fault(&self.fail_next_sync) {
+            return Err(io::Error::other("injected WAL sync failure").into());
+        }
         self.inner.sync()
     }
 }
@@ -60,6 +70,7 @@ impl FaultyEnv {
         Box::new(FaultyFile {
             inner,
             fail_next_write: is_wal.then(|| self.fail_next_wal_write.clone()),
+            fail_next_sync: is_wal.then(|| self.fail_next_wal_sync.clone()),
         })
     }
 }
@@ -192,6 +203,131 @@ fn test_non_sync_write_reaches_the_wal_file() {
     let before = wal_size();
     db.put(b"k", b"v").unwrap();
     assert!(wal_size() > before);
+}
+
+/// Once closed, a handle must not modify the database's files: its lock is gone, so another handle
+/// may already own them.
+#[test]
+fn test_closed_handle_rejects_modifications() {
+    for mode in [CompactionMode::Background, CompactionMode::Inline] {
+        let env = Arc::new(MemEnv::new());
+        let opts = Options {
+            compaction_mode: mode,
+            ..options(env.clone())
+        };
+        let db = DB::open("closed", opts.clone()).unwrap();
+        db.put(b"a", b"1").unwrap();
+        db.close().unwrap();
+
+        assert!(db.put(b"b", b"2").is_err(), "{mode:?}: put");
+        assert!(
+            db.write(WriteBatch::default(), true).is_err(),
+            "{mode:?}: write"
+        );
+        assert!(db.flush().is_err(), "{mode:?}: flush");
+        assert!(
+            db.compact_range(b"a", b"z").is_err(),
+            "{mode:?}: compact_range"
+        );
+        assert!(db.maybe_compact().is_err(), "{mode:?}: maybe_compact");
+        assert!(
+            db.compact_step(Duration::from_millis(10)).is_err(),
+            "{mode:?}: compact_step"
+        );
+        db.close().unwrap();
+
+        let reopened = DB::open("closed", opts).unwrap();
+        assert_eq!(reopened.get(b"a"), Some(b"1".to_vec()));
+        assert_eq!(reopened.get(b"b"), None);
+    }
+}
+
+/// A database poisoned by a failed WAL sync cannot flush, but `close` must still release the lock
+/// so it can be reopened while the old handle is alive.
+#[test]
+fn test_close_releases_lock_when_flush_fails() {
+    let env = Arc::new(FaultyEnv::default());
+    let db = DB::open("poisoned", options(env.clone())).unwrap();
+    db.put(b"a", b"1").unwrap();
+    env.fail_next_wal_sync.store(true, Ordering::SeqCst);
+    let mut batch = WriteBatch::default();
+    batch.put(b"b", b"2");
+    assert!(db.write(batch, true).is_err());
+
+    assert!(db.close().is_err());
+    assert!(db.put(b"c", b"3").is_err());
+    db.close().unwrap();
+
+    let reopened = DB::open("poisoned", options(env.clone())).unwrap();
+    assert_eq!(reopened.get(b"a"), Some(b"1".to_vec()));
+    assert_eq!(reopened.get(b"c"), None);
+}
+
+/// `close` racing writers on other threads neither hangs nor loses an acknowledged write.
+#[test]
+fn test_close_racing_writers_keeps_acknowledged_writes() {
+    for mode in [CompactionMode::Background, CompactionMode::Inline] {
+        for round in 0..20 {
+            let env = Arc::new(MemEnv::new());
+            let opts = Options {
+                compaction_mode: mode,
+                write_buffer_size: 2048,
+                ..options(env.clone())
+            };
+            let db = Arc::new(DB::open("close_race", opts.clone()).unwrap());
+            let writers: Vec<_> = (0..4)
+                .map(|t| {
+                    let db = db.clone();
+                    std::thread::spawn(move || {
+                        let mut acked = vec![];
+                        for i in 0..400 {
+                            let k = format!("t{t}-{i:05}");
+                            if db.put(k.as_bytes(), &[b'v'; 100]).is_err() {
+                                break;
+                            }
+                            acked.push(k);
+                        }
+                        acked
+                    })
+                })
+                .collect();
+
+            std::thread::sleep(Duration::from_micros(200 * round));
+            let closer = db.clone();
+            let closed = with_timeout(move || closer.close());
+            closed
+                .unwrap_or_else(|| panic!("{mode:?}: close hung or panicked"))
+                .unwrap();
+            let acked: Vec<String> = writers
+                .into_iter()
+                .flat_map(|w| w.join().unwrap())
+                .collect();
+
+            let reopened = DB::open("close_race", opts).unwrap();
+            for k in &acked {
+                assert!(reopened.get(k.as_bytes()).is_some(), "{mode:?}: lost {k}");
+            }
+        }
+    }
+}
+
+/// Concurrent `close` calls all succeed once the database is closed.
+#[test]
+fn test_concurrent_closes_all_succeed() {
+    for _ in 0..20 {
+        let db = Arc::new(DB::open("close_twice", options(Arc::new(MemEnv::new()))).unwrap());
+        db.put(b"a", b"1").unwrap();
+        let closers: Vec<_> = (0..4)
+            .map(|_| {
+                let db = db.clone();
+                std::thread::spawn(move || db.close())
+            })
+            .collect();
+        for c in closers {
+            let closed = with_timeout(move || c.join().unwrap());
+            closed.expect("close hung or panicked").unwrap();
+        }
+    }
 }
 
 /// A failed write may still have left its record in the WAL, so its sequence numbers must never

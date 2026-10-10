@@ -115,7 +115,8 @@ struct DbCore {
     /// True while a compaction has been handed to the background thread and has not yet finished a
     /// round. Prevents double-scheduling.
     bg_compaction_scheduled: bool,
-    /// Set by `Drop` to tell the background thread (and any waiter) to stop.
+    /// Set by `close` or `Drop` to tell the background thread (and any waiter) to stop. Once set,
+    /// every write, flush and compaction fails fast.
     shutting_down: bool,
     /// Latched on the first background-compaction failure. Once set, every subsequent write fails
     /// fast with this error and the background thread stops taking new work, so a broken DB can
@@ -252,8 +253,9 @@ pub struct DBInner {
 pub struct DB {
     inner: Arc<DBInner>,
     /// The background compaction thread. `None` for bare `DB::new` handles (used only by unit tests
-    /// that drive compaction synchronously); `Some` after `DB::open`. Joined in `Drop`.
-    bg_thread: Option<JoinHandle<()>>,
+    /// that drive compaction synchronously), in Inline/Manual mode, and once joined by `close` or
+    /// `Drop`.
+    bg_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Deref for DB {
@@ -270,7 +272,7 @@ impl DB {
     fn new<P: AsRef<Path>>(name: P, opt: Options) -> DB {
         DB {
             inner: Arc::new_cyclic(|this| DBInner::new(name, opt, this.clone())),
-            bg_thread: None,
+            bg_thread: Mutex::new(None),
         }
     }
 
@@ -323,9 +325,39 @@ impl DB {
                 .name("rusty-leveldb-compaction".to_string())
                 .spawn(move || bg_inner.background_loop())
                 .expect("failed to spawn compaction thread");
-            db.bg_thread = Some(handle);
+            *db.bg_thread.get_mut() = Some(handle);
         }
         Ok(db)
+    }
+
+    /// Flushes the memtable to disk, stops background compaction and releases the database lock,
+    /// so the database can be opened again before this handle is dropped.
+    ///
+    /// Afterwards every call that would modify the database's files (`put`, `delete`, `write`,
+    /// `flush` and the compaction calls) fails. Reads keep working, but once another handle has
+    /// opened the database they may miss its changes or fail on files it has deleted. Calling
+    /// `close` again, even concurrently, does nothing.
+    ///
+    /// A write racing `close` on another thread either fails or is acknowledged; an acknowledged
+    /// one may be left only in the WAL, and is recovered on reopen. If the flush fails (e.g. after
+    /// a background error), the handle is still closed and the lock released, and the flush error
+    /// is returned; every acknowledged write is in the WAL and is recovered on reopen.
+    ///
+    /// `close` waits for the write in progress, so it hangs if an earlier write panicked while
+    /// leading a write group, leaving that writer in the queue. Dropping the handle does not wait.
+    pub fn close(&self) -> Result<()> {
+        // Held throughout, so a concurrent `close` returns only once this one has finished.
+        let mut bg_thread = self.bg_thread.lock();
+        if self.inner.core.lock().shutting_down {
+            return Ok(());
+        }
+        let flushed = self.inner.flush();
+        self.inner.stop_modifications();
+        if let Some(handle) = bg_thread.take() {
+            let _ = handle.join();
+        }
+        let released = self.inner.release_lock();
+        flushed.and(released)
     }
 }
 
@@ -741,13 +773,6 @@ impl DBInner {
             Ok(())
         }
     }
-
-    /// Flush data to disk and release lock.
-    pub fn close(&self) -> Result<()> {
-        self.flush()?;
-        self.release_lock()?;
-        Ok(())
-    }
 }
 
 impl DBInner {
@@ -971,12 +996,11 @@ impl DBInner {
         (Ok(()), false)
     }
 
-    /// force_memtable_compaction rotates the current memtable and compacts it, taking a turn as
-    /// the FRONT of the writer queue so the rotation can never race a group leader that is
-    /// inserting into `mem` with the core lock released. The barrier writer carries no batch, is
-    /// never absorbed into a group (see `build_batch_group`), and once it is the front writer it
-    /// alone owns `mem`/the log, making the forced rotation safe.
-    fn force_memtable_compaction(&self) -> Result<()> {
+    /// enter_barrier queues a barrier writer and waits until it is the FRONT of the writer queue,
+    /// i.e. until every earlier write has finished. The barrier carries no batch and is never
+    /// absorbed into a group (see `build_batch_group`), so once it is the front writer its holder
+    /// alone owns `mem`/the log. Must be paired with `leave_barrier`.
+    fn enter_barrier(&self) -> (MutexGuard<'_, DbCore>, Arc<Writer>) {
         let w = Arc::new(Writer {
             sync: false,
             barrier: true,
@@ -989,12 +1013,26 @@ impl DBInner {
 
         let mut core = self.core.lock();
         core.writers.push_back(w.clone());
-        while !w.inner.lock().done && !Self::is_front(&core, &w) {
+        while !Self::is_front(&core, &w) {
             self.write_cv.wait(&mut core);
         }
-        // Barriers are never marked done by a leader (build_batch_group breaks at them), so at this
-        // point we are the front writer.
-        debug_assert!(!w.inner.lock().done);
+        (core, w)
+    }
+
+    /// leave_barrier pops the barrier `w` from the front of the writer queue and wakes the next
+    /// writer.
+    fn leave_barrier(&self, mut core: MutexGuard<'_, DbCore>, w: &Arc<Writer>) {
+        let front = core.writers.pop_front().expect("writer queue underflow");
+        debug_assert!(Arc::ptr_eq(&front, w));
+        drop(core);
+        self.write_cv.notify_all();
+    }
+
+    /// force_memtable_compaction rotates the current memtable and compacts it, taking a turn as
+    /// the FRONT of the writer queue so the rotation can never race a group leader that is
+    /// inserting into `mem` with the core lock released.
+    fn force_memtable_compaction(&self) -> Result<()> {
+        let (core, w) = self.enter_barrier();
 
         // make_room_for_write with force=true rotates a non-empty memtable into `imm` (allocating a
         // new WAL) and schedules the background thread to flush it; it does NOT wait for the flush.
@@ -1002,11 +1040,25 @@ impl DBInner {
         let (mut core, r) = self.make_room_for_write(core, true);
         self.maybe_schedule_compaction(&mut core);
 
-        let front = core.writers.pop_front().expect("writer queue underflow");
-        debug_assert!(Arc::ptr_eq(&front, &w));
-        drop(core);
-        self.write_cv.notify_all();
+        self.leave_barrier(core, &w);
         r
+    }
+
+    /// stop_modifications makes this handle stop touching the database's files: it waits for the
+    /// write in progress and, in Inline/Manual mode, for the inline compaction driver, then sets
+    /// `shutting_down`, after which every write, flush and compaction fails fast. In Background
+    /// mode the caller must still join the background thread, which may be mid-compaction.
+    fn stop_modifications(&self) {
+        let (mut core, w) = self.enter_barrier();
+        if self.opt.compaction_mode == CompactionMode::Background {
+            core.shutting_down = true;
+        } else {
+            core = self.acquire_driver_lease(core);
+            core.shutting_down = true;
+            self.release_driver_lease(&mut core);
+        }
+        self.bg_cv.notify_all();
+        self.leave_barrier(core, &w);
     }
 
     /// flush_wal flushes the write-ahead log's buffer to its file (durability of the WAL bytes). It
@@ -2062,6 +2114,9 @@ impl DBInner {
             if let Some(e) = &core.bg_error {
                 return Err(e.clone());
             }
+            if core.shutting_down {
+                return err(StatusCode::IOError, "database is shutting down");
+            }
             self.maybe_schedule_compaction(&mut core);
             return Ok(self.compaction_pending(&core) || core.bg_compaction_scheduled);
         }
@@ -2582,12 +2637,15 @@ impl Drop for DB {
         }
         self.inner.bg_cv.notify_all();
         self.inner.write_cv.notify_all();
-        if let Some(handle) = self.bg_thread.take() {
+        if let Some(handle) = self.bg_thread.get_mut().take() {
             let _ = handle.join();
         }
         // Flush the WAL buffer for durability (but do NOT force a memtable compaction: the
-        // background thread is gone). Then release the lock.
-        self.inner.flush_wal().ok();
+        // background thread is gone). Then release the lock. After `close` the lock is already
+        // released and another handle may own the files, so leave them alone.
+        if self.inner.core.lock().file_lock.is_some() {
+            self.inner.flush_wal().ok();
+        }
         let _ = self.inner.release_lock();
     }
 }
@@ -5162,7 +5220,7 @@ mod tests {
         let db = DB::open("inline_l0", opt).unwrap();
         // No background thread was spawned.
         assert!(
-            db.bg_thread.is_none(),
+            db.bg_thread.lock().is_none(),
             "Inline mode must not spawn a thread"
         );
 
@@ -5195,7 +5253,7 @@ mod tests {
         let opt = inline_opts();
         {
             let db = DB::open("inline_frc", opt.clone()).unwrap();
-            assert!(db.bg_thread.is_none());
+            assert!(db.bg_thread.lock().is_none());
             for i in 0..50u64 {
                 let k = format!("k{:04}", i);
                 db.put(k.as_bytes(), b"v1").unwrap();
@@ -5220,7 +5278,7 @@ mod tests {
         // Reopen (also Inline) and confirm everything persisted.
         {
             let db = DB::open("inline_frc", opt).unwrap();
-            assert!(db.bg_thread.is_none());
+            assert!(db.bg_thread.lock().is_none());
             for i in 0..50u64 {
                 let k = format!("k{:04}", i);
                 assert_eq!(db.get(k.as_bytes()).as_deref(), Some(&b"v1"[..]));
@@ -5257,7 +5315,7 @@ mod tests {
         opt.write_buffer_size = 32;
         let db = DB::open("manual_l0", opt).unwrap();
         assert!(
-            db.bg_thread.is_none(),
+            db.bg_thread.lock().is_none(),
             "Manual mode must not spawn a thread"
         );
 
@@ -5406,7 +5464,7 @@ mod tests {
         }
         {
             let db = DB::open("manual_cr", opt).unwrap();
-            assert!(db.bg_thread.is_none());
+            assert!(db.bg_thread.lock().is_none());
             for i in 0..40u64 {
                 let k = format!("m{:04}", i);
                 assert_eq!(db.get(k.as_bytes()).as_deref(), Some(&b"v"[..]));
@@ -5426,7 +5484,10 @@ mod tests {
         let mut opt = options::for_test(); // default = Background
         opt.write_buffer_size = 64;
         let db = Arc::new(DB::open("maybe_compact_bg", opt).unwrap());
-        assert!(db.bg_thread.is_some(), "default mode spawns a thread");
+        assert!(
+            db.bg_thread.lock().is_some(),
+            "default mode spawns a thread"
+        );
 
         let writer = {
             let db = Arc::clone(&db);
@@ -5487,7 +5548,10 @@ mod tests {
         use std::thread;
 
         let (db, _opt) = build_db();
-        assert!(db.bg_thread.is_some(), "build_db uses Background mode");
+        assert!(
+            db.bg_thread.lock().is_some(),
+            "build_db uses Background mode"
+        );
         assert_eq!(
             2,
             db.vset.read().current().read().num_level_files(0),
