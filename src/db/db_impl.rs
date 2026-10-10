@@ -578,9 +578,9 @@ impl DB {
         self.inner.new_iter()
     }
 
-    /// Returns an iterator over the database as of `snapshot`. A snapshot taken from another
-    /// database handle is rejected with `InvalidArgument`.
-    pub fn new_iter_at(&self, snapshot: Snapshot) -> Result<DBIterator> {
+    /// Returns an iterator over the database as of `snapshot`; the iterator keeps the snapshot
+    /// alive. A snapshot taken from another database handle is rejected with `InvalidArgument`.
+    pub fn new_iter_at(&self, snapshot: &Snapshot) -> Result<DBIterator> {
         self.inner.new_iter_at(snapshot)
     }
 
@@ -1643,20 +1643,20 @@ impl DBInner {
     /// See [`DB::new_iter`].
     pub(crate) fn new_iter(&self) -> Result<DBIterator> {
         let snapshot = self.get_snapshot();
-        self.new_iter_at(snapshot)
+        self.new_iter_at(&snapshot)
     }
 
     /// See [`DB::new_iter_at`]. The memtable/immutable-memtable iterators and the current version
     /// are captured together under one brief core lock, so the iterator sees a coherent view even
     /// while writers run concurrently (newly-inserted keys may or may not appear).
-    pub(crate) fn new_iter_at(&self, ss: Snapshot) -> Result<DBIterator> {
-        self.core.lock().snaps.check_owned(&ss)?;
+    pub(crate) fn new_iter_at(&self, ss: &Snapshot) -> Result<DBIterator> {
+        self.core.lock().snaps.check_owned(ss)?;
         let (merge, version) = self.merge_iterators()?;
         Ok(DBIterator::new(
             self.opt.cmp.clone(),
             self.this.clone(),
             merge,
-            ss,
+            ss.clone(),
             version,
         ))
     }

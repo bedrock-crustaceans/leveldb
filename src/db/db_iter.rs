@@ -552,7 +552,7 @@ mod tests {
             let non_existing: HashSet<Vec<u8>> =
                 HashSet::from_iter(vec![b"gca".to_vec(), b"xx2".to_vec(), b"xx5".to_vec()]);
 
-            let mut iter = db.new_iter_at(ss.clone()).unwrap();
+            let mut iter = db.new_iter_at(&ss).unwrap();
             for (k, v) in LdbIteratorIter::wrap(&mut iter) {
                 if let Some(ev) = expected.get(&k) {
                     assert_eq!(ev, &v);

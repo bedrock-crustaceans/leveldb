@@ -144,7 +144,7 @@ fn seek_at_snapshot_skips_newer_entries_in_every_layout() {
             db.flush().unwrap();
         }
 
-        let mut it = db.new_iter_at(snap).unwrap();
+        let mut it = db.new_iter_at(&snap).unwrap();
         it.seek(b"k038");
         assert_eq!(
             current_key(&it),
@@ -237,7 +237,7 @@ fn iterators_and_snapshots_are_stable_across_compaction() {
 
         assert_eq!(entries_forward(&mut forward), expected, "{mode:?}");
         assert_eq!(entries_backward(&mut backward), expected, "{mode:?}");
-        let mut at_snap = db.new_iter_at(snap.clone()).unwrap();
+        let mut at_snap = db.new_iter_at(&snap).unwrap();
         assert_eq!(entries_forward(&mut at_snap), expected, "{mode:?}");
         for (k, v) in &expected {
             assert_eq!(db.get_at(&snap, k).unwrap().as_ref(), Some(v), "{mode:?}");
@@ -454,7 +454,7 @@ fn iterator_model(mode: CompactionMode, write_buffer_size: usize, seeds: std::op
         let mut iter = db.new_iter().unwrap();
         check_iterator_against_model(&mut iter, &model, &mut rng);
         let (snapshot, snapshot_model) = snapshot.unwrap();
-        let mut iter = db.new_iter_at(snapshot).unwrap();
+        let mut iter = db.new_iter_at(&snapshot).unwrap();
         check_iterator_against_model(&mut iter, &snapshot_model, &mut rng);
     }
 }

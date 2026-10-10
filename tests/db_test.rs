@@ -451,14 +451,14 @@ fn iterate_over_empty_snapshot() {
     h.put(b"foo", b"v1");
     h.put(b"foo", b"v2");
 
-    let mut it1 = h.db().new_iter_at(snapshot.clone()).unwrap();
+    let mut it1 = h.db().new_iter_at(&snapshot).unwrap();
     it1.seek_to_first();
     assert!(!it1.valid());
     drop(it1);
 
     h.compact_mem();
 
-    let mut it2 = h.db().new_iter_at(snapshot).unwrap();
+    let mut it2 = h.db().new_iter_at(&snapshot).unwrap();
     it2.seek_to_first();
     assert!(!it2.valid());
 }
@@ -477,12 +477,12 @@ fn snapshot_from_another_database_is_rejected() {
 
     let e = a.db().get_at(&foreign, b"k").unwrap_err();
     assert_eq!(e.code, StatusCode::InvalidArgument, "{e}");
-    let e = a.db().new_iter_at(foreign.clone()).err().unwrap();
+    let e = a.db().new_iter_at(&foreign).err().unwrap();
     assert_eq!(e.code, StatusCode::InvalidArgument, "{e}");
 
     // The owner still accepts it.
     assert_eq!(b.db().get_at(&foreign, b"x").unwrap(), Some(b"1".to_vec()));
-    assert!(b.db().new_iter_at(foreign).is_ok());
+    assert!(b.db().new_iter_at(&foreign).is_ok());
 }
 
 // A reopened database is a different handle: a snapshot of the earlier handle is not pinned by
@@ -496,7 +496,7 @@ fn snapshot_from_previous_handle_is_rejected() {
 
     let e = h.db().get_at(&stale, b"k").unwrap_err();
     assert_eq!(e.code, StatusCode::InvalidArgument, "{e}");
-    let e = h.db().new_iter_at(stale).err().unwrap();
+    let e = h.db().new_iter_at(&stale).err().unwrap();
     assert_eq!(e.code, StatusCode::InvalidArgument, "{e}");
 }
 

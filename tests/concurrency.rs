@@ -455,7 +455,7 @@ fn visibility(mode: CompactionMode) {
                         }
                     }
                     if r % 2 == 0 {
-                        let mut it = db.new_iter_at(snapshot.clone()).unwrap();
+                        let mut it = db.new_iter_at(&snapshot).unwrap();
                         let (mut x, mut y) = (vec![None; WRITERS], vec![None; WRITERS]);
                         while let Some((k, v)) = it.next() {
                             if let Some(rest) = k.strip_prefix(b"pair") {
