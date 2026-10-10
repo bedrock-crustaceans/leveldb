@@ -1,17 +1,20 @@
-//! Concurrency regressions: lock-order deadlocks and background-thread failures. Every scenario
-//! runs under `within`, so a hang fails the test instead of blocking the suite.
+//! Concurrency tests: lock-order deadlocks, background-thread failures, the db_test.cc
+//! MultiThreaded port and bounded stress runs of writers, readers, snapshots and compactions.
+//! Every scenario runs under `within`, so a hang fails the test instead of blocking the suite.
 
 use std::io::Read;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rusty_leveldb::env::{Env, FileLock, Logger, RandomAccess, WritableFile};
-use rusty_leveldb::{in_memory, CompactionMode, LdbIterator, MemEnv, Options, Result, DB};
+use rusty_leveldb::{
+    in_memory, CompactionMode, LdbIterator, MemEnv, Options, Result, WriteBatch, DB,
+};
 
 /// Runs `f` on its own thread and returns its result, failing the test if it takes longer than
 /// `limit`. A hung `f` is abandoned rather than joined.
@@ -237,4 +240,260 @@ fn foreground_compaction_panic_releases_writers_inline() {
 #[test]
 fn foreground_compaction_panic_releases_writers_manual() {
     foreground_compaction_panic(CompactionMode::Manual);
+}
+
+// --- db_test.cc MultiThreaded and bounded stress runs -----------------------------------------
+
+const ALL_MODES: [CompactionMode; 3] = [
+    CompactionMode::Background,
+    CompactionMode::Inline,
+    CompactionMode::Manual,
+];
+
+/// Port of db_test.cc `MultiThreaded`, run for half a second per mode instead of ten. Each thread
+/// writes "key.thread.counter" values and checks that any value it reads names a counter the
+/// writing thread has already reached.
+#[test]
+fn multi_threaded() {
+    const NUM_THREADS: usize = 4;
+    const NUM_KEYS: u64 = 1000;
+    for mode in [CompactionMode::Background, CompactionMode::Inline] {
+        within(Duration::from_secs(30), move || {
+            let db = Arc::new(DB::open("multi_threaded", opts(mode, 100_000)).unwrap());
+            let stop = Arc::new(AtomicBool::new(false));
+            let counters: Arc<Vec<AtomicU64>> =
+                Arc::new((0..NUM_THREADS).map(|_| AtomicU64::new(0)).collect());
+            let threads: Vec<_> = (0..NUM_THREADS)
+                .map(|id| {
+                    let (db, stop, counters) = (db.clone(), stop.clone(), counters.clone());
+                    thread::spawn(move || {
+                        let mut rnd = 1000 + id as u64;
+                        let mut counter = 0u64;
+                        while !stop.load(Ordering::Acquire) {
+                            counters[id].store(counter, Ordering::Release);
+                            rnd = rnd
+                                .wrapping_mul(6364136223846793005)
+                                .wrapping_add(1442695040888963407);
+                            let key = (rnd >> 33) % NUM_KEYS;
+                            let kb = format!("{:016}", key);
+                            if (rnd >> 20) & 1 == 0 {
+                                let value = format!("{}.{}.{:<1000}", key, id, counter);
+                                db.put(kb.as_bytes(), value.as_bytes()).unwrap();
+                            } else if let Some(value) = db.get(kb.as_bytes()) {
+                                let value = String::from_utf8(value).unwrap();
+                                let mut parts = value.split('.');
+                                let k: u64 = parts.next().unwrap().parse().unwrap();
+                                let w: usize = parts.next().unwrap().parse().unwrap();
+                                let c: u64 = parts.next().unwrap().trim().parse().unwrap();
+                                assert_eq!(k, key);
+                                assert!(w < NUM_THREADS);
+                                assert!(c <= counters[w].load(Ordering::Acquire));
+                            }
+                            counter += 1;
+                        }
+                    })
+                })
+                .collect();
+            thread::sleep(Duration::from_millis(500));
+            stop.store(true, Ordering::Release);
+            for t in threads {
+                t.join().unwrap();
+            }
+        });
+    }
+}
+
+/// Writers read their own writes back while readers check snapshot repeatability and iterator
+/// order, and a maintenance thread flushes, compacts ranges and steps compactions.
+fn stress(mode: CompactionMode) {
+    const WRITERS: usize = 4;
+    const READERS: usize = 4;
+    const ITERS: usize = 1000;
+    let db = Arc::new(DB::open("stress", opts(mode, 16 * 1024)).unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|w| {
+            let db = db.clone();
+            thread::spawn(move || {
+                for i in 1..=ITERS {
+                    // Every key belongs to one writer, so a read must return its latest write.
+                    let key = format!("w{:02}-k{:03}", w, i % 50);
+                    let value = format!("{:08}", i);
+                    if i % 3 == 0 {
+                        let mut batch = WriteBatch::default();
+                        batch.put(key.as_bytes(), value.as_bytes());
+                        batch.put(format!("w{:02}-b", w).as_bytes(), value.as_bytes());
+                        db.write(batch, i % 7 == 0).unwrap();
+                    } else {
+                        db.put(key.as_bytes(), value.as_bytes()).unwrap();
+                    }
+                    assert_eq!(db.get(key.as_bytes()), Some(value.into_bytes()));
+                }
+            })
+        })
+        .collect();
+
+    let readers: Vec<_> = (0..READERS)
+        .map(|r| {
+            let (db, stop) = (db.clone(), stop.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    if r % 2 == 0 {
+                        let snapshot = db.get_snapshot();
+                        let key = format!("w{:02}-b", r % WRITERS);
+                        let first = db.get_at(&snapshot, key.as_bytes()).unwrap();
+                        thread::yield_now();
+                        let second = db.get_at(&snapshot, key.as_bytes()).unwrap();
+                        assert_eq!(first, second, "snapshot read not repeatable");
+                    } else {
+                        let mut it = db.new_iter().unwrap();
+                        let mut prev: Option<Vec<u8>> = None;
+                        while let Some((k, _)) = it.next() {
+                            assert!(prev.as_ref().map_or(true, |p| *p < k), "unsorted at {k:?}");
+                            prev = Some(k);
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+
+    let maintenance = {
+        let (db, stop) = (db.clone(), stop.clone());
+        thread::spawn(move || {
+            let mut n = 0;
+            while !stop.load(Ordering::Relaxed) {
+                n += 1;
+                match n % 3 {
+                    0 => db.flush().unwrap(),
+                    1 => db.compact_range(Some(&b"w"[..]), Some(&b"x"[..])).unwrap(),
+                    _ => {
+                        db.compact_step(Duration::from_millis(1)).unwrap();
+                    }
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        })
+    };
+
+    for w in writers {
+        w.join().unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    for r in readers {
+        r.join().unwrap();
+    }
+    maintenance.join().unwrap();
+
+    for w in 0..WRITERS {
+        for k in 0..50 {
+            let last = (1..=ITERS).rev().find(|i| i % 50 == k).unwrap();
+            let key = format!("w{:02}-k{:03}", w, k);
+            assert_eq!(
+                db.get(key.as_bytes()),
+                Some(format!("{:08}", last).into_bytes()),
+                "{key}"
+            );
+        }
+    }
+    Arc::try_unwrap(db).ok().unwrap().close().unwrap();
+}
+
+#[test]
+fn stress_writers_readers_and_maintenance() {
+    for mode in ALL_MODES {
+        within(Duration::from_secs(60), move || stress(mode));
+    }
+}
+
+/// Writers commit two-key batches and ordered pairs of puts; under any snapshot both keys of a
+/// batch agree, and the later put of a pair is never newer than the earlier one.
+fn visibility(mode: CompactionMode) {
+    const WRITERS: usize = 4;
+    const ITERS: u32 = 400;
+    let db = Arc::new(DB::open("visibility", opts(mode, 8 * 1024)).unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|w| {
+            let db = db.clone();
+            thread::spawn(move || {
+                for i in 1..=ITERS {
+                    let value = format!("{:08}", i);
+                    let mut batch = WriteBatch::default();
+                    batch.put(format!("pair{}x", w).as_bytes(), value.as_bytes());
+                    batch.put(format!("pair{}y", w).as_bytes(), value.as_bytes());
+                    db.write(batch, false).unwrap();
+                    db.put(format!("ord{}a", w).as_bytes(), value.as_bytes())
+                        .unwrap();
+                    db.put(format!("ord{}b", w).as_bytes(), value.as_bytes())
+                        .unwrap();
+                    // Padding to churn memtables.
+                    db.put(format!("pad{}-{:04}", w, i % 200).as_bytes(), &[b'p'; 64])
+                        .unwrap();
+                }
+            })
+        })
+        .collect();
+
+    let readers: Vec<_> = (0..4)
+        .map(|r| {
+            let (db, stop) = (db.clone(), stop.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let snapshot = db.get_snapshot();
+                    let get = |key: String| db.get_at(&snapshot, key.as_bytes()).unwrap();
+                    for w in 0..WRITERS {
+                        assert_eq!(get(format!("pair{}x", w)), get(format!("pair{}y", w)));
+                        let (a, b) = (get(format!("ord{}a", w)), get(format!("ord{}b", w)));
+                        if b.is_some() {
+                            assert!(b <= a, "saw ord{w}b = {b:?} after ord{w}a = {a:?}");
+                        }
+                    }
+                    if r % 2 == 0 {
+                        let mut it = db.new_iter_at(snapshot.clone()).unwrap();
+                        let (mut x, mut y) = (vec![None; WRITERS], vec![None; WRITERS]);
+                        while let Some((k, v)) = it.next() {
+                            if let Some(rest) = k.strip_prefix(b"pair") {
+                                let w = (rest[0] - b'0') as usize;
+                                match rest[1] {
+                                    b'x' => x[w] = Some(v),
+                                    _ => y[w] = Some(v),
+                                }
+                            }
+                        }
+                        assert_eq!(x, y, "iterator saw a torn batch");
+                    }
+                }
+            })
+        })
+        .collect();
+
+    let maintenance = {
+        let (db, stop) = (db.clone(), stop.clone());
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                db.compact_range(Some(&b"a"[..]), Some(&b"z"[..])).unwrap();
+                db.flush().unwrap();
+                thread::sleep(Duration::from_millis(2));
+            }
+        })
+    };
+
+    for w in writers {
+        w.join().unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    for r in readers {
+        r.join().unwrap();
+    }
+    maintenance.join().unwrap();
+}
+
+#[test]
+fn snapshots_see_atomic_batches_and_ordered_writes() {
+    for mode in ALL_MODES {
+        within(Duration::from_secs(60), move || visibility(mode));
+    }
 }
