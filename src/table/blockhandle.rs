@@ -2,7 +2,7 @@ use integer_encoding::VarInt;
 
 /// Contains an offset and a length (or size); can be efficiently encoded in to varints. This is
 /// used typically as file-internal pointer in table (SSTable) files. For example, the index block
-/// in an SSTable is a block of (key = largest key in block) -> (value = encoded blockhandle of
+/// in an SSTable is a block of (key = largest key in block) -> (value = encoded block handle of
 /// block).
 ///
 /// Both fields are varint64s on disk, so they are kept as `u64`; readers convert them to `usize`

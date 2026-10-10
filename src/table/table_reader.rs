@@ -31,7 +31,7 @@ fn read_footer(f: &dyn RandomAccess, size: usize) -> Result<Footer> {
         Some(ok) => Ok(ok),
         None => err(
             error::StatusCode::Corruption,
-            &format!("Couldn't decode damaged footer {:?}", &buf),
+            &format!("Couldn't decode damaged footer {buf:?}"),
         ),
     }
 }
@@ -43,7 +43,7 @@ pub struct TableReadOptions {
     /// cache are not re-verified.
     pub verify_checksums: bool,
     /// Step over data blocks that cannot be read instead of stopping at the first one, as
-    /// LevelDB's TwoLevelIterator does; `status()` still reports the first error. Only meant for
+    /// LevelDB's `TwoLevelIterator` does; `status()` still reports the first error. Only meant for
     /// salvaging what is left of a damaged table.
     pub skip_unreadable_blocks: bool,
 }
@@ -82,7 +82,7 @@ pub struct Table {
 }
 
 impl Table {
-    /// Creates a new table reader operating on unformatted keys (i.e., UserKey).
+    /// Creates a new table reader operating on unformatted keys (i.e., `UserKey`).
     fn new_raw(
         opt: Options,
         block_cache: Arc<BlockCache>,
@@ -105,7 +105,7 @@ impl Table {
                 FilterLoad::Loaded(reader) => Some(reader),
                 FilterLoad::Unreadable(e) => {
                     if let Some(log) = &opt.log {
-                        log.log(&format!("Ignoring the table's filter: {}", e));
+                        log.log(&format!("Ignoring the table's filter: {e}"));
                     }
                     None
                 }
@@ -141,7 +141,7 @@ impl Table {
         // the table's InternalKeyCmp would strip the last 8 bytes as a fake tag and feed the rest
         // to the user comparator -- harmlessly wrong with DefaultCmp, but corrupting/panicking
         // with a custom comparator.
-        let metaindex = match table_block::read_table_block(
+        let meta_block = match table_block::read_table_block(
             Arc::new(DefaultCmp),
             compressors,
             verify,
@@ -149,21 +149,21 @@ impl Table {
             meta_index,
             file_size,
         ) {
-            Ok(metaindex) => metaindex,
+            Ok(block) => block,
             Err(e) => return FilterLoad::Unreadable(e.annotate("metaindex block")),
         };
         let filter_name = format!("filter.{}", policy.name()).into_bytes();
 
-        let mut metaindexiter = metaindex.iter();
-        metaindexiter.seek(&filter_name);
+        let mut meta_iter = meta_block.iter();
+        meta_iter.seek(&filter_name);
 
         // A table written with another filter policy has no entry for this one; the seek then
         // lands on some other meta block, which must not be used.
-        let Some((_, val)) = metaindexiter
+        let Some((_, val)) = meta_iter
             .current_entry()
             .filter(|(key, _)| *key == filter_name)
         else {
-            return match metaindexiter.status() {
+            return match meta_iter.status() {
                 Ok(()) => FilterLoad::Absent,
                 Err(e) => FilterLoad::Unreadable(e.annotate("metaindex block")),
             };
@@ -188,9 +188,9 @@ impl Table {
         }
     }
 
-    /// Creates a new table reader operating on internal keys (i.e., InternalKey). This means that
-    /// a different comparator (internal_key_cmp) and a different filter policy
-    /// (InternalFilterPolicy) are used.
+    /// Creates a new table reader operating on internal keys (i.e., `InternalKey`). This means
+    /// that a different comparator (`InternalKeyCmp`) and a different filter policy
+    /// (`InternalFilterPolicy`) are used.
     pub fn new(
         mut opt: Options,
         block_cache: Arc<BlockCache>,
@@ -309,24 +309,18 @@ impl Table {
         // legitimately-unshortened last keys as "not found". Reject only `Greater`, meaning the
         // sought key is past every index entry, which `current_entry` already reports as `None`
         // via `index_iter.seek` finding nothing.
-        let handle;
-        if let Some((last_in_block, h)) = index_iter.current_entry() {
-            if self.opt.cmp.cmp(key, last_in_block) != Ordering::Greater {
-                handle = match BlockHandle::decode(h) {
-                    Some((h, _)) => h,
-                    None => {
-                        return err(
-                            error::StatusCode::Corruption,
-                            &format!("Couldn't decode corrupt blockhandle {:?}", &h),
-                        )
-                    }
-                };
-            } else {
-                return Ok(None);
-            }
-        } else {
+        let Some((last_in_block, h)) = index_iter.current_entry() else {
+            return Ok(None);
+        };
+        if self.opt.cmp.cmp(key, last_in_block) == Ordering::Greater {
             return Ok(None);
         }
+        let Some((handle, _)) = BlockHandle::decode(h) else {
+            return err(
+                error::StatusCode::Corruption,
+                &format!("Couldn't decode corrupt blockhandle {h:?}"),
+            );
+        };
 
         // found correct block.
 
@@ -350,8 +344,8 @@ impl Table {
     }
 }
 
-/// This iterator is a "TwoLevelIterator"; it uses an index block in order to get an offset hint
-/// into the data blocks.
+/// This iterator is a two-level iterator (LevelDB's `TwoLevelIterator`); it uses an index block in
+/// order to get an offset hint into the data blocks.
 pub struct TableIterator {
     // A TableIterator is independent of its table (on the syntax level -- it doesn't know its
     // Table's lifetime). This is mainly required by the dynamic iterators used everywhere, where a
@@ -361,9 +355,10 @@ pub struct TableIterator {
     table: Arc<Table>,
     read_opts: TableReadOptions,
     current_block: Option<BlockIter>,
-    current_block_off: usize,
+    /// The offset of the current data block in the table file.
+    current_block_off: u64,
     index_block: BlockIter,
-    /// The first error hit reading a data block. Unlike LevelDB's TwoLevelIterator, which records
+    /// The first error hit reading a data block. Unlike LevelDB's `TwoLevelIterator`, which records
     /// it but carries on with the next block, the iterator stops there for good (unless
     /// `read_opts.skip_unreadable_blocks`): the entries after it would otherwise be presented as if
     /// nothing were missing.
@@ -377,7 +372,7 @@ impl TableIterator {
     // tht there's no more entries.
     fn skip_to_next_entry(&mut self) -> Result<bool> {
         if self.index_block.advance() {
-            self.load_indexed_block().map(|_| true)
+            self.load_indexed_block().map(|()| true)
         } else {
             Ok(false)
         }
@@ -397,8 +392,7 @@ impl TableIterator {
             .read_block(&new_block_handle, self.read_opts.verify_checksums)?;
 
         self.current_block = Some(block.iter());
-        // `read_block` checked that the block lies within the file.
-        self.current_block_off = new_block_handle.offset() as usize;
+        self.current_block_off = new_block_handle.offset();
 
         Ok(())
     }
@@ -577,7 +571,7 @@ mod tests {
 
     // Build a table containing raw keys (no format). It returns (vector, length) for convenience
     // reason, a call f(v, v.len()) doesn't work for borrowing reasons.
-    fn build_table(data: Vec<(&'static str, &'static str)>) -> (Vec<u8>, usize) {
+    fn build_table(data: &[(&'static str, &'static str)]) -> (Vec<u8>, usize) {
         let mut d = Vec::with_capacity(512);
         let mut opt = options::for_test();
         opt.block_restart_interval = 2;
@@ -588,7 +582,7 @@ mod tests {
             // Uses the standard comparator in opt.
             let mut b = TableBuilder::new_raw(opt, &mut d);
 
-            for &(k, v) in data.iter() {
+            for &(k, v) in data {
                 b.add(k.as_bytes(), v.as_bytes()).unwrap();
             }
 
@@ -626,7 +620,7 @@ mod tests {
             // Uses InternalKeyCmp
             let mut b = TableBuilder::new(opt, &mut d);
 
-            for (k, v) in data.iter() {
+            for (k, v) in &data {
                 b.add(k.as_slice(), v.as_bytes()).unwrap();
             }
 
@@ -647,9 +641,14 @@ mod tests {
         Arc::new(src)
     }
 
+    /// `n` as an index into an in-memory table.
+    fn ix(n: u64) -> usize {
+        usize::try_from(n).unwrap()
+    }
+
     // Returns a table built by `build_table` with a byte flipped in its `n`th data block.
     fn build_table_with_corrupt_block(n: usize) -> (Vec<u8>, usize) {
-        let (mut src, size) = build_table(build_data());
+        let (mut src, size) = build_table(&build_data());
         let table = Table::new_raw(
             options::for_test(),
             Arc::new(Cache::new(128)),
@@ -662,12 +661,19 @@ mod tests {
             assert!(index.advance());
         }
         let (handle, _) = BlockHandle::decode(&index.current().unwrap().1).unwrap();
-        src[handle.offset() as usize] ^= 0xff;
+        src[ix(handle.offset())] ^= 0xff;
         (src, size)
     }
 
     #[test]
     fn test_cpp_port_table_approximate_offset_of_plain() {
+        fn between(off: usize, low: usize, high: usize) {
+            assert!(
+                off >= low && off <= high,
+                "offset {off} not in [{low}, {high}]"
+            );
+        }
+
         let mut d = Vec::new();
         let mut opt = options::for_test();
         opt.block_size = 1024;
@@ -677,10 +683,10 @@ mod tests {
             (&b"k01"[..], b"hello".to_vec()),
             (&b"k02"[..], b"hello2".to_vec()),
             (&b"k03"[..], vec![b'x'; 10000]),
-            (&b"k04"[..], vec![b'x'; 200000]),
-            (&b"k05"[..], vec![b'x'; 300000]),
+            (&b"k04"[..], vec![b'x'; 200_000]),
+            (&b"k05"[..], vec![b'x'; 300_000]),
             (&b"k06"[..], b"hello3".to_vec()),
-            (&b"k07"[..], vec![b'x'; 100000]),
+            (&b"k07"[..], vec![b'x'; 100_000]),
         ];
         {
             let mut b = TableBuilder::new_raw(opt.clone(), &mut d);
@@ -693,32 +699,22 @@ mod tests {
         let bc = Arc::new(Cache::new(128));
         let table = Table::new_raw(opt, bc, wrap_buffer(d), size).unwrap();
 
-        fn between(off: usize, low: usize, high: usize) {
-            assert!(
-                off >= low && off <= high,
-                "offset {} not in [{}, {}]",
-                off,
-                low,
-                high
-            );
-        }
-
         between(table.approx_offset_of(b"abc"), 0, 0);
         between(table.approx_offset_of(b"k01"), 0, 0);
         between(table.approx_offset_of(b"k01a"), 0, 0);
         between(table.approx_offset_of(b"k02"), 0, 0);
         between(table.approx_offset_of(b"k03"), 0, 0);
         between(table.approx_offset_of(b"k04"), 10000, 11000);
-        between(table.approx_offset_of(b"k04a"), 210000, 211000);
-        between(table.approx_offset_of(b"k05"), 210000, 211000);
-        between(table.approx_offset_of(b"k06"), 510000, 511000);
-        between(table.approx_offset_of(b"k07"), 510000, 511000);
-        between(table.approx_offset_of(b"xyz"), 610000, 612000);
+        between(table.approx_offset_of(b"k04a"), 210_000, 211_000);
+        between(table.approx_offset_of(b"k05"), 210_000, 211_000);
+        between(table.approx_offset_of(b"k06"), 510_000, 511_000);
+        between(table.approx_offset_of(b"k07"), 510_000, 511_000);
+        between(table.approx_offset_of(b"xyz"), 610_000, 612_000);
     }
 
     #[test]
     fn test_table_approximate_offset() {
-        let (src, size) = build_table(build_data());
+        let (src, size) = build_table(&build_data());
         let mut opt = options::for_test();
         let bc = Arc::new(Cache::new(128));
         opt.block_size = 32;
@@ -743,7 +739,7 @@ mod tests {
 
         // Build a valid table, then replace its index block with one whose only entry has a value
         // that is NOT a decodable BlockHandle (a lone 0xff is an unterminated varint).
-        let (src, size) = build_table(build_data());
+        let (src, size) = build_table(&build_data());
         let bc = Arc::new(Cache::new(128));
         let mut opt = options::for_test();
         opt.block_size = 32;
@@ -755,7 +751,7 @@ mod tests {
         Arc::get_mut(&mut table).unwrap().indexblock = corrupt_index;
 
         // Must fall back to the metaindex offset rather than panicking on the corrupt handle.
-        let fallback = table.footer.meta_index.offset() as usize;
+        let fallback = ix(table.footer.meta_index.offset());
         assert_eq!(table.approx_offset_of(b"abc"), fallback);
     }
 
@@ -767,7 +763,7 @@ mod tests {
     fn test_table_get_corrupt_index_errors() {
         use crate::table::block_builder::BlockBuilder;
 
-        let (src, size) = build_table(build_data());
+        let (src, size) = build_table(&build_data());
         let bc = Arc::new(Cache::new(128));
         let mut opt = options::for_test();
         opt.block_size = 32;
@@ -790,15 +786,15 @@ mod tests {
         for len in [0, 1, 10, table_builder::FULL_FOOTER_LENGTH - 1] {
             let bc = Arc::new(Cache::new(128));
             match Table::new_raw(options::for_test(), bc, wrap_buffer(vec![0; len]), len) {
-                Err(e) => assert_eq!(e.code, StatusCode::Corruption, "len {}", len),
-                Ok(_) => panic!("opened a {}-byte table", len),
+                Err(e) => assert_eq!(e.code, StatusCode::Corruption, "len {len}"),
+                Ok(_) => panic!("opened a {len}-byte table"),
             }
         }
     }
 
     #[test]
     fn test_table_block_cache_use() {
-        let (src, size) = build_table(build_data());
+        let (src, size) = build_table(&build_data());
         let bc = Arc::new(Cache::new(128));
         let mut opt = options::for_test();
         opt.block_size = 32;
@@ -828,7 +824,7 @@ mod tests {
 
     #[test]
     fn test_table_iterator_fwd_bwd() {
-        let (src, size) = build_table(build_data());
+        let (src, size) = build_table(&build_data());
         let data = build_data();
         let bc = Arc::new(Cache::new(128));
 
@@ -922,7 +918,7 @@ mod tests {
             assert_eq!(got, Some((k.as_bytes().to_vec(), v.as_bytes().to_vec())));
         }
 
-        let (src, size) = build_table(build_data());
+        let (src, size) = build_table(&build_data());
         let table = Table::new_raw(opt, Arc::new(Cache::new(128)), wrap_buffer(src), size).unwrap();
         assert!(table.filters.is_none());
         assert!(next_entry(&table, b"abc").unwrap().is_some());
@@ -931,7 +927,7 @@ mod tests {
     /// Iterators share their table instead of copying it (and its options).
     #[test]
     fn test_table_iterators_share_the_table() {
-        let (src, size) = build_table(build_data());
+        let (src, size) = build_table(&build_data());
         let opt = options::for_test();
         let table = Table::new_raw(
             opt.clone(),
@@ -948,7 +944,7 @@ mod tests {
 
     #[test]
     fn test_table_iterator_filter() {
-        let (src, size) = build_table(build_data());
+        let (src, size) = build_table(&build_data());
         let bc = Arc::new(Cache::new(128));
 
         let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
@@ -956,8 +952,8 @@ mod tests {
         let filter_reader = table.filters.clone().unwrap();
         let mut iter = table.iter();
         while let Some((k, _)) = iter.next() {
-            assert!(filter_reader.key_may_match(iter.current_block_off as u64, &k));
-            assert!(!filter_reader.key_may_match(iter.current_block_off as u64, b"somerandomkey"));
+            assert!(filter_reader.key_may_match(iter.current_block_off, &k));
+            assert!(!filter_reader.key_may_match(iter.current_block_off, b"somerandomkey"));
         }
     }
 
@@ -977,7 +973,7 @@ mod tests {
             }
         }
 
-        let (src, size) = build_table(build_data());
+        let (src, size) = build_table(&build_data());
         let mut opt = options::for_test();
         opt.filter_policy = Some(Arc::new(RejectAll));
         let table = Table::new_raw(opt, Arc::new(Cache::new(128)), wrap_buffer(src), size).unwrap();
@@ -991,7 +987,7 @@ mod tests {
 
     #[test]
     fn test_table_iterator_state_behavior() {
-        let (src, size) = build_table(build_data());
+        let (src, size) = build_table(&build_data());
         let bc = Arc::new(Cache::new(128));
 
         let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
@@ -1023,7 +1019,7 @@ mod tests {
     fn test_table_iterator_behavior_standard() {
         let mut data = build_data();
         data.truncate(4);
-        let (src, size) = build_table(data);
+        let (src, size) = build_table(&data);
         let bc = Arc::new(Cache::new(128));
         let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
         test_iterator_properties(table.iter());
@@ -1031,7 +1027,7 @@ mod tests {
 
     #[test]
     fn test_table_iterator_values() {
-        let (src, size) = build_table(build_data());
+        let (src, size) = build_table(&build_data());
         let data = build_data();
         let bc = Arc::new(Cache::new(128));
 
@@ -1068,7 +1064,7 @@ mod tests {
 
     #[test]
     fn test_table_iterator_seek() {
-        let (src, size) = build_table(build_data());
+        let (src, size) = build_table(&build_data());
         let bc = Arc::new(Cache::new(128));
 
         let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
@@ -1092,7 +1088,7 @@ mod tests {
     // that block, yet its successor is the first key of the next block.
     #[test]
     fn test_table_iterator_seek_past_block_end() {
-        let (src, size) = build_table(build_data());
+        let (src, size) = build_table(&build_data());
         let bc = Arc::new(Cache::new(128));
         let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
         let mut iter = table.iter();
@@ -1234,7 +1230,7 @@ mod tests {
         .unwrap();
         let (handle, _) = BlockHandle::decode(&table.indexblock.iter().next().unwrap().1).unwrap();
         // The first entry's key length now runs past the block's data region.
-        src[handle.offset() as usize + 1] = 0x7f;
+        src[ix(handle.offset()) + 1] = 0x7f;
 
         let table = Table::new_raw(opt, Arc::new(Cache::new(128)), wrap_buffer(src), size).unwrap();
         let mut iter = table.iter();
@@ -1248,9 +1244,9 @@ mod tests {
     /// cannot fail the open; with a policy it only costs the table its filter.
     #[test]
     fn test_table_with_unreadable_metaindex() {
-        let (mut src, size) = build_table(build_data());
+        let (mut src, size) = build_table(&build_data());
         let meta = read_footer(&src, size).unwrap().meta_index;
-        src[meta.offset() as usize] ^= 0x01;
+        src[ix(meta.offset())] ^= 0x01;
 
         for filter_policy in [None, options::for_test().filter_policy] {
             let opt = Options {
@@ -1289,7 +1285,7 @@ mod tests {
         }
         let size = src.len();
         let meta = read_footer(&src, size).unwrap().meta_index;
-        let count_off = (meta.offset() + meta.size()) as usize - 4;
+        let count_off = ix(meta.offset() + meta.size()) - 4;
         src[count_off..count_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
 
         let table = Table::new_raw(opt, Arc::new(Cache::new(128)), wrap_buffer(src), size).unwrap();
@@ -1306,14 +1302,14 @@ mod tests {
         let mut opt = options::for_test();
         opt.block_size = 32;
         opt.verify_checksums = false;
-        let (mut src, size) = build_table(build_data());
+        let (mut src, size) = build_table(&build_data());
         let bc = Arc::new(Cache::new(1 << 20));
         let table =
             Table::new_raw(opt.clone(), bc.clone(), wrap_buffer(src.clone()), size).unwrap();
         let (handle, _) = BlockHandle::decode(&table.indexblock.iter().next().unwrap().1).unwrap();
         // The block is stored uncompressed (see `first_data_block_type`); claim more restart
         // points than it can hold.
-        let count_off = (handle.offset() + handle.size()) as usize - 4;
+        let count_off = ix(handle.offset() + handle.size()) - 4;
         src[count_off..count_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
 
         let table = Table::new_raw(opt, bc.clone(), wrap_buffer(src), size).unwrap();
@@ -1329,16 +1325,16 @@ mod tests {
 
     #[test]
     fn test_table_get() {
-        let (src, size) = build_table(build_data());
+        let (src, size) = build_table(&build_data());
         let bc = Arc::new(Cache::new(128));
 
         let table =
             Table::new_raw(options::for_test(), bc.clone(), wrap_buffer(src), size).unwrap();
         let table2 = table.clone();
 
-        let mut _iter = table.iter();
+        let mut iter = table.iter();
         // Test that all of the table's entries are reachable via get()
-        for (k, v) in LdbIteratorIter::wrap(&mut _iter) {
+        for (k, v) in LdbIteratorIter::wrap(&mut iter) {
             let r = next_entry(&table2, &k);
             assert_eq!(Ok(Some((k, v))), r);
         }
@@ -1372,14 +1368,10 @@ mod tests {
         let filter_reader = table.filters.clone().unwrap();
 
         // Check that we're actually using internal keys
-        let mut _iter = table.iter();
-        for (ref k, ref v) in LdbIteratorIter::wrap(&mut _iter) {
+        let mut iter = table.iter();
+        for (k, v) in LdbIteratorIter::wrap(&mut iter) {
             assert_eq!(k.len(), 3 + 8);
-            let (result_k, result_v) = next_entry(&table, k).unwrap().unwrap();
-            assert_eq!(
-                (k.to_vec(), v.to_vec()),
-                (result_k.to_vec(), result_v.to_vec())
-            );
+            assert_eq!(next_entry(&table, &k).unwrap(), Some((k, v)));
         }
 
         assert!(next_entry(
@@ -1397,15 +1389,15 @@ mod tests {
             let lk = LookupKey::new(&k, SequenceNumber::of(123));
             let userkey = lk.user_key();
 
-            assert!(filter_reader.key_may_match(iter.current_block_off as u64, userkey.as_bytes()));
-            assert!(!filter_reader.key_may_match(iter.current_block_off as u64, b"somerandomkey"));
+            assert!(filter_reader.key_may_match(iter.current_block_off, userkey.as_bytes()));
+            assert!(!filter_reader.key_may_match(iter.current_block_off, b"somerandomkey"));
         }
     }
 
     #[test]
     fn test_table_reader_checksum() {
         let bc = Arc::new(Cache::new(128));
-        let (mut src, size) = build_table(build_data());
+        let (mut src, size) = build_table(&build_data());
 
         src[10] += 1;
 
@@ -1427,7 +1419,7 @@ mod tests {
     fn test_read_table_block_verify_checksums_gate() {
         use crate::util::error::StatusCode;
 
-        let (mut src, size) = build_table(build_data());
+        let (mut src, size) = build_table(&build_data());
 
         // Decode the footer so we have a real BlockHandle to a stored block (the index block).
         let footer = read_footer(&src as &dyn RandomAccess, size).unwrap();
@@ -1437,7 +1429,7 @@ mod tests {
         // block data and its 1-byte compression flag. Corrupting only the checksum (not the data)
         // isolates the verify_checksums gate: the block still decompresses fine, but the CRC will
         // no longer match.
-        let cksum_off = (index_handle.offset() + index_handle.size()) as usize
+        let cksum_off = ix(index_handle.offset() + index_handle.size())
             + crate::table::table_builder::TABLE_BLOCK_COMPRESS_LEN;
         src[cksum_off] = src[cksum_off].wrapping_add(1);
 
@@ -1481,11 +1473,11 @@ mod tests {
     // failing the table, since the filter is only an optimisation.
     #[test]
     fn test_table_filter_block_checksum_verified() {
-        let (mut src, size) = build_table(build_data());
+        let (mut src, size) = build_table(&build_data());
         // The filter block is written right before the metaindex block; its last byte (base_lg)
         // precedes the 5-byte block trailer.
         let footer = read_footer(&src as &dyn RandomAccess, size).unwrap();
-        let base_lg_off = footer.meta_index.offset() as usize
+        let base_lg_off = ix(footer.meta_index.offset())
             - table_builder::TABLE_BLOCK_COMPRESS_LEN
             - table_builder::TABLE_BLOCK_CKSUM_LEN
             - 1;
@@ -1518,8 +1510,7 @@ mod tests {
         {
             let mut b = TableBuilder::new_raw(opt.clone(), &mut d);
             for i in 0..40 {
-                b.add(format!("key{:04}", i).as_bytes(), &[b'v'; 50])
-                    .unwrap();
+                b.add(format!("key{i:04}").as_bytes(), &[b'v'; 50]).unwrap();
             }
             b.finish().unwrap();
         }
@@ -1539,8 +1530,9 @@ mod tests {
 
     /// Returns the compression-type byte (the trailer type id) of the FIRST data block in a
     /// serialized table. The first data block starts at offset 0; its [data] length is the size
-    /// recorded in the BlockHandle stored as the first entry of the index block, and the trailer
+    /// recorded in the `BlockHandle` stored as the first entry of the index block, and the trailer
     /// type byte immediately follows that data.
+    // `RandomAccess` is implemented for `Vec<u8>`, not for `[u8]`.
     #[allow(clippy::ptr_arg)]
     fn first_data_block_type(src: &Vec<u8>) -> u8 {
         let footer = read_footer(src as &dyn RandomAccess, src.len()).unwrap();
@@ -1560,11 +1552,11 @@ mod tests {
         it.advance();
         let (_, val) = it.current().unwrap();
         let (data_handle, _) = BlockHandle::decode(&val).unwrap();
-        src[(data_handle.offset() + data_handle.size()) as usize]
+        src[ix(data_handle.offset() + data_handle.size())]
     }
 
     /// A table whose single data block is incompressible must fall back to storing the block
-    /// uncompressed (NoCompression, id 0) rather than bloating it with a 12.5%-threshold check on
+    /// uncompressed (`NoCompression`, id 0) rather than bloating it with a 12.5%-threshold check on
     /// the compressed size. The table must still read back.
     #[test]
     fn test_incompressible_block_falls_back_to_nocompression() {
@@ -1611,18 +1603,18 @@ mod tests {
         let table = Table::new_raw(opt, bc, wrap_buffer(d), size).unwrap();
         for (k, v) in &entries {
             let got = next_entry(&table, k).unwrap();
-            assert_eq!(got.map(|(_, val)| val.to_vec()), Some(v.clone()));
+            assert_eq!(got.map(|(_, val)| val), Some(v.clone()));
         }
     }
 
     /// Regression: a highly compressible data block compresses past the 12.5% threshold and must
-    /// stay stored with the (snappy) compressor's type id, not be downgraded to NoCompression.
+    /// stay stored with the (snappy) compressor's type id, not be downgraded to `NoCompression`.
     #[test]
     fn test_compressible_block_stays_compressed() {
         let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let val = vec![b'a'; 200]; // very compressible
         for i in 0..256u32 {
-            entries.push((format!("key{:08}", i).into_bytes(), val.clone()));
+            entries.push((format!("key{i:08}").into_bytes(), val.clone()));
         }
 
         let mut d = Vec::new();
@@ -1650,7 +1642,7 @@ mod tests {
         let table = Table::new_raw(opt, bc, wrap_buffer(d), size).unwrap();
         for (k, v) in &entries {
             let got = next_entry(&table, k).unwrap();
-            assert_eq!(got.map(|(_, val)| val.to_vec()), Some(v.clone()));
+            assert_eq!(got.map(|(_, val)| val), Some(v.clone()));
         }
     }
 
@@ -1666,7 +1658,7 @@ mod tests {
         use crate::util::test_util::test_iterator_matches_model;
         use std::collections::BTreeMap;
 
-        let mut rnd = StdRng::seed_from_u64(0x7ab1e_2b1e);
+        let mut rnd = StdRng::seed_from_u64(0x0007_ab1e_2b1e);
 
         for &block_size in &[32usize, 256] {
             for &num_entries in &[0usize, 1, 3, 10, 50, 200] {
@@ -1677,7 +1669,7 @@ mod tests {
                     let key: Vec<u8> = (0..klen)
                         .map(|_| b'a' + (rnd.next_u32() % 4) as u8)
                         .collect();
-                    let val: Vec<u8> = (0..vlen).map(|_| (rnd.next_u32() % 256) as u8).collect();
+                    let val: Vec<u8> = (0..vlen).map(|_| rnd.next_u32().to_le_bytes()[0]).collect();
                     model.insert(key, val);
                 }
 
@@ -1688,7 +1680,7 @@ mod tests {
                 let mut d = Vec::new();
                 {
                     let mut b = TableBuilder::new_raw(opt.clone(), &mut d);
-                    for (k, v) in model.iter() {
+                    for (k, v) in &model {
                         b.add(k, v).unwrap();
                     }
                     b.finish().unwrap();

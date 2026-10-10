@@ -10,13 +10,16 @@ use std::sync::Arc;
 
 pub type BlockContents = Arc<Vec<u8>>;
 
-/// Decode a LEB128 varint into a usize from the front of `buf`, returning (value, bytes_consumed).
-/// Returns None if the varint is truncated (continuation bit set with no following byte) within
-/// `buf`, or if the decoded value doesn't fit in a `usize` (only reachable on 32-bit targets, where
+/// Decode a LEB128 varint into a `usize` from the front of `buf`, returning (value, bytes
+/// consumed). Returns None if the varint is truncated (continuation bit set with no following
+/// byte) within `buf`, or if the decoded value doesn't fit in a `usize` (only reachable on 32-bit targets, where
 /// silently truncating a value from a larger/corrupt block would produce a wrong offset instead of
 /// failing). This is an inlined fast path replacing the generic `integer_encoding` decoder, which
 /// the profile showed at ~10% of read-path instructions; the common single-byte case is
 /// branch-light.
+// Forced: this runs three times per entry in `BlockIter`'s hot loop, and a plain `#[inline]` hint
+// leaves the call in when the caller grows.
+#[allow(clippy::inline_always)]
 #[inline(always)]
 fn decode_varint_usize(buf: &[u8]) -> Option<(usize, usize)> {
     let mut result: u64 = 0;
@@ -24,7 +27,7 @@ fn decode_varint_usize(buf: &[u8]) -> Option<(usize, usize)> {
     let mut i = 0;
     while i < buf.len() {
         let b = buf[i];
-        result |= ((b & 0x7f) as u64) << shift;
+        result |= u64::from(b & 0x7f) << shift;
         i += 1;
         if b & 0x80 == 0 {
             return usize::try_from(result).ok().map(|v| (v, i));
@@ -42,24 +45,24 @@ fn decode_varint_usize(buf: &[u8]) -> Option<(usize, usize)> {
 /// The structure internally looks like follows:
 ///
 /// A block is a list of ENTRIES followed by a list of RESTARTS, terminated by a fixed u32
-/// N_RESTARTS.
+/// `N_RESTARTS`.
 ///
-/// An ENTRY consists of three varints, SHARED, NON_SHARED, VALSIZE, a KEY and a VALUE.
+/// An ENTRY consists of three varints, SHARED, `NON_SHARED`, VALSIZE, a KEY and a VALUE.
 ///
 /// SHARED denotes how many bytes the entry's key shares with the previous one.
 ///
-/// NON_SHARED is the size of the key minus SHARED.
+/// `NON_SHARED` is the size of the key minus SHARED.
 ///
 /// VALSIZE is the size of the value.
 ///
-/// KEY and VALUE are byte strings; the length of KEY is NON_SHARED.
+/// KEY and VALUE are byte strings; the length of KEY is `NON_SHARED`.
 ///
 /// A RESTART is a fixed u32 pointing to the beginning of an ENTRY.
 ///
-/// N_RESTARTS contains the number of restarts.
+/// `N_RESTARTS` contains the number of restarts.
 #[derive(Clone)]
 pub struct Block {
-    block: BlockContents,
+    contents: BlockContents,
     cmp: Arc<dyn Cmp + Send + Sync>,
     /// Offset of the restart array, validated by `new`.
     restarts_off: usize,
@@ -76,7 +79,7 @@ impl Block {
             return err(StatusCode::Corruption, "bad block contents");
         };
         Ok(Block {
-            block: contents,
+            contents,
             cmp,
             restarts_off,
             num_restarts,
@@ -90,9 +93,12 @@ impl Block {
     ///
     /// Entry parsing is bounded by the data region (see `BlockIter::parse_entry_and_advance`), so
     /// reading a corrupt entry stops the iterator with a Corruption status instead of panicking.
+    // `BlockIter` is an `LdbIterator` cursor, which hands out entries by reference and can't be an
+    // `Iterator`; `iter` is the name `Table`, `MemTable` and `SkipMap` use for the same cursors.
+    #[allow(clippy::iter_not_returning_iterator)]
     pub fn iter(&self) -> BlockIter {
         BlockIter {
-            block: self.block.clone(),
+            block: self.contents.clone(),
             cmp: self.cmp.clone(),
 
             offset: 0,
@@ -110,12 +116,12 @@ impl Block {
 
     #[cfg(test)]
     pub fn contents(&self) -> BlockContents {
-        self.block.clone()
+        self.contents.clone()
     }
 
     /// Returns the size of the block's contents in bytes. Used as the cache charge for this block.
     pub fn len(&self) -> usize {
-        self.block.len()
+        self.contents.len()
     }
 }
 
@@ -139,7 +145,7 @@ fn valid_restarts(block: &[u8]) -> Option<(usize, usize)> {
     Some((restarts_off, restarts))
 }
 
-/// BlockIter is an iterator over the entries in a block. It doesn't depend on the Block's
+/// `BlockIter` is an iterator over the entries in a block. It doesn't depend on the Block's
 /// lifetime, as it uses a refcounted block underneath.
 pub struct BlockIter {
     /// The underlying block contents.
@@ -195,9 +201,9 @@ impl BlockIter {
         self.num_restarts
     }
 
-    /// Seek to restart point `ix`. After the seek, current() will return the entry at that restart
-    /// point. Returns false, with the iterator stopped at a corruption error, if there is no
-    /// well-formed entry there.
+    /// Seek to restart point `ix`. After the seek, `current()` will return the entry at that
+    /// restart point. Returns false, with the iterator stopped at a corruption error, if there is
+    /// no well-formed entry there.
     fn seek_to_restart_point(&mut self, ix: usize) -> bool {
         let off = self.get_restart_point(ix);
 
@@ -206,16 +212,12 @@ impl BlockIter {
         self.current_restart_ix = ix;
         // advances self.offset to point to the next entry. A well-formed restart point begins a
         // fresh key (shared == 0).
-        match self.parse_entry_and_advance() {
-            Some((0, non_shared, _, head_len)) => {
-                self.assemble_key(off + head_len, 0, non_shared);
-                true
-            }
-            _ => {
-                self.corruption_error();
-                false
-            }
-        }
+        let Some((0, non_shared, _, head_len)) = self.parse_entry_and_advance() else {
+            self.corruption_error();
+            return false;
+        };
+        self.assemble_key(off + head_len, 0, non_shared);
+        true
     }
 
     /// Return the offset that restart `ix` points to.
@@ -225,13 +227,13 @@ impl BlockIter {
     }
 
     /// The layout of an entry is
-    /// [SHARED varint, NON_SHARED varint, VALSIZE varint, KEY (NON_SHARED bytes),
+    /// [SHARED varint, `NON_SHARED` varint, VALSIZE varint, KEY (`NON_SHARED` bytes),
     ///  VALUE (VALSIZE bytes)].
     ///
-    /// Returns SHARED, NON_SHARED, VALSIZE and [length of length spec] from the current position,
-    /// where 'length spec' is the length of the three values in the entry header, as described
-    /// above.
-    /// Advances self.offset to the beginning of the next entry.
+    /// Returns SHARED, `NON_SHARED`, VALSIZE and [length of length spec] from the current
+    /// position, where 'length spec' is the length of the three values in the entry header, as
+    /// described above.
+    /// Advances `self.offset` to the beginning of the next entry.
     ///
     /// Entries only live in the data region `[0, restarts_off)`. All varint decodes and the
     /// resulting key/value byte ranges are bounded against `restarts_off` so a block that passes
@@ -280,9 +282,9 @@ impl BlockIter {
     /// the part of the key that is different from the previous key).
     ///
     /// `off` is the offset of the key string within the whole block
-    /// (self.current_entry_offset + entry header length); `shared` and
+    /// (`self.current_entry_offset` + entry header length); `shared` and
     /// `non_shared` are the lengths of the shared respectively non-shared parts of the key.
-    /// Only self.key is mutated.
+    /// Only `self.key` is mutated.
     fn assemble_key(&mut self, off: usize, shared: usize, non_shared: usize) {
         self.key.truncate(shared);
         if non_shared > 0 {
@@ -301,9 +303,8 @@ impl LdbIterator for BlockIter {
         if self.offset >= self.restarts_off {
             self.exhaust();
             return false;
-        } else {
-            self.current_entry_offset = self.offset;
         }
+        self.current_entry_offset = self.offset;
 
         let current_off = self.current_entry_offset;
 
@@ -489,7 +490,7 @@ mod tests {
         let mut builder = BlockBuilder::new(o.clone());
         let mut data = get_data();
         data.truncate(4);
-        for &(k, v) in data.iter() {
+        for &(k, v) in &data {
             builder.add(k, v);
         }
         let block_contents = builder.finish().unwrap();
@@ -510,9 +511,11 @@ mod tests {
 
         let block = Block::new(test_cmp(), blockc).unwrap();
 
-        LdbIteratorIter::wrap(&mut block.iter()).for_each(|_| {
-            panic!("expected 0 iterations");
-        });
+        assert_eq!(
+            LdbIteratorIter::wrap(&mut block.iter()).count(),
+            0,
+            "expected 0 iterations"
+        );
     }
 
     fn test_cmp() -> Arc<dyn Cmp + Send + Sync> {
@@ -653,7 +656,7 @@ mod tests {
     }
 
     /// Build a single-entry block by hand from raw header bytes. `entry_header` is the
-    /// [shared, non_shared, valsize] varint header, optionally followed by key/value bytes in
+    /// [shared, `non_shared`, valsize] varint header, optionally followed by key/value bytes in
     /// `body`. A single restart points at offset 0, so the block passes restart-count validation
     /// (it is structurally valid) even though the entry itself may be corrupt.
     fn make_block_with_raw_entry(entry_header: &[u8], body: &[u8]) -> Vec<u8> {
@@ -748,7 +751,7 @@ mod tests {
         let data = get_data();
         let mut builder = BlockBuilder::new(options::for_test());
 
-        for &(k, v) in data.iter() {
+        for &(k, v) in &data {
             builder.add(k, v);
         }
 
@@ -793,7 +796,7 @@ mod tests {
         let data = get_data();
         let mut builder = BlockBuilder::new(o.clone());
 
-        for &(k, v) in data.iter() {
+        for &(k, v) in &data {
             builder.add(k, v);
         }
 
@@ -850,7 +853,7 @@ mod tests {
         let data = get_data();
         let mut builder = BlockBuilder::new(o.clone());
 
-        for &(k, v) in data.iter() {
+        for &(k, v) in &data {
             builder.add(k, v);
         }
 
@@ -902,7 +905,7 @@ mod tests {
             let data = get_data();
             let mut builder = BlockBuilder::new(o.clone());
 
-            for &(k, v) in data.iter() {
+            for &(k, v) in &data {
                 builder.add(k, v);
             }
 
@@ -943,12 +946,12 @@ mod tests {
                     let key: Vec<u8> = (0..klen)
                         .map(|_| b'a' + (rnd.next_u32() % 4) as u8)
                         .collect();
-                    let val: Vec<u8> = (0..vlen).map(|_| (rnd.next_u32() % 256) as u8).collect();
+                    let val: Vec<u8> = (0..vlen).map(|_| rnd.next_u32().to_le_bytes()[0]).collect();
                     model.insert(key, val);
                 }
 
                 let mut builder = BlockBuilder::new(opt.clone());
-                for (k, v) in model.iter() {
+                for (k, v) in &model {
                     builder.add(k, v);
                 }
                 let block_contents = builder.finish().unwrap();
@@ -990,13 +993,17 @@ mod proptests {
         let len = data.len();
         let num_restarts = u32::decode_fixed(&data[len - 4..]) as usize;
         let restarts_off = len - 4 - 4 * num_restarts;
+        let (len32, restarts_off32) = (
+            u32::try_from(len).unwrap(),
+            u32::try_from(restarts_off).unwrap(),
+        );
         for (i, &(kind, r)) in (1..num_restarts).zip(restart_muts) {
             let restart = match kind {
                 0 => 0,
-                1 => r % (restarts_off as u32 + 1),
-                2 => restarts_off as u32,
+                1 => r % (restarts_off32 + 1),
+                2 => restarts_off32,
                 3 => u32::MAX,
-                4 => len as u32 + r % 16,
+                4 => len32 + r % 16,
                 5 => r,
                 _ => continue,
             };
@@ -1113,7 +1120,7 @@ mod proptests {
 
             let opt = options::for_test();
             let mut builder = BlockBuilder::new(opt.clone());
-            for (k, v) in sorted.iter() {
+            for (k, v) in &sorted {
                 builder.add(k, v);
             }
             let contents = builder.finish().unwrap();
