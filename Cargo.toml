@@ -32,6 +32,7 @@ async-channel = { optional = true, version = "2.3" }
 
 [features]
 default = ["fs"]
+# The asyncdb-* backends are mutually exclusive: enable at most one.
 async = ["asyncdb-tokio"]
 asyncdb-tokio = ["tokio"]
 asyncdb-async-std = ["async-std"]
@@ -59,8 +60,9 @@ members = [
   "examples/leveldb-tool",
   "examples/word-analyze",
   "examples/stresstest",
-  "examples/asyncdb-tokio",
-  "examples/asyncdb-async-std",
   "examples/mcpe",
   "examples/kvserver",
 ]
+# examples/asyncdb-tokio and examples/asyncdb-async-std are not members: Cargo unifies features
+# across a workspace, and the two enable different, mutually exclusive async backends. Each is its
+# own workspace; build it with e.g. `cargo build --manifest-path examples/asyncdb-tokio/Cargo.toml`.

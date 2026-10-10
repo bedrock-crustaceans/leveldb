@@ -8,3 +8,7 @@ edition = "2021"
 [dependencies]
 async-std = { version = "1.12.0", features = ["attributes"] }
 rusty-leveldb = { path = "../../", features = ["asyncdb-async-std"] }
+
+# Its own workspace: it enables a different async backend than the other asyncdb example, and
+# the backends are mutually exclusive (see the [workspace] comment in ../../Cargo.toml).
+[workspace]

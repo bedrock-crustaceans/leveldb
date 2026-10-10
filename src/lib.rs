@@ -40,7 +40,8 @@ extern crate time_test;
 // Exactly one async backend may be active at a time: the shared `asyncdb` module refers to the
 // per-backend `AsyncDB` type (with its `offload`/`db_handle` primitives) by unqualified path, so
 // two backends would produce conflicting definitions. Fail with a clear message rather than a
-// cryptic error.
+// cryptic error. Cargo unifies features across a build, so this also applies to two crates in one
+// dependency graph (or workspace) that each pick a different backend.
 #[cfg(any(
     all(feature = "asyncdb-tokio", feature = "asyncdb-async-std"),
     all(feature = "asyncdb-tokio", feature = "asyncdb-agnostic"),
