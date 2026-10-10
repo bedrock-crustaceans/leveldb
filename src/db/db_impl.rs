@@ -21,7 +21,6 @@ use crate::env::{Env, FileLock, WritableFile};
 use crate::log::{LogReader, LogWriter};
 use crate::options::{CompactionMode, Options};
 use crate::table::block::Block;
-use crate::table::filter::{BoxedFilterPolicy, InternalFilterPolicy};
 use crate::table::table_builder::TableBuilder;
 use crate::table::table_reader::Table;
 use crate::util::cmp::{Cmp, InternalKeyCmp};
@@ -332,7 +331,6 @@ pub struct DBInner {
     path: PathBuf,
 
     internal_cmp: Arc<dyn Cmp + Send + Sync>,
-    fpol: InternalFilterPolicy<BoxedFilterPolicy>,
     opt: Options,
 
     /// The WAL, owned by the front writer (see `LogState`).
@@ -694,7 +692,6 @@ impl DBInner {
         DBInner {
             path,
             internal_cmp: Arc::new(InternalKeyCmp(opt.cmp.clone())),
-            fpol: InternalFilterPolicy::new(opt.filter_policy.clone()),
 
             opt,
 

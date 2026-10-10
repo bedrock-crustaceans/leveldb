@@ -148,7 +148,7 @@ pub use env::disk_env::PosixDiskEnv;
 
 pub use env::mem_env::MemEnv;
 pub use options::{in_memory, CompactionMode, CompressorList, Options};
-pub use table::filter::{BloomPolicy, FilterPolicy};
+pub use table::filter::{BloomPolicy, FilterPolicy, SharedFilterPolicy};
 pub use util::cmp::{Cmp, DefaultCmp};
 pub use util::error::{Result, Status, StatusCode};
 pub use util::skipmap::SkipMap;

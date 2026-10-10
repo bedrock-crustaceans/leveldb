@@ -1574,7 +1574,7 @@ fn log_close_error() {
 fn bloom_filter() {
     let h = Harness::with_opts("dbt_bloom_filter", |o| Options {
         block_cache_capacity_bytes: 0, // Prevent cache hits.
-        filter_policy: Arc::new(BloomPolicy::new(10)),
+        filter_policy: Some(Arc::new(BloomPolicy::new(10))),
         ..o
     });
     let faults = &h.env.faults;
@@ -1662,9 +1662,7 @@ impl FilterPolicy for NoFilter {
     fn name(&self) -> &'static str {
         "leveldb.NoFilter"
     }
-    fn create_filter(&self, _keys: &[u8], _key_offsets: &[usize]) -> Vec<u8> {
-        vec![]
-    }
+    fn create_filter(&self, _keys: &[&[u8]], _dst: &mut Vec<u8>) {}
     fn key_may_match(&self, _key: &[u8], _filter: &[u8]) -> bool {
         true
     }
@@ -1676,7 +1674,7 @@ fn custom_comparator() {
     let opts = Options {
         env,
         cmp: Arc::new(NumberComparator),
-        filter_policy: Arc::new(NoFilter),
+        filter_policy: Some(Arc::new(NoFilter)),
         create_if_missing: true,
         reuse_logs: false,
         reuse_manifest: false,

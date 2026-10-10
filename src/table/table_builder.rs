@@ -3,7 +3,7 @@ use crate::log::mask_crc;
 use crate::options::Options;
 use crate::table::block_builder::BlockBuilder;
 use crate::table::blockhandle::BlockHandle;
-use crate::table::filter::{InternalFilterPolicy, NoFilterPolicy};
+use crate::table::filter::{InternalFilterPolicy, SharedFilterPolicy};
 use crate::table::filter_block::FilterBlockBuilder;
 use crate::util::cmp::InternalKeyCmp;
 use crate::util::compressor::{self, Compressor, NO_COMPRESSION};
@@ -101,7 +101,8 @@ pub struct TableBuilder<Dst: Write> {
 
     data_block: BlockBuilder,
     index_block: BlockBuilder,
-    filter_block: FilterBlockBuilder,
+    /// None if `opt.filter_policy` is None: the table then has no filter block.
+    filter_block: Option<FilterBlockBuilder>,
 
     /// The first error from flushing a data block. That block's entries are lost by then, so
     /// every later `add`/`finish` returns this error rather than build a table without them.
@@ -155,7 +156,7 @@ impl<Dst: Write> BlockWriter<Dst> {
 
 impl<Dst: Write> TableBuilder<Dst> {
     pub fn new_no_filter(mut opt: Options, dst: Dst) -> TableBuilder<Dst> {
-        opt.filter_policy = Arc::new(NoFilterPolicy::new());
+        opt.filter_policy = None;
         TableBuilder::new(opt, dst)
     }
 }
@@ -168,7 +169,9 @@ impl<Dst: Write> TableBuilder<Dst> {
     /// in an InternalFilterPolicy.
     pub fn new(mut opt: Options, dst: Dst) -> TableBuilder<Dst> {
         opt.cmp = Arc::new(InternalKeyCmp(opt.cmp.clone()));
-        opt.filter_policy = Arc::new(InternalFilterPolicy::new(opt.filter_policy));
+        opt.filter_policy = opt
+            .filter_policy
+            .map(|policy| -> SharedFilterPolicy { Arc::new(InternalFilterPolicy::new(policy)) });
         TableBuilder::new_raw(opt, dst)
     }
 
@@ -185,7 +188,7 @@ impl<Dst: Write> TableBuilder<Dst> {
             prev_block_last_key: vec![],
             num_entries: 0,
             data_block: BlockBuilder::new(opt.clone()),
-            filter_block: FilterBlockBuilder::new(opt.filter_policy.clone()),
+            filter_block: opt.filter_policy.clone().map(FilterBlockBuilder::new),
             index_block: BlockBuilder::new(index_opt),
             failed: None,
         }
@@ -198,7 +201,10 @@ impl<Dst: Write> TableBuilder<Dst> {
     pub fn size_estimate(&self) -> usize {
         self.data_block.size_estimate()
             + self.index_block.size_estimate()
-            + self.filter_block.size_estimate()
+            + self
+                .filter_block
+                .as_ref()
+                .map_or(0, FilterBlockBuilder::size_estimate)
             + self.file.offset
             + FULL_FOOTER_LENGTH
     }
@@ -240,7 +246,9 @@ impl<Dst: Write> TableBuilder<Dst> {
             }
         }
 
-        self.filter_block.add_key(key);
+        if let Some(filter_block) = &mut self.filter_block {
+            filter_block.add_key(key);
+        }
         self.num_entries += 1;
         self.data_block.add(key, val);
         Ok(())
@@ -262,7 +270,9 @@ impl<Dst: Write> TableBuilder<Dst> {
         let enc_len = handle.encode_to(&mut handle_enc);
 
         self.index_block.add(&sep, &handle_enc[0..enc_len]);
-        self.filter_block.start_block(self.file.offset);
+        if let Some(filter_block) = &mut self.filter_block {
+            filter_block.start_block(self.file.offset);
+        }
 
         Ok(())
     }
@@ -294,17 +304,19 @@ impl<Dst: Write> TableBuilder<Dst> {
         } = self;
         let compressor_id_pair = block_compressor(&opt)?;
 
-        // Write the filter block and add it to the metaindex block.
+        // Write the filter block, if any, and add it to the metaindex block.
         let mut meta_ix_block = BlockBuilder::new(opt.clone());
-        let filter_key = format!("filter.{}", filter_block.filter_name());
-        let fblock_handle = file.write_block(
-            &filter_block.finish(),
-            (NO_COMPRESSION, &compressor::NoneCompressor),
-        )?;
+        if let Some(filter_block) = filter_block {
+            let filter_key = format!("filter.{}", filter_block.filter_name());
+            let fblock_handle = file.write_block(
+                &filter_block.finish(),
+                (NO_COMPRESSION, &compressor::NoneCompressor),
+            )?;
 
-        let mut handle_enc = [0_u8; BlockHandle::MAX_ENCODED_LEN];
-        let enc_len = fblock_handle.encode_to(&mut handle_enc);
-        meta_ix_block.add(filter_key.as_bytes(), &handle_enc[0..enc_len]);
+            let mut handle_enc = [0_u8; BlockHandle::MAX_ENCODED_LEN];
+            let enc_len = fblock_handle.encode_to(&mut handle_enc);
+            meta_ix_block.add(filter_key.as_bytes(), &handle_enc[0..enc_len]);
+        }
 
         // write metaindex block
         let meta_ix_handle = file.write_block(&meta_ix_block.finish(), compressor_id_pair)?;

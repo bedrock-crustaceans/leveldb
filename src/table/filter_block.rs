@@ -1,5 +1,5 @@
 use crate::table::block::BlockContents;
-use crate::table::filter::BoxedFilterPolicy;
+use crate::table::filter::SharedFilterPolicy;
 
 use std::sync::Arc;
 
@@ -23,24 +23,25 @@ fn get_filter_index(offset: usize, base_lg2: u32) -> u32 {
 /// where offsets are 4 bytes, offset of offsets is 4 bytes, and log2 of FILTER_BASE is 1 byte.
 /// Two consecutive filter offsets may be the same.
 pub struct FilterBlockBuilder {
-    policy: BoxedFilterPolicy,
+    policy: SharedFilterPolicy,
     // filters, concatenated
     filters: Vec<u8>,
     filter_offsets: Vec<usize>,
 
-    // Reset on every start_block()
-    key_offsets: Vec<usize>,
+    // The keys of the next filter, concatenated, and where each of them starts. Reset by
+    // generate_filter().
     keys: Vec<u8>,
+    key_starts: Vec<usize>,
 }
 
 impl FilterBlockBuilder {
-    pub fn new(fp: BoxedFilterPolicy) -> FilterBlockBuilder {
+    pub fn new(fp: SharedFilterPolicy) -> FilterBlockBuilder {
         FilterBlockBuilder {
             policy: fp,
             // some pre-allocation
             filters: Vec::with_capacity(1024),
             filter_offsets: Vec::with_capacity(1024),
-            key_offsets: Vec::with_capacity(1024),
+            key_starts: Vec::with_capacity(1024),
             keys: Vec::with_capacity(1024),
         }
     }
@@ -54,7 +55,7 @@ impl FilterBlockBuilder {
     }
 
     pub fn add_key(&mut self, key: &[u8]) {
-        self.key_offsets.push(self.keys.len());
+        self.key_starts.push(self.keys.len());
         self.keys.extend_from_slice(key);
     }
 
@@ -69,19 +70,28 @@ impl FilterBlockBuilder {
 
     fn generate_filter(&mut self) {
         self.filter_offsets.push(self.filters.len());
-        if self.keys.is_empty() {
+        if self.key_starts.is_empty() {
             return;
         }
 
-        let filter = self.policy.create_filter(&self.keys, &self.key_offsets);
-        self.filters.extend_from_slice(&filter);
+        let ends = self.key_starts[1..]
+            .iter()
+            .copied()
+            .chain([self.keys.len()]);
+        let keys: Vec<&[u8]> = self
+            .key_starts
+            .iter()
+            .zip(ends)
+            .map(|(&start, end)| &self.keys[start..end])
+            .collect();
+        self.policy.create_filter(&keys, &mut self.filters);
 
         self.keys.clear();
-        self.key_offsets.clear();
+        self.key_starts.clear();
     }
 
     pub fn finish(mut self) -> Vec<u8> {
-        if !self.keys.is_empty() {
+        if !self.key_starts.is_empty() {
             self.generate_filter();
         }
 
@@ -106,7 +116,7 @@ impl FilterBlockBuilder {
 
 #[derive(Clone)]
 pub struct FilterBlockReader {
-    policy: BoxedFilterPolicy,
+    policy: SharedFilterPolicy,
     block: BlockContents,
 
     // Start of the offset array. When `num` is 0 there are no usable filters.
@@ -117,11 +127,11 @@ pub struct FilterBlockReader {
 }
 
 impl FilterBlockReader {
-    pub fn new_owned(pol: BoxedFilterPolicy, data: Vec<u8>) -> FilterBlockReader {
+    pub fn new_owned(pol: SharedFilterPolicy, data: Vec<u8>) -> FilterBlockReader {
         FilterBlockReader::new(pol, Arc::new(data))
     }
 
-    pub fn new(pol: BoxedFilterPolicy, data: BlockContents) -> FilterBlockReader {
+    pub fn new(pol: SharedFilterPolicy, data: BlockContents) -> FilterBlockReader {
         let n = data.len();
 
         // Any short or inconsistent block puts the reader into a "no filters" state (num == 0)
@@ -350,19 +360,10 @@ mod tests {
         fn name(&self) -> &'static str {
             "TestHashFilter"
         }
-        fn create_filter(&self, keys: &[u8], key_offsets: &[usize]) -> Vec<u8> {
-            let mut dst = Vec::new();
-            for i in 0..key_offsets.len() {
-                let start = key_offsets[i];
-                let end = if i + 1 < key_offsets.len() {
-                    key_offsets[i + 1]
-                } else {
-                    keys.len()
-                };
-                let h = test_hash(&keys[start..end], 1);
-                dst.extend_from_slice(&h.to_le_bytes());
+        fn create_filter(&self, keys: &[&[u8]], dst: &mut Vec<u8>) {
+            for key in keys {
+                dst.extend_from_slice(&test_hash(key, 1).to_le_bytes());
             }
-            dst
         }
         fn key_may_match(&self, key: &[u8], filter: &[u8]) -> bool {
             let h = test_hash(key, 1);

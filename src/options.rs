@@ -111,7 +111,11 @@ pub struct Options {
     pub compressor_list: Arc<CompressorList>,
     pub reuse_logs: bool,
     pub reuse_manifest: bool,
-    pub filter_policy: filter::BoxedFilterPolicy,
+    /// Builds a filter block for each table so reads can skip data blocks that cannot hold a key.
+    /// `None` writes tables without one and ignores the filter blocks of existing tables, as a
+    /// null `filter_policy` does in LevelDB. Defaults to a [`filter::BloomPolicy`] with 10 bits
+    /// per key.
+    pub filter_policy: Option<filter::SharedFilterPolicy>,
     /// How compaction is scheduled and run. Defaults to [`CompactionMode::Background`] (a
     /// dedicated compaction thread). See [`CompactionMode`] for the deterministic (`Inline`) and
     /// user-driven (`Manual`) alternatives.
@@ -147,7 +151,7 @@ impl Default for Options {
             reuse_manifest: false,
             compressor: None,
             compressor_list: Arc::new(CompressorList::default()),
-            filter_policy: Arc::new(filter::BloomPolicy::new(DEFAULT_BITS_PER_KEY)),
+            filter_policy: Some(Arc::new(filter::BloomPolicy::new(DEFAULT_BITS_PER_KEY))),
             compaction_mode: CompactionMode::Background,
         }
     }
@@ -207,7 +211,10 @@ impl fmt::Debug for Options {
             .field("compressor_list", &self.compressor_list)
             .field("reuse_logs", &self.reuse_logs)
             .field("reuse_manifest", &self.reuse_manifest)
-            .field("filter_policy", &self.filter_policy.name())
+            .field(
+                "filter_policy",
+                &self.filter_policy.as_ref().map(|policy| policy.name()),
+            )
             .field("compaction_mode", &self.compaction_mode)
             .finish_non_exhaustive()
     }

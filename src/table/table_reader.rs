@@ -90,7 +90,8 @@ impl Table {
         })
     }
 
-    /// Reads the filter block of the configured filter policy, if the table has one.
+    /// Reads the filter block of the configured filter policy, if there is one and the table has a
+    /// filter block for it.
     ///
     /// A filter only lets reads skip data blocks, so, as in LevelDB, a filter block that cannot be
     /// read is logged and ignored instead of failing the whole table. Its checksum is still
@@ -101,7 +102,8 @@ impl Table {
         file_size: usize,
         options: &Options,
     ) -> Option<FilterBlockReader> {
-        let filter_name = format!("filter.{}", options.filter_policy.name()).into_bytes();
+        let policy = options.filter_policy.as_ref()?;
+        let filter_name = format!("filter.{}", policy.name()).into_bytes();
 
         let mut metaindexiter = metaix.iter();
         metaindexiter.seek(&filter_name);
@@ -112,7 +114,7 @@ impl Table {
         let reader = match BlockHandle::decode(&val) {
             Some((location, _)) if location.size() == 0 => return None,
             Some((location, _)) => {
-                table_block::read_filter_block(options, file, &location, file_size)
+                table_block::read_filter_block(options, policy.clone(), file, &location, file_size)
             }
             None => err(
                 error::StatusCode::Corruption,
@@ -138,7 +140,11 @@ impl Table {
         size: usize,
     ) -> Result<Table> {
         opt.cmp = Arc::new(InternalKeyCmp(opt.cmp.clone()));
-        opt.filter_policy = Arc::new(filter::InternalFilterPolicy::new(opt.filter_policy));
+        opt.filter_policy = opt
+            .filter_policy
+            .map(|policy| -> filter::SharedFilterPolicy {
+                Arc::new(filter::InternalFilterPolicy::new(policy))
+            });
         Table::new_raw(opt, block_cache, file, size)
     }
 
@@ -563,7 +569,7 @@ mod tests {
         let mut opt = options::for_test();
         opt.block_restart_interval = 1;
         opt.block_size = 32;
-        opt.filter_policy = Arc::new(BloomPolicy::new(4));
+        opt.filter_policy = Some(Arc::new(BloomPolicy::new(4)));
 
         let mut i = 1_u64;
         let data: Vec<(Vec<u8>, &'static str)> = build_data()
@@ -825,6 +831,45 @@ mod tests {
         assert_eq!(j, 6);
     }
 
+    /// Without a filter policy a table gets no filter block and an empty metaindex block, as in
+    /// LevelDB, and a reader without one ignores the filter block of a table that has one.
+    #[test]
+    fn test_table_without_filter_policy() {
+        let mut opt = options::for_test();
+        opt.filter_policy = None;
+        let mut src = Vec::new();
+        {
+            let mut b = TableBuilder::new_raw(opt.clone(), &mut src);
+            for (k, v) in build_data() {
+                b.add(k.as_bytes(), v.as_bytes()).unwrap();
+            }
+            b.finish().unwrap();
+        }
+        let size = src.len();
+        let footer = read_footer(&src, size).unwrap();
+        let metaindex =
+            table_block::read_table_block(opt.clone(), &src, &footer.meta_index, size).unwrap();
+        assert!(metaindex.iter().next().is_none());
+
+        let table = Table::new_raw(
+            options::for_test(),
+            share(Cache::new(128)),
+            wrap_buffer(src),
+            size,
+        )
+        .unwrap();
+        assert!(table.filters.is_none());
+        for (k, v) in build_data() {
+            let got = table.get(k.as_bytes()).unwrap();
+            assert_eq!(got, Some((k.as_bytes().to_vec(), v.as_bytes().to_vec())));
+        }
+
+        let (src, size) = build_table(build_data());
+        let table = Table::new_raw(opt, share(Cache::new(128)), wrap_buffer(src), size).unwrap();
+        assert!(table.filters.is_none());
+        assert!(table.get(b"abc").unwrap().is_some());
+    }
+
     #[test]
     fn test_table_iterator_filter() {
         let (src, size) = build_table(build_data());
@@ -850,9 +895,7 @@ mod tests {
             fn name(&self) -> &'static str {
                 "aaa.reject-all"
             }
-            fn create_filter(&self, _: &[u8], _: &[usize]) -> Vec<u8> {
-                vec![]
-            }
+            fn create_filter(&self, _: &[&[u8]], _: &mut Vec<u8>) {}
             fn key_may_match(&self, _: &[u8], _: &[u8]) -> bool {
                 false
             }
@@ -860,7 +903,7 @@ mod tests {
 
         let (src, size) = build_table(build_data());
         let mut opt = options::for_test();
-        opt.filter_policy = Arc::new(RejectAll);
+        opt.filter_policy = Some(Arc::new(RejectAll));
         let table = Table::new_raw(opt, share(Cache::new(128)), wrap_buffer(src), size).unwrap();
 
         assert!(table.filters.is_none());

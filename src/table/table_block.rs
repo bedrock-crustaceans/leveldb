@@ -3,6 +3,7 @@ use crate::log::unmask_crc;
 use crate::options::Options;
 use crate::table::block::Block;
 use crate::table::blockhandle::BlockHandle;
+use crate::table::filter::SharedFilterPolicy;
 use crate::table::filter_block::FilterBlockReader;
 use crate::table::table_builder;
 use crate::util::compressor::NO_COMPRESSION;
@@ -12,10 +13,11 @@ use crate::util::error::{err, Result, StatusCode};
 use integer_encoding::FixedInt;
 use std::sync::Arc;
 
-/// Reads a serialized filter block from a file and returns a FilterBlockReader using
-/// `opt.filter_policy`. The block is checked and decoded like any other table block.
+/// Reads a serialized filter block from a file and returns a FilterBlockReader using `policy`. The
+/// block is checked and decoded like any other table block.
 pub fn read_filter_block(
     opt: &Options,
+    policy: SharedFilterPolicy,
     src: &dyn RandomAccess,
     location: &BlockHandle,
     source_size: usize,
@@ -27,10 +29,7 @@ pub fn read_filter_block(
         );
     }
     let contents = read_block_contents(opt, src, location, source_size)?;
-    Ok(FilterBlockReader::new_owned(
-        opt.filter_policy.clone(),
-        contents,
-    ))
+    Ok(FilterBlockReader::new_owned(policy, contents))
 }
 
 /// Reads a table block from a random-access source.

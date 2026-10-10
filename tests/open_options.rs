@@ -87,6 +87,14 @@ fn open_with_zero_byte_block_cache() {
 }
 
 #[test]
+fn open_without_filter_policy() {
+    assert_usable(Options {
+        filter_policy: None,
+        ..inline_opts()
+    });
+}
+
+#[test]
 fn open_rejects_unregistered_compressor() {
     let opt = Options {
         compressor: NonZeroU8::new(99),

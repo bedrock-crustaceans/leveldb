@@ -3,55 +3,25 @@ use std::sync::Arc;
 use integer_encoding::FixedInt;
 
 /// Encapsulates a filter algorithm allowing to search for keys more efficiently.
-/// Usually, policies are used as a BoxedFilterPolicy (see below), so they
-/// can be easily cloned and nested.
-pub trait FilterPolicy {
-    /// Returns a string identifying this policy.
+///
+/// Policies are shared by every thread using a database (see [`SharedFilterPolicy`]), hence
+/// `Send + Sync`.
+pub trait FilterPolicy: Send + Sync {
+    /// Returns a string identifying this policy. A table records the name of the policy its filter
+    /// block was built with, and is only filtered by a policy of the same name; change the name
+    /// whenever the filter encoding changes incompatibly.
     fn name(&self) -> &'static str;
-    /// Create a filter matching the given keys. Keys are given as a long byte array that is
-    /// indexed by the offsets contained in key_offsets.
-    fn create_filter(&self, keys: &[u8], key_offsets: &[usize]) -> Vec<u8>;
-    /// Check whether the given key may match the filter.
+    /// Appends a filter that summarizes `keys` to `dst`. `dst` may already hold other filters,
+    /// which must be left untouched. `keys` may contain duplicates.
+    fn create_filter(&self, keys: &[&[u8]], dst: &mut Vec<u8>);
+    /// Returns whether `key` may be in the set of keys `filter` (as appended by `create_filter`)
+    /// was built from. It must return true for every key of that set; it should return false for
+    /// most other keys.
     fn key_may_match(&self, key: &[u8], filter: &[u8]) -> bool;
 }
 
-/// A refcounted filter policy (reference-counted so it can be easily cloned and nested; `Arc`
-/// stores the unsized trait object directly).
-pub type BoxedFilterPolicy = Arc<dyn FilterPolicy + Send + Sync>;
-
-impl FilterPolicy for BoxedFilterPolicy {
-    fn name(&self) -> &'static str {
-        (**self).name()
-    }
-    fn create_filter(&self, keys: &[u8], key_offsets: &[usize]) -> Vec<u8> {
-        (**self).create_filter(keys, key_offsets)
-    }
-    fn key_may_match(&self, key: &[u8], filter: &[u8]) -> bool {
-        (**self).key_may_match(key, filter)
-    }
-}
-
-/// Used for tables that don't have filter blocks but need a type parameter.
-#[derive(Clone)]
-pub struct NoFilterPolicy;
-
-impl NoFilterPolicy {
-    pub fn new() -> NoFilterPolicy {
-        NoFilterPolicy
-    }
-}
-
-impl FilterPolicy for NoFilterPolicy {
-    fn name(&self) -> &'static str {
-        "_"
-    }
-    fn create_filter(&self, _: &[u8], _: &[usize]) -> Vec<u8> {
-        vec![]
-    }
-    fn key_may_match(&self, _: &[u8], _: &[u8]) -> bool {
-        true
-    }
-}
+/// A shared filter policy, as stored in [`Options::filter_policy`](crate::Options::filter_policy).
+pub type SharedFilterPolicy = Arc<dyn FilterPolicy>;
 
 const BLOOM_SEED: u32 = 0xbc9f1d34;
 
@@ -115,35 +85,29 @@ impl FilterPolicy for BloomPolicy {
     fn name(&self) -> &'static str {
         "leveldb.BuiltinBloomFilter2"
     }
-    fn create_filter(&self, keys: &[u8], key_offsets: &[usize]) -> Vec<u8> {
-        let filter_bits = key_offsets.len() * self.bits_per_key as usize;
-        let mut filter: Vec<u8>;
+    fn create_filter(&self, keys: &[&[u8]], dst: &mut Vec<u8>) {
+        // Small key counts get a 64-bit filter: a smaller one would have a high false positive
+        // rate.
+        let bytes = (keys.len() * self.bits_per_key as usize)
+            .max(64)
+            .div_ceil(8);
+        let bits = (bytes * 8) as u32;
 
-        if filter_bits < 64 {
-            filter = Vec::with_capacity(8 + 1);
-            filter.resize(8, 0);
-        } else {
-            filter = Vec::with_capacity(1 + filter_bits.div_ceil(8));
-            filter.resize(filter_bits.div_ceil(8), 0);
-        }
-
-        let adj_filter_bits = (filter.len() * 8) as u32;
-
+        let start = dst.len();
+        dst.resize(start + bytes, 0);
         // Encode k at the end of the filter.
-        filter.push(self.k as u8);
+        dst.push(self.k as u8);
+        let filter = &mut dst[start..start + bytes];
 
-        // Add all keys to the filter.
-        offset_data_iterate(keys, key_offsets, |key| {
+        for key in keys {
             let mut h = self.bloom_hash(key);
             let delta = h.rotate_left(15);
             for _ in 0..self.k {
-                let bitpos = (h % adj_filter_bits) as usize;
+                let bitpos = (h % bits) as usize;
                 filter[bitpos / 8] |= 1 << (bitpos % 8);
                 h = (h as u64 + delta as u64) as u32;
             }
-        });
-
-        filter
+        }
     }
     fn key_may_match(&self, key: &[u8], filter: &[u8]) -> bool {
         // NOTE: any filter shorter than 2 bytes is treated as "definitely no match": a filter with
@@ -180,48 +144,28 @@ impl FilterPolicy for BloomPolicy {
 /// A User Key is u8*.
 /// An Internal Key is u8* u8{8} (where the second part encodes a tag and a sequence number).
 #[derive(Clone)]
-pub struct InternalFilterPolicy<FP: FilterPolicy> {
-    internal: FP,
+pub struct InternalFilterPolicy {
+    user: SharedFilterPolicy,
 }
 
-impl<FP: FilterPolicy> InternalFilterPolicy<FP> {
-    pub fn new(inner: FP) -> InternalFilterPolicy<FP> {
-        InternalFilterPolicy { internal: inner }
+impl InternalFilterPolicy {
+    pub fn new(user: SharedFilterPolicy) -> InternalFilterPolicy {
+        InternalFilterPolicy { user }
     }
 }
 
-impl<FP: FilterPolicy> FilterPolicy for InternalFilterPolicy<FP> {
+impl FilterPolicy for InternalFilterPolicy {
     fn name(&self) -> &'static str {
-        self.internal.name()
+        self.user.name()
     }
 
-    fn create_filter(&self, keys: &[u8], key_offsets: &[usize]) -> Vec<u8> {
-        let mut mod_keys = Vec::with_capacity(keys.len() - key_offsets.len() * 8);
-        let mut mod_key_offsets = Vec::with_capacity(key_offsets.len());
-
-        offset_data_iterate(keys, key_offsets, |key| {
-            mod_key_offsets.push(mod_keys.len());
-            mod_keys.extend_from_slice(&key[0..key.len() - 8]);
-        });
-        self.internal.create_filter(&mod_keys, &mod_key_offsets)
+    fn create_filter(&self, keys: &[&[u8]], dst: &mut Vec<u8>) {
+        let user_keys: Vec<&[u8]> = keys.iter().map(|key| &key[..key.len() - 8]).collect();
+        self.user.create_filter(&user_keys, dst)
     }
 
     fn key_may_match(&self, key: &[u8], filter: &[u8]) -> bool {
-        self.internal.key_may_match(&key[0..key.len() - 8], filter)
-    }
-}
-
-/// offset_data_iterate iterates over the entries in data that are indexed by the offsets given in
-/// offsets. This is e.g. the internal format of a FilterBlock.
-fn offset_data_iterate<F: FnMut(&[u8])>(data: &[u8], offsets: &[usize], mut f: F) {
-    for offix in 0..offsets.len() {
-        let upper = if offix == offsets.len() - 1 {
-            data.len()
-        } else {
-            offsets[offix + 1]
-        };
-        let piece = &data[offsets[offix]..upper];
-        f(piece);
+        self.user.key_may_match(&key[0..key.len() - 8], filter)
     }
 }
 
@@ -232,29 +176,20 @@ mod tests {
 
     const _BITS_PER_KEY: u32 = 12;
 
-    fn input_data() -> (Vec<u8>, Vec<usize>) {
-        let mut concat = vec![];
-        let mut offs = vec![];
-
-        for d in [
-            "abc123def456".as_bytes(),
-            "xxx111xxx222".as_bytes(),
-            "ab00cd00ab".as_bytes(),
-            "908070605040302010".as_bytes(),
+    fn input_data() -> [&'static [u8]; 4] {
+        [
+            b"abc123def456",
+            b"xxx111xxx222",
+            b"ab00cd00ab",
+            b"908070605040302010",
         ]
-        .iter()
-        {
-            offs.push(concat.len());
-            concat.extend_from_slice(d);
-        }
-        (concat, offs)
     }
 
     /// Creates a filter using the keys from input_data().
     fn create_filter() -> Vec<u8> {
         let fpol = BloomPolicy::new(_BITS_PER_KEY);
-        let (data, offs) = input_data();
-        let filter = fpol.create_filter(&data, &offs);
+        let mut filter = vec![];
+        fpol.create_filter(&input_data(), &mut filter);
 
         assert_eq!(filter, vec![194, 148, 129, 140, 192, 196, 132, 164, 8]);
         filter
@@ -262,28 +197,35 @@ mod tests {
 
     /// Creates a filter using the keys from input_data() but converted to InternalKey format.
     fn create_internalkey_filter() -> Vec<u8> {
-        let fpol = Arc::new(InternalFilterPolicy::new(BloomPolicy::new(_BITS_PER_KEY)));
-        let (data, offs) = input_data();
-        let (mut intdata, mut intoffs) = (vec![], vec![]);
+        let fpol = InternalFilterPolicy::new(Arc::new(BloomPolicy::new(_BITS_PER_KEY)));
+        let ikeys: Vec<LookupKey> = input_data()
+            .iter()
+            .map(|key| LookupKey::new(key, 123))
+            .collect();
+        let ikeys: Vec<&[u8]> = ikeys.iter().map(LookupKey::internal_key).collect();
 
-        offset_data_iterate(&data, &offs, |key| {
-            let ikey = LookupKey::new(key, 123);
-            intoffs.push(intdata.len());
-            intdata.extend_from_slice(ikey.internal_key());
-        });
-
-        fpol.create_filter(&intdata, &intoffs)
+        let mut filter = vec![];
+        fpol.create_filter(&ikeys, &mut filter);
+        filter
     }
 
     #[test]
     fn test_filter_bloom() {
         let f = create_filter();
         let fp = BloomPolicy::new(_BITS_PER_KEY);
-        let (data, offs) = input_data();
 
-        offset_data_iterate(&data, &offs, |key| {
+        for key in input_data() {
             assert!(fp.key_may_match(key, &f));
-        });
+        }
+    }
+
+    /// A filter is appended to `dst`, leaving what it already holds untouched.
+    #[test]
+    fn test_filter_bloom_appends() {
+        let mut dst = b"prefix".to_vec();
+        BloomPolicy::new(_BITS_PER_KEY).create_filter(&input_data(), &mut dst);
+        assert_eq!(&dst[..6], b"prefix");
+        assert_eq!(dst[6..], create_filter());
     }
 
     /// This test verifies that InternalFilterPolicy works correctly.
@@ -318,13 +260,9 @@ mod tests {
         }
 
         fn build(&mut self) {
-            let mut concat = vec![];
-            let mut offs = vec![];
-            for k in &self.keys {
-                offs.push(concat.len());
-                concat.extend_from_slice(k);
-            }
-            self.filter = self.policy.create_filter(&concat, &offs);
+            let keys: Vec<&[u8]> = self.keys.iter().map(Vec::as_slice).collect();
+            self.filter.clear();
+            self.policy.create_filter(&keys, &mut self.filter);
             self.keys.clear();
         }
 
