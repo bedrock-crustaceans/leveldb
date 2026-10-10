@@ -420,7 +420,7 @@ impl DB {
 
         // Create log file if an old one is not being reused.
         if matches!(inner.log.lock().wal, Wal::Unopened) {
-            let lognum = inner.vset.write().new_file_number();
+            let lognum = inner.vset.write().new_file_number()?;
             let logfile = inner
                 .opt
                 .env
@@ -706,7 +706,7 @@ impl DBInner {
         let mut ve = VersionEdit::new();
         ve.set_comparator_name(self.opt.cmp.id());
         ve.set_log_num(None);
-        ve.set_next_file(manifest_num.next());
+        ve.set_next_file(manifest_num.next()?);
         ve.set_last_seq(0);
 
         {
@@ -788,7 +788,7 @@ impl DBInner {
             if max_seq_ > max_seq {
                 max_seq = max_seq_;
             }
-            self.vset.write().mark_file_number_used(log_files[i]);
+            self.vset.write().mark_file_number_used(log_files[i])?;
         }
 
         self.vset.write().raise_last_sequence_to(max_seq);
@@ -1804,7 +1804,10 @@ impl DBInner {
             }
 
             // Switch to a new memtable and schedule a background compaction of the old one.
-            let logn = self.vset.write().new_file_number();
+            let logn = match self.vset.write().new_file_number() {
+                Ok(n) => n,
+                Err(e) => return (core, Err(e)),
+            };
             let logf = self
                 .opt
                 .env
@@ -2512,7 +2515,7 @@ impl DBInner {
         let start_ts = self.opt.env.micros();
         let num = {
             let mut vset = self.vset.write();
-            let num = vset.new_file_number();
+            let num = vset.new_file_number()?;
             // Protect the L0 table while it is being written from a concurrent
             // delete_obsolete_files.
             vset.add_pending_output(num);
@@ -2718,7 +2721,7 @@ impl DBInner {
             if cs.open.is_none() {
                 let fnum = {
                     let mut vset = self.vset.write();
-                    let fnum = vset.new_file_number();
+                    let fnum = vset.new_file_number()?;
                     // Protect this output file from delete_obsolete_files while it is being written
                     // (e.g. by a mid-compaction memtable flush on this same thread).
                     vset.add_pending_output(fnum);
@@ -3109,7 +3112,7 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
             continue;
         }
         if let Some(num) = parsed.number() {
-            file_nums.mark_used(num);
+            file_nums.mark_used(num)?;
         }
         match parsed {
             ParsedName::Log(num) => log_numbers.push(num),
@@ -3227,14 +3230,15 @@ impl FileNumAllocator {
         }
     }
 
-    fn mark_used(&mut self, num: FileNum) {
-        self.next = self.next.max(num.next());
+    fn mark_used(&mut self, num: FileNum) -> Result<()> {
+        self.next = self.next.max(num.next()?);
+        Ok(())
     }
 
-    fn allocate(&mut self) -> FileNum {
+    fn allocate(&mut self) -> Result<FileNum> {
         let num = self.next;
-        self.next = num.next();
-        num
+        self.next = num.next()?;
+        Ok(num)
     }
 }
 
@@ -3295,7 +3299,7 @@ fn convert_log_to_table(
     }
 
     // Write the memtable out as a new table file.
-    let table_num = file_nums.allocate();
+    let table_num = file_nums.allocate()?;
 
     if build_table(dbname, opt, mem.iter(), table_num)?.is_none() {
         return Ok(None);
@@ -3393,7 +3397,7 @@ fn rebuild_table(
     num: FileNum,
     file_nums: &mut FileNumAllocator,
 ) -> Result<usize> {
-    let copy = table_file_name(dbname, file_nums.allocate());
+    let copy = table_file_name(dbname, file_nums.allocate()?);
 
     let built = (|| -> Result<(usize, usize)> {
         let f = opt.env.open_writable_file(&copy)?;

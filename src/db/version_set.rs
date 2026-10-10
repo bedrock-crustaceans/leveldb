@@ -251,7 +251,7 @@ impl VersionSet {
             opt,
             cache,
 
-            next_file_num: FIRST_MANIFEST.next(),
+            next_file_num: FIRST_MANIFEST.next().unwrap(),
             manifest_num: FIRST_MANIFEST,
             last_seq: 0,
             log_num: None,
@@ -342,22 +342,25 @@ impl VersionSet {
         self.last_seq = self.last_seq.max(seq);
     }
 
-    pub fn new_file_number(&mut self) -> FileNum {
+    /// Allocates a file number. Like `mark_file_number_used`, fails only after a corrupt
+    /// MANIFEST or a foreign file has used up the numbers.
+    pub fn new_file_number(&mut self) -> Result<FileNum> {
         let n = self.next_file_num;
-        self.next_file_num = n.next();
-        n
+        self.next_file_num = n.next()?;
+        Ok(n)
     }
 
     pub fn reuse_file_number(&mut self, n: FileNum) {
-        if n.next() == self.next_file_num {
+        if n.next().is_ok_and(|next| next == self.next_file_num) {
             self.next_file_num = n;
         }
     }
 
-    pub fn mark_file_number_used(&mut self, n: FileNum) {
+    pub fn mark_file_number_used(&mut self, n: FileNum) -> Result<()> {
         if self.next_file_num <= n {
-            self.next_file_num = n.next();
+            self.next_file_num = n.next()?;
         }
+        Ok(())
     }
 
     /// needs_compaction returns true if a compaction makes sense at this point.
@@ -763,7 +766,7 @@ impl VersionSet {
             if let Some(ln) = log_number {
                 self.log_num = ln;
                 if let Some(ln) = ln {
-                    self.mark_file_number_used(ln);
+                    self.mark_file_number_used(ln)?;
                 }
             } else {
                 return err(
@@ -772,7 +775,7 @@ impl VersionSet {
                 );
             }
             if let Some(nfn) = next_file_number {
-                self.next_file_num = nfn.next();
+                self.next_file_num = nfn.next()?;
             } else {
                 return err(
                     StatusCode::Corruption,
@@ -789,7 +792,7 @@ impl VersionSet {
             }
             self.prev_log_num = prev_log_number.flatten();
             if let Some(pln) = self.prev_log_num {
-                self.mark_file_number_used(pln);
+                self.mark_file_number_used(pln)?;
             }
         }
 
@@ -1524,7 +1527,7 @@ mod tests {
             )),
         );
 
-        assert_eq!(2, vs.new_file_number().get());
+        assert_eq!(2, vs.new_file_number().unwrap().get());
         // Simulate NewDB
         {
             let mut ve = VersionEdit::new();
@@ -1572,7 +1575,7 @@ mod tests {
                 .exists(&Path::new("db").join("MANIFEST-000019"))
                 .unwrap());
             // next_file_num and last_seq are untouched by log_and_apply
-            assert_eq!(21, vs.new_file_number().get());
+            assert_eq!(21, vs.new_file_number().unwrap().get());
             assert_eq!(22, vs.next_file_num.get());
             assert_eq!(30, vs.last_sequence());
             // the following fields are touched by log_and_apply.
@@ -1729,6 +1732,29 @@ mod tests {
         assert_eq!(StatusCode::Corruption, e.code);
     }
 
+    // A MANIFEST whose file numbers cannot be advanced past is corrupt, not a reason to panic.
+    #[test]
+    fn test_version_set_recover_rejects_file_numbers_that_cannot_be_advanced() {
+        for (log_num, next_file) in [(10, u64::MAX), (u64::MAX, 20)] {
+            let opt = options::for_test();
+            let mut ve = VersionEdit::new();
+            ve.set_comparator_name(opt.cmp.id());
+            ve.set_log_num(FileNum::new(log_num));
+            ve.set_next_file(FileNum::of(next_file));
+            ve.set_last_seq(30);
+            let manifest = manifest_file_name("db", FileNum::of(19));
+            let mut lw = LogWriter::new(opt.env.open_writable_file(&manifest).unwrap());
+            lw.add_record(&ve.encode()).unwrap();
+            lw.flush().unwrap();
+            set_current_file(opt.env.as_ref(), "db", FileNum::of(19)).unwrap();
+
+            let e = new_version_set(&opt)
+                .recover()
+                .expect_err("recover must fail");
+            assert_eq!(StatusCode::Corruption, e.code, "{e}");
+        }
+    }
+
     #[test]
     fn test_version_set_utils() {
         let (v, opt) = make_version();
@@ -1758,8 +1784,8 @@ mod tests {
         assert_eq!(3, v.num_level_files(Level::of(1)));
         assert_eq!(2, v.num_level_files(Level::of(2)));
         // new_file_number()
-        assert_eq!(2, vs.new_file_number().get());
-        assert_eq!(3, vs.new_file_number().get());
+        assert_eq!(2, vs.new_file_number().unwrap().get());
+        assert_eq!(3, vs.new_file_number().unwrap().get());
     }
 
     #[test]

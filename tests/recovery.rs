@@ -690,3 +690,32 @@ fn repair_applies_logged_deletions_to_tables() {
     assert_eq!(h.get(b"a"), b"NOT_FOUND");
     assert_eq!(h.get(b"b"), b"2");
 }
+
+// A WAL-like file numbered `u64::MAX` is no database file: no number follows it, so a database
+// never allocates it. One numbered just below uses up the numbers, so opening fails. Neither may
+// panic.
+#[test]
+fn file_numbers_that_cannot_be_advanced() {
+    let env = Arc::new(MemEnv::new());
+    let opt = Options {
+        reuse_logs: false,
+        ..base_options(env.clone())
+    };
+    DB::open(DBNAME, opt.clone()).unwrap().close().unwrap();
+
+    write_log_file(&env, u64::MAX, &[]);
+    let db = DB::open(DBNAME, opt.clone()).unwrap();
+    db.put(b"k", b"v").unwrap();
+    db.close().unwrap();
+    repair_db(DBNAME, opt.clone()).unwrap();
+    let db = DB::open(DBNAME, opt.clone()).unwrap();
+    assert_eq!(db.get(b"k").as_deref(), Some(&b"v"[..]));
+    db.close().unwrap();
+
+    write_log_file(&env, u64::MAX - 1, &[]);
+    let e = DB::open(DBNAME, opt.clone())
+        .err()
+        .expect("no file numbers are left");
+    assert_eq!(e.code, StatusCode::Corruption, "{e}");
+    repair_db(DBNAME, opt).unwrap();
+}

@@ -252,13 +252,18 @@ impl FileNum {
         FileNum::new(n).expect("file number 0")
     }
 
+    /// The number as the MANIFEST and file names spell it.
     pub const fn get(self) -> u64 {
         self.0.get()
     }
 
-    /// The number after this one.
-    pub fn next(self) -> FileNum {
-        FileNum(self.0.checked_add(1).expect("file numbers exhausted"))
+    /// The number after this one. There is none after `u64::MAX`; a database never gets there,
+    /// so that takes a corrupt MANIFEST or a foreign file, and fails with `Corruption`.
+    pub fn next(self) -> Result<FileNum> {
+        match self.0.checked_add(1) {
+            Some(n) => Ok(FileNum(n)),
+            None => err(StatusCode::Corruption, "file numbers exhausted"),
+        }
     }
 }
 
@@ -361,12 +366,14 @@ impl ParsedName {
 
 /// Parses a file number consisting solely of ASCII digits. Unlike `from_str_radix`, a leading
 /// sign is rejected, so a foreign file like `+7.log` is not mistaken for a DB file. 0 is not a
-/// file number.
+/// file number, and neither is `u64::MAX`: a database never allocates a number it cannot
+/// advance past.
 fn parse_file_number(s: &str) -> Option<FileNum> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    FileNum::new(s.parse().ok()?)
+    let num = FileNum::new(s.parse().ok()?)?;
+    num.next().ok().map(|_| num)
 }
 
 pub fn parse_file_name<P: AsRef<Path>>(ff: P) -> Result<ParsedName> {
@@ -465,8 +472,8 @@ mod tests {
             ("LOG", ParsedName::InfoLog),
             ("LOG.old", ParsedName::InfoLog),
             (
-                "18446744073709551615.log",
-                ParsedName::Log(FileNum::of(u64::MAX)),
+                "18446744073709551614.log",
+                ParsedName::Log(FileNum::of(u64::MAX - 1)),
             ),
         ];
         for (fname, parsed) in cases {
@@ -481,6 +488,8 @@ mod tests {
         //  - "MANIFEST-" (empty number) and "MANIFEST-3x" (trailing garbage) are rejected because
         //    file numbers must be non-empty runs of ASCII digits.
         //  - "0.log" etc. are rejected because file numbers start at 1.
+        //  - "18446744073709551615.log" (u64::MAX) is rejected because no number follows it, so a
+        //    database never allocates it.
         //  - "18446744073709551616.log" (2^64, one past u64::MAX) and
         //    "184467440737095516150.log" (overflows even more) are rejected because
         //    they do not fit in a u64.
@@ -501,6 +510,7 @@ mod tests {
             "LOCKx",
             "LO",
             "LOGx",
+            "18446744073709551615.log",
             "18446744073709551616.log",
             "184467440737095516150.log",
             "100",
