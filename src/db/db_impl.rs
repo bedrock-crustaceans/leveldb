@@ -860,8 +860,8 @@ impl DBInner {
             drop(core);
 
             let wal_bytes = group.encode_with_seq(seq_start);
-            let (append_status, sync_error) = self.append_to_log(&wal_bytes, sync);
-            status = append_status;
+            let appended = self.append_to_log(&wal_bytes, sync);
+            status = appended.clone();
             if status.is_ok() {
                 // WAL-before-memtable: the record is durable (or at least buffered/fsynced) before
                 // it becomes visible.
@@ -873,11 +873,12 @@ impl DBInner {
             }
 
             core = self.core.lock();
-            if sync_error {
-                // A WAL fsync failed: the on-disk log state is indeterminate, so poison the DB the
-                // way the original does -- every subsequent write then fails
-                // fast rather than trusting a WAL that may or may not contain this record.
-                self.record_background_error(&mut core, status.clone().unwrap_err());
+            if let Err(e) = appended {
+                // A failed append or fsync may have left part of the record in the log, so
+                // anything appended after it could be misframed and lost on recovery. Poison the
+                // DB, as LevelDB does for a failed sync and RocksDB for any WAL error: every
+                // subsequent write then fails fast.
+                self.record_background_error(&mut core, e);
             }
             // Advance last_seq ONLY after the whole group is in the memtable, and under the core
             // lock, so a concurrent reader capturing last_seq never observes half a group. Advance
@@ -975,25 +976,28 @@ impl DBInner {
     /// front writer with the CORE lock released; the log's own mutex (uncontended, since only the
     /// front writer touches the log) provides exclusion.
     ///
-    /// The returned bool distinguishes a SYNC failure from an append failure: a failed `sync()`
-    /// leaves the on-disk WAL state indeterminate (the just-added record may or may not survive a
-    /// reopen), so the original poisons the whole DB via its background-error latch. The caller uses the
-    /// flag to route a sync fault through the background-error latch. A plain add_record failure
-    /// (bool = false) surfaces to just this write.
-    fn append_to_log(&self, bytes: &[u8], sync: bool) -> (Result<()>, bool) {
+    /// On failure the WAL is closed without flushing: part of the record may still be buffered,
+    /// and writing it out later would misframe the log.
+    fn append_to_log(&self, bytes: &[u8], sync: bool) -> Result<()> {
         let mut ls = self.log.lock();
-        let log = ls.log.as_mut().expect("write() without an open log");
-        if let Err(e) = log.add_record(bytes) {
-            return (Err(e), false);
-        }
-        if sync {
+        let Some(log) = ls.log.as_mut() else {
+            return err(
+                StatusCode::IOError,
+                "the WAL was closed after a write error",
+            );
+        };
+        let mut r = log.add_record(bytes).map(|_| ());
+        if r.is_ok() && sync {
             // A sync write must be durable before we acknowledge it: flush the buffer into the file
-            // and fsync. A failure here poisons the DB (indeterminate WAL state).
-            if let Err(e) = log.sync() {
-                return (Err(e), true);
+            // and fsync.
+            r = log.sync();
+        }
+        if r.is_err() {
+            if let Some(log) = ls.log.take() {
+                let (_file, _discarded) = log.into_inner().into_parts();
             }
         }
-        (Ok(()), false)
+        r
     }
 
     /// enter_barrier queues a barrier writer and waits until it is the FRONT of the writer queue,

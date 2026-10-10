@@ -349,3 +349,42 @@ fn test_failed_write_still_consumes_its_sequence_numbers() {
 
     assert_eq!(db.get_snapshot().sequence(), before + 2);
 }
+
+/// A failed WAL append can leave part of its record in the log or its buffer, so anything
+/// appended behind it could be lost. The DB must refuse further writes, and the log must stay
+/// recoverable, including when a reopen appends to it.
+#[test]
+fn test_failed_wal_append_poisons_db_and_keeps_log_recoverable() {
+    for reuse_logs in [false, true] {
+        let env = Arc::new(FaultyEnv::default());
+        let opts = Options {
+            reuse_logs,
+            ..options(env.clone())
+        };
+        let db = DB::open("failed_append", opts.clone()).unwrap();
+        db.put(b"a", b"1").unwrap();
+
+        // Larger than the WAL's 8 KiB BufWriter, so the payload goes straight to the file while
+        // the record header is still buffered.
+        let mut batch = WriteBatch::default();
+        batch.put(b"big", &[b'v'; 20_000]);
+        env.fail_next_wal_write.store(true, Ordering::SeqCst);
+        assert!(db.write(batch, false).is_err());
+        assert!(db.put(b"after_failure", b"1").is_err());
+        drop(db);
+
+        // Reopen twice: with `reuse_logs` the first reopen appends to the damaged log.
+        let db = DB::open("failed_append", opts.clone()).unwrap();
+        db.put(b"after_reopen", b"1").unwrap();
+        drop(db);
+        let db = DB::open("failed_append", opts).unwrap();
+
+        assert_eq!(db.get(b"a"), Some(b"1".to_vec()), "reuse_logs={reuse_logs}");
+        assert_eq!(
+            db.get(b"after_reopen"),
+            Some(b"1".to_vec()),
+            "reuse_logs={reuse_logs}"
+        );
+        assert_eq!(db.get(b"after_failure"), None, "reuse_logs={reuse_logs}");
+    }
+}

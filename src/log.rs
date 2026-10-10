@@ -145,6 +145,11 @@ impl<W: Write> LogWriter<W> {
         self.dst.flush()?;
         Ok(())
     }
+
+    /// Returns the destination without flushing it.
+    pub fn into_inner(self) -> W {
+        self.dst
+    }
 }
 
 impl<W: WritableFile> LogWriter<W> {
