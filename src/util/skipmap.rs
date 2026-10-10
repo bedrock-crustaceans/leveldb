@@ -136,7 +136,7 @@ pub struct SkipMap {
 }
 
 impl SkipMap {
-    /// Returns a SkipMap that uses the specified comparator.
+    /// Returns a `SkipMap` that uses the specified comparator.
     pub fn new(cmp: Arc<dyn Cmp + Send + Sync>) -> SkipMap {
         // Sentinel head node with the maximum number of levels, all initially null.
         let head = Box::into_raw(Box::new(Node {
@@ -148,7 +148,7 @@ impl SkipMap {
         SkipMap {
             map: Arc::new(InnerSkipMap {
                 head,
-                writer: Mutex::new(StdRng::seed_from_u64(0xdeadbeef)),
+                writer: Mutex::new(StdRng::seed_from_u64(0xdead_beef)),
                 max_height: AtomicUsize::new(1),
                 len: AtomicUsize::new(0),
                 approx_mem: AtomicUsize::new(
@@ -159,6 +159,7 @@ impl SkipMap {
         }
     }
 
+    #[must_use]
     pub fn len(&self) -> usize {
         self.map.len.load(atomic::Ordering::Relaxed)
     }
@@ -168,10 +169,12 @@ impl SkipMap {
         self.len() == 0
     }
 
+    #[must_use]
     pub fn approx_memory(&self) -> usize {
         self.map.approx_mem.load(atomic::Ordering::Relaxed)
     }
 
+    #[must_use]
     pub fn contains(&self, key: &[u8]) -> bool {
         self.map.contains(key)
     }
@@ -186,6 +189,10 @@ impl SkipMap {
         self.map.insert(key, val)
     }
 
+    // `SkipMapIter` is an `LdbIterator`, the crate's seekable cursor, which is deliberately not a
+    // `std::iter::Iterator`; the memtable and the benchmarks call this `iter`.
+    #[allow(clippy::iter_not_returning_iterator)]
+    #[must_use]
     pub fn iter(&self) -> SkipMapIter {
         SkipMapIter {
             current: self.map.head,
@@ -357,13 +364,13 @@ impl InnerSkipMap {
             + new_ref.key.len()
             + new_ref.value.len();
 
-        for i in 0..height {
-            // SAFETY: `prev[i]` is head or a published node, valid for the map's lifetime. First set
+        for (level, &pred) in prev[..height].iter().enumerate() {
+            // SAFETY: `pred` is head or a published node, valid for the map's lifetime. First set
             // the new node's outgoing link with a relaxed store (still private), then publish the
             // node into the list with a release store on the predecessor.
             unsafe {
-                new_ref.no_barrier_set_next(i, (*prev[i]).no_barrier_next(i));
-                (*prev[i]).set_next(i, new);
+                new_ref.no_barrier_set_next(level, (*pred).no_barrier_next(level));
+                (*pred).set_next(level, new);
             }
         }
 
@@ -442,7 +449,7 @@ impl LdbIterator for SkipMapIter {
         self.go_to(node);
     }
     fn valid(&self) -> bool {
-        !self.current.is_null() && self.current != self.map.head as *const Node
+        !self.current.is_null() && !std::ptr::eq(self.current, self.map.head)
     }
     fn current_entry(&self) -> Option<(&[u8], &[u8])> {
         self.node().map(|node| (&*node.key, &*node.value))
@@ -464,7 +471,7 @@ impl LdbIterator for SkipMapIter {
         let prev = self
             .map
             .get_next_smaller(&node.key)
-            .map_or(std::ptr::null(), |prev| prev as *const Node);
+            .map_or(std::ptr::null(), std::ptr::from_ref);
         self.go_to(prev)
     }
 }
@@ -767,7 +774,7 @@ pub mod tests {
 
         // Single writer thread of control: insert 0..n in ascending order.
         for i in 0..n {
-            assert!(skm.insert(format!("{:08}", i).into_bytes(), b"val".to_vec()));
+            assert!(skm.insert(format!("{i:08}").into_bytes(), b"val".to_vec()));
         }
         done.store(true, O::Relaxed);
 
@@ -904,9 +911,9 @@ pub mod tests {
     // snapshot time is missing.
     mod concurrent_test_harness {
         use super::*;
-        use std::sync::atomic::{AtomicU32, Ordering as O};
+        use std::sync::atomic::{AtomicU64, Ordering as O};
 
-        pub const K: u32 = 4;
+        pub const K: u64 = 4;
 
         fn key_part(k: u64) -> u64 {
             k >> 40
@@ -921,16 +928,16 @@ pub mod tests {
         // Deterministic FNV-1a-style mix over (k, g); only needs to be a stable
         // function of its inputs so is_valid_key can detect corruption/mis-decoding.
         fn hash_numbers(k: u64, g: u64) -> u64 {
-            let mut h: u64 = 0xcbf29ce484222325;
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
             for &b in k.to_be_bytes().iter().chain(g.to_be_bytes().iter()) {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x100000001b3);
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
             }
             h
         }
 
         fn make_key(k: u64, g: u64) -> u64 {
-            assert!(k <= K as u64);
+            assert!(k <= K);
             assert!(g <= 0xffff_ffffu64);
             (k << 40) | (g << 8) | (hash_numbers(k, g) & 0xff)
         }
@@ -949,26 +956,30 @@ pub mod tests {
         fn random_target(rnd: &mut StdRng) -> u64 {
             match rnd.next_u32() % 10 {
                 0 => make_key(0, 0),
-                1 => make_key(K as u64, 0),
-                _ => make_key((rnd.next_u32() % K) as u64, 0),
+                1 => make_key(K, 0),
+                _ => make_key(u64::from(rnd.next_u32()) % K, 0),
             }
         }
 
+        /// The latest generation of each key part in `0..K`.
         pub struct State {
-            generation: Vec<AtomicU32>,
+            generation: Vec<AtomicU64>,
         }
 
         impl State {
             fn new() -> State {
                 State {
-                    generation: (0..K).map(|_| AtomicU32::new(0)).collect(),
+                    generation: (0..K).map(|_| AtomicU64::new(0)).collect(),
                 }
             }
-            fn set(&self, k: u32, v: u32) {
-                self.generation[k as usize].store(v, O::Release);
+            fn slot(&self, k: u64) -> &AtomicU64 {
+                &self.generation[usize::try_from(k).expect("key part below K")]
             }
-            fn get(&self, k: u32) -> u32 {
-                self.generation[k as usize].load(O::Acquire)
+            fn set(&self, k: u64, v: u64) {
+                self.slot(k).store(v, O::Release);
+            }
+            fn get(&self, k: u64) -> u64 {
+                self.slot(k).load(O::Acquire)
             }
         }
 
@@ -987,11 +998,11 @@ pub mod tests {
 
             // REQUIRES: external synchronization (single writer).
             pub fn write_step(&self, rnd: &mut StdRng) {
-                let k = rnd.next_u32() % K;
-                let g = self.current.get(k) as u64 + 1;
-                let key = make_key(k as u64, g);
+                let k = u64::from(rnd.next_u32()) % K;
+                let g = self.current.get(k) + 1;
+                let key = make_key(k, g);
                 assert!(self.list.insert(enc(key), vec![]));
-                self.current.set(k, g as u32);
+                self.current.set(k, g);
             }
 
             pub fn read_step(&self, rnd: &mut StdRng) {
@@ -1005,27 +1016,26 @@ pub mod tests {
                 let mut iter = self.list.iter();
                 iter.seek(&enc(pos));
                 loop {
-                    let current = if !iter.valid() {
-                        make_key(K as u64, 0)
-                    } else {
+                    let current = if iter.valid() {
                         let (k, _) = iter.current().unwrap();
                         let cur = dec(&k);
-                        assert!(is_valid_key(cur), "invalid key {:#x}", cur);
+                        assert!(is_valid_key(cur), "invalid key {cur:#x}");
                         cur
+                    } else {
+                        make_key(K, 0)
                     };
                     assert!(pos <= current, "should not go backwards");
 
                     // Everything in [pos, current) must not have been present at
                     // snapshot time.
                     while pos < current {
-                        assert!(key_part(pos) < K as u64, "pos={:#x}", pos);
+                        assert!(key_part(pos) < K, "pos={pos:#x}");
                         assert!(
-                            gen_part(pos) == 0
-                                || gen_part(pos) > initial_state.get(key_part(pos) as u32) as u64,
+                            gen_part(pos) == 0 || gen_part(pos) > initial_state.get(key_part(pos)),
                             "key: {}; gen: {}; initgen: {}",
                             key_part(pos),
                             gen_part(pos),
-                            initial_state.get(key_part(pos) as u32)
+                            initial_state.get(key_part(pos))
                         );
 
                         if key_part(pos) < key_part(current) {
@@ -1039,15 +1049,15 @@ pub mod tests {
                         break;
                     }
 
-                    if rnd.next_u32() % 2 != 0 {
-                        iter.advance();
-                        pos = make_key(key_part(pos), gen_part(pos) + 1);
-                    } else {
+                    if rnd.next_u32().is_multiple_of(2) {
                         let new_target = random_target(rnd);
                         if new_target > pos {
                             pos = new_target;
                             iter.seek(&enc(new_target));
                         }
+                    } else {
+                        iter.advance();
+                        pos = make_key(key_part(pos), gen_part(pos) + 1);
                     }
                 }
             }
@@ -1059,7 +1069,7 @@ pub mod tests {
         use concurrent_test_harness::ConcurrentTest;
 
         let test = ConcurrentTest::new();
-        let mut rnd = StdRng::seed_from_u64(0xC0FFEE);
+        let mut rnd = StdRng::seed_from_u64(0x00C0_FFEE);
         // Bounded to keep this fast; still exercises the full read/write-step
         // state machine many times.
         for _ in 0..2000 {
@@ -1220,10 +1230,10 @@ pub mod tests {
                         it.seek(&encode(target));
                         if let Some((k, _)) = it.current() {
                             let at = decode(&k);
-                            assert!(at >= target, "seek({}) landed on {}", target, at);
+                            assert!(at >= target, "seek({target}) landed on {at}");
                             if it.prev() {
                                 let before = decode(&it.current().unwrap().0);
-                                assert!(before < at, "prev of {} is {}", at, before);
+                                assert!(before < at, "prev of {at} is {before}");
                             }
                         }
 
@@ -1232,12 +1242,7 @@ pub mod tests {
                         it.seek_to_last();
                         if let Some((k, _)) = it.current() {
                             let last = decode(&k);
-                            assert!(
-                                last >= max_last,
-                                "last key went from {} to {}",
-                                max_last,
-                                last
-                            );
+                            assert!(last >= max_last, "last key went from {max_last} to {last}");
                             max_last = last;
                         }
                         if finished {
@@ -1256,7 +1261,7 @@ pub mod tests {
         for r in readers {
             r.join().expect("reader thread panicked");
         }
-        assert_eq!(skm.len(), N as usize);
+        assert_eq!(skm.len(), usize::try_from(N).unwrap());
 
         let mut forward = vec![];
         let mut it = skm.iter();

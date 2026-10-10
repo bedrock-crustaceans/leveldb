@@ -103,6 +103,9 @@ impl<T> LRUList<T> {
         data
     }
 
+    // Taking the handle by value retires it: handles are neither `Clone` nor `Copy`, so it cannot
+    // be used again once its slot is freed and possibly reused.
+    #[allow(clippy::needless_pass_by_value)]
     fn remove(&mut self, node_handle: LRUHandle<T>) -> T {
         let i = node_handle.0;
         self.unlink(i);
@@ -127,7 +130,8 @@ impl<T> LRUList<T> {
         self.count
     }
 
-    fn _testing_head_ref(&self) -> Option<&T> {
+    #[cfg(test)]
+    fn head_ref(&self) -> Option<&T> {
         self.head.and_then(|i| self.slots[i].data.as_ref())
     }
 }
@@ -142,7 +146,7 @@ pub struct CacheId(u64);
 type CacheEntry<K, T> = (T, LRUHandle<K>, usize);
 
 /// An LRU cache with a byte budget, like LevelDB's `LRUCache` (a single shard of its
-/// `ShardedLRUCache`). Based on a HashMap; the elements are linked in order to support the LRU
+/// `ShardedLRUCache`). Based on a `HashMap`; the elements are linked in order to support the LRU
 /// ordering.
 ///
 /// The cache capacity is a BYTE budget: each entry is inserted with a `charge` (its byte size) and
@@ -480,19 +484,19 @@ mod tests {
         let handle2 = lru.insert(22);
         let handle3 = lru.insert(244);
 
-        assert_eq!(lru._testing_head_ref().copied().unwrap(), 244);
+        assert_eq!(lru.head_ref().copied().unwrap(), 244);
 
         lru.reinsert_front(&handle1);
 
-        assert_eq!(lru._testing_head_ref().copied().unwrap(), 56);
+        assert_eq!(lru.head_ref().copied().unwrap(), 56);
 
         lru.reinsert_front(&handle3);
 
-        assert_eq!(lru._testing_head_ref().copied().unwrap(), 244);
+        assert_eq!(lru.head_ref().copied().unwrap(), 244);
 
         lru.reinsert_front(&handle2);
 
-        assert_eq!(lru._testing_head_ref().copied().unwrap(), 22);
+        assert_eq!(lru.head_ref().copied().unwrap(), 22);
 
         assert_eq!(lru.remove_last(), Some(56));
         assert_eq!(lru.remove_last(), Some(244));
@@ -517,7 +521,7 @@ mod tests {
 
         (0..9).for_each(|i| {
             lru.reinsert_front(&handles[i]);
-            assert_eq!(lru._testing_head_ref().copied(), Some(i));
+            assert_eq!(lru.head_ref().copied(), Some(i));
         });
     }
 
@@ -689,15 +693,15 @@ mod tests {
 
     #[test]
     fn test_cpp_port_cache_heavy_entries() {
-        const CACHE_SIZE: i32 = 1000;
-        let mut h = CacheHarness::new(CACHE_SIZE as usize);
-        const LIGHT: i32 = 1;
-        const HEAVY: i32 = 10;
+        const CACHE_SIZE: usize = 1000;
+        const LIGHT: usize = 1;
+        const HEAVY: usize = 10;
+        let mut h = CacheHarness::new(CACHE_SIZE);
         let mut added = 0;
         let mut index = 0;
         while added < 2 * CACHE_SIZE {
             let weight = if index & 1 != 0 { LIGHT } else { HEAVY };
-            h.insert_charge(index, 1000 + index, weight as usize);
+            h.insert_charge(index, 1000 + index, weight);
             added += weight;
             index += 1;
         }
@@ -777,7 +781,7 @@ mod tests {
         let handle = lru.insert(3);
 
         lru.reinsert_front(&handle);
-        assert_eq!(lru._testing_head_ref().copied(), Some(3));
+        assert_eq!(lru.head_ref().copied(), Some(3));
         assert_eq!(lru.remove_last(), Some(3));
         assert_eq!(lru.remove_last(), None);
         assert_eq!(lru.remove_last(), None);

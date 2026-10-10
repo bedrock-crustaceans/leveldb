@@ -15,7 +15,7 @@ enum Position {
     /// are at their last entry before it.
     Rev(usize),
     Exhausted,
-    /// A child stopped at this error. The merge stops with it: LevelDB's MergingIterator reports
+    /// A child stopped at this error. The merge stops with it: LevelDB's `MergingIterator` reports
     /// it as well but merges on, which presents the other children's entries as if nothing were
     /// missing (including older versions of the keys the failed child would have shadowed).
     Failed(Status),
@@ -126,7 +126,7 @@ impl LdbIterator for MergingIter {
     fn advance(&mut self) -> bool {
         match self.pos {
             Position::BeforeFirst => {
-                for it in self.iters.iter_mut() {
+                for it in &mut self.iters {
                     it.reset();
                     it.advance();
                 }
@@ -150,7 +150,7 @@ impl LdbIterator for MergingIter {
         if let Position::Failed(_) = self.pos {
             return;
         }
-        for it in self.iters.iter_mut() {
+        for it in &mut self.iters {
             it.seek(key);
         }
         self.settle(true);
@@ -160,7 +160,7 @@ impl LdbIterator for MergingIter {
         if let Position::Failed(_) = self.pos {
             return;
         }
-        for it in self.iters.iter_mut() {
+        for it in &mut self.iters {
             it.reset();
         }
         self.pos = Position::BeforeFirst;
@@ -190,7 +190,7 @@ impl LdbIterator for MergingIter {
             return;
         }
         // Position every child at its last entry and pick the largest as the current one.
-        for it in self.iters.iter_mut() {
+        for it in &mut self.iters {
             it.seek_to_last();
         }
         self.settle(false);
@@ -199,7 +199,7 @@ impl LdbIterator for MergingIter {
     fn status(&self) -> Result<()> {
         match &self.pos {
             Position::Failed(e) => Err(e.clone()),
-            _ => self.iters.iter().try_for_each(|it| it.status()),
+            _ => self.iters.iter().try_for_each(LdbIterator::status),
         }
     }
 }
@@ -283,9 +283,9 @@ mod tests {
         let second = miter.next();
         // -> abc
         let third = miter.next();
-        eprintln!("{:?} {:?} {:?}", first, second, third);
+        eprintln!("{first:?} {second:?} {third:?}");
 
-        assert!(first != third);
+        assert_ne!(first, third);
         // abb <-
         assert!(miter.prev());
         assert_eq!(second, miter.current());
@@ -448,14 +448,14 @@ mod tests {
     }
 
     impl FailingIter {
-        fn new(entries: &[&[u8]], fail_at: &[u8]) -> Box<FailingIter> {
-            Box::new(FailingIter {
+        fn new(entries: &[&[u8]], fail_at: &[u8]) -> FailingIter {
+            FailingIter {
                 entries: entries.iter().map(|e| e.to_vec()).collect(),
                 ix: None,
                 exhausted: false,
                 fail_at: fail_at.to_vec(),
                 failed: false,
-            })
+            }
         }
 
         fn go_to(&mut self, ix: Option<usize>) -> bool {
@@ -512,7 +512,10 @@ mod tests {
         let val = b"v";
         let healthy = TestLdbIter::new(vec![(b("a"), val), (b("c"), val), (b("e"), val)]);
         let failing = FailingIter::new(&[b"b", b"d", b"f"], b"d");
-        MergingIter::new(Arc::new(DefaultCmp), vec![Box::new(healthy), failing])
+        MergingIter::new(
+            Arc::new(DefaultCmp),
+            vec![Box::new(healthy), Box::new(failing)],
+        )
     }
 
     fn assert_stopped(iter: &MergingIter) {
@@ -554,7 +557,10 @@ mod tests {
         let val = b"v";
         let healthy = TestLdbIter::new(vec![(b("a"), val), (b("c"), val), (b("e"), val)]);
         let failing = FailingIter::new(&[b"b", b"d"], b"b");
-        let mut iter = MergingIter::new(Arc::new(DefaultCmp), vec![Box::new(healthy), failing]);
+        let mut iter = MergingIter::new(
+            Arc::new(DefaultCmp),
+            vec![Box::new(healthy), Box::new(failing)],
+        );
         iter.seek(b"e");
         assert_eq!(current_key(&iter), Some(b"e".to_vec()));
         assert!(iter.status().is_ok());
