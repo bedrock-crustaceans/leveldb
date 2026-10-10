@@ -3,26 +3,24 @@ pub(crate) fn crc32(data: impl AsRef<[u8]>) -> u32 {
     crc32c::crc32c(data.as_ref())
 }
 
+/// An incremental CRC32C computation.
 pub(crate) struct Digest {
-    hasher: crc32c::Crc32cHasher,
+    /// The CRC32C of the bytes seen so far.
+    crc: u32,
 }
 
 impl Digest {
     pub fn update(&mut self, data: &[u8]) {
-        use std::hash::Hasher;
-        self.hasher.write(data);
+        self.crc = crc32c::crc32c_append(self.crc, data);
     }
 
     pub fn finalize(self) -> u32 {
-        use std::hash::Hasher;
-        self.hasher.finish() as u32
+        self.crc
     }
 }
 
 pub(crate) fn digest() -> Digest {
-    Digest {
-        hasher: crc32c::Crc32cHasher::new(0),
-    }
+    Digest { crc: 0 }
 }
 
 #[cfg(test)]
@@ -33,22 +31,22 @@ mod tests {
     #[test]
     fn test_cpp_port_standard_results() {
         let buf = [0u8; 32];
-        assert_eq!(0x8a9136aa, crc32(&buf));
+        assert_eq!(0x8a91_36aa, crc32(buf));
 
         let buf = [0xffu8; 32];
-        assert_eq!(0x62a8ab43, crc32(&buf));
+        assert_eq!(0x62a8_ab43, crc32(buf));
 
         let mut buf = [0u8; 32];
-        for i in 0..32 {
-            buf[i] = i as u8;
+        for (b, i) in buf.iter_mut().zip(0u8..) {
+            *b = i;
         }
-        assert_eq!(0x46dd794e, crc32(&buf));
+        assert_eq!(0x46dd_794e, crc32(buf));
 
         let mut buf = [0u8; 32];
-        for i in 0..32 {
-            buf[i] = (31 - i) as u8;
+        for (b, i) in buf.iter_mut().zip((0..32u8).rev()) {
+            *b = i;
         }
-        assert_eq!(0x113fdb5c, crc32(&buf));
+        assert_eq!(0x113f_db5c, crc32(buf));
 
         let data: [u8; 48] = [
             0x01, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -56,7 +54,7 @@ mod tests {
             0x00, 0x00, 0x00, 0x18, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         ];
-        assert_eq!(0xd9963a56, crc32(&data));
+        assert_eq!(0xd996_3a56, crc32(data));
     }
 
     #[test]
