@@ -470,6 +470,61 @@ mod tests {
         assert!(Footer::decode(&w.0[size - FULL_FOOTER_LENGTH..]).is_some());
     }
 
+    /// Pins the exact bytes of a small table (several snappy-compressed and uncompressed data
+    /// blocks, a bloom filter block, the metaindex and index blocks and the footer) so refactors
+    /// of the builder cannot silently change the on-disk format.
+    #[test]
+    fn test_table_builder_golden_bytes() {
+        let mut opt = options::for_test();
+        opt.block_size = 64;
+        opt.block_restart_interval = 2;
+        opt.compressor = compressor::SnappyCompressor::ID;
+        let mut d = Vec::new();
+        let mut b = TableBuilder::new_raw(opt, &mut d);
+        // A fixed LCG, so the incompressible values are the same on every run.
+        let mut state = 1u32;
+        let mut next_byte = move || {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as u8
+        };
+        for i in 0..12u8 {
+            let key = format!("key{:03}", i * 7);
+            // Each data block holds two entries. Alternate pairs carry highly compressible or
+            // pseudo-random values, so some data blocks are stored snappy-compressed and the
+            // others fall back to NoCompression.
+            let val: Vec<u8> = if i % 4 < 2 {
+                vec![b'a' + i; 40]
+            } else {
+                (0..40).map(|_| next_byte()).collect()
+            };
+            b.add(key.as_bytes(), &val).unwrap();
+        }
+        let size = b.finish().unwrap();
+        assert_eq!(size, d.len());
+
+        let hex: String = d.iter().map(|b| format!("{:02x}", b)).collect();
+        assert_eq!(hex, GOLDEN_TABLE_HEX);
+    }
+
+    const GOLDEN_TABLE_HEX: &str = "\
+        65240006286b6579303030619a01001005012837629a01001c000000000100000001b17801920006\
+        286b6579303134c67e816b4bfbe2fb54f6bddf7c1ce18701bf31de56720f4767668759aa883c59ea\
+        56137bd285a1d804022832313c54552f37ae655bda027998cce31a768e5fd9998f1f3f36ee43784d\
+        0dfabea6dae4868edc296d4e000000000100000000a90a4bbb66240006286b6579303238659a0100\
+        140402283335669a01001c000000000100000001f162ffa90006286b6579303432ff56e17020fb8f\
+        b1580590c509dc53cdaa3b489952d3529d069feab5c206139849b2011eac328831050128399c5246\
+        9571368f57f6391d16fa8874f5987c175c41bb6d718e0f7059c7011b2f333d91c01da50d0d000000\
+        000100000000e366e6c766240006286b6579303536699a01001404022836336a9a01001c00000000\
+        0100000001188c88810006286b6579303730ab338d7e5e8f3ee66874a63ab1c39311a864c7dbcae0\
+        60e1f3bf090067a2e325a0213187d562c5a8050128374f7e2e096b949fb06da99e5a0b467080b6cf\
+        470ca6a52ad8acfba0ebb779247223924880c5a6a785000000000100000000e19f131320aa22db52\
+        3d5d07204cf8f72854250600000000100000000b009a557a9e00220366696c7465722e6c6576656c\
+        64622e4275696c74696e426c6f6f6d46696c74657232b3031900000000010000000052a0db386228\
+        0006026b657930303800210d0b183232266600060301161033369101220d0c10343ab801650d0c0c\
+        3634a2021118803738c90265000000000b00000016000000220000002e0000003a00000006000000\
+        013512b912d103308604520000000000000000000000000000000000000000000000000000000000\
+        000000000057fb808b247547db";
+
     #[test]
     fn test_bad_input() {
         let mut d = Vec::with_capacity(512);
