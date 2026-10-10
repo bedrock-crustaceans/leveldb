@@ -1,4 +1,4 @@
-//! table_cache implements a cache providing access to the immutable SSTables on disk. It's a
+//! `table_cache` implements a cache providing access to the immutable SSTables on disk. It's a
 //! read-through cache, meaning that non-present tables are read from disk and cached before being
 //! returned.
 
@@ -13,17 +13,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub fn table_file_name<P: AsRef<Path>>(name: P, num: FileNum) -> PathBuf {
-    name.as_ref().join(format!("{:06}.ldb", num))
+    name.as_ref().join(format!("{num:06}.ldb"))
 }
 
 /// Returns the legacy (`.sst`) table file name. Newer databases use `.ldb` (see
 /// `table_file_name`), but very old LevelDB databases used `.sst`. This is only consulted on the
 /// read path when the `.ldb` file is absent.
 pub fn sst_table_file_name<P: AsRef<Path>>(name: P, num: FileNum) -> PathBuf {
-    name.as_ref().join(format!("{:06}.sst", num))
+    name.as_ref().join(format!("{num:06}.sst"))
 }
 
-/// TableCache is shared by every reader and the compaction path. Its cache locks itself only to
+/// `TableCache` is shared by every reader and the compaction path. Its cache locks itself only to
 /// look a table up or insert it, never while a table is opened or read.
 pub struct TableCache {
     dbname: PathBuf,
@@ -33,9 +33,9 @@ pub struct TableCache {
 }
 
 impl TableCache {
-    /// Create a new TableCache for the database named `db`, caching up to `entries` tables.
+    /// Create a new `TableCache` for the database named `db`, caching up to `entries` tables.
     ///
-    /// opt.cmp should be the user-supplied comparator.
+    /// `opt.cmp` should be the user-supplied comparator.
     pub fn new<P: AsRef<Path>>(
         db: P,
         opt: SanitizedOptions,
@@ -112,7 +112,7 @@ mod tests {
         );
         assert_eq!(
             Path::new("abc/1234567.ldb"),
-            table_file_name("abc", FileNum::of(1234567))
+            table_file_name("abc", FileNum::of(1_234_567))
         );
     }
 
@@ -127,7 +127,7 @@ mod tests {
             ("bsr", "a00"),
         ];
 
-        for &(k, v) in data.iter() {
+        for &(k, v) in &data {
             b.add(k.as_bytes(), v.as_bytes()).unwrap();
         }
         b.finish().unwrap();

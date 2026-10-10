@@ -18,8 +18,8 @@ pub enum LookupResult {
     NotFound,
 }
 
-/// Provides Insert/Get/Iterate, based on the SkipMap implementation.
-/// MemTable uses MemtableKeys internally, that is, it stores key and value in the [Skipmap] key.
+/// Provides insert, get and iterate, based on the `SkipMap` implementation. MemTable uses
+/// `MemtableKey`s internally, that is, it stores key and value in the `SkipMap` key.
 ///
 /// `MemTable` is a cheap-to-clone handle: cloning shares the underlying `SkipMap` storage (an
 /// `Arc`). This is what lets the writer-queue leader clone the live memtable handle under the core
@@ -29,14 +29,14 @@ pub enum LookupResult {
 #[derive(Clone)]
 pub struct MemTable {
     map: SkipMap,
-    /// The USER comparator (unwrapped), used by get() to test user-key equality
+    /// The USER comparator (unwrapped), used by `get()` to test user-key equality
     /// the same way the ordering does.
     user_cmp: Arc<dyn Cmp + Send + Sync>,
 }
 
 impl MemTable {
     /// Returns a new MemTable.
-    /// This wraps opt.cmp inside a MemtableKey-specific comparator.
+    /// This wraps `opt.cmp` inside a `MemtableKey`-specific comparator.
     pub fn new(cmp: Arc<dyn Cmp + Send + Sync>) -> MemTable {
         MemTable {
             map: SkipMap::new(Arc::new(MemtableKeyCmp(cmp.clone()))),
@@ -84,14 +84,15 @@ impl MemTable {
             {
                 if ikey.value_type() == Some(ValueType::TypeValue) {
                     return LookupResult::Value(foundkey.value().to_vec());
-                } else {
-                    return LookupResult::Deleted;
                 }
+                return LookupResult::Deleted;
             }
         }
         LookupResult::NotFound
     }
 
+    // A cursor (`LdbIterator`) rather than an `Iterator`, like the crate's other `iter` methods.
+    #[allow(clippy::iter_not_returning_iterator)]
     pub fn iter(&self) -> MemtableIterator {
         MemtableIterator {
             skipmapiter: self.map.iter(),
@@ -99,9 +100,9 @@ impl MemTable {
     }
 }
 
-/// MemtableIterator is an iterator over a MemTable. It is mostly concerned with converting to and
-/// from the MemtableKey format used in the inner map; all key-taking or -returning methods deal
-/// with InternalKeys.
+/// `MemtableIterator` is an iterator over a MemTable. It is mostly concerned with converting to
+/// and from the `MemtableKey` format used in the inner map; all key-taking or -returning methods
+/// deal with `InternalKey`s.
 ///
 /// This iterator does not skip deleted entries.
 pub struct MemtableIterator {
@@ -135,12 +136,12 @@ impl LdbIterator for MemtableIterator {
         // Delegate to the underlying skipmap iterator.
         self.skipmapiter.seek_to_last();
     }
-    /// The current entry's key (in InternalKey format) and value.
+    /// The current entry's key (in `InternalKey` format) and value.
     fn current_entry(&self) -> Option<(&[u8], &[u8])> {
         let mkey = MemtableKey::from_bytes(self.skipmapiter.key()?);
         Some((mkey.internal_key().as_bytes(), mkey.value()))
     }
-    /// seek takes an InternalKey.
+    /// `seek` takes an `InternalKey`.
     fn seek(&mut self, to: &[u8]) {
         // Assemble the correct memtable key from the supplied InternalKey.
         let ikey = InternalKey::from_bytes(to);
@@ -163,7 +164,7 @@ mod tests {
 
     fn get_memtable() -> MemTable {
         let mt = MemTable::new(options::for_test().cmp);
-        let entries = vec![
+        let entries = [
             (ValueType::TypeValue, 115, "abc", "122"),
             (ValueType::TypeValue, 120, "abc", "123"),
             (ValueType::TypeValue, 121, "abd", "124"),
@@ -171,7 +172,7 @@ mod tests {
             (ValueType::TypeValue, 123, "abf", "126"),
         ];
 
-        for e in entries.iter() {
+        for e in &entries {
             assert!(mt.add(SequenceNumber::of(e.1), e.0, e.2.as_bytes(), e.3.as_bytes()));
         }
         mt
@@ -385,7 +386,7 @@ mod tests {
             (123, "abf", "126"),
         ];
 
-        for e in entries.iter() {
+        for e in &entries {
             assert!(mt.add(
                 SequenceNumber::of(e.0),
                 ValueType::TypeValue,
@@ -450,7 +451,7 @@ mod tests {
                 let mut key = format!("{:05}", i * 10 + j).into_bytes();
                 key.resize(*key_len, b'x');
                 // Each key is written twice, so every get must pick the right version.
-                for fill in [b'v', b'w'] {
+                for fill in *b"vw" {
                     let value = vec![fill; *value_len];
                     assert!(mt.add(SequenceNumber::of(seq), ValueType::TypeValue, &key, &value));
                     model.insert((key.clone(), Reverse(seq)), value);
@@ -613,7 +614,7 @@ mod tests {
                         let finished = done.load(Ordering::Acquire);
                         let seq = published.load(Ordering::Acquire);
                         for k in 0..KEYS {
-                            let key = format!("key{}", k);
+                            let key = format!("key{k}");
                             // Key k is written at every sequence number s with s % KEYS == k.
                             let expected = match (1..=seq).rev().find(|s| s % KEYS == k) {
                                 Some(s) => LookupResult::Value(s.to_string().into_bytes()),
@@ -622,9 +623,7 @@ mod tests {
                             assert_eq!(
                                 mt.get(&LookupKey::new(key.as_bytes(), SequenceNumber::of(seq))),
                                 expected,
-                                "key {} at {}",
-                                k,
-                                seq
+                                "key {k} at {seq}"
                             );
                             checks += 1;
                         }
