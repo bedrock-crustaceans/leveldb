@@ -126,14 +126,15 @@ impl MemFS {
     /// Open a file. The caller can use the MemFile either inside a MemFileReader or as
     /// RandomAccess.
     fn open(&self, p: &Path, create: bool) -> Result<MemFile> {
+        let name = path_to_string(p)?;
         let mut fs = self.store.lock();
-        match fs.entry(path_to_string(p)) {
+        match fs.entry(name) {
             Entry::Occupied(o) => Ok(o.get().f.clone()),
             Entry::Vacant(v) => {
                 if !create {
                     return err(
                         StatusCode::NotFound,
-                        &format!("open: file not found: {}", path_to_str(p)),
+                        &format!("open: file not found: {}", v.key()),
                     );
                 }
                 let f = MemFile::new();
@@ -155,12 +156,12 @@ impl MemFS {
         Ok(Box::new(MemFileWriter(f)))
     }
     fn exists_(&self, p: &Path) -> Result<bool> {
-        let fs = self.store.lock();
-        Ok(fs.contains_key(path_to_str(p)))
+        let name = path_to_str(p)?;
+        Ok(self.store.lock().contains_key(name))
     }
     fn children_of(&self, p: &Path) -> Result<Vec<PathBuf>> {
+        let mut prefix = path_to_string(p)?;
         let fs = self.store.lock();
-        let mut prefix = path_to_string(p);
         let main_separator_str = std::path::MAIN_SEPARATOR.to_string();
         if !prefix.ends_with(&main_separator_str) {
             prefix.push(std::path::MAIN_SEPARATOR);
@@ -175,55 +176,50 @@ impl MemFS {
         Ok(children)
     }
     fn size_of_(&self, p: &Path) -> Result<usize> {
-        let mut fs = self.store.lock();
-        match fs.entry(path_to_string(p)) {
-            Entry::Occupied(o) => Ok(o.get().f.0.lock().len()),
-            _ => err(
+        let name = path_to_str(p)?;
+        match self.store.lock().get(name) {
+            Some(e) => Ok(e.f.0.lock().len()),
+            None => err(
                 StatusCode::NotFound,
-                &format!("size_of: file not found: {}", path_to_str(p)),
+                &format!("size_of: file not found: {}", name),
             ),
         }
     }
     fn delete_(&self, p: &Path) -> Result<()> {
-        let mut fs = self.store.lock();
-        match fs.entry(path_to_string(p)) {
-            Entry::Occupied(o) => {
-                o.remove_entry();
-                Ok(())
-            }
-            _ => err(
+        let name = path_to_str(p)?;
+        match self.store.lock().remove(name) {
+            Some(_) => Ok(()),
+            None => err(
                 StatusCode::NotFound,
-                &format!("delete: file not found: {}", path_to_str(p)),
+                &format!("delete: file not found: {}", name),
             ),
         }
     }
     fn rename_(&self, from: &Path, to: &Path) -> Result<()> {
+        let from = path_to_str(from)?;
+        let to = path_to_string(to)?;
         let mut fs = self.store.lock();
-        match fs.remove(path_to_str(from)) {
+        match fs.remove(from) {
             Some(v) => {
-                fs.insert(path_to_string(to), v);
+                fs.insert(to, v);
                 Ok(())
             }
             _ => err(
                 StatusCode::NotFound,
-                &format!("rename: file not found: {}", path_to_str(from)),
+                &format!("rename: file not found: {}", from),
             ),
         }
     }
     fn lock_(&self, p: &Path) -> Result<FileLock> {
+        let id = path_to_string(p)?;
         let mut fs = self.store.lock();
-        match fs.entry(path_to_string(p)) {
+        match fs.entry(id.clone()) {
             Entry::Occupied(mut o) => {
                 if o.get().locked {
-                    err(
-                        StatusCode::LockError,
-                        &format!("already locked: {}", path_to_str(p)),
-                    )
+                    err(StatusCode::LockError, &format!("already locked: {}", id))
                 } else {
                     o.get_mut().locked = true;
-                    Ok(FileLock {
-                        id: path_to_string(p),
-                    })
+                    Ok(FileLock { id })
                 }
             }
             Entry::Vacant(v) => {
@@ -232,9 +228,7 @@ impl MemFS {
                     f: f.clone(),
                     locked: true,
                 });
-                Ok(FileLock {
-                    id: path_to_string(p),
-                })
+                Ok(FileLock { id })
             }
         }
     }
@@ -775,5 +769,26 @@ mod tests {
         let mut scratch = [0u8; 13];
         let n = rand_file.read_at(0, &mut scratch).unwrap();
         assert_eq!(&scratch[0..n], b"Write #2 data");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_mem_env_rejects_non_utf8_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let me = MemEnv::new();
+        let p = Path::new(OsStr::from_bytes(b"caf\xe9"));
+        let code = |r: Result<()>| r.unwrap_err().code;
+        assert_eq!(
+            StatusCode::InvalidArgument,
+            code(me.open_writable_file(p).map(|_| ()))
+        );
+        assert_eq!(StatusCode::InvalidArgument, code(me.exists(p).map(|_| ())));
+        assert_eq!(StatusCode::InvalidArgument, code(me.lock(p).map(|_| ())));
+        assert_eq!(
+            StatusCode::InvalidArgument,
+            code(me.rename(Path::new("a"), p))
+        );
     }
 }

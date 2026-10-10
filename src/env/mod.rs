@@ -1,7 +1,7 @@
 //! An `env` is an abstraction layer that allows the database to run both on different platforms as
 //! well as persisting data on disk or in memory.
 
-use crate::util::error::Result;
+use crate::util::error::{err, Result, StatusCode};
 
 #[cfg(feature = "fs")]
 pub(crate) mod disk_env;
@@ -120,10 +120,18 @@ impl Logger {
     }
 }
 
-pub fn path_to_string(p: &Path) -> String {
-    p.to_str().map(String::from).unwrap()
+/// path_to_string returns p as a String, or `InvalidArgument` if p is not valid UTF-8.
+pub fn path_to_string(p: &Path) -> Result<String> {
+    path_to_str(p).map(String::from)
 }
 
-pub fn path_to_str(p: &Path) -> &str {
-    p.to_str().unwrap()
+/// path_to_str returns p as a &str, or `InvalidArgument` if p is not valid UTF-8.
+pub fn path_to_str(p: &Path) -> Result<&str> {
+    match p.to_str() {
+        Some(s) => Ok(s),
+        None => err(
+            StatusCode::InvalidArgument,
+            &format!("path is not valid UTF-8: {}", p.display()),
+        ),
+    }
 }

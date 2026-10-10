@@ -1,5 +1,5 @@
 use crate::env::env_common::{micros, sleep_for};
-use crate::env::{path_to_str, Env, FileLock, Logger, RandomAccess, WritableFile};
+use crate::env::{path_to_string, Env, FileLock, Logger, RandomAccess, WritableFile};
 use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::types::{share, Shared};
 use fs2::FileExt;
@@ -139,7 +139,7 @@ impl PosixDiskEnv {
 /// map_err_with_name annotates an io::Error with information about the operation and the file.
 fn map_err_with_name(method: &'static str, f: &Path, e: io::Error) -> Status {
     let mut s = Status::from(e);
-    s.err = format!("{}: {}: {}", method, s.err, path_to_str(f));
+    s.err = format!("{}: {}: {}", method, s.err, f.display());
     s
 }
 
@@ -241,11 +241,10 @@ impl Env for PosixDiskEnv {
     }
 
     fn lock(&self, p: &Path) -> Result<FileLock> {
+        let id = path_to_string(p)?;
         let mut locks = self.locks.write();
 
-        if let std::collections::hash_map::Entry::Vacant(e) =
-            locks.entry(p.to_str().unwrap().to_string())
-        {
+        if let std::collections::hash_map::Entry::Vacant(e) = locks.entry(id.clone()) {
             // Open (and create) the lock file before reserving it in the
             // process-wide table.
             let f = fs::OpenOptions::new()
@@ -289,10 +288,7 @@ impl Env for PosixDiskEnv {
             // Remember the exact global key so unlock() removes precisely what
             // was inserted, without re-deriving it via canonicalize().
             e.insert((f, key));
-            let lock = FileLock {
-                id: p.to_str().unwrap().to_string(),
-            };
-            Ok(lock)
+            Ok(FileLock { id })
         } else {
             Err(held_by_this_process())
         }
@@ -626,5 +622,29 @@ mod tests {
             .unwrap();
         assert_eq!(got, "hello world!42");
         let _ = env.delete(name);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_disk_env_non_utf8_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let env = PosixDiskEnv::new();
+        let p = Path::new("non_utf8_paths_test").join(OsStr::from_bytes(b"caf\xe9"));
+
+        // Error messages fall back to a lossy rendering of the path.
+        let e = env.open_sequential_file(&p).err().unwrap();
+        assert_eq!(StatusCode::NotFound, e.code);
+        assert!(
+            e.err.contains("non_utf8_paths_test/caf\u{fffd}"),
+            "{}",
+            e.err
+        );
+
+        // A lock is identified by its path as a String, so the path must be UTF-8.
+        let e = env.lock(&p).err().unwrap();
+        assert_eq!(StatusCode::InvalidArgument, e.code);
+        assert!(!env.exists(&p).unwrap());
     }
 }
