@@ -14,7 +14,7 @@ use crate::db::version::Version;
 use crate::db::version_edit::VersionEdit;
 use crate::db::version_set::{
     make_input_iterator, manifest_file_name, read_current_file, set_current_file, Compaction,
-    VersionSet,
+    OutputCursor, VersionSet,
 };
 use crate::db::write_batch::WriteBatch;
 use crate::env::{Env, FileLock, WritableFile};
@@ -2613,7 +2613,11 @@ impl DBInner {
             }
             let (key_bytes, val_bytes) = input.current().expect("Iterator should be valid here");
 
-            if cs.compaction.should_stop_before(&key_bytes) && cs.open.is_some() {
+            if cs
+                .output_cursor
+                .should_stop_before(&cs.compaction, &key_bytes)
+                && cs.open.is_some()
+            {
                 self.finish_compaction_output(cs)?;
             }
             let (ktyp, seq, ukey) = parse_internal_key(&key_bytes);
@@ -2646,7 +2650,7 @@ impl DBInner {
             // the base level for the key, so the deletion marker itself can be dropped.
             if ktyp == ValueType::TypeDeletion
                 && seq <= cs.smallest_seq
-                && cs.compaction.is_base_level_for(ukey)
+                && cs.output_cursor.is_base_level_for(&cs.compaction, ukey)
             {
                 *last_seq_for_key = seq;
                 input.advance();
@@ -2810,6 +2814,7 @@ struct SteppedCompaction {
 
 struct CompactionState {
     compaction: Compaction,
+    output_cursor: OutputCursor,
     smallest_seq: SequenceNumber,
     /// Every output file number allocated so far, each registered as a pending output: the
     /// finished outputs, the open one, and one whose file failed to open.
@@ -2829,6 +2834,7 @@ impl CompactionState {
     fn new(c: Compaction, smallest: SequenceNumber) -> CompactionState {
         CompactionState {
             compaction: c,
+            output_cursor: OutputCursor::default(),
             smallest_seq: smallest,
             allocated: vec![],
             finished: vec![],

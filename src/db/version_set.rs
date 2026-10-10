@@ -37,18 +37,14 @@ pub struct Compaction {
     output_level: Level,
     max_file_size: usize,
     input_version: Shared<Version>,
-    level_ixs: PerLevel<usize>,
     cmp: Arc<dyn Cmp + Send + Sync>,
     icmp: InternalKeyCmp,
 
     manual: bool,
 
     inputs: Inputs,
-    grandparent_ix: usize,
     /// The files below `output_level` that the inputs overlap.
     grandparents: Vec<FileMetaHandle>,
-    overlapped_bytes: usize,
-    seen_key: bool,
     edit: VersionEdit,
 }
 
@@ -71,15 +67,11 @@ impl Compaction {
                 .expect("a compaction never starts at the last level"),
             max_file_size: opt.max_file_size,
             input_version,
-            level_ixs: Default::default(),
             cmp: opt.cmp.clone(),
             icmp: InternalKeyCmp(opt.cmp.clone()),
             manual,
             inputs,
-            grandparent_ix: 0,
             grandparents,
-            overlapped_bytes: 0,
-            seen_key: false,
             edit: VersionEdit::new(),
         }
     }
@@ -118,30 +110,6 @@ impl Compaction {
         }
     }
 
-    /// is_base_level_for checks whether the given key may exist in levels higher than this
-    /// compaction's level plus 2. I.e., whether the levels for this compaction are the last ones
-    /// to contain the key.
-    pub fn is_base_level_for(&mut self, k: UserKey<'_>) -> bool {
-        let v = self.input_version.read();
-        let Some(grandparent_level) = self.output_level.next() else {
-            return true;
-        };
-        for level in grandparent_level.and_below() {
-            let files = &v.files[level];
-            while self.level_ixs[level] < files.len() {
-                let f = &files[self.level_ixs[level]];
-                if self.cmp.cmp(k, parse_internal_key(&f.largest).2) <= Ordering::Equal {
-                    if self.cmp.cmp(k, parse_internal_key(&f.smallest).2) >= Ordering::Equal {
-                        return false;
-                    }
-                    break;
-                }
-                self.level_ixs[level] += 1;
-            }
-        }
-        true
-    }
-
     pub fn is_trivial_move(&self) -> bool {
         if self.manual {
             return false;
@@ -152,22 +120,61 @@ impl Compaction {
             && total_size(self.grandparents.iter())
                 <= max_grandparent_overlap_bytes(self.max_file_size)
     }
+}
 
-    pub fn should_stop_before(&mut self, k: InternalKey<'_>) -> bool {
-        while self.grandparent_ix < self.grandparents.len()
-            && self
-                .icmp
-                .cmp(k, &self.grandparents[self.grandparent_ix].largest)
-                == Ordering::Greater
+/// How far a compaction's output, written in key order, has advanced through the files of the
+/// deeper levels.
+#[derive(Default)]
+pub struct OutputCursor {
+    /// Per level, the first file of the input version that the current key may lie in.
+    level_ixs: PerLevel<usize>,
+    grandparent_ix: usize,
+    /// Bytes of the grandparents that the current output file overlaps.
+    overlapped_bytes: usize,
+    seen_key: bool,
+}
+
+impl OutputCursor {
+    /// is_base_level_for checks whether the given key may exist in levels higher than `c`'s
+    /// level plus 2. I.e., whether the levels for this compaction are the last ones to contain
+    /// the key. Keys must be passed in increasing order.
+    pub fn is_base_level_for(&mut self, c: &Compaction, k: UserKey<'_>) -> bool {
+        let v = c.input_version.read();
+        let Some(grandparent_level) = c.output_level.next() else {
+            return true;
+        };
+        for level in grandparent_level.and_below() {
+            let files = &v.files[level];
+            while self.level_ixs[level] < files.len() {
+                let f = &files[self.level_ixs[level]];
+                if c.cmp.cmp(k, parse_internal_key(&f.largest).2) <= Ordering::Equal {
+                    if c.cmp.cmp(k, parse_internal_key(&f.smallest).2) >= Ordering::Equal {
+                        return false;
+                    }
+                    break;
+                }
+                self.level_ixs[level] += 1;
+            }
+        }
+        true
+    }
+
+    /// should_stop_before returns whether `c`'s current output file should end before `k`, so
+    /// that it does not overlap too many grandparent bytes. Keys must be passed in increasing
+    /// order.
+    pub fn should_stop_before(&mut self, c: &Compaction, k: InternalKey<'_>) -> bool {
+        let grandparents = &c.grandparents;
+        while self.grandparent_ix < grandparents.len()
+            && c.icmp.cmp(k, &grandparents[self.grandparent_ix].largest) == Ordering::Greater
         {
             if self.seen_key {
-                self.overlapped_bytes += self.grandparents[self.grandparent_ix].size;
+                self.overlapped_bytes += grandparents[self.grandparent_ix].size;
             }
             self.grandparent_ix += 1;
         }
         self.seen_key = true;
 
-        if self.overlapped_bytes > max_grandparent_overlap_bytes(self.max_file_size) {
+        if self.overlapped_bytes > max_grandparent_overlap_bytes(c.max_file_size) {
             self.overlapped_bytes = 0;
             true
         } else {
@@ -1832,7 +1839,7 @@ mod tests {
             sized_file(3, 600, b"e", b"f"),
             sized_file(4, 600, b"g", b"h"),
         ];
-        let mut c = Compaction::new(
+        let c = Compaction::new(
             &opt,
             new_version_set(&opt).current(),
             Level::ZERO,
@@ -1840,16 +1847,17 @@ mod tests {
             grandparents,
             false,
         );
+        let mut cursor = OutputCursor::default();
         let key = |k: &[u8]| LookupKey::new(k, 100).internal_key().to_vec();
 
         // The first key passes grandparent 1, which is not counted.
-        assert!(!c.should_stop_before(&key(b"c")));
+        assert!(!cursor.should_stop_before(&c, &key(b"c")));
         // Passing grandparent 2 makes 600 bytes.
-        assert!(!c.should_stop_before(&key(b"e")));
+        assert!(!cursor.should_stop_before(&c, &key(b"e")));
         // Passing grandparent 3 makes 1200 bytes, over 10 * max_file_size; the count restarts
         // for the next output file.
-        assert!(c.should_stop_before(&key(b"g")));
-        assert!(!c.should_stop_before(&key(b"g")));
+        assert!(cursor.should_stop_before(&c, &key(b"g")));
+        assert!(!cursor.should_stop_before(&c, &key(b"g")));
     }
 
     /// iterator_properties tests that it contains len elements and that they are ordered in
@@ -1985,29 +1993,31 @@ mod tests {
             let from = LookupKey::new(b"000", 1000);
             let to = LookupKey::new(b"zzz", 1010);
             let mid = LookupKey::new(b"abc", 1010);
-            let mut c = vs
+            let c = vs
                 .compact_range(
                     Level::ZERO,
                     Some(from.internal_key()),
                     Some(to.internal_key()),
                 )
                 .unwrap();
-            assert!(!c.should_stop_before(from.internal_key()));
-            assert!(!c.should_stop_before(mid.internal_key()));
-            assert!(!c.should_stop_before(to.internal_key()));
+            let mut cursor = OutputCursor::default();
+            assert!(!cursor.should_stop_before(&c, from.internal_key()));
+            assert!(!cursor.should_stop_before(&c, mid.internal_key()));
+            assert!(!cursor.should_stop_before(&c, to.internal_key()));
 
             // is_base_level_for
             let from = LookupKey::new(b"000", 1000);
             let to = LookupKey::new(b"zzz", 1010);
-            let mut c = vs
+            let c = vs
                 .compact_range(
                     Level::ZERO,
                     Some(from.internal_key()),
                     Some(to.internal_key()),
                 )
                 .unwrap();
-            assert!(c.is_base_level_for(b"aaa"));
-            assert!(!c.is_base_level_for(b"hac"));
+            let mut cursor = OutputCursor::default();
+            assert!(cursor.is_base_level_for(&c, b"aaa"));
+            assert!(!cursor.is_base_level_for(&c, b"hac"));
 
             // input/add_input_deletions
             let from = LookupKey::new(b"000", 1000);
