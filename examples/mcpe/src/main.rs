@@ -65,6 +65,7 @@ const ZLIB_ID: NonZeroU8 = NonZeroU8::new(2).unwrap();
 /// Mojang's on-disk id for [`RawZlibCompressor`].
 const RAW_ZLIB_ID: NonZeroU8 = NonZeroU8::new(4).unwrap();
 
+#[must_use]
 pub fn mcpe_options(compression_level: u8) -> Options {
     let mut opt = Options::default();
 
@@ -104,5 +105,5 @@ fn main() {
     let db = DB::open(PATH, opt).unwrap();
     db.put(b"~local_player", b"NBT data goes here").unwrap();
     let value = db.get(b"~local_player").unwrap();
-    assert_eq!(value, b"NBT data goes here")
+    assert_eq!(value, b"NBT data goes here");
 }

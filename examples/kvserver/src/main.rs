@@ -2,7 +2,8 @@ struct KVService {
     db: rusty_leveldb::DB,
 }
 
-static mut STORAGE_SERVICE: Option<std::sync::Mutex<KVService>> = None;
+static STORAGE_SERVICE: std::sync::OnceLock<std::sync::Mutex<KVService>> =
+    std::sync::OnceLock::new();
 
 impl KVService {
     fn handle_get(&mut self, req: &canteen::Request) -> canteen::Response {
@@ -16,7 +17,7 @@ impl KVService {
         rp.set_content_type("text/plain");
 
         if let Some(val) = val {
-            rp.append(val.to_vec());
+            rp.append(val);
         } else {
             rp.set_status(404);
         }
@@ -36,31 +37,30 @@ impl KVService {
 }
 
 fn get_key_fn(rq: &canteen::Request) -> canteen::Response {
-    unsafe {
-        STORAGE_SERVICE
-            .as_ref()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .handle_get(rq)
-    }
+    STORAGE_SERVICE
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .handle_get(rq)
 }
 
 fn put_key_fn(rq: &canteen::Request) -> canteen::Response {
-    unsafe {
-        STORAGE_SERVICE
-            .as_ref()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .handle_put(rq)
-    }
+    STORAGE_SERVICE
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .handle_put(rq)
 }
 
 fn main() {
     let db = rusty_leveldb::DB::open("httpdb", rusty_leveldb::Options::default()).unwrap();
     let service = KVService { db };
-    unsafe { STORAGE_SERVICE = Some(std::sync::Mutex::new(service)) };
+    assert!(
+        STORAGE_SERVICE.set(std::sync::Mutex::new(service)).is_ok(),
+        "storage service initialized twice"
+    );
 
     let mut ct = canteen::Canteen::new();
     ct.add_route("/kvs/get/<str:key>", &[canteen::Method::Get], get_key_fn);
@@ -70,5 +70,5 @@ fn main() {
         put_key_fn,
     );
     ct.bind("0.0.0.0:8080");
-    ct.run()
+    ct.run();
 }

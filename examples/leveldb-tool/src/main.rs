@@ -8,14 +8,11 @@ use std::iter::FromIterator;
 
 fn get(db: &mut DB, k: &str) {
     match db.get(k.as_bytes()) {
-        Some(v) => {
-            if let Ok(s) = String::from_utf8(v.to_vec().into()) {
-                eprintln!("{} => {}", k, s);
-            } else {
-                eprintln!("{} => {:?}", k, v);
-            }
-        }
-        None => eprintln!("{} => <not found>", k),
+        Some(v) => match String::from_utf8(v) {
+            Ok(s) => eprintln!("{k} => {s}"),
+            Err(e) => eprintln!("{k} => {:?}", e.into_bytes()),
+        },
+        None => eprintln!("{k} => <not found>"),
     }
 }
 
@@ -51,12 +48,11 @@ fn compact(db: &mut DB, from: &str, to: &str) {
 fn main() {
     let args = Vec::from_iter(args());
 
-    if args.len() < 2 {
-        panic!(
-            "Usage: {} [get|put/set|delete|iter|compact] [key|from] [val|to]",
-            args[0]
-        );
-    }
+    assert!(
+        args.len() >= 2,
+        "Usage: {} [get|put/set|delete|iter|compact] [key|from] [val|to]",
+        args[0]
+    );
 
     let opt = Options {
         reuse_logs: false,
@@ -68,28 +64,20 @@ fn main() {
 
     match args[1].as_str() {
         "get" => {
-            if args.len() < 3 {
-                panic!("Usage: {} get key", args[0]);
-            }
+            assert!(args.len() >= 3, "Usage: {} get key", args[0]);
             get(&mut db, &args[2]);
         }
         "put" | "set" => {
-            if args.len() < 4 {
-                panic!("Usage: {} put key val", args[0]);
-            }
+            assert!(args.len() >= 4, "Usage: {} put key val", args[0]);
             put(&mut db, &args[2], &args[3]);
         }
         "delete" => {
-            if args.len() < 3 {
-                panic!("Usage: {} delete key", args[0]);
-            }
+            assert!(args.len() >= 3, "Usage: {} delete key", args[0]);
             delete(&mut db, &args[2]);
         }
         "iter" => iter(&mut db),
         "compact" => {
-            if args.len() < 4 {
-                panic!("Usage: {} compact from to", args[0]);
-            }
+            assert!(args.len() >= 4, "Usage: {} compact from to", args[0]);
             compact(&mut db, &args[2], &args[3]);
         }
         _ => unimplemented!(),

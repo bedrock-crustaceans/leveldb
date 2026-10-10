@@ -4,16 +4,15 @@ use std::fs::OpenOptions;
 use std::io::{self, BufRead};
 use std::path::Path;
 
-fn update_count(w: &str, db: &mut leveldb::DB) -> Option<()> {
+fn update_count(w: &str, db: &mut leveldb::DB) {
     let mut count: usize = 0;
     if let Some(v) = db.get(w.as_bytes()) {
-        let s = String::from_utf8(v.into()).unwrap();
+        let s = String::from_utf8(v).unwrap();
         count = s.parse::<usize>().unwrap();
     }
     count += 1;
     let s = count.to_string();
     db.put(w.as_bytes(), s.as_bytes()).unwrap();
-    Some(())
 }
 
 fn run(mut db: leveldb::DB) -> io::Result<()> {
