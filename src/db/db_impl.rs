@@ -3419,8 +3419,7 @@ pub mod testutil {
             }
         }
         if let Some((f, l)) = ftc {
-            v.file_to_compact = Some(f);
-            v.file_to_compact_lvl = l;
+            v.file_to_compact = Some((f, l));
         } else {
             panic!("file number not found");
         }
@@ -4162,8 +4161,7 @@ mod tests {
         {
             let v = db.current();
             let mut v = v.write();
-            v.file_to_compact = Some(v.files[Level::of(2)][0].clone());
-            v.file_to_compact_lvl = Level::of(2);
+            v.file_to_compact = Some((v.files[Level::of(2)][0].clone(), Level::of(2)));
         }
 
         compact_once(&db).unwrap();
@@ -4259,8 +4257,7 @@ mod tests {
         let db = build_db().0;
         {
             let v = db.current();
-            v.write().compaction_score = Some(2.0);
-            v.write().compaction_level = Some(Level::of(1));
+            v.write().size_compaction = Some((Level::of(1), 2.0));
         }
         // `v` must be dropped before compacting: holding a Shared<Version> legitimately keeps that
         // version's files alive, so 000003.ldb would not be deleted while a strong reference to the
@@ -4297,8 +4294,7 @@ mod tests {
         let (mut v, opt) = make_version();
 
         let to_compact = v.files[Level::of(2)][0].clone();
-        v.file_to_compact = Some(to_compact);
-        v.file_to_compact_lvl = Level::of(2);
+        v.file_to_compact = Some((to_compact, Level::of(2)));
 
         let db = DB::new("db", opt.clone());
         db.vset.write().add_version(v);

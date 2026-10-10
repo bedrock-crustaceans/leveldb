@@ -21,8 +21,8 @@ pub type FileMetaHandle = Arc<FileMetaData>;
 
 /// Contains statistics about seeks occurred in a file.
 pub struct GetStats {
-    file: Option<FileMetaHandle>,
-    level: Level,
+    /// The file to charge a seek to, and its level.
+    file: Option<(FileMetaHandle, Level)>,
 }
 
 pub struct Version {
@@ -31,10 +31,11 @@ pub struct Version {
     max_file_size: usize,
     pub files: PerLevel<Vec<FileMetaHandle>>,
 
-    pub file_to_compact: Option<FileMetaHandle>,
-    pub file_to_compact_lvl: Level,
-    pub compaction_score: Option<f64>,
-    pub compaction_level: Option<Level>,
+    /// A file that has exhausted its seeks, and its level.
+    pub file_to_compact: Option<(FileMetaHandle, Level)>,
+    /// The level most in need of a size compaction, and its score: it needs one if the score is
+    /// at least 1.
+    pub size_compaction: Option<(Level, f64)>,
 }
 
 /// A user-key range whose `None` bounds are unbounded.
@@ -52,9 +53,7 @@ impl Version {
             max_file_size: opt.max_file_size,
             files: Default::default(),
             file_to_compact: None,
-            file_to_compact_lvl: Level::ZERO,
-            compaction_score: None,
-            compaction_level: None,
+            size_compaction: None,
         }
     }
 
@@ -208,20 +207,15 @@ impl Version {
     pub fn sample_read(&self, key: InternalKey<'_>) -> Option<(FileMetaHandle, Level)> {
         let mut contained_in = 0;
         let mut first_file = None;
-        let mut first_file_level = None;
-        for (level_num, level) in self.get_overlapping(key).iter_levels() {
-            if !level.is_empty() && first_file.is_none() {
-                first_file = Some(level[0].clone());
-                first_file_level = Some(level_num);
+        for (level, files) in self.get_overlapping(key).iter_levels() {
+            if first_file.is_none() {
+                first_file = files.first().map(|f| (f.clone(), level));
             }
-            contained_in += level.len();
+            contained_in += files.len();
         }
 
         if contained_in > 1 {
-            charge_seek(GetStats {
-                file: first_file,
-                level: first_file_level.unwrap_or(Level::ZERO),
-            })
+            charge_seek(GetStats { file: first_file })
         } else {
             None
         }
@@ -247,8 +241,7 @@ impl Version {
     /// zero.
     pub fn note_seek_compaction(&mut self, file: FileMetaHandle, level: Level) -> bool {
         if self.file_to_compact.is_none() {
-            self.file_to_compact = Some(file);
-            self.file_to_compact_lvl = level;
+            self.file_to_compact = Some((file, level));
             return true;
         }
         false
@@ -484,21 +477,15 @@ impl TableLookup {
         let ikey = key;
         let ukey = parse_internal_key(ikey).2;
 
-        let mut stats = GetStats {
-            file: None,
-            level: Level::ZERO,
-        };
+        let mut stats = GetStats { file: None };
         let mut first_file: Option<(FileMetaHandle, Level)> = None;
 
         for (level, files) in self.levels.iter_levels() {
             for f in files {
                 // The first file read is charged once a second file has to be consulted.
                 if stats.file.is_none() {
-                    if let Some((file, file_level)) = first_file.take() {
-                        stats = GetStats {
-                            file: Some(file),
-                            level: file_level,
-                        };
+                    if let Some(first) = first_file.take() {
+                        stats.file = Some(first);
                     } else {
                         first_file = Some((f.clone(), level));
                     }
@@ -545,7 +532,7 @@ impl TableLookup {
 /// marked as a compaction candidate by the caller (via `Version::note_seek_compaction` under a
 /// write lock); `None` otherwise.
 pub(crate) fn charge_seek(stats: GetStats) -> Option<(FileMetaHandle, Level)> {
-    let file = stats.file?;
+    let (file, level) = stats.file?;
     // Relaxed: allowed_seeks is a self-contained budget counter; no other memory is
     // published through it, and the candidate is re-validated under the write lock.
     let _ =
@@ -560,7 +547,7 @@ pub(crate) fn charge_seek(stats: GetStats) -> Option<(FileMetaHandle, Level)> {
     if file.allowed_seeks.load(AtomicOrdering::Relaxed) != 0 {
         return None;
     }
-    Some((file, stats.level))
+    Some((file, level))
 }
 
 /// new_version_iter returns an iterator over the entries in the specified ordered list of table
@@ -1189,8 +1176,9 @@ mod tests {
         let assert_charges_file_2 = |v: &Version| {
             let (value, stats) = v.get(key.internal_key()).unwrap();
             assert!(value.is_none());
-            assert_eq!(2, stats.file.expect("seek must be charged").num);
-            assert_eq!(0, stats.level.as_usize());
+            let (file, level) = stats.file.expect("seek must be charged");
+            assert_eq!(2, file.num);
+            assert_eq!(0, level.as_usize());
         };
         assert_charges_file_2(&v);
 
@@ -1397,29 +1385,26 @@ mod tests {
 
         // First charge: 3 -> 2, no candidate yet.
         assert!(!v.update_stats(GetStats {
-            file: Some(f.clone()),
-            level: Level::of(1)
+            file: Some((f.clone(), Level::of(1)))
         }));
         assert_eq!(f.allowed_seeks.load(AtomicOrdering::SeqCst), 2);
         assert!(v.file_to_compact.is_none());
 
         // Second charge: 2 -> 1, still no candidate.
         assert!(!v.update_stats(GetStats {
-            file: Some(f.clone()),
-            level: Level::of(1)
+            file: Some((f.clone(), Level::of(1)))
         }));
         assert_eq!(f.allowed_seeks.load(AtomicOrdering::SeqCst), 1);
         assert!(v.file_to_compact.is_none());
 
         // Third charge: 1 -> 0, now the file becomes a compaction candidate.
         assert!(v.update_stats(GetStats {
-            file: Some(f.clone()),
-            level: Level::of(1)
+            file: Some((f.clone(), Level::of(1)))
         }));
         assert_eq!(f.allowed_seeks.load(AtomicOrdering::SeqCst), 0);
         assert!(v.file_to_compact.is_some());
-        assert_eq!(v.file_to_compact.as_ref().unwrap().num, 99);
-        assert_eq!(v.file_to_compact_lvl, Level::of(1));
+        assert_eq!(v.file_to_compact.as_ref().unwrap().0.num, 99);
+        assert_eq!(v.file_to_compact.as_ref().unwrap().1, Level::of(1));
     }
 
     #[test]
@@ -1472,7 +1457,7 @@ mod tests {
             "repeated read samples should eventually warrant a compaction"
         );
         assert!(v.file_to_compact.is_some());
-        assert_eq!(v.file_to_compact.as_ref().unwrap().num, charged);
+        assert_eq!(v.file_to_compact.as_ref().unwrap().0.num, charged);
     }
 
     #[test]

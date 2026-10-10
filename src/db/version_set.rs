@@ -190,7 +190,8 @@ pub struct VersionSet {
     pub prev_log_num: u64,
 
     current: Option<Shared<Version>>,
-    compaction_ptrs: PerLevel<Vec<u8>>,
+    /// Per level, the largest key of the last compaction there; the next one starts after it.
+    compaction_ptrs: PerLevel<Option<Vec<u8>>>,
 
     /// Registry of every version that has ever been installed as `current` and is still alive.
     /// Readers (gets, iterators, snapshots-in-use) hold `Shared<Version>` clones of OLDER
@@ -328,7 +329,7 @@ impl VersionSet {
         assert!(self.current.is_some());
         let v = self.current.as_ref().unwrap();
         let v = v.read();
-        v.compaction_score.unwrap_or(0.0) >= 1.0 || v.file_to_compact.is_some()
+        v.size_compaction.is_some_and(|(_, score)| score >= 1.0) || v.file_to_compact.is_some()
     }
 
     pub fn pick_compaction(&mut self) -> Option<Compaction> {
@@ -342,14 +343,14 @@ impl VersionSet {
             let current = current.read();
 
             // Size compaction?
-            if current.compaction_score.unwrap_or(0.0) >= 1.0 {
-                level = current.compaction_level.unwrap();
+            if let Some((size_level, _)) = current.size_compaction.filter(|&(_, s)| s >= 1.0) {
+                level = size_level;
                 assert!(level.next().is_some());
 
                 for f in &current.files[level] {
-                    if self.compaction_ptrs[level].is_empty()
-                        || self.cmp.cmp(&f.largest, &self.compaction_ptrs[level])
-                            == Ordering::Greater
+                    if self.compaction_ptrs[level]
+                        .as_ref()
+                        .is_none_or(|ptr| self.cmp.cmp(&f.largest, ptr) == Ordering::Greater)
                     {
                         c.add_input(0, f.clone());
                         break;
@@ -359,9 +360,9 @@ impl VersionSet {
                 if c.num_inputs(0) == 0 {
                     c.add_input(0, current.files[level][0].clone());
                 }
-            } else if let Some(ref ftc) = current.file_to_compact {
+            } else if let Some((ftc, ftc_level)) = &current.file_to_compact {
                 // Seek compaction?
-                level = current.file_to_compact_lvl;
+                level = *ftc_level;
                 c.add_input(0, ftc.clone());
             } else {
                 return None;
@@ -512,7 +513,7 @@ impl VersionSet {
         );
 
         compaction.edit().set_compact_pointer(level, &largest);
-        self.compaction_ptrs[level] = largest;
+        self.compaction_ptrs[level] = Some(largest);
     }
 
     /// write_snapshot writes the current version, with all files, to the manifest.
@@ -524,7 +525,7 @@ impl VersionSet {
 
         // Save compaction pointers.
         for (level, ptr) in self.compaction_ptrs.iter_levels() {
-            if !ptr.is_empty() {
+            if let Some(ptr) = ptr {
                 edit.set_compact_pointer(level, ptr);
             }
         }
@@ -647,8 +648,7 @@ impl VersionSet {
     }
 
     fn finalize(&self, v: &mut Version) {
-        let mut best_lvl = None;
-        let mut best_score = None;
+        let mut best: Option<(Level, f64)> = None;
 
         // The last level is never compacted further.
         for l in Level::all().filter(|l| l.next().is_some()) {
@@ -661,18 +661,11 @@ impl VersionSet {
                 }
                 total_size(v.files[l].iter()) as f64 / max_bytes
             };
-            if let Some(ref mut b) = best_score {
-                if *b < score {
-                    *b = score;
-                    best_lvl = Some(l);
-                }
-            } else {
-                best_score = Some(score);
-                best_lvl = Some(l);
+            if best.is_none_or(|(_, best_score)| best_score < score) {
+                best = Some((l, score));
             }
         }
-        v.compaction_score = best_score;
-        v.compaction_level = best_lvl;
+        v.size_compaction = best;
     }
 
     /// recover recovers the state of a LevelDB instance from the files on disk. If recover()
@@ -927,9 +920,9 @@ impl Builder {
 
     /// apply applies the edits recorded in edit to the builder state. compaction pointers are
     /// copied to the supplied compaction_ptrs array.
-    fn apply(&mut self, edit: &VersionEdit, compaction_ptrs: &mut PerLevel<Vec<u8>>) {
+    fn apply(&mut self, edit: &VersionEdit, compaction_ptrs: &mut PerLevel<Option<Vec<u8>>>) {
         for c in edit.compaction_ptrs.iter() {
-            compaction_ptrs[c.level].clone_from(&c.key);
+            compaction_ptrs[c.level] = Some(c.key.clone());
         }
         for &(level, num) in edit.deleted.iter() {
             self.deleted[level].push(num);
@@ -1464,12 +1457,12 @@ mod tests {
         ve.set_compact_pointer(Level::of(2), LookupKey::new(b"xxx", 123).internal_key());
 
         let mut b = Builder::new();
-        let mut ptrs: PerLevel<Vec<u8>> = Default::default();
+        let mut ptrs: PerLevel<Option<Vec<u8>>> = Default::default();
         b.apply(&ve, &mut ptrs);
 
         assert_eq!(
             &[120_u8, 120, 120, 1, 123, 0, 0, 0, 0, 0, 0],
-            ptrs[Level::of(2)].as_slice()
+            ptrs[Level::of(2)].as_deref().unwrap()
         );
         assert_eq!(2, b.deleted[Level::ZERO][0]);
         assert_eq!(1, b.added[Level::of(1)].len());
@@ -1750,8 +1743,7 @@ mod tests {
             Arc::new(TableCache::new("db", opt, share(Cache::new(128)), 100)),
         );
 
-        v.compaction_score = Some(2.0);
-        v.compaction_level = Some(Level::ZERO);
+        v.size_compaction = Some((Level::ZERO, 2.0));
         vs.add_version(v);
 
         // Size compaction
@@ -1765,12 +1757,10 @@ mod tests {
         // Seek compaction
         {
             let current = vs.current();
-            current.write().compaction_score = None;
-            current.write().compaction_level = None;
-            current.write().file_to_compact_lvl = Level::of(1);
+            current.write().size_compaction = None;
 
             let fmd = current.read().files[Level::of(1)][0].clone();
-            current.write().file_to_compact = Some(fmd);
+            current.write().file_to_compact = Some((fmd, Level::of(1)));
 
             let c = vs.pick_compaction().unwrap();
             assert_eq!(3, c.inputs[0].len()); // inputs on l+0 are expanded.
@@ -1789,8 +1779,7 @@ mod tests {
     ) -> VersionSet {
         let vs = version_set_with(opt, files);
         let current = vs.current();
-        current.write().compaction_score = Some(2.0);
-        current.write().compaction_level = Some(Level::of(level));
+        current.write().size_compaction = Some((Level::of(level), 2.0));
         vs
     }
 
@@ -1816,7 +1805,7 @@ mod tests {
         // The compaction pointer advances to the largest key of the expanded inputs.
         assert_eq!(
             LookupKey::new(b"i", 100).internal_key(),
-            vs.compaction_ptrs[Level::of(1)].as_slice()
+            vs.compaction_ptrs[Level::of(1)].as_deref().unwrap()
         );
     }
 
@@ -1851,7 +1840,7 @@ mod tests {
                 (1, sized_file(2, 100, b"d", b"f")),
             ],
         );
-        vs.compaction_ptrs[Level::of(1)] = LookupKey::new(b"d", 100).internal_key().to_vec();
+        vs.compaction_ptrs[Level::of(1)] = Some(LookupKey::new(b"d", 100).internal_key().to_vec());
 
         let c = vs.pick_compaction().unwrap();
         assert_eq!(vec![2], file_nums(&c.inputs[0]));
