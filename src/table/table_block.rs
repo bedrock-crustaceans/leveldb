@@ -113,11 +113,17 @@ fn read_block_contents(
             );
         }
     }
-    // The compressor's decode method expects a Vec<u8>.
-    // If block_data_slice is empty, to_vec() is fine.
-    opt.compressor_list
-        .get(compress_type)?
-        .decode(block_data_slice.to_vec())
+    let Ok(compressor) = opt.compressor_list.get(compress_type) else {
+        return err(
+            StatusCode::Corruption,
+            &format!(
+                "bad block type {} for block at {}",
+                compress_type,
+                location.offset()
+            ),
+        );
+    };
+    compressor.decode(block_data_slice.to_vec())
 }
 
 /// Verify checksum of block
@@ -153,6 +159,27 @@ mod tests {
             backing.len(),
         );
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_read_table_block_unknown_type_is_corruption() {
+        let data = b"block contents";
+        let block_type = 42;
+        let mut digest = crc::digest();
+        digest.update(data);
+        digest.update(&[block_type]);
+        let mut file = data.to_vec();
+        file.push(block_type);
+        file.extend_from_slice(&crate::log::mask_crc(digest.finalize()).to_le_bytes());
+
+        let handle = BlockHandle::new(0, data.len());
+        let res = read_table_block(
+            options::for_test(),
+            &file as &dyn crate::env::RandomAccess,
+            &handle,
+            file.len(),
+        );
+        assert_eq!(res.err().map(|e| e.code), Some(StatusCode::Corruption));
     }
 
     // A corrupt handle can also claim a size that is large but doesn't overflow the

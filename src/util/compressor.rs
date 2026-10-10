@@ -72,7 +72,12 @@ impl Compressor for SnappyCompressor {
     }
 
     fn decode(&self, block: Vec<u8>) -> crate::Result<Vec<u8>> {
-        Ok(snap::raw::Decoder::new().decompress_vec(&block)?)
+        snap::raw::Decoder::new()
+            .decompress_vec(&block)
+            .map_err(|e| crate::Status {
+                code: crate::StatusCode::Corruption,
+                err: format!("corrupted compressed block contents: {}", e),
+            })
     }
 }
 
@@ -111,6 +116,15 @@ impl Compressor for ZstdCompressor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_snappy_decode_garbage_is_corruption() {
+        let res = SnappyCompressor.decode(vec![0xff; 11]);
+        assert_eq!(
+            res.err().map(|e| e.code),
+            Some(crate::StatusCode::Corruption)
+        );
+    }
 
     #[cfg(feature = "zstd")]
     #[test]
