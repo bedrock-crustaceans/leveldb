@@ -648,14 +648,18 @@ impl VersionSet {
                 // Roll back:
                 //  - drop the staged version `v` (never installed into the version set),
                 //  - only if THIS call created the manifest, tear down the descriptor log/file
-                //    handles and remove the freshly created manifest file.
+                //    handles and remove the freshly created manifest file -- unless CURRENT may
+                //    already name it: set_current_file syncs the directory only after renaming.
                 // `v` is dropped at the end of this scope. `next_file_num` was not advanced in this
                 // function (the manifest file number was reserved during recovery), so there is
                 // nothing to restore there.
                 drop(v);
                 if let Some(descname) = new_manifest_file {
                     self.descriptor_log = None;
-                    let _ = self.opt.env.delete(Path::new(&descname));
+                    let env = self.opt.env.as_ref();
+                    if !current_may_name_manifest(env, &self.dbname, self.manifest_num) {
+                        let _ = env.delete(Path::new(&descname));
+                    }
                 }
                 Err(e)
             }
@@ -1058,6 +1062,15 @@ pub fn read_current_file(env: &dyn Env, dbname: &Path) -> Result<String> {
     Ok(current)
 }
 
+/// current_may_name_manifest returns whether CURRENT names the given MANIFEST. An unreadable
+/// CURRENT counts as naming it, so that a MANIFEST it might reference is never deleted.
+fn current_may_name_manifest(env: &dyn Env, dbname: &Path, manifest_num: FileNum) -> bool {
+    match read_current_file(env, dbname) {
+        Ok(current) => Path::new(current.trim_end_matches('\n')) == manifest_name(manifest_num),
+        Err(_) => true,
+    }
+}
+
 pub fn set_current_file<P: AsRef<Path>>(
     env: &dyn Env,
     dbname: P,
@@ -1238,12 +1251,17 @@ fn add_boundary_inputs(
 mod tests {
     use super::*;
     use crate::db::version::testutil::make_version;
+    use crate::env::mem_env::MemEnv;
+    use crate::env::{FileLock, Logger, RandomAccess};
     use crate::options;
     use crate::util::cache::Cache;
     use crate::util::cmp::DefaultCmp;
     use crate::util::key_types::LookupKey;
     use crate::util::test_util::LdbIteratorIter;
     use crate::util::types::FileMetaData;
+
+    use std::io::Read;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
     fn example_files() -> Vec<FileMetaHandle> {
         let f1 = FileMetaData {
@@ -1506,6 +1524,104 @@ mod tests {
             assert_eq!(1, vs.current.as_ref().unwrap().read().files[1].len());
             assert_eq!(63, vs.write_snapshot().unwrap());
         }
+    }
+
+    /// An Env whose sync_directory fails while `fail_sync_dir` is set.
+    struct FlakyDirEnv {
+        inner: MemEnv,
+        fail_sync_dir: AtomicBool,
+    }
+
+    impl Env for FlakyDirEnv {
+        fn open_sequential_file(&self, p: &Path) -> Result<Box<dyn Read + Send>> {
+            self.inner.open_sequential_file(p)
+        }
+        fn open_random_access_file(&self, p: &Path) -> Result<Box<dyn RandomAccess + Send + Sync>> {
+            self.inner.open_random_access_file(p)
+        }
+        fn open_writable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
+            self.inner.open_writable_file(p)
+        }
+        fn open_appendable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
+            self.inner.open_appendable_file(p)
+        }
+        fn exists(&self, p: &Path) -> Result<bool> {
+            self.inner.exists(p)
+        }
+        fn children(&self, p: &Path) -> Result<Vec<PathBuf>> {
+            self.inner.children(p)
+        }
+        fn size_of(&self, p: &Path) -> Result<usize> {
+            self.inner.size_of(p)
+        }
+        fn delete(&self, p: &Path) -> Result<()> {
+            self.inner.delete(p)
+        }
+        fn mkdir(&self, p: &Path) -> Result<()> {
+            self.inner.mkdir(p)
+        }
+        fn rmdir(&self, p: &Path) -> Result<()> {
+            self.inner.rmdir(p)
+        }
+        fn rename(&self, a: &Path, b: &Path) -> Result<()> {
+            self.inner.rename(a, b)
+        }
+        fn sync_directory(&self, p: &Path) -> Result<()> {
+            if self.fail_sync_dir.load(AtomicOrdering::SeqCst) {
+                return err(StatusCode::IOError, "injected sync_directory failure");
+            }
+            self.inner.sync_directory(p)
+        }
+        fn lock(&self, p: &Path) -> Result<FileLock> {
+            self.inner.lock(p)
+        }
+        fn unlock(&self, l: FileLock) -> Result<()> {
+            self.inner.unlock(l)
+        }
+        fn new_logger(&self, p: &Path) -> Result<Logger> {
+            self.inner.new_logger(p)
+        }
+        fn micros(&self) -> u64 {
+            self.inner.micros()
+        }
+        fn sleep_for(&self, micros: u32) {
+            self.inner.sleep_for(micros)
+        }
+    }
+
+    #[test]
+    fn test_version_set_failed_manifest_install_keeps_current_manifest() {
+        let env = Arc::new(FlakyDirEnv {
+            inner: MemEnv::new(),
+            fail_sync_dir: AtomicBool::new(false),
+        });
+        let mut opt = options::for_test();
+        opt.env = env.clone();
+        let new_vs = || {
+            let cache = TableCache::new("db", opt.clone(), share(Cache::new(128)), 100);
+            VersionSet::new("db", opt.clone(), share(cache))
+        };
+
+        let mut ve = VersionEdit::new();
+        ve.set_comparator_name(opt.cmp.id());
+        ve.set_log_num(10);
+        ve.set_next_file(20);
+        ve.set_last_seq(30);
+        let manifest = manifest_file_name("db", 19);
+        let mut lw = LogWriter::new(opt.env.open_writable_file(&manifest).unwrap());
+        lw.add_record(&ve.encode()).unwrap();
+        lw.flush().unwrap();
+        set_current_file(opt.env.as_ref(), "db", 19).unwrap();
+
+        // Installing a fresh MANIFEST renames CURRENT over to it, then fails the directory sync.
+        let mut vs = new_vs();
+        vs.recover().unwrap();
+        env.fail_sync_dir.store(true, AtomicOrdering::SeqCst);
+        assert!(vs.log_and_apply(VersionEdit::new()).is_err());
+        env.fail_sync_dir.store(false, AtomicOrdering::SeqCst);
+
+        // CURRENT may already name the new MANIFEST, so the rollback must have kept it.
+        new_vs().recover().unwrap();
     }
 
     #[test]
