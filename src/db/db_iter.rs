@@ -2,12 +2,12 @@ use crate::db::db_impl::DBInner;
 use crate::db::snapshot::Snapshot;
 use crate::db::version::Version;
 use crate::util::cmp::Cmp;
-use crate::util::error::Result;
+use crate::util::error::{Result, Status};
 use crate::util::key_types::{
-    parse_internal_key, InternalKey, InternalKeyBuf, LookupKey, UserKeyBuf, ValueType,
+    InternalKey, InternalKeyBuf, LookupKey, ParsedInternalKey, UserKeyBuf, ValueType,
 };
 use crate::util::merging_iter::MergingIter;
-use crate::util::types::{Direction, LdbIterator, SequenceNumber, Shared};
+use crate::util::types::{Direction, LdbIterator, Shared};
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -63,6 +63,8 @@ pub struct DBIterator {
     keybuf: Vec<u8>,
     savedval: Vec<u8>,
     valbuf: Vec<u8>,
+    /// Set when an entry could not be parsed; like a read error, it stops the iteration.
+    err: Option<Status>,
 }
 
 impl DBIterator {
@@ -87,6 +89,7 @@ impl DBIterator {
             keybuf: vec![],
             savedval: vec![],
             valbuf: vec![],
+            err: None,
         }
     }
 
@@ -148,6 +151,14 @@ impl DBIterator {
         }
     }
 
+    /// Stops the iteration at `e` for good (see `DBIterator`).
+    fn stop(&mut self, e: Status) {
+        self.err.get_or_insert(e);
+        self.valid = false;
+        self.savedkey.clear();
+        self.savedval.clear();
+    }
+
     /// find_next_user_entry skips to the next user entry after the one saved in self.savedkey.
     fn find_next_user_entry(&mut self, mut skipping: bool) -> bool {
         assert!(self.iter.valid());
@@ -159,7 +170,17 @@ impl DBIterator {
                 self.savedval = val_bytes;
                 let len = self.keybuf.len() + self.savedval.len();
                 self.record_read_sample(len);
-                let (typ, seq, ukey) = parse_internal_key(InternalKey::from_bytes(&self.keybuf));
+                let ParsedInternalKey {
+                    user_key: ukey,
+                    seq,
+                    value_type: typ,
+                } = match InternalKey::from_bytes(&self.keybuf).parse() {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        self.stop(e);
+                        return false;
+                    }
+                };
 
                 // Skip keys with a sequence number after our snapshot.
                 if seq <= self.ss.sequence() {
@@ -212,9 +233,19 @@ impl DBIterator {
                 self.valbuf = val_bytes;
                 let len = self.keybuf.len() + self.valbuf.len();
                 self.record_read_sample(len);
-                let (typ, seq, ukey) = parse_internal_key(InternalKey::from_bytes(&self.keybuf));
+                let ParsedInternalKey {
+                    user_key: ukey,
+                    seq,
+                    value_type: typ,
+                } = match InternalKey::from_bytes(&self.keybuf).parse() {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        self.stop(e);
+                        return false;
+                    }
+                };
 
-                if seq > SequenceNumber::ZERO && seq <= self.ss.sequence() {
+                if seq <= self.ss.sequence() {
                     if value_type != ValueType::TypeDeletion
                         && self.cmp.cmp(ukey.as_bytes(), self.savedkey.as_bytes()) == Ordering::Less
                     {
@@ -336,6 +367,9 @@ impl LdbIterator for DBIterator {
         self.valid
     }
     fn seek(&mut self, to: &[u8]) {
+        if self.err.is_some() {
+            return;
+        }
         self.dir = Direction::Forward;
         self.savedkey.clear();
         self.savedval.clear();
@@ -354,6 +388,9 @@ impl LdbIterator for DBIterator {
         }
     }
     fn seek_to_first(&mut self) {
+        if self.err.is_some() {
+            return;
+        }
         self.dir = Direction::Forward;
         self.savedval.clear();
         self.iter.seek_to_first();
@@ -370,6 +407,9 @@ impl LdbIterator for DBIterator {
         // Position the underlying merging iterator at its last entry, switch to reverse direction,
         // then resolve the newest visible version of the last user key via find_prev_user_entry,
         // which sets self.valid (false if the last user key is a tombstone or the source is empty).
+        if self.err.is_some() {
+            return;
+        }
         self.dir = Direction::Reverse;
         self.savedkey.clear();
         self.savedval.clear();
@@ -386,7 +426,10 @@ impl LdbIterator for DBIterator {
 
     /// Returns the error that stopped the iteration, if any; see [`DBIterator`].
     fn status(&self) -> Result<()> {
-        self.iter.status()
+        match &self.err {
+            Some(e) => Err(e.clone()),
+            None => self.iter.status(),
+        }
     }
 }
 
@@ -409,8 +452,9 @@ mod tests {
     use crate::db::db_impl::testutil::*;
     use crate::db::db_impl::DB;
     use crate::options;
+    use crate::util::error::StatusCode;
     use crate::util::test_util::LdbIteratorIter;
-    use crate::util::types::{current_key_val, Direction};
+    use crate::util::types::{current_key_val, Direction, SequenceNumber};
 
     use std::collections::HashMap;
     use std::collections::HashSet;
@@ -660,6 +704,97 @@ mod tests {
         assert_eq!(entries.by_ref().count(), 3);
         assert!(entries.next().is_none());
         assert!(entries.next().is_none());
+    }
+
+    /// A DBIterator over `entries` (internal keys, in order) at sequence number 10.
+    fn iter_over(entries: Vec<(Vec<u8>, Vec<u8>)>) -> DBIterator {
+        use crate::db::snapshot::SnapshotList;
+        use crate::db::version::testutil::make_version;
+        use crate::util::cmp::{DefaultCmp, InternalKeyCmp};
+        use crate::util::test_util::TestLdbIter;
+        use crate::util::types::share;
+
+        let entries: Vec<(&'static [u8], &'static [u8])> = entries
+            .into_iter()
+            .map(|(k, v)| (&*k.leak(), &*v.leak()))
+            .collect();
+        let iter = MergingIter::new(
+            Arc::new(InternalKeyCmp(Arc::new(DefaultCmp))),
+            vec![Box::new(TestLdbIter::new(entries))],
+        );
+        DBIterator::new(
+            Arc::new(DefaultCmp),
+            Weak::new(),
+            iter,
+            SnapshotList::new().new_snapshot(SequenceNumber::of(10)),
+            share(make_version().0),
+        )
+    }
+
+    /// An entry whose key does not parse stops the iteration with `Corruption`. It used to read
+    /// as a deletion, which hid the older versions of its key.
+    #[test]
+    fn db_iter_stops_at_unparseable_key() {
+        use integer_encoding::FixedInt;
+
+        let ikey = |k: &[u8], seq| {
+            LookupKey::new(k, SequenceNumber::of(seq))
+                .internal_key()
+                .as_bytes()
+                .to_vec()
+        };
+        let mut corrupt = b"b".to_vec();
+        corrupt.extend_from_slice(&((2u64 << 8) | 0x42).encode_fixed_vec());
+        let entries = vec![
+            (ikey(b"a", 3), b"a".to_vec()),
+            (corrupt, b"bad".to_vec()),
+            (ikey(b"b", 1), b"b".to_vec()),
+            (ikey(b"c", 1), b"c".to_vec()),
+        ];
+
+        let mut iter = iter_over(entries.clone());
+        assert_eq!(iter.next(), Some((b"a".to_vec(), b"a".to_vec())));
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.status().unwrap_err().code, StatusCode::Corruption);
+        // The error is sticky.
+        iter.seek_to_first();
+        assert!(!iter.valid());
+        iter.seek(b"c");
+        assert!(!iter.valid());
+        assert_eq!(iter.status().unwrap_err().code, StatusCode::Corruption);
+
+        let mut iter = iter_over(entries);
+        iter.seek(b"b");
+        assert!(!iter.valid());
+        assert_eq!(iter.status().unwrap_err().code, StatusCode::Corruption);
+    }
+
+    /// LevelDB never writes sequence number 0, but an entry with it is visible in both
+    /// directions; scanning backward used to skip it.
+    #[test]
+    fn db_iter_sequence_zero_is_visible_both_ways() {
+        let ikey = |k: &[u8]| {
+            LookupKey::new(k, SequenceNumber::ZERO)
+                .internal_key()
+                .as_bytes()
+                .to_vec()
+        };
+        let a = (b"a".to_vec(), b"1".to_vec());
+        let b = (b"b".to_vec(), b"2".to_vec());
+        let entries = vec![(ikey(b"a"), a.1.clone()), (ikey(b"b"), b.1.clone())];
+
+        let mut iter = iter_over(entries.clone());
+        let forward: Vec<_> = LdbIteratorIter::wrap(&mut iter).collect();
+        assert_eq!(forward, vec![a.clone(), b.clone()]);
+
+        let mut iter = iter_over(entries);
+        iter.seek_to_last();
+        assert_eq!(iter.current(), Some(b));
+        iter.prev();
+        assert_eq!(iter.current(), Some(a));
+        iter.prev();
+        assert!(!iter.valid());
+        assert!(iter.status().is_ok());
     }
 
     #[test]

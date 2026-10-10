@@ -4,7 +4,7 @@ use crate::table::table_reader::TableIterator;
 use crate::util::cmp::{Cmp, InternalKeyCmp};
 use crate::util::error::{Result, Status};
 use crate::util::key_types::{
-    debug_internal_key, parse_internal_key, InternalKey, LookupKey, UserKey, UserKeyBuf, ValueType,
+    debug_internal_key, InternalKey, LookupKey, UserKey, UserKeyBuf, ValueType,
 };
 use crate::util::types::{FileMetaData, FileNum, LdbIterator, Level, PerLevel, SequenceNumber};
 
@@ -498,31 +498,33 @@ impl TableLookup {
 
                 // The table hands over the next-bigger entry. Since lookups use InternalKey, the
                 // found entry's user key must be checked against the target.
-                let f_num = f.num;
                 // A read error (corrupt block, checksum mismatch, failed decompression) must
                 // propagate; only a genuine miss (`Ok(None)`) continues the search, otherwise
                 // undecodable data would masquerade as an absent key.
-                let found =
-                    self.table_cache
-                        .get_table(f_num)?
-                        .get_with(ikey.as_bytes(), |k, v| {
-                            // No need to check the sequence number; get_with() will not return an entry
-                            // with a higher sequence number than the one in the supplied key.
-                            let (typ, _, foundkey) = parse_internal_key(InternalKey::from_bytes(k));
-                            let same_user_key =
-                                self.user_cmp.cmp(foundkey.as_bytes(), ukey.as_bytes())
-                                    == Ordering::Equal;
-                            if typ == ValueType::TypeValue && same_user_key {
-                                Some(Some(v.to_vec()))
-                            } else if typ == ValueType::TypeDeletion && same_user_key {
-                                // The key itself has been deleted; stop looking.
-                                Some(None)
-                            } else {
-                                None
-                            }
-                        })?;
+                let table = self.table_cache.get_table(f.num)?;
+                // No need to check the sequence number; get_with() will not return an entry with a
+                // higher sequence number than the one in the supplied key.
+                let found = table.get_with(ikey.as_bytes(), |k, v| {
+                    let parsed = match InternalKey::from_bytes(k).parse() {
+                        Ok(parsed) => parsed,
+                        // As in LevelDB, an unparseable entry is corruption, not a miss.
+                        Err(e) => return Some(Err(e)),
+                    };
+                    if self
+                        .user_cmp
+                        .cmp(parsed.user_key.as_bytes(), ukey.as_bytes())
+                        != Ordering::Equal
+                    {
+                        return None;
+                    }
+                    Some(Ok(match parsed.value_type {
+                        ValueType::TypeValue => Some(v.to_vec()),
+                        // The key itself has been deleted; stop looking.
+                        ValueType::TypeDeletion => None,
+                    }))
+                })?;
                 if let Some(value) = found {
-                    return Ok((value, stats));
+                    return Ok((value?, stats));
                 }
             }
         }
@@ -1191,6 +1193,53 @@ mod tests {
                 Err(_) => assert!(c.2.is_err()),
             }
         });
+    }
+
+    /// A table entry whose key does not parse is corruption, as in LevelDB: it used to read as a
+    /// deletion, which hid the older versions of its key.
+    #[test]
+    fn test_version_get_unparseable_key_is_corruption() {
+        use crate::table::table_builder::TableBuilder;
+        use crate::util::cache::Cache;
+        use integer_encoding::FixedInt;
+
+        let opt = options::for_test();
+        let dst = opt
+            .env
+            .open_writable_file(std::path::Path::new(&table_file_name("db", FileNum::of(1))))
+            .unwrap();
+        // "k" at sequence number 5 with the unknown type byte 0x42, above a valid "k" at 3.
+        let mut corrupt = b"k".to_vec();
+        corrupt.extend_from_slice(&((5u64 << 8) | 0x42).encode_fixed_vec());
+        let older = LookupKey::new(b"k", SequenceNumber::of(3));
+        let mut tbl = TableBuilder::new(opt.clone(), dst);
+        tbl.add(&corrupt, b"bad").unwrap();
+        tbl.add(older.internal_key().as_bytes(), b"old").unwrap();
+        let size = tbl.finish().unwrap();
+
+        let cache = TableCache::new(
+            "db",
+            options::sanitized(&opt),
+            Arc::new(Cache::new(128)),
+            100,
+        );
+        let mut v = Version::new(Arc::new(cache), &opt);
+        v.files[Level::of(1)] = vec![Arc::new(FileMetaData {
+            size,
+            smallest: InternalKeyBuf::from_vec(corrupt),
+            largest: older.internal_key().to_owned(),
+            ..file_meta(1, b"k", 5, b"k", 3)
+        })];
+
+        let lookup = LookupKey::new(b"k", SequenceNumber::of(10));
+        let e = v.get(lookup.internal_key()).err().unwrap();
+        assert_eq!(e.code, StatusCode::Corruption);
+        // Below the corrupt entry, the older version is found as before.
+        let lookup = LookupKey::new(b"k", SequenceNumber::of(4));
+        assert_eq!(
+            v.get(lookup.internal_key()).unwrap().0,
+            Some(b"old".to_vec())
+        );
     }
 
     #[test]

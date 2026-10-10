@@ -624,7 +624,11 @@ fn all_entries_for(db: &DB, user_key: &[u8]) -> String {
     );
     let mut entries = vec![];
     while let Some((ikey, value)) = iter.current() {
-        let (typ, _, ukey) = parse_internal_key(InternalKey::from_bytes(&ikey));
+        let ParsedInternalKey {
+            user_key: ukey,
+            value_type: typ,
+            ..
+        } = InternalKey::from_bytes(&ikey).parse().unwrap();
         if ukey.as_bytes() != user_key {
             break;
         }
@@ -966,4 +970,133 @@ fn test_no_space() {
     assert!(count_files() < num_files + 3);
     // Not in C++: the dropped writes must not have cost us the data.
     assert_eq!(db.get(b"foo").as_deref(), Some(&b"v1"[..]));
+}
+
+// --- entries that do not parse, or that LevelDB never writes --------------------------------------
+
+/// Opens `name` in `Manual` mode, holding `a` and `z` in a level-0 table.
+fn open_a_z(name: &str, filter: bool) -> (DB, Options) {
+    let mut opt = options::for_test();
+    opt.log = None;
+    opt.compaction_mode = CompactionMode::Manual;
+    if !filter {
+        opt.filter_policy = None;
+    }
+    let db = DB::open(name, opt.clone()).unwrap();
+    db.put(b"a", b"1").unwrap();
+    db.put(b"z", b"2").unwrap();
+    db.flush().unwrap();
+    (db, opt)
+}
+
+/// Adds a level-0 table holding the single raw entry `key` -> `value`, as a damaged or foreign
+/// table could, bypassing the write path. The file's bounds span every key of these tests.
+fn add_raw_table(db: &DB, opt: &Options, name: &str, key: &[u8], value: &[u8]) {
+    let num = db.vset.write().new_file_number().unwrap();
+    let f = opt
+        .env
+        .open_writable_file(&table_file_name(name, num))
+        .unwrap();
+    let mut topt = opt.clone();
+    // A filter policy cannot hash a key too short for a tag.
+    topt.filter_policy = None;
+    let mut tb = TableBuilder::new(topt, f);
+    tb.add(key, value).unwrap();
+    let size = tb.finish().unwrap();
+    let mut ve = VersionEdit::new();
+    ve.add_file(
+        Level::ZERO,
+        NewFile {
+            num,
+            size,
+            smallest: InternalKeyBuf::new(b"", SequenceNumber::MAX, ValueType::TypeValue),
+            largest: InternalKeyBuf::new(b"\xff", SequenceNumber::ZERO, ValueType::TypeDeletion),
+        },
+    );
+    db.vset.write().log_and_apply(ve).unwrap();
+}
+
+/// Every raw key in the tables and memtables.
+fn raw_keys(db: &DB) -> Vec<Vec<u8>> {
+    let (mut iter, _version) = db.merge_iterators().unwrap();
+    let mut keys = vec![];
+    while iter.advance() {
+        keys.push(iter.current().unwrap().0);
+    }
+    iter.status().unwrap();
+    keys
+}
+
+/// An internal key with the unknown type byte 0x42.
+fn unknown_type_key(ukey: &[u8], seq: u64) -> Vec<u8> {
+    let mut key = ukey.to_vec();
+    key.extend_from_slice(&((seq << 8) | 0x42).to_le_bytes());
+    key
+}
+
+// A key too short for a tag is dropped by compaction: it cannot bound an output table (the
+// MANIFEST would reject it on reopen) and a filter policy cannot hash it.
+fn compaction_drops_short_key(filter: bool) {
+    let name = if filter { "short_key_f" } else { "short_key" };
+    let (db, opt) = open_a_z(name, filter);
+    add_raw_table(&db, &opt, name, b"\x00", b"bad");
+    db.compact_range(None, None).unwrap();
+    assert!(!raw_keys(&db).contains(&b"\x00".to_vec()));
+    drop(db);
+
+    let db = DB::open(name, opt).unwrap();
+    assert_eq!(db.get(b"a").as_deref(), Some(&b"1"[..]));
+    assert_eq!(db.get(b"z").as_deref(), Some(&b"2"[..]));
+}
+
+#[test]
+fn test_compaction_drops_short_key() {
+    compaction_drops_short_key(false);
+}
+
+#[test]
+fn test_compaction_drops_short_key_with_filter_policy() {
+    compaction_drops_short_key(true);
+}
+
+// A key with an unknown type byte is kept, as in LevelDB, and does not hide the older versions of
+// its user key; reads report it as corruption.
+#[test]
+fn test_compaction_keeps_unknown_type_key() {
+    let name = "unknown_type";
+    let (db, opt) = open_a_z(name, true);
+    db.put(b"m", b"old").unwrap();
+    db.flush().unwrap();
+    // The newest version of m, once another write makes sequence number 4 visible.
+    let corrupt = unknown_type_key(b"m", 4);
+    add_raw_table(&db, &opt, name, &corrupt, b"bad");
+    db.put(b"b", b"3").unwrap();
+    db.compact_range(None, None).unwrap();
+    let keys = raw_keys(&db);
+    assert!(keys.contains(&corrupt));
+    let older = keys
+        .iter()
+        .filter(|k| InternalKey::from_bytes(k).user_key().as_bytes() == b"m")
+        .count();
+    assert_eq!(older, 2, "the corrupt entry hid the older version");
+    drop(db);
+
+    let db = DB::open(name, opt).unwrap();
+    assert_eq!(db.try_get(b"m").unwrap_err().code, StatusCode::Corruption);
+    assert_eq!(db.get(b"a").as_deref(), Some(&b"1"[..]));
+}
+
+// LevelDB never writes sequence number 0, but it is a valid entry: compaction used to drop it.
+#[test]
+fn test_compaction_keeps_sequence_zero() {
+    let name = "seq_zero";
+    let (db, opt) = open_a_z(name, true);
+    let key = InternalKeyBuf::new(b"m", SequenceNumber::ZERO, ValueType::TypeValue);
+    add_raw_table(&db, &opt, name, key.as_bytes(), b"zero");
+    db.compact_range(None, None).unwrap();
+    assert!(raw_keys(&db).contains(&key.as_bytes().to_vec()));
+    drop(db);
+
+    let db = DB::open(name, opt).unwrap();
+    assert_eq!(db.get(b"m").as_deref(), Some(&b"zero"[..]));
 }

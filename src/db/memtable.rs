@@ -1,6 +1,6 @@
 use crate::util::cmp::{Cmp, MemtableKeyCmp};
 use crate::util::key_types::{
-    build_memtable_key, parse_internal_key, InternalKey, LookupKey, MemtableKey, UserKey, ValueType,
+    build_memtable_key, InternalKey, LookupKey, MemtableKey, UserKey, ValueType,
 };
 use crate::util::skipmap::{SkipMap, SkipMapIter};
 use crate::util::types::{current_key_val, LdbIterator, SequenceNumber};
@@ -154,9 +154,13 @@ impl LdbIterator for MemtableIterator {
     /// seek takes an InternalKey.
     fn seek(&mut self, to: &[u8]) {
         // Assemble the correct memtable key from the supplied InternalKey.
-        let (_, seq, ukey) = parse_internal_key(InternalKey::from_bytes(to));
-        self.skipmapiter
-            .seek(LookupKey::new(ukey, seq).memtable_key().as_bytes());
+        let ikey = InternalKey::from_bytes(to);
+        let seq = ikey.seq().unwrap_or(SequenceNumber::ZERO);
+        self.skipmapiter.seek(
+            LookupKey::new(ikey.user_key(), seq)
+                .memtable_key()
+                .as_bytes(),
+        );
     }
 }
 

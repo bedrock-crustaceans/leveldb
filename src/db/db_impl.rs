@@ -27,7 +27,7 @@ use crate::table::table_reader::{BlockCache, Table};
 use crate::util::cmp::{Cmp, InternalKeyCmp};
 use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::key_types::{
-    parse_internal_key, InternalKey, InternalKeyBuf, LookupKey, UserKey, ValueType,
+    InternalKey, InternalKeyBuf, LookupKey, ParsedInternalKey, UserKey, ValueType,
 };
 use crate::util::merging_iter::MergingIter;
 use crate::util::types::{
@@ -2693,44 +2693,56 @@ impl DBInner {
             if cs.output_cursor.should_stop_before(&cs.compaction, key) && cs.open.is_some() {
                 self.finish_compaction_output(cs)?;
             }
-            let (ktyp, seq, ukey) = parse_internal_key(key);
-            if seq == SequenceNumber::ZERO {
-                // Parsing failed.
-                log!(self.opt.log, "Encountered seq=0 in key: {:?}", key);
-                *last_seq_for_key = SequenceNumber::MAX;
-                *have_ukey = false;
-                current_ukey.clear();
+            let drop = match key.parse() {
+                Err(e) => {
+                    // The entries after an unparseable one start a new user key.
+                    *last_seq_for_key = SequenceNumber::MAX;
+                    *have_ukey = false;
+                    current_ukey.clear();
+                    // A key too short for a tag cannot bound an output table (the MANIFEST rejects
+                    // it, and a filter policy cannot hash it), so it is dropped. A key with an
+                    // unknown type byte is kept, as in LevelDB: it is not data to throw away, and
+                    // reads report it as corruption.
+                    let short = key.tag().is_none();
+                    log!(
+                        self.opt.log,
+                        "Compaction {} corrupt key {:?}: {}",
+                        if short { "drops" } else { "keeps" },
+                        key,
+                        e
+                    );
+                    short
+                }
+                Ok(ParsedInternalKey {
+                    user_key: ukey,
+                    seq,
+                    value_type,
+                }) => {
+                    if !*have_ukey
+                        || self.opt.cmp.cmp(ukey.as_bytes(), current_ukey) != Ordering::Equal
+                    {
+                        // First occurrence of this key.
+                        current_ukey.clear();
+                        current_ukey.extend_from_slice(ukey.as_bytes());
+                        *have_ukey = true;
+                        *last_seq_for_key = SequenceNumber::MAX;
+                    }
+                    // A newer entry for this user key is visible to every live snapshot, so this
+                    // one is hidden. Otherwise, if the entry is a deletion, no older version is
+                    // observable by any snapshot, and this is the base level for the key, the
+                    // deletion marker itself can be dropped.
+                    let drop = *last_seq_for_key <= cs.smallest_seq
+                        || (value_type == ValueType::TypeDeletion
+                            && seq <= cs.smallest_seq
+                            && cs.output_cursor.is_base_level_for(&cs.compaction, ukey));
+                    *last_seq_for_key = seq;
+                    drop
+                }
+            };
+            if drop {
                 input.advance();
                 continue;
             }
-
-            if !*have_ukey || self.opt.cmp.cmp(ukey.as_bytes(), current_ukey) != Ordering::Equal {
-                // First occurrence of this key.
-                current_ukey.clear();
-                current_ukey.extend_from_slice(ukey.as_bytes());
-                *have_ukey = true;
-                *last_seq_for_key = SequenceNumber::MAX;
-            }
-
-            // A newer entry for this user key is visible to every live snapshot, so this one is
-            // hidden.
-            if *last_seq_for_key <= cs.smallest_seq {
-                *last_seq_for_key = seq;
-                input.advance();
-                continue;
-            }
-            // The entry is a deletion, no older version is observable by any snapshot, and this is
-            // the base level for the key, so the deletion marker itself can be dropped.
-            if ktyp == ValueType::TypeDeletion
-                && seq <= cs.smallest_seq
-                && cs.output_cursor.is_base_level_for(&cs.compaction, ukey)
-            {
-                *last_seq_for_key = seq;
-                input.advance();
-                continue;
-            }
-
-            *last_seq_for_key = seq;
 
             if cs.open.is_none() {
                 let fnum = {
@@ -3358,7 +3370,14 @@ fn scan_table(
     while iter.advance() {
         if let Some((key, _val)) = iter.current() {
             let key = InternalKeyBuf::from_vec(key);
-            let (_, seq, _) = parse_internal_key(&key);
+            // As in LevelDB, an unparseable key does not count towards the table's range.
+            let seq = match key.parse() {
+                Ok(parsed) => parsed.seq,
+                Err(e) => {
+                    log!(opt.log, "Table #{}: unparsable key {:?}: {}", num, key, e);
+                    continue;
+                }
+            };
 
             entries += 1;
             if smallest.is_none() {

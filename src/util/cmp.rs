@@ -128,9 +128,8 @@ impl Cmp for InternalKeyCmp {
     }
 
     fn find_shortest_sep(&self, a: &[u8], b: &[u8]) -> Vec<u8> {
-        let (_, _, keya) = key_types::parse_internal_key(InternalKey::from_bytes(a));
-        let (_, _, keyb) = key_types::parse_internal_key(InternalKey::from_bytes(b));
-        let (keya, keyb) = (keya.as_bytes(), keyb.as_bytes());
+        let keya = InternalKey::from_bytes(a).user_key().as_bytes();
+        let keyb = InternalKey::from_bytes(b).user_key().as_bytes();
         let sep: Vec<u8> = self.0.find_shortest_sep(keya, keyb);
 
         // Like LevelDB, only a strictly shorter user key replaces `a`; any other result (an
@@ -151,8 +150,7 @@ impl Cmp for InternalKeyCmp {
         // find_shortest_sep's analogous guard above). Otherwise (e.g. the all-0xff case, where the
         // key can't be shortened and comes back unchanged), leave the original internal key
         // completely unchanged.
-        let (_, _, key) = key_types::parse_internal_key(InternalKey::from_bytes(a));
-        let key = key.as_bytes();
+        let key = InternalKey::from_bytes(a).user_key().as_bytes();
         let succ: Vec<u8> = self.0.find_short_succ(key);
         if succ.len() < key.len() && self.0.cmp(key, &succ) == Ordering::Less {
             return LookupKey::new(&succ, types::SequenceNumber::MAX)

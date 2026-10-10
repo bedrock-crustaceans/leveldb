@@ -1,4 +1,5 @@
 use crate::util::cmp::Cmp;
+use crate::util::error::{err, Result, StatusCode};
 use crate::util::types::SequenceNumber;
 
 use std::borrow::Borrow;
@@ -170,7 +171,31 @@ impl fmt::Debug for MemtableKey {
     }
 }
 
+/// The parts of a well-formed internal key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParsedInternalKey<'a> {
+    pub user_key: &'a UserKey,
+    pub seq: SequenceNumber,
+    pub value_type: ValueType,
+}
+
 impl InternalKey {
+    /// Parses the key, or fails with `Corruption` if it is too short to hold a tag or its type
+    /// byte is unknown.
+    pub fn parse(&self) -> Result<ParsedInternalKey<'_>> {
+        match self.split() {
+            Some((user_key, tag)) => match tag.value_type() {
+                Some(value_type) => Ok(ParsedInternalKey {
+                    user_key,
+                    seq: tag.seq(),
+                    value_type,
+                }),
+                None => err(StatusCode::Corruption, "unknown value type in internal key"),
+            },
+            None => err(StatusCode::Corruption, "internal key too short"),
+        }
+    }
+
     /// Splits the key into user key and tag, or `None` if it is too short to hold a tag.
     fn split(&self) -> Option<(&UserKey, Tag)> {
         let ukey_len = self.0.len().checked_sub(U64_SPACE)?;
@@ -187,6 +212,11 @@ impl InternalKey {
     /// The tag, or `None` for a key too short to hold one.
     pub fn tag(&self) -> Option<Tag> {
         self.split().map(|(_, tag)| tag)
+    }
+
+    /// The sequence number, or `None` for a key too short to hold a tag.
+    pub fn seq(&self) -> Option<SequenceNumber> {
+        self.tag().map(Tag::seq)
     }
 
     /// The value type, or `None` for a key too short to hold a tag or with an unknown type byte.
@@ -516,25 +546,6 @@ pub fn cmp_memtable_key(ucmp: &dyn Cmp, a: &MemtableKey, b: &MemtableKey) -> Ord
     }
 }
 
-/// Parse a key in InternalKey format.
-pub fn parse_internal_key(ikey: &InternalKey) -> (ValueType, SequenceNumber, &UserKey) {
-    // An internal key shorter than the 8-byte tag is corrupt/truncated. This infallible
-    // signature can't propagate an error, so it returns an empty user key tagged as a deletion:
-    // the safe behavior is to treat unparseable data as a tombstone (hidden) rather than serving
-    // it as a value.
-    let Some((ukey, tag)) = ikey.split() else {
-        return (
-            ValueType::TypeDeletion,
-            SequenceNumber::ZERO,
-            UserKey::from_bytes(&[]),
-        );
-    };
-    // An unknown type byte is corruption; recover the sequence number but report the entry as a
-    // deletion so it is skipped instead of surfaced as a value.
-    let typ = tag.value_type().unwrap_or(ValueType::TypeDeletion);
-    (typ, tag.seq(), ukey)
-}
-
 /// cmp_internal_key efficiently compares keys in InternalKey format by only parsing the parts that
 /// are actually needed for a comparison.
 pub fn cmp_internal_key(ucmp: &dyn Cmp, a: &InternalKey, b: &InternalKey) -> Ordering {
@@ -745,23 +756,33 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_internal_key_corrupt_tag_hidden_as_deletion() {
+    fn test_parse_internal_key() {
+        let ikey = LookupKey::new_full(b"ab", SequenceNumber::of(7), ValueType::TypeDeletion);
+        let parsed = ikey.internal_key().parse().unwrap();
+        assert_eq!(parsed.user_key.as_bytes(), b"ab");
+        assert_eq!(parsed.seq, SequenceNumber::of(7));
+        assert_eq!(parsed.value_type, ValueType::TypeDeletion);
+    }
+
+    #[test]
+    fn test_parse_internal_key_corrupt_tag_is_corruption() {
         // user key "ab" + tag with bogus type byte 0x42.
         let mut ikey = b"ab".to_vec();
         ikey.extend_from_slice(&((7u64 << 8) | 0x42).encode_fixed_vec());
-        let (typ, seq, ukey) = parse_internal_key(InternalKey::from_bytes(&ikey));
-        assert_eq!(typ, ValueType::TypeDeletion);
-        assert_eq!(seq, SequenceNumber::of(7));
-        assert_eq!(ukey.as_bytes(), b"ab");
+        let ikey = InternalKey::from_bytes(&ikey);
+        assert_eq!(ikey.parse().unwrap_err().code, StatusCode::Corruption);
+        assert_eq!(ikey.value_type(), None);
+        assert_eq!(ikey.seq(), Some(SequenceNumber::of(7)));
+        assert_eq!(ikey.user_key().as_bytes(), b"ab");
     }
 
     #[test]
     fn test_parse_internal_key_truncated() {
-        // shorter than the 8-byte tag -> safe deletion, no panic.
-        let (typ, seq, ukey) = parse_internal_key(InternalKey::from_bytes(&[1, 2, 3]));
-        assert_eq!(typ, ValueType::TypeDeletion);
-        assert_eq!(seq, SequenceNumber::ZERO);
-        assert!(ukey.as_bytes().is_empty());
+        // Shorter than the 8-byte tag: corruption, not a seek-to-first tombstone.
+        let ikey = InternalKey::from_bytes(&[1, 2, 3]);
+        assert_eq!(ikey.parse().unwrap_err().code, StatusCode::Corruption);
+        assert_eq!(ikey.tag(), None);
+        assert!(ikey.user_key().as_bytes().is_empty());
     }
 
     // Bug C: the maximum sequence number (2^56 - 1) packs without clobbering the type byte.
@@ -818,13 +839,13 @@ mod proptests {
             let _ = (tag.seq(), tag.value_type());
         }
 
-        /// Arbitrary bytes fed to parse_internal_key must never panic or
+        /// Arbitrary bytes parsed as an internal key must never panic or
         /// underflow.
         #[test]
         fn parse_internal_key_arbitrary_no_panic(
             data in proptest::collection::vec(any::<u8>(), 0..256),
         ) {
-            let _ = parse_internal_key(InternalKey::from_bytes(&data));
+            let _ = InternalKey::from_bytes(&data).parse();
         }
 
         /// Arbitrary bytes fed to cmp_memtable_key must never panic.
