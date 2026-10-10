@@ -1134,8 +1134,10 @@ impl DBInner {
     /// get_into reads the value for a given key into the provided buffer, returning Ok(true) if
     /// found, Ok(false) if not found, and Err(_) on I/O or corruption errors. It reuses the
     /// caller's buffer (clearing it and keeping its capacity) instead of returning a freshly
-    /// allocated Vec; the lookup itself still allocates internally for now.
+    /// allocated Vec; the lookup itself still allocates internally for now. The buffer is cleared
+    /// whatever the outcome, so it is empty after a miss or an error.
     pub fn get_into(&self, key: &[u8], buf: &mut Vec<u8>) -> Result<bool> {
+        buf.clear();
         let (seq, mem, imm, current) = {
             let core = self.core.lock();
             let seq = self.vset.read().last_seq;
@@ -1144,7 +1146,6 @@ impl DBInner {
         };
         match self.do_get(seq, key, &mem, &imm, &current)? {
             Some(v) => {
-                buf.clear();
                 buf.extend_from_slice(&v);
                 Ok(true)
             }

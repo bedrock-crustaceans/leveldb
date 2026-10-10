@@ -225,6 +225,18 @@ fn put_delete_get() {
     assert_eq!(h.get(b"foo"), "NOT_FOUND");
 }
 
+// Not in C++: `get_into` is this crate's buffer-reusing `get`.
+#[test]
+fn get_into_clears_buffer_on_miss() {
+    let h = Harness::new("dbt_get_into_miss");
+    h.put(b"foo", b"v1");
+    let mut buf = Vec::new();
+    assert!(h.db().get_into(b"foo", &mut buf).unwrap());
+    assert_eq!(buf, b"v1");
+    assert!(!h.db().get_into(b"missing", &mut buf).unwrap());
+    assert!(buf.is_empty());
+}
+
 #[test]
 fn get_from_immutable_layer() {
     let h = Harness::with_opts("dbt_get_imm", |o| Options {
