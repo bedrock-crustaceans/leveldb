@@ -2,12 +2,11 @@ use crate::env::{Env, FileLock, RandomAccess, WritableFile};
 use crate::infolog::Logger;
 use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::types::{share, Shared};
-use fs2::FileExt;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read, Write};
+use std::fs::{self, File, TryLockError};
+use std::io::{self, Read, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -16,14 +15,14 @@ use parking_lot::Mutex;
 
 /// Process-wide table of currently-locked file paths.
 ///
-/// On most unix systems `fs2` locks with `flock(2)`, whose locks belong to the
+/// On unix, `File::try_lock` locks with `flock(2)`, whose locks belong to the
 /// open file description, so two opens of the lock file in one process already
 /// conflict; `LockFileEx` on Windows behaves the same. The table is defence in
-/// depth for where that does not hold: `fs2` falls back to `fcntl(2)` locks on
-/// some platforms (e.g. Solaris), and Linux emulates `flock` with `fcntl` on NFS.
-/// `fcntl` locks are per process, so a second lock from the same process would
-/// succeed and let it open the same database twice. The table also reports a
-/// second lock from this process as such, rather than as another process's.
+/// depth for where that does not hold: Linux emulates `flock` with `fcntl(2)`
+/// locks on NFS, and `fcntl` locks are per process, so a second lock from the
+/// same process would succeed and let it open the same database twice. The
+/// table also reports a second lock from this process as such, rather than as
+/// another process's.
 /// The per-instance map below is not sufficient because `Options::default()`
 /// builds a fresh `PosixDiskEnv` (with an empty map) on every open.
 static LOCKED_FILES: LazyLock<Mutex<HashSet<PathBuf>>> =
@@ -285,22 +284,24 @@ impl Env for PosixDiskEnv {
 
             // Take the OS-level (cross-process) lock. On any failure we must
             // undo the reservation above so the path isn't left stuck.
-            match f.try_lock_exclusive() {
-                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+            // Where std has no file locking (e.g. Solaris), `try_lock` fails
+            // with `ErrorKind::Unsupported` and opening the database fails.
+            match f.try_lock() {
+                Err(TryLockError::WouldBlock) => {
                     LOCKED_FILES.lock().remove(&key);
                     return Err(Status::new(
                         StatusCode::LockError,
                         "lock on database is already held by different process",
                     ));
                 }
-                Err(e) => {
+                Err(TryLockError::Error(e)) => {
                     LOCKED_FILES.lock().remove(&key);
                     return Err(Status::new(
                         StatusCode::IOError,
                         &format!("lock: {}: {}", e, p.display()),
                     ));
                 }
-                _ => (),
+                Ok(()) => (),
             }
 
             // Remember the exact global key so unlock() removes precisely what

@@ -81,9 +81,6 @@
 //! println!("{}", db.get_property("leveldb.stats").unwrap());
 //! ```
 
-#[cfg(feature = "fs")]
-extern crate fs2;
-
 extern crate integer_encoding;
 extern crate rand;
 extern crate snap;

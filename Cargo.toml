@@ -22,7 +22,6 @@ parking_lot = "0.12"
 rand = "0.8.5"
 snap = "1.0"
 
-fs2 = { optional = true, version = "0.4.3" }
 zstd = { optional = true, version = "0.13" }
 
 tokio = { optional = true, features = ["rt", "sync"], version = "1.39.3" }
@@ -36,7 +35,13 @@ async = ["asyncdb-tokio"]
 asyncdb-tokio = ["tokio"]
 asyncdb-async-std = ["async-std"]
 asyncdb-agnostic = ["async-channel"]
-fs = ["fs2"]
+# Enables `PosixDiskEnv` (on-disk storage, locked with std's `File::try_lock`) and makes it the
+# default env; without it `Options::default()` uses `MemEnv`. It once also pulled in the `fs2`
+# crate.
+fs = []
+# No-op: `fs2` used to be an optional dependency, which made it an implicit feature. Kept so that
+# builds enabling it keep working; it never enabled `PosixDiskEnv` on its own (that is `fs`).
+fs2 = []
 zstd = ["dep:zstd"]
 
 [dev-dependencies]
