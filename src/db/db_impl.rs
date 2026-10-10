@@ -1660,7 +1660,7 @@ impl DBInner {
     }
 
     fn stats_property(&self) -> String {
-        const MB: f64 = 1048576.0;
+        const MB: f64 = 1_048_576.0;
         let (cstats, current) = {
             let core = self.core.lock();
             (core.cstats, self.current())
@@ -3105,11 +3105,11 @@ fn panic_status(what: &str, payload: &(dyn Any + Send)) -> Status {
     } else {
         "unknown panic payload"
     };
-    Status::new(StatusCode::Unknown, &format!("{}: {}", what, msg))
+    Status::new(StatusCode::Unknown, &format!("{what}: {msg}"))
 }
 
 fn log_file_name(db: &Path, num: FileNum) -> PathBuf {
-    db.join(format!("{:06}.log", num))
+    db.join(format!("{num:06}.log"))
 }
 
 fn lock_file_name(db: &Path) -> PathBuf {
@@ -3313,7 +3313,7 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
 
     // Write the edit as a new MANIFEST file (descriptor number 1).
     let manifest_num = FIRST_MANIFEST;
-    let tmp = dbname.join(format!("{:06}.dbtmp", manifest_num));
+    let tmp = dbname.join(format!("{manifest_num:06}.dbtmp"));
     {
         let manifest_file = env.open_writable_file(Path::new(&tmp))?;
         let mut lw = LogWriter::new(manifest_file);
@@ -4212,7 +4212,7 @@ mod tests {
             assert_eq!(
                 5,
                 LdbIteratorIter::wrap(&mut tbl.iter())
-                    .map(|v| eprintln!("{:?}", v))
+                    .map(|v| eprintln!("{v:?}"))
                     .count()
             );
         }
@@ -4460,26 +4460,24 @@ mod tests {
 
         let n = 200;
         for i in 0..n {
-            let k = format!("key{:04}", i);
+            let k = format!("key{i:04}");
             db.put(k.as_bytes(), b"value").unwrap();
             // L0 must never blow past the stop trigger by more than a small slack (a single write
             // can add one file before backpressure runs on the next write).
             let l0 = db.current().read().num_level_files(Level::ZERO);
             assert!(
                 l0 <= super::L0_STOP_WRITES_TRIGGER + 1,
-                "L0 grew unbounded: {} files",
-                l0
+                "L0 grew unbounded: {l0} files"
             );
         }
 
         // All writes are still present.
         for i in 0..n {
-            let k = format!("key{:04}", i);
+            let k = format!("key{i:04}");
             assert_eq!(
                 db.get(k.as_bytes()).as_deref(),
                 Some(&b"value"[..]),
-                "missing key {}",
-                k
+                "missing key {k}"
             );
         }
     }
@@ -4796,12 +4794,12 @@ mod tests {
         let mut cnt = 0;
         let mut buf: Vec<u8> = Vec::with_capacity(8);
         let entries_per_batch = 1;
-        let max_num = 100000;
+        let max_num = 100_000;
         while cnt < max_num {
             let mut write_batch = WriteBatch::new();
             for i in 0..entries_per_batch {
                 buf.clear();
-                buf.extend_from_slice(format!("{}-{}", cnt, i).as_bytes());
+                buf.extend_from_slice(format!("{cnt}-{i}").as_bytes());
                 write_batch.put(buf.as_slice(), buf.as_slice());
             }
             db.write(write_batch, false).unwrap();
@@ -4842,11 +4840,7 @@ mod tests {
         // With MemEnv, children() may return an empty list or error.
         let children_after = env.children(Path::new(dbname));
         match children_after {
-            Ok(c) => assert!(
-                c.is_empty(),
-                "Expected no files after destroy, got: {:?}",
-                c
-            ),
+            Ok(c) => assert!(c.is_empty(), "Expected no files after destroy, got: {c:?}"),
             Err(_) => {} // directory gone, also fine
         }
 
@@ -5124,7 +5118,7 @@ mod tests {
             opt.block_size = 256;
             let env = opt.env.clone();
             let dbname = Path::new("repair_damaged_table");
-            let key = |i: usize| format!("key{:03}", i).into_bytes();
+            let key = |i: usize| format!("key{i:03}").into_bytes();
 
             {
                 let db = DB::open(dbname, opt.clone()).unwrap();
@@ -5291,8 +5285,7 @@ mod tests {
         // The message itself should follow the timestamp.
         assert!(
             s.contains("test message"),
-            "Message not found in log output: {}",
-            s
+            "Message not found in log output: {s}"
         );
     }
 
@@ -5314,8 +5307,8 @@ mod tests {
         let db = DB::open("concurrent_readers", options::for_test()).unwrap();
         let n = 100;
         for i in 0..n {
-            let k = format!("key{:04}", i);
-            let v = format!("value{:04}", i);
+            let k = format!("key{i:04}");
+            let v = format!("value{i:04}");
             db.put(k.as_bytes(), v.as_bytes()).unwrap();
         }
         // Push the data down into SSTables so gets go through the version/table-cache I/O path.
@@ -5329,14 +5322,13 @@ mod tests {
             handles.push(thread::spawn(move || {
                 for _ in 0..5 {
                     for i in 0..n {
-                        let k = format!("key{:04}", i);
-                        let want = format!("value{:04}", i);
+                        let k = format!("key{i:04}");
+                        let want = format!("value{i:04}");
                         let got = db.get(k.as_bytes());
                         assert_eq!(
                             got.as_deref(),
                             Some(want.as_bytes()),
-                            "concurrent read mismatch for {}",
-                            k
+                            "concurrent read mismatch for {k}"
                         );
                     }
                 }
@@ -5369,7 +5361,7 @@ mod tests {
                 for i in 0..50u8 {
                     let key = vec![t, i];
                     let got = db.lock().unwrap().get(&key);
-                    assert!(got.is_some(), "thread {} key {} missing", t, i);
+                    assert!(got.is_some(), "thread {t} key {i} missing");
                 }
             }));
         }
@@ -5403,8 +5395,8 @@ mod tests {
             let db = Arc::clone(&db);
             handles.push(thread::spawn(move || {
                 for i in 0..per_thread {
-                    let k = format!("t{}-k{:05}", t, i);
-                    let v = format!("t{}-v{:05}", t, i);
+                    let k = format!("t{t}-k{i:05}");
+                    let v = format!("t{t}-v{i:05}");
                     // &self write: no lock held by the caller.
                     db.put(k.as_bytes(), v.as_bytes()).unwrap();
                 }
@@ -5417,13 +5409,12 @@ mod tests {
         // Every key is present with the right value.
         for t in 0..threads {
             for i in 0..per_thread {
-                let k = format!("t{}-k{:05}", t, i);
-                let v = format!("t{}-v{:05}", t, i);
+                let k = format!("t{t}-k{i:05}");
+                let v = format!("t{t}-v{i:05}");
                 assert_eq!(
                     db.get(k.as_bytes()).as_deref(),
                     Some(v.as_bytes()),
-                    "missing key {}",
-                    k
+                    "missing key {k}"
                 );
             }
         }
@@ -5451,7 +5442,7 @@ mod tests {
             let db = Arc::clone(&db);
             handles.push(thread::spawn(move || {
                 for i in 0..per_writer {
-                    let k = format!("w{}-{:05}", t, i);
+                    let k = format!("w{t}-{i:05}");
                     db.put(k.as_bytes(), b"v").unwrap();
                 }
             }));
@@ -5478,12 +5469,11 @@ mod tests {
         // Final consistency: every written key is readable.
         for t in 0..2u64 {
             for i in 0..per_writer {
-                let k = format!("w{}-{:05}", t, i);
+                let k = format!("w{t}-{i:05}");
                 assert_eq!(
                     db.get(k.as_bytes()).as_deref(),
                     Some(&b"v"[..]),
-                    "missing {}",
-                    k
+                    "missing {k}"
                 );
             }
         }
@@ -5505,7 +5495,7 @@ mod tests {
         let handles: Vec<_> = (0..writers)
             .map(|t| {
                 let db = Arc::clone(&db);
-                thread::spawn(move || db.put(format!("g{}", t).as_bytes(), b"x").unwrap())
+                thread::spawn(move || db.put(format!("g{t}").as_bytes(), b"x").unwrap())
             })
             .collect();
 
@@ -5526,7 +5516,7 @@ mod tests {
         assert_eq!(db.vset.read().last_sequence().get(), writers as u64);
         for t in 0..writers {
             assert_eq!(
-                db.get(format!("g{}", t).as_bytes()).as_deref(),
+                db.get(format!("g{t}").as_bytes()).as_deref(),
                 Some(&b"x"[..])
             );
         }
@@ -5548,7 +5538,7 @@ mod tests {
             handles.push(thread::spawn(move || {
                 for i in 0..150u64 {
                     let mut wb = WriteBatch::new();
-                    let k = format!("a{}-{:05}", t, i);
+                    let k = format!("a{t}-{i:05}");
                     wb.put(k.as_bytes(), b"async");
                     db.write(wb, false).unwrap();
                 }
@@ -5560,7 +5550,7 @@ mod tests {
             handles.push(thread::spawn(move || {
                 for i in 0..150u64 {
                     let mut wb = WriteBatch::new();
-                    let k = format!("s-{:05}", i);
+                    let k = format!("s-{i:05}");
                     wb.put(k.as_bytes(), b"sync");
                     db.write(wb, true).unwrap();
                 }
@@ -5571,22 +5561,20 @@ mod tests {
         }
 
         for i in 0..150u64 {
-            let k = format!("s-{:05}", i);
+            let k = format!("s-{i:05}");
             assert_eq!(
                 db.get(k.as_bytes()).as_deref(),
                 Some(&b"sync"[..]),
-                "missing {}",
-                k
+                "missing {k}"
             );
         }
         for t in 0..3u64 {
             for i in 0..150u64 {
-                let k = format!("a{}-{:05}", t, i);
+                let k = format!("a{t}-{i:05}");
                 assert_eq!(
                     db.get(k.as_bytes()).as_deref(),
                     Some(&b"async"[..]),
-                    "missing {}",
-                    k
+                    "missing {k}"
                 );
             }
         }
@@ -5608,7 +5596,7 @@ mod tests {
         let n = 400u64;
         let start = Instant::now();
         for i in 0..n {
-            let k = format!("k{:06}", i);
+            let k = format!("k{i:06}");
             db.put(k.as_bytes(), b"v").unwrap();
             // No single put should block anywhere near this long; if compaction stalled writers by
             // holding the core lock across I/O, this would blow up.
@@ -5620,12 +5608,11 @@ mod tests {
 
         // Everything is still readable.
         for i in 0..n {
-            let k = format!("k{:06}", i);
+            let k = format!("k{i:06}");
             assert_eq!(
                 db.get(k.as_bytes()).as_deref(),
                 Some(&b"v"[..]),
-                "missing {}",
-                k
+                "missing {k}"
             );
         }
     }
@@ -5822,7 +5809,7 @@ mod tests {
             opt.write_buffer_size = 64;
             let db = DB::open("drop_during_bg", opt).unwrap();
             for i in 0..300u64 {
-                let k = format!("k{:06}", i);
+                let k = format!("k{i:06}");
                 db.put(k.as_bytes(), b"v").unwrap();
             }
             // Drop immediately while compaction is very likely still scheduled/running.
@@ -5846,7 +5833,7 @@ mod tests {
         let db = DB::open("flush_to_l0", options::for_test()).unwrap();
 
         for i in 0..20u64 {
-            let k = format!("fk{:04}", i);
+            let k = format!("fk{i:04}");
             db.put(k.as_bytes(), b"v").unwrap();
         }
         // Data is in the memtable, not yet on disk.
@@ -5871,12 +5858,11 @@ mod tests {
 
         // And the data is still readable (now from the table).
         for i in 0..20u64 {
-            let k = format!("fk{:04}", i);
+            let k = format!("fk{i:04}");
             assert_eq!(
                 db.get(k.as_bytes()).as_deref(),
                 Some(&b"v"[..]),
-                "missing {}",
-                k
+                "missing {k}"
             );
         }
     }
@@ -5912,22 +5898,20 @@ mod tests {
 
         let n = 200;
         for i in 0..n {
-            let k = format!("key{:04}", i);
+            let k = format!("key{i:04}");
             db.put(k.as_bytes(), b"value").unwrap();
             let l0 = db.current().read().num_level_files(Level::ZERO);
             assert!(
                 l0 <= L0_STOP_WRITES_TRIGGER + 1,
-                "L0 grew unbounded in Inline mode: {} files",
-                l0
+                "L0 grew unbounded in Inline mode: {l0} files"
             );
         }
         for i in 0..n {
-            let k = format!("key{:04}", i);
+            let k = format!("key{i:04}");
             assert_eq!(
                 db.get(k.as_bytes()).as_deref(),
                 Some(&b"value"[..]),
-                "missing key {}",
-                k
+                "missing key {k}"
             );
         }
     }
@@ -5941,7 +5925,7 @@ mod tests {
             let db = DB::open("inline_frc", opt.clone()).unwrap();
             assert!(db.bg_thread.lock().is_none());
             for i in 0..50u64 {
-                let k = format!("k{:04}", i);
+                let k = format!("k{i:04}");
                 db.put(k.as_bytes(), b"v1").unwrap();
             }
             db.flush().unwrap();
@@ -5957,7 +5941,7 @@ mod tests {
             assert!(!db.vset.read().needs_compaction());
 
             for i in 0..50u64 {
-                let k = format!("k{:04}", i);
+                let k = format!("k{i:04}");
                 assert_eq!(db.get(k.as_bytes()).as_deref(), Some(&b"v1"[..]));
             }
             assert_eq!(db.get(b"zzz").as_deref(), Some(&b"late"[..]));
@@ -5967,7 +5951,7 @@ mod tests {
             let db = DB::open("inline_frc", opt).unwrap();
             assert!(db.bg_thread.lock().is_none());
             for i in 0..50u64 {
-                let k = format!("k{:04}", i);
+                let k = format!("k{i:04}");
                 assert_eq!(db.get(k.as_bytes()).as_deref(), Some(&b"v1"[..]));
             }
             assert_eq!(db.get(b"zzz").as_deref(), Some(&b"late"[..]));
@@ -6014,21 +5998,20 @@ mod tests {
         let n = 300;
         for i in 0..n {
             let k = pool[i % pool.len()];
-            let v = format!("v{:04}", i);
+            let v = format!("v{i:04}");
             db.put(k, v.as_bytes()).unwrap();
         }
         // L0 was allowed to grow past the stop trigger (no throttling in Manual mode).
         let l0_before = db.current().read().num_level_files(Level::ZERO);
         assert!(
             l0_before > L0_STOP_WRITES_TRIGGER,
-            "expected L0 to exceed the stop trigger in Manual mode, got {}",
-            l0_before
+            "expected L0 to exceed the stop trigger in Manual mode, got {l0_before}"
         );
         // Reads are correct despite the large L0: each key holds its last-written value.
         let last: std::collections::HashMap<&[u8], String> = {
             let mut m = std::collections::HashMap::new();
             for i in 0..n {
-                m.insert(pool[i % pool.len()], format!("v{:04}", i));
+                m.insert(pool[i % pool.len()], format!("v{i:04}"));
             }
             m
         };
@@ -6042,9 +6025,7 @@ mod tests {
         let l0_after = db.current().read().num_level_files(Level::ZERO);
         assert!(
             l0_after < l0_before,
-            "maybe_compact should have reduced L0: {} -> {}",
-            l0_before,
-            l0_after
+            "maybe_compact should have reduced L0: {l0_before} -> {l0_after}"
         );
         // Data still intact after the drain.
         for (k, v) in &last {
@@ -6058,8 +6039,8 @@ mod tests {
         let mut expected = vec![];
         for round in 0..20 {
             for k in 0..200 {
-                let key = format!("key{:05}", k).into_bytes();
-                let value = format!("v{}-{}", round, k).into_bytes();
+                let key = format!("key{k:05}").into_bytes();
+                let value = format!("v{round}-{k}").into_bytes();
                 db.put(&key, &value).unwrap();
                 if round == 19 {
                     expected.push((key, value));
@@ -6091,8 +6072,7 @@ mod tests {
         }
         assert!(
             steps > 1,
-            "a zero budget should have split the merge, took {} steps",
-            steps
+            "a zero budget should have split the merge, took {steps} steps"
         );
         assert!(db.core.lock().parked.is_none());
         assert!(!db.vset.read().needs_compaction());
@@ -6140,13 +6120,13 @@ mod tests {
         {
             let db = DB::open("manual_cr", opt.clone()).unwrap();
             for i in 0..40u64 {
-                let k = format!("m{:04}", i);
+                let k = format!("m{i:04}");
                 db.put(k.as_bytes(), b"v").unwrap();
             }
             db.compact_range(Some(&b"m0000"[..]), Some(&b"m0039"[..]))
                 .unwrap();
             for i in 0..40u64 {
-                let k = format!("m{:04}", i);
+                let k = format!("m{i:04}");
                 assert_eq!(db.get(k.as_bytes()).as_deref(), Some(&b"v"[..]));
             }
         }
@@ -6154,7 +6134,7 @@ mod tests {
             let db = DB::open("manual_cr", opt).unwrap();
             assert!(db.bg_thread.lock().is_none());
             for i in 0..40u64 {
-                let k = format!("m{:04}", i);
+                let k = format!("m{i:04}");
                 assert_eq!(db.get(k.as_bytes()).as_deref(), Some(&b"v"[..]));
             }
         }
@@ -6181,7 +6161,7 @@ mod tests {
             let db = Arc::clone(&db);
             thread::spawn(move || {
                 for i in 0..300u64 {
-                    let k = format!("k{:06}", i);
+                    let k = format!("k{i:06}");
                     db.put(k.as_bytes(), b"v").unwrap();
                 }
             })
@@ -6201,12 +6181,11 @@ mod tests {
         assert!(!db.vset.read().needs_compaction());
 
         for i in 0..300u64 {
-            let k = format!("k{:06}", i);
+            let k = format!("k{i:06}");
             assert_eq!(
                 db.get(k.as_bytes()).as_deref(),
                 Some(&b"v"[..]),
-                "missing {}",
-                k
+                "missing {k}"
             );
         }
     }

@@ -36,13 +36,13 @@ fn make_tables(db: &DB, n: usize, small: &[u8], large: &[u8]) {
 /// A deterministic, incompressible 200-byte value.
 fn value(i: usize) -> Vec<u8> {
     let mut x = (i as u64)
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
     (0..200)
         .map(|_| {
             x = x
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             (x >> 33) as u8
         })
         .collect()
@@ -68,18 +68,18 @@ fn test_compact_range_restarts_each_level_from_begin() {
     db.flush().unwrap();
     // Overlaps only L2, so it lands at L1.
     for i in 0..200 {
-        db.put(format!("b{:03}", i).as_bytes(), &value(i)).unwrap();
+        db.put(format!("b{i:03}").as_bytes(), &value(i)).unwrap();
     }
     db.flush().unwrap();
     // Two L0 files; the newest reaches up to y000, past every L1 file.
     for i in 100..150 {
-        db.put(format!("b{:03}", i).as_bytes(), &value(i + 1000))
+        db.put(format!("b{i:03}").as_bytes(), &value(i + 1000))
             .unwrap();
     }
     db.put(b"y000", b"y0").unwrap();
     db.flush().unwrap();
     for i in 120..130 {
-        db.put(format!("b{:03}", i).as_bytes(), &value(i + 2000))
+        db.put(format!("b{i:03}").as_bytes(), &value(i + 2000))
             .unwrap();
     }
     db.put(b"y000", b"y").unwrap();
@@ -93,8 +93,7 @@ fn test_compact_range_restarts_each_level_from_begin() {
     assert_eq!(levels[0], 0);
     assert_eq!(
         levels[1], 0,
-        "L1 files in the range were skipped: {:?}",
-        levels
+        "L1 files in the range were skipped: {levels:?}"
     );
 }
 
@@ -191,7 +190,7 @@ fn check_against_model(mode: CompactionMode, seed: u64) {
 
     const STEPS: usize = 3000;
     const KEYS: usize = 150;
-    let key = |i: usize| format!("k{:03}", i).into_bytes();
+    let key = |i: usize| format!("k{i:03}").into_bytes();
 
     let mut opt = small_file_options(mode);
     opt.write_buffer_size = 2048;
@@ -199,8 +198,8 @@ fn check_against_model(mode: CompactionMode, seed: u64) {
     let mut rng = seed;
     let mut next = || {
         rng = rng
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
         (rng >> 33) as usize
     };
     let mut model = Model::new();
@@ -240,12 +239,7 @@ fn check_against_model(mode: CompactionMode, seed: u64) {
         if step % 500 == 499 {
             check_snapshots(&db, &snapshots);
             for i in 0..KEYS {
-                assert_eq!(
-                    db.get(&key(i)),
-                    model.get(&key(i)).cloned(),
-                    "step {}",
-                    step
-                );
+                assert_eq!(db.get(&key(i)), model.get(&key(i)).cloned(), "step {step}");
             }
         }
     }
@@ -453,7 +447,7 @@ impl FaultyDb {
             "writes must fail after a bg error"
         );
         for i in keys {
-            assert_eq!(self.db.get(format!("k{:04}", i).as_bytes()), Some(value(i)));
+            assert_eq!(self.db.get(format!("k{i:04}").as_bytes()), Some(value(i)));
         }
     }
 }
@@ -464,8 +458,7 @@ fn test_compaction_output_write_failure() {
     for mode in [CompactionMode::Manual, CompactionMode::Background] {
         let f = FaultyDb::open(mode);
         for i in 0..400 {
-            f.db.put(format!("k{:04}", i).as_bytes(), &value(i))
-                .unwrap();
+            f.db.put(format!("k{i:04}").as_bytes(), &value(i)).unwrap();
         }
         f.db.flush().unwrap();
         f.db.put(b"k0000", b"new").unwrap();
@@ -479,7 +472,7 @@ fn test_compaction_output_write_failure() {
             db.compact_range(Some(&b"k0000"[..]), Some(&b"k9999"[..]))
         });
 
-        assert!(r.is_err(), "{:?}", mode);
+        assert!(r.is_err(), "{mode:?}");
         f.assert_failed_cleanly(tables_before, 1..399);
     }
 }
@@ -490,14 +483,13 @@ fn test_memtable_flush_write_failure() {
     for mode in [CompactionMode::Manual, CompactionMode::Background] {
         let f = FaultyDb::open(mode);
         for i in 0..400 {
-            f.db.put(format!("k{:04}", i).as_bytes(), &value(i))
-                .unwrap();
+            f.db.put(format!("k{i:04}").as_bytes(), &value(i)).unwrap();
         }
         let tables_before = f.table_files();
 
         let r = f.with_fault(9000, |db| db.flush());
 
-        assert!(r.is_err(), "{:?}", mode);
+        assert!(r.is_err(), "{mode:?}");
         f.assert_failed_cleanly(tables_before, 0..400);
     }
 }
@@ -525,7 +517,7 @@ fn db_with_corrupt_l0_table(name: &str) -> DB {
     // The first two flushes are placed in levels 2 and 1; the other four overlap them.
     for _ in 0..6 {
         for i in 0..200 {
-            db.put(format!("k{:04}", i).as_bytes(), &value(i)).unwrap();
+            db.put(format!("k{i:04}").as_bytes(), &value(i)).unwrap();
         }
         db.flush().unwrap();
     }
@@ -671,15 +663,15 @@ fn random_string(seed: &mut u64, len: usize) -> Vec<u8> {
     (0..len)
         .map(|_| {
             *seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             b' ' + ((*seed >> 33) % 95) as u8
         })
         .collect()
 }
 
 fn cpp_key(i: usize) -> Vec<u8> {
-    format!("key{:06}", i).into_bytes()
+    format!("key{i:06}").into_bytes()
 }
 
 fn approximate_size(db: &DB, start: &[u8], limit: &[u8]) -> u64 {
@@ -861,7 +853,7 @@ fn test_sparse_merge() {
     let value = vec![b'x'; 1000];
     db.put(b"A", b"va").unwrap();
     for i in 0..2000 {
-        db.put(format!("B{:010}", i).as_bytes(), &value).unwrap();
+        db.put(format!("B{i:010}").as_bytes(), &value).unwrap();
     }
     db.put(b"C", b"vc").unwrap();
     db.flush().unwrap();
@@ -886,8 +878,8 @@ fn test_sparse_merge() {
 #[test]
 fn test_approximate_sizes() {
     const N: usize = 80;
-    const S1: u64 = 100000;
-    const S2: u64 = 105000; // Allow some expansion from metadata.
+    const S1: u64 = 100_000;
+    const S2: u64 = 105_000; // Allow some expansion from metadata.
     let mut opt = cpp_options();
     opt.write_buffer_size = 100_000_000; // Large write buffer.
     opt.compressor = None;
