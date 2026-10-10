@@ -323,7 +323,8 @@ impl<Dst: Write> TableBuilder<Dst> {
         let mut buf = [0; FULL_FOOTER_LENGTH];
         footer.encode(&mut buf);
 
-        self.offset += self.dst.write(&buf[..])?;
+        self.dst.write_all(&buf)?;
+        self.offset += buf.len();
         self.dst.flush()?;
         Ok(self.offset)
     }
@@ -443,6 +444,30 @@ mod tests {
         }
         assert_eq!(flushed_blocks(&b), 2);
         assert_eq!(b.data_block.as_ref().unwrap().entries(), 1);
+    }
+
+    // A writer that accepts at most 7 bytes per `write` call, as `Write` allows.
+    struct ShortWriter(Vec<u8>);
+    impl Write for ShortWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(7);
+            self.0.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_table_builder_writes_whole_footer_on_short_writes() {
+        let mut w = ShortWriter(Vec::new());
+        let mut b = TableBuilder::new_raw(options::for_test(), &mut w);
+        b.add(b"abc", b"def").unwrap();
+        let size = b.finish().unwrap();
+
+        assert_eq!(size, w.0.len());
+        assert!(Footer::decode(&w.0[size - FULL_FOOTER_LENGTH..]).is_some());
     }
 
     #[test]
