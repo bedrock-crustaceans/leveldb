@@ -1,4 +1,4 @@
-use rand::distributions::{Alphanumeric, DistString};
+use rand::distr::{Alphanumeric, SampleString};
 use rusty_leveldb::{compressor, CompressorId, Options, DB};
 
 const KEY_LEN: usize = 5;
@@ -6,7 +6,7 @@ const VAL_LEN: usize = 8;
 
 fn gen_string(n: usize) -> String {
     Alphanumeric
-        .sample_string(&mut rand::thread_rng(), n)
+        .sample_string(&mut rand::rng(), n)
         .to_lowercase()
 }
 

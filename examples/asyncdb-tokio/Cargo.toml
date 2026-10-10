@@ -6,7 +6,7 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-tokio = { version = "1.21", features = ["rt", "macros"] }
+tokio = { version = "1.53", features = ["rt", "macros"] }
 rusty-leveldb = { path = "../../", features = ["asyncdb-tokio"] }
 
 # Its own workspace: it enables a different async backend than the other asyncdb example, and

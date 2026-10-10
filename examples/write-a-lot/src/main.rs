@@ -1,18 +1,16 @@
 extern crate rand;
 extern crate rusty_leveldb;
 
-use rand::Rng;
+use rand::distr::{Alphanumeric, SampleString};
 use rusty_leveldb::{compressor, CompressorId, Options, DB};
 
 use std::error::Error;
-use std::iter::FromIterator;
 
 const KEY_LEN: usize = 16;
 const VAL_LEN: usize = 48;
 
 fn gen_string(len: usize) -> String {
-    let mut rng = rand::thread_rng();
-    String::from_iter(rng.gen_ascii_chars().take(len))
+    Alphanumeric.sample_string(&mut rand::rng(), len)
 }
 
 fn fill_db(db: &mut DB, entries: usize) -> Result<(), Box<dyn Error>> {

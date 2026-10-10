@@ -6,4 +6,4 @@ edition =  "2021"
 
 [dependencies]
 rusty-leveldb = { path = "../../" }
-rand = "0.3"
+rand = "0.10"
