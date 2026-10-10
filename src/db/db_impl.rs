@@ -2031,13 +2031,13 @@ impl DBInner {
         level: usize,
         work: Result<CompactionStats>,
     ) -> MutexGuard<'a, DbCore> {
-        let output_nums: Vec<FileNum> = state.outputs.iter().map(|o| o.num).collect();
+        let allocated = state.allocated.clone();
         match work {
             Ok(stats) => {
                 // Charged to the level written, as LevelDB does.
                 Self::add_stats(&mut core, level + 1, stats);
                 if let Err(e) = self.install_compaction_results(state) {
-                    self.clear_pending_outputs(&output_nums);
+                    self.clear_pending_outputs(&allocated);
                     self.record_background_error(&mut core, e);
                 } else {
                     log!(
@@ -2047,7 +2047,7 @@ impl DBInner {
                     );
                     // Outputs are now referenced by the installed version; clear their in-flight
                     // markers before delete_obsolete_files so live_files reflects the real state.
-                    self.clear_pending_outputs(&output_nums);
+                    self.clear_pending_outputs(&allocated);
                     if let Err(e) = self.delete_obsolete_files(&core) {
                         log!(self.opt.log, "Error deleting obsolete files: {}", e);
                     }
@@ -2055,7 +2055,7 @@ impl DBInner {
             }
             Err(e) => {
                 state.cleanup(self.opt.env.as_ref(), &self.path);
-                self.clear_pending_outputs(&output_nums);
+                self.clear_pending_outputs(&allocated);
                 log!(self.opt.log, "Compaction work failed: {}", e);
                 self.record_background_error(&mut core, e);
             }
@@ -2487,11 +2487,11 @@ impl DBInner {
             let level = compaction.level();
             let mut state = CompactionState::new(compaction, smallest);
             let work = self.do_compaction_work(&mut state, false);
-            let output_nums: Vec<FileNum> = state.outputs.iter().map(|o| o.num).collect();
+            let allocated = state.allocated.clone();
             match work {
                 Err(e) => {
                     state.cleanup(self.opt.env.as_ref(), &self.path);
-                    self.clear_pending_outputs(&output_nums);
+                    self.clear_pending_outputs(&allocated);
                     log!(self.opt.log, "Compaction work failed: {}", e);
                     // Install the version edit only when the compaction status is ok: doing so
                     // here would delete the input files while having zero or partial outputs,
@@ -2502,7 +2502,7 @@ impl DBInner {
                     // Charged to the level written, as LevelDB does.
                     Self::add_stats(core, level + 1, stats);
                     let install = self.install_compaction_results(state);
-                    self.clear_pending_outputs(&output_nums);
+                    self.clear_pending_outputs(&allocated);
                     install?;
                     log!(
                         self.opt.log,
@@ -2644,7 +2644,7 @@ impl DBInner {
         {
             let current = self.vset.read().current();
             assert!(current.read().num_level_files(cs.compaction.level()) > 0);
-            assert!(cs.builder.is_none());
+            assert!(cs.open.is_none());
         }
         let start_ts = self.opt.env.micros();
         log!(
@@ -2724,7 +2724,7 @@ impl DBInner {
             }
             let (key_bytes, val_bytes) = input.current().expect("Iterator should be valid here");
 
-            if cs.compaction.should_stop_before(&key_bytes) && cs.builder.is_some() {
+            if cs.compaction.should_stop_before(&key_bytes) && cs.open.is_some() {
                 self.finish_compaction_output(cs)?;
             }
             let (ktyp, seq, ukey) = parse_internal_key(&key_bytes);
@@ -2766,7 +2766,7 @@ impl DBInner {
 
             *last_seq_for_key = seq;
 
-            if cs.builder.is_none() {
+            if cs.open.is_none() {
                 let fnum = {
                     let mut vset = self.vset.write();
                     let fnum = vset.new_file_number();
@@ -2775,26 +2775,28 @@ impl DBInner {
                     vset.add_pending_output(fnum);
                     fnum
                 };
-                let fmd = FileMetaData {
-                    num: fnum,
-                    ..Default::default()
-                };
-
-                // Record the output in `cs.outputs` BEFORE opening the file: the caller derives the
-                // set of pending numbers to clear from `cs.outputs`, so if `open_writable_file`
-                // fails the number must already be there or its pending marker would leak forever.
-                cs.outputs.push(fmd);
+                // Record the number BEFORE opening the file: the caller clears the pending markers
+                // of `cs.allocated`, so if `open_writable_file` fails the number must already be
+                // there or its pending marker would leak forever.
+                cs.allocated.push(fnum);
                 let fname = table_file_name(&self.path, fnum);
                 let f = self.opt.env.open_writable_file(Path::new(&fname))?;
-                cs.builder = Some(TableBuilder::new(self.opt.clone(), BufWriter::new(f)));
+                cs.open = Some(OpenOutput {
+                    meta: FileMetaData {
+                        num: fnum,
+                        ..Default::default()
+                    },
+                    builder: TableBuilder::new(self.opt.clone(), BufWriter::new(f)),
+                });
             }
-            if cs.builder.as_ref().unwrap().entries() == 0 {
-                cs.current_output().smallest.clone_from(&key_bytes);
+            let out = cs.open.as_mut().expect("an output table is open");
+            if out.builder.entries() == 0 {
+                out.meta.smallest.clone_from(&key_bytes);
             }
-            cs.current_output().largest.clone_from(&key_bytes);
-            cs.builder.as_mut().unwrap().add(&key_bytes, &val_bytes)?;
+            out.meta.largest.clone_from(&key_bytes);
+            out.builder.add(&key_bytes, &val_bytes)?;
             // NOTE: Adjust max file size based on level.
-            if cs.builder.as_ref().unwrap().size_estimate() > self.opt.max_file_size {
+            if out.builder.size_estimate() > self.opt.max_file_size {
                 self.finish_compaction_output(cs)?;
             }
 
@@ -2810,7 +2812,7 @@ impl DBInner {
         cs: &mut CompactionState,
         cursor: &MergeCursor,
     ) -> Result<CompactionStats> {
-        if cs.builder.is_some() {
+        if cs.open.is_some() {
             self.finish_compaction_output(cs)?;
         }
 
@@ -2823,23 +2825,19 @@ impl DBInner {
                 stats.read += cs.compaction.input(parent, inp).size;
             }
         }
-        for output in &cs.outputs {
-            stats.written += output.size;
-        }
+        stats.written = cs.output_bytes();
         Ok(stats)
     }
 
     fn finish_compaction_output(&self, cs: &mut CompactionState) -> Result<()> {
-        assert!(cs.builder.is_some());
-        let output_num = cs.current_output().num;
+        let OpenOutput { mut meta, builder } = cs.open.take().expect("an output table is open");
+        let output_num = meta.num;
         assert!(output_num > 0);
 
-        let b = cs.builder.take().unwrap();
-        let entries = b.entries();
-        let bytes = b.finish_and_sync()?;
-        cs.total_bytes += bytes;
-
-        cs.current_output().size = bytes;
+        let entries = builder.entries();
+        let bytes = builder.finish_and_sync()?;
+        meta.size = bytes;
+        cs.finished.push(meta);
 
         if entries > 0 {
             // Verify that the new table can be opened.
@@ -2867,12 +2865,13 @@ impl DBInner {
             cs.compaction.level(),
             cs.compaction.num_inputs(1),
             cs.compaction.level() + 1,
-            cs.total_bytes
+            cs.output_bytes()
         );
+        debug_assert!(cs.open.is_none());
         cs.compaction.add_input_deletions();
         let level = cs.compaction.level();
-        for output in &cs.outputs {
-            cs.compaction.edit().add_file(level + 1, output.clone());
+        for output in cs.finished.drain(..) {
+            cs.compaction.edit().add_file(level + 1, output);
         }
         self.vset.write().log_and_apply(cs.compaction.into_edit())
     }
@@ -2922,9 +2921,18 @@ struct SteppedCompaction {
 struct CompactionState {
     compaction: Compaction,
     smallest_seq: SequenceNumber,
-    outputs: Vec<FileMetaData>,
-    builder: Option<TableBuilder<BufWriter<Box<dyn WritableFile + Send + Sync>>>>,
-    total_bytes: usize,
+    /// Every output file number allocated so far, each registered as a pending output: the
+    /// finished outputs, the open one, and one whose file failed to open.
+    allocated: Vec<FileNum>,
+    finished: Vec<FileMetaData>,
+    open: Option<OpenOutput>,
+}
+
+/// The output table a compaction is writing.
+struct OpenOutput {
+    /// Its number and key range so far; the size is filled in when it is finished.
+    meta: FileMetaData,
+    builder: TableBuilder<BufWriter<Box<dyn WritableFile + Send + Sync>>>,
 }
 
 impl CompactionState {
@@ -2932,23 +2940,23 @@ impl CompactionState {
         CompactionState {
             compaction: c,
             smallest_seq: smallest,
-            outputs: vec![],
-            builder: None,
-            total_bytes: 0,
+            allocated: vec![],
+            finished: vec![],
+            open: None,
         }
     }
 
-    fn current_output(&mut self) -> &mut FileMetaData {
-        let len = self.outputs.len();
-        &mut self.outputs[len - 1]
+    /// output_bytes is the total size of the finished output tables.
+    fn output_bytes(&self) -> usize {
+        self.finished.iter().map(|f| f.size).sum()
     }
 
     /// cleanup cleans up after an aborted compaction.
     fn cleanup<P: AsRef<Path>>(&mut self, env: &dyn Env, name: P) {
         // Close the unfinished output before deleting it.
-        self.builder = None;
-        for o in self.outputs.drain(..) {
-            let name = table_file_name(name.as_ref(), o.num);
+        self.open = None;
+        for &num in &self.allocated {
+            let name = table_file_name(name.as_ref(), num);
             let _ = env.delete(&name);
         }
     }
@@ -4426,13 +4434,8 @@ mod tests {
             .unwrap()
             .write_all(stuff)
             .unwrap();
-        let fmd = FileMetaData {
-            num: 1,
-            ..Default::default()
-        };
-
         let mut cs = CompactionState::new(Compaction::new(&options::for_test(), 2, None), 12);
-        cs.outputs = vec![fmd];
+        cs.allocated = vec![1];
         cs.cleanup(env.as_ref(), name);
 
         assert!(!env.exists(&Path::new("db").join("000001.ldb")).unwrap());
