@@ -84,6 +84,9 @@ pub struct Options {
     pub verify_checksums: bool,
     pub write_buffer_size: usize,
     /// Clipped to `[74, 50000]` when the database is opened, as in LevelDB.
+    ///
+    /// Defaults to 1024, whereas LevelDB defaults to 1000. The default is kept for existing users;
+    /// set 1000 to match LevelDB.
     pub max_open_files: usize,
     pub max_file_size: usize,
     /// Byte budget of the block cache; 0 disables block caching.
@@ -91,7 +94,12 @@ pub struct Options {
     pub block_size: usize,
     /// 0 is treated as 1.
     pub block_restart_interval: usize,
-    /// Compressor id in CompressorList
+    /// Id in `compressor_list` of the compressor used for newly written table blocks. Blocks are
+    /// read with whichever compressor their stored id names, regardless of this setting.
+    ///
+    /// Defaults to 0 ([`compressor::NoneCompressor`]), whereas LevelDB compresses with Snappy by
+    /// default. The default is kept for existing users; set it to
+    /// [`compressor::SnappyCompressor::ID`] to match LevelDB.
     pub compressor: u8,
 
     pub compressor_list: Arc<CompressorList>,
