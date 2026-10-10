@@ -100,7 +100,7 @@ impl TableCache {
 mod tests {
     use super::*;
     use crate::env::mem_env::MemEnv;
-    use crate::options::{self, sanitize_options};
+    use crate::options;
     use crate::table::table_builder::TableBuilder;
     use crate::util::test_util::LdbIteratorIter;
 
@@ -148,7 +148,7 @@ mod tests {
         assert!(opt.env.exists(tblpath).unwrap());
         assert!(opt.env.size_of(tblpath).unwrap() > 20);
 
-        let cache = TableCache::new(dbname, sanitize_options(opt.clone()).unwrap(), bc, 10);
+        let cache = TableCache::new(dbname, options::sanitized(&opt), bc, 10);
         assert!(cache.cache.get(&FileNum::of(123)).is_none());
         assert_eq!(
             LdbIteratorIter::wrap(&mut cache.get_table(FileNum::of(123)).unwrap().iter()).count(),
@@ -191,7 +191,7 @@ mod tests {
             .exists(Path::new(&table_file_name(dbname, FileNum::of(321))))
             .unwrap());
 
-        let cache = TableCache::new(dbname, sanitize_options(opt.clone()).unwrap(), bc, 10);
+        let cache = TableCache::new(dbname, options::sanitized(&opt), bc, 10);
         assert_eq!(
             LdbIteratorIter::wrap(&mut cache.get_table(FileNum::of(321)).unwrap().iter()).count(),
             4

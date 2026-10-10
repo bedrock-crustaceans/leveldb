@@ -836,7 +836,7 @@ pub mod testutil {
     use super::*;
     use crate::db::table_cache::table_file_name;
     use crate::env::Env;
-    use crate::options::{self, sanitize_options, Options};
+    use crate::options::{self, Options};
     use crate::table::table_builder::TableBuilder;
     use crate::util::cache::Cache;
     use crate::util::key_types::ValueType;
@@ -982,7 +982,7 @@ pub mod testutil {
 
         let cache = TableCache::new(
             "db",
-            sanitize_options(opts.clone()).unwrap(),
+            options::sanitized(&opts),
             Arc::new(Cache::new(128)),
             100,
         );

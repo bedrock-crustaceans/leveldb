@@ -353,6 +353,12 @@ impl Deref for SanitizedOptions {
 /// flush, and clips options that would otherwise break the DB, like LevelDB's `SanitizeOptions`.
 /// Unlike LevelDB, the size options (`write_buffer_size`, `max_file_size`, `block_size`) are left
 /// untouched: small values work (tests rely on them), and tuning them is the caller's business.
+/// Unwraps `sanitize_options(opt.clone())`; for tests.
+#[cfg(test)]
+pub(crate) fn sanitized(opt: &Options) -> SanitizedOptions {
+    sanitize_options(opt.clone()).unwrap()
+}
+
 pub(crate) fn sanitize_options(mut opt: Options) -> Result<SanitizedOptions> {
     if let Some(id) = opt
         .compressor

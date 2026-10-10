@@ -4036,7 +4036,7 @@ mod tests {
             // Read table back in.
             let tc = TableCache::new(
                 "db",
-                sanitize_options(opt.clone()).unwrap(),
+                options::sanitized(&opt),
                 Arc::new(Cache::new(128)),
                 100,
             );
@@ -4061,7 +4061,7 @@ mod tests {
 
             let tc = TableCache::new(
                 "db",
-                sanitize_options(opt.clone()).unwrap(),
+                options::sanitized(&opt),
                 Arc::new(Cache::new(128)),
                 100,
             );
@@ -4325,7 +4325,7 @@ mod tests {
     fn test_db_impl_memtable_compaction() {
         let mut opt = options::for_test();
         opt.write_buffer_size = 25;
-        let db = DB::new("db", sanitize_options(opt).unwrap());
+        let db = DB::new("db", options::sanitized(&opt));
 
         // Fill up memtable.
         db.core.lock().mem = build_memtable();
@@ -4407,7 +4407,7 @@ mod tests {
         let to_compact = v.files[Level::of(2)][0].clone();
         v.file_to_compact = Some((to_compact, Level::of(2)));
 
-        let db = DB::new("db", sanitize_options(opt.clone()).unwrap());
+        let db = DB::new("db", options::sanitized(&opt));
         db.vset.write().add_version(v);
         db.vset.write().next_file_num = FileNum::of(10);
 
@@ -4440,7 +4440,7 @@ mod tests {
         let opt = options::for_test();
         let cache = TableCache::new(
             name,
-            sanitize_options(opt.clone()).unwrap(),
+            options::sanitized(&opt),
             Arc::new(Cache::new(128)),
             100,
         );
