@@ -42,7 +42,7 @@ use std::ops::{Deref, Drop};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -69,27 +69,40 @@ struct LogState {
 }
 
 /// A single queued writer. Each caller of `write()` creates one, pushes it onto `DbCore::writers`,
-/// and waits (on the shared `write_cv`) until it is either finished by the group leader
-/// (`done == true`) or becomes the front of the queue and therefore itself the leader. The mutable
-/// slot (`WriterInner`) is only ever accessed while the core lock is held (lock order:
-/// core -> writer.inner), so it never deadlocks against the core.
+/// and waits (on the shared `write_cv`) until it is either finished by the group leader (its
+/// `outcome` is set) or becomes the front of the queue and therefore itself the leader.
 struct Writer {
-    sync: bool,
-    /// A barrier writer carries no batch: it takes a turn as the FRONT of the queue solely to run a
-    /// forced memtable compaction (`compact_range`), serialized against group leaders the same way
-    /// a nil-batch write is. `build_batch_group` never absorbs a barrier into a group.
-    barrier: bool,
-    inner: Mutex<WriterInner>,
+    kind: WriterKind,
+    /// The commit result, set once by the leader whose group included this writer as a follower.
+    /// Never set for a writer that leads its own group, nor for a barrier.
+    outcome: OnceLock<Result<()>>,
 }
 
-struct WriterInner {
-    /// The caller's batch. Read (not moved) by the leader during `build_batch_group`.
+enum WriterKind {
+    /// A caller's batch. Read (not moved) by the leader during `build_batch_group`.
+    Write { batch: WriteBatch, sync: bool },
+    /// A barrier carries no batch: it takes a turn as the FRONT of the queue solely to run a forced
+    /// memtable compaction (`compact_range`) or to stop modifications, serialized against group
+    /// leaders. `build_batch_group` never absorbs a barrier into a group.
+    Barrier,
+}
+
+impl Writer {
+    fn new(kind: WriterKind) -> Arc<Writer> {
+        Arc::new(Writer {
+            kind,
+            outcome: OnceLock::new(),
+        })
+    }
+}
+
+/// The writers at the front of the queue whose batches a leader merged into one.
+struct WriteGroup {
     batch: WriteBatch,
-    /// Set true by the leader once this writer's batch has been committed (or failed).
-    done: bool,
-    /// The commit result, valid once `done` is true. Fanned out from the leader to every writer in
-    /// the group.
-    status: Result<()>,
+    /// The number of writers merged, the leader included.
+    len: usize,
+    /// Whether the group is synced to disk: the leader's choice, which no follower overrides.
+    sync: bool,
 }
 
 /// DbCore is the mutable heart of the database. Every concurrent writer serializes on the single
@@ -98,7 +111,7 @@ struct WriterInner {
 /// lock-free.
 ///
 /// Lock-order invariant (acquire in this order, never the reverse; see `DBInner`):
-///   `DB::core` -> `DB::log` -> `VersionSet` -> `Version` -> `TableCache` -> `Writer::inner`
+///   `DB::core` -> `DB::log` -> `VersionSet` -> `Version` -> `TableCache`
 /// `DB::log` is additionally acquired *alone* (without `core`) by the front writer during the WAL
 /// append phase; that is safe because only one writer is ever the front writer, so `log` never
 /// contends. `last_seq` lives in the `VersionSet`, but is only ever advanced or read-for-snapshot
@@ -204,7 +217,7 @@ impl ManualCompaction {
 /// (mutexes and RwLocks), so no `&mut self` is needed even for recovery.
 ///
 /// Lock-order invariant (acquire in this order, never the reverse):
-///   `core` -> `log` -> `VersionSet` -> `Version` -> `TableCache` -> `Writer::inner`
+///   `core` -> `log` -> `VersionSet` -> `Version` -> `TableCache`
 /// `VersionSet` methods lock the current `Version` internally, so a `Version` guard must never be
 /// held across a `vset` acquisition: clone the `Shared<Version>` out of the VersionSet (e.g. via
 /// `current()`) and lock it in its own short scope. parking_lot RwLocks block new readers behind a
@@ -873,44 +886,31 @@ impl DBInner {
     /// is queued, so it never reaches the WAL or the memtable.
     pub fn write(&self, batch: WriteBatch, sync: bool) -> Result<()> {
         batch.validate()?;
-        let w = Arc::new(Writer {
-            sync,
-            barrier: false,
-            inner: Mutex::new(WriterInner {
-                batch,
-                done: false,
-                status: Ok(()),
-            }),
-        });
+        let w = Writer::new(WriterKind::Write { batch, sync });
 
         let mut core = self.core.lock();
         core.writers.push_back(w.clone());
 
         // Wait until this writer is finished by a leader, or reaches the front of the queue.
-        while !w.inner.lock().done && !Self::is_front(&core, &w) {
+        while w.outcome.get().is_none() && !Self::is_front(&core, &w) {
             self.write_cv.wait(&mut core);
         }
-        if w.inner.lock().done {
+        if let Some(outcome) = w.outcome.get() {
             // Finished as part of an earlier leader's group.
-            return w.inner.lock().status.clone();
+            return outcome.clone();
         }
 
         // This writer is now the front of the queue -- it is the group leader.
-        let (mut core, status, last_writer) =
-            self.as_front_writer(&w, || self.lead_write_group(core, &w));
+        let (mut core, status, len) = self.as_front_writer(&w, || self.lead_write_group(core, &w));
 
-        // Pop every writer in this group (front .. last_writer), fan the shared status out to each
-        // follower and wake it. Then signal the new front, if any.
-        loop {
-            let ready = core.writers.pop_front().expect("writer queue underflow");
-            if !Arc::ptr_eq(&ready, &w) {
-                let mut ri = ready.inner.lock();
-                ri.done = true;
-                ri.status = status.clone();
-            }
-            if Arc::ptr_eq(&ready, &last_writer) {
-                break;
-            }
+        // Pop every writer in this group, fan the shared status out to each follower and wake it.
+        // Then signal the new front, if any.
+        let mut group = core.writers.drain(..len);
+        let leader = group.next().expect("writer queue underflow");
+        debug_assert!(Arc::ptr_eq(&leader, &w));
+        for follower in group {
+            let first = follower.outcome.set(status.clone());
+            debug_assert!(first.is_ok(), "a writer was committed twice");
         }
 
         // A memtable may have been rotated to `imm` by make_room_for_write, or this batch may have
@@ -949,29 +949,34 @@ impl DBInner {
 
     /// lead_write_group does the group leader's part of `write`: make room, merge the batches
     /// queued behind `w` into one group, append it to the WAL and insert it into the memtable.
-    /// Returns the core guard, the group's status and the last writer included in the group.
+    /// Returns the core guard, the group's status and the number of writers in the group (at the
+    /// front of the queue, `w` first).
     fn lead_write_group<'a>(
         &'a self,
         core: MutexGuard<'a, DbCore>,
         w: &Arc<Writer>,
-    ) -> (MutexGuard<'a, DbCore>, Result<()>, Arc<Writer>) {
+    ) -> (MutexGuard<'a, DbCore>, Result<()>, usize) {
         // make_room_for_write may release the core lock to sleep, or to wait for or run a
         // compaction.
         let (mut core, room) = self.make_room_for_write(core, false);
 
         let mut status: Result<()>;
-        // The last writer included in this leader's group; defaults to just the leader.
-        let mut last_writer = w.clone();
+        // The number of writers in this leader's group; defaults to just the leader.
+        let mut len = 1;
 
         if let Err(e) = room {
             status = Err(e);
         } else {
             // Build the merged group batch, assign sequence numbers.
             let seq_start = self.vset.read().last_seq + 1;
-            let (group, last_w, grouped) = self.build_batch_group(&core, w);
-            last_writer = last_w;
+            let WriteGroup {
+                batch: group,
+                len: group_len,
+                sync,
+            } = self.build_batch_group(&core, w);
+            len = group_len;
             let count = group.count() as u64;
-            if grouped {
+            if len > 1 {
                 core.grouped_commits += 1;
             }
 
@@ -982,7 +987,7 @@ impl DBInner {
             drop(core);
 
             let wal_bytes = group.encode_with_seq(seq_start);
-            let appended = self.append_to_log(&wal_bytes, w.sync);
+            let appended = self.append_to_log(&wal_bytes, sync);
             status = appended.clone();
             if status.is_ok() {
                 // WAL-before-memtable: the record is durable (or at least buffered/fsynced) before
@@ -1008,7 +1013,7 @@ impl DBInner {
             // later write reusing its sequence numbers would replay as duplicate internal keys.
             self.vset.write().last_seq += count;
         }
-        (core, status, last_writer)
+        (core, status, len)
     }
 
     /// Returns true if `w` is the front of the writer queue.
@@ -1025,49 +1030,47 @@ impl DBInner {
     ///   * total size capped at 1 MiB, or `size + 128 KiB` when the leader's batch is <= 128 KiB
     ///     (so a small leader is not slowed down too much);
     ///   * a sync follower is never merged into a non-sync leader's group.
-    /// Returns the group batch, the last writer included, and whether more than just the leader was
-    /// merged (for the grouping stat).
-    fn build_batch_group(
-        &self,
-        core: &DbCore,
-        leader: &Arc<Writer>,
-    ) -> (WriteBatch, Arc<Writer>, bool) {
-        let mut group = WriteBatch::new();
-        let leader_inner = leader.inner.lock();
-        let mut size = leader_inner.batch.approximate_size();
-        group.append(&leader_inner.batch);
-        drop(leader_inner);
+    fn build_batch_group(&self, core: &DbCore, leader: &Arc<Writer>) -> WriteGroup {
+        let WriterKind::Write {
+            batch: leader_batch,
+            sync,
+        } = &leader.kind
+        else {
+            unreachable!("a barrier never leads a write group");
+        };
+        let mut group = WriteGroup {
+            batch: WriteBatch::new(),
+            len: 1,
+            sync: *sync,
+        };
+        let mut size = leader_batch.approximate_size();
+        group.batch.append(leader_batch);
 
         let mut max_size = 1 << 20;
         if size <= (128 << 10) {
             max_size = size + (128 << 10);
         }
 
-        let mut last_writer = leader.clone();
-        let mut grouped = false;
         // Iterate writers after the leader.
         for w in core.writers.iter().skip(1) {
-            if w.barrier {
-                // A forced-compaction barrier (compact_range) has no batch and must take its own
-                // turn as the front writer; never absorb it into a group.
+            let WriterKind::Write { batch, sync } = &w.kind else {
+                // A barrier has no batch and must take its own turn as the front writer; never
+                // absorb it into a group.
                 break;
-            }
-            if w.sync && !leader.sync {
+            };
+            if *sync && !group.sync {
                 // Do not include a sync write into a batch handled by a non-sync write.
                 break;
             }
-            let wi = w.inner.lock();
-            size += wi.batch.approximate_size();
+            size += batch.approximate_size();
             if size > max_size {
                 // Do not make the batch too big.
                 break;
             }
-            group.append(&wi.batch);
-            drop(wi);
-            last_writer = w.clone();
-            grouped = true;
+            group.batch.append(batch);
+            group.len += 1;
         }
-        (group, last_writer, grouped)
+        group
     }
 
     /// append_to_log writes `bytes` to the WAL and, when `sync` is set, fsyncs it. Called by the
@@ -1103,15 +1106,7 @@ impl DBInner {
     /// absorbed into a group (see `build_batch_group`), so once it is the front writer its holder
     /// alone owns `mem`/the log. Must be paired with `leave_barrier`.
     fn enter_barrier(&self) -> (MutexGuard<'_, DbCore>, Arc<Writer>) {
-        let w = Arc::new(Writer {
-            sync: false,
-            barrier: true,
-            inner: Mutex::new(WriterInner {
-                batch: WriteBatch::new(),
-                done: false,
-                status: Ok(()),
-            }),
-        });
+        let w = Writer::new(WriterKind::Barrier);
 
         let mut core = self.core.lock();
         core.writers.push_back(w.clone());
