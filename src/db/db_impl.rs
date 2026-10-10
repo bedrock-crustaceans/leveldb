@@ -307,12 +307,27 @@ impl DB {
     }
 }
 
+/// Files the DB keeps open outside the table cache (log, manifest, lock, info log, ...). The table
+/// cache gets the rest of `max_open_files`.
+const NUM_NON_TABLE_CACHE_FILES: usize = 10;
+
+/// Clips options that would otherwise break the DB, like LevelDB's `SanitizeOptions`. Unlike
+/// LevelDB, the size options (`write_buffer_size`, `max_file_size`, `block_size`) are left
+/// untouched: small values work (tests rely on them), and tuning them is the caller's business.
+fn sanitize_options(mut opt: Options) -> Options {
+    opt.max_open_files = opt
+        .max_open_files
+        .clamp(64 + NUM_NON_TABLE_CACHE_FILES, 50_000);
+    opt
+}
+
 impl DBInner {
     // RECOVERY AND INITIALIZATION //
 
     /// new initializes a new DBInner, but doesn't touch disk.
-    fn new<P: AsRef<Path>>(name: P, mut opt: Options) -> DBInner {
+    fn new<P: AsRef<Path>>(name: P, opt: Options) -> DBInner {
         let name = name.as_ref();
+        let mut opt = sanitize_options(opt);
         if opt.log.is_none() {
             let log = open_info_log(opt.env.as_ref(), name);
             opt.log = Some(share(log));
@@ -325,7 +340,7 @@ impl DBInner {
             // The block cache capacity is a BYTE budget; pass it through directly. Blocks are
             // charged their byte size at insert time (see table_reader::read_block).
             share(Cache::new(opt.block_cache_capacity_bytes)),
-            opt.max_open_files - 10,
+            opt.max_open_files - NUM_NON_TABLE_CACHE_FILES,
         ));
         let vset = VersionSet::new(name, opt.clone(), cache.clone());
 

@@ -77,6 +77,7 @@ pub struct Options {
     /// every block read is verified unless the caller opts out by setting it to `false`.
     pub verify_checksums: bool,
     pub write_buffer_size: usize,
+    /// Clipped to `[74, 50000]` when the database is opened, as in LevelDB.
     pub max_open_files: usize,
     pub max_file_size: usize,
     pub block_cache_capacity_bytes: usize,

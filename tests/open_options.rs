@@ -1,0 +1,38 @@
+//! `DB::open` must accept or cleanly reject any `Options` value: none may panic the open or leave
+//! a database that only fails later.
+
+use std::sync::Arc;
+
+use rusty_leveldb::{CompactionMode, MemEnv, Options, DB};
+
+fn inline_opts() -> Options {
+    Options {
+        env: Arc::new(MemEnv::new()),
+        compaction_mode: CompactionMode::Inline,
+        ..Options::default()
+    }
+}
+
+/// Opens a database with `opt`, then writes, flushes and reads back a key.
+fn assert_usable(opt: Options) {
+    let db = DB::open("db", opt).unwrap();
+    db.put(b"key", b"value").unwrap();
+    db.flush().unwrap();
+    assert_eq!(db.get(b"key").as_deref(), Some(&b"value"[..]));
+}
+
+#[test]
+fn open_with_max_open_files_below_reserved_count() {
+    assert_usable(Options {
+        max_open_files: 5,
+        ..inline_opts()
+    });
+}
+
+#[test]
+fn open_with_max_open_files_equal_to_reserved_count() {
+    assert_usable(Options {
+        max_open_files: 10,
+        ..inline_opts()
+    });
+}
