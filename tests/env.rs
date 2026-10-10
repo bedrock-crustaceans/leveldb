@@ -18,14 +18,25 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "fs")]
+use rusty_leveldb::PosixDiskEnv;
 use rusty_leveldb::env::Env;
-use rusty_leveldb::{DB, MemEnv, Options, PosixDiskEnv, StatusCode};
+use rusty_leveldb::{DB, MemEnv, Options, StatusCode};
 
-/// Runs `f` against a fresh `MemEnv` and a `PosixDiskEnv`, each with an empty directory to work
-/// in. `f` gets a label for assertion messages.
+/// Runs `f` against a fresh `MemEnv` and, with the `fs` feature, a `PosixDiskEnv`, each with an
+/// empty directory to work in. `f` gets a label for assertion messages.
+// `test` only names the disk directory.
+#[cfg_attr(not(feature = "fs"), allow(unused_variables))]
 fn for_each_env(test: &str, f: impl Fn(&str, &dyn Env, &Path)) {
     f("mem", &MemEnv::new(), Path::new("/dir"));
 
+    #[cfg(feature = "fs")]
+    disk_env_run(test, &f);
+}
+
+/// The `PosixDiskEnv` half of [`for_each_env`], in a fresh temporary directory.
+#[cfg(feature = "fs")]
+fn disk_env_run(test: &str, f: &impl Fn(&str, &dyn Env, &Path)) {
     let dir =
         std::env::temp_dir().join(format!("rusty-leveldb-env-{}-{}", test, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

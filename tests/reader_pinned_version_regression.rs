@@ -20,6 +20,8 @@
 //! `delete_obsolete_files` -- and finally drain the iterator, asserting every key/value from the
 //! iterator's snapshot is still readable and correct.
 
+#![cfg(feature = "fs")]
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 

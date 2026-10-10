@@ -41,11 +41,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
+#[cfg(feature = "fs")]
+use rusty_leveldb::PosixDiskEnv;
 use rusty_leveldb::compressor::SnappyCompressor;
 use rusty_leveldb::env::Env;
 use rusty_leveldb::{
     BloomPolicy, Cmp, CompactionMode, CompressorId, CompressorList, DB, DBIterator, FilterPolicy,
-    MemEnv, Options, PosixDiskEnv, StatusCode, WriteBatch,
+    MemEnv, Options, StatusCode, WriteBatch,
 };
 use std::cmp::Ordering;
 use support::SpecialEnv;
@@ -1157,6 +1159,7 @@ fn destroy_open_db() {
     assert!(!env.exists(Path::new(name)).unwrap_or(false));
 }
 
+#[cfg(feature = "fs")]
 #[test]
 fn destroy_empty_dir() {
     let dir = std::env::temp_dir().join(format!(

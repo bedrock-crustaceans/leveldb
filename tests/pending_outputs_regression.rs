@@ -16,6 +16,8 @@
 //! compactions with memtable flushes. Before the fix this panics on essentially every run; after
 //! the fix it completes cleanly.
 
+#![cfg(feature = "fs")]
+
 use std::path::PathBuf;
 
 use rusty_leveldb::{CompactionMode, DB, Options, WriteBatch};
