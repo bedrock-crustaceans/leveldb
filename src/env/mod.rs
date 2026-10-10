@@ -83,6 +83,7 @@ pub trait Env {
 
     fn delete(&self, _: &Path) -> Result<()>;
     fn mkdir(&self, _: &Path) -> Result<()>;
+    /// Removes the directory if it is empty; never deletes its contents.
     fn rmdir(&self, _: &Path) -> Result<()>;
     fn rename(&self, _: &Path, _: &Path) -> Result<()>;
 

@@ -173,7 +173,7 @@ impl Env for PosixDiskEnv {
         fs::create_dir_all(p).map_err(|e| map_err_with_name("mkdir", p, e))
     }
     fn rmdir(&self, p: &Path) -> Result<()> {
-        fs::remove_dir_all(p).map_err(|e| map_err_with_name("rmdir", p, e))
+        fs::remove_dir(p).map_err(|e| map_err_with_name("rmdir", p, e))
     }
     fn rename(&self, old: &Path, new: &Path) -> Result<()> {
         fs::rename(old, new).map_err(|e| map_err_with_name("rename", old, e))
@@ -298,6 +298,18 @@ mod tests {
     use std::convert::AsRef;
     use std::io::{Read, Write};
     use std::iter::FromIterator;
+
+    fn unique_temp_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "rusty-leveldb-{}-{}-{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
 
     #[test]
     fn test_files() {
@@ -442,7 +454,24 @@ mod tests {
             )
             .is_ok());
         assert_eq!(env.children(dirname).unwrap().len(), 1);
+        assert!(env.delete(&Path::new(d).join("f1.txt")).is_ok());
         assert!(env.rmdir(dirname).is_ok());
+    }
+
+    #[test]
+    fn test_rmdir_refuses_non_empty_dir() {
+        let env = PosixDiskEnv::new();
+        let dir = unique_temp_dir("rmdir-non-empty");
+        env.mkdir(&dir).unwrap();
+        let file = dir.join("f");
+        env.open_writable_file(&file).unwrap();
+
+        assert!(env.rmdir(&dir).is_err());
+        assert!(env.exists(&file).unwrap());
+
+        env.delete(&file).unwrap();
+        env.rmdir(&dir).unwrap();
+        assert!(!env.exists(&dir).unwrap());
     }
 
     // Ports of the reference Env test suite below.

@@ -2647,7 +2647,7 @@ fn lock_file_name(db: &Path) -> PathBuf {
 /// deletes all recognized database files (log
 /// files, table files, descriptor/manifest files, the CURRENT file, temp files, and info log
 /// files). The lock file is deleted last, after unlocking. Finally, the directory itself is
-/// removed.
+/// removed if that left it empty; files that don't belong to the database are kept.
 ///
 /// If the directory does not exist (i.e. `children()` fails), `Ok(())` is returned — there is
 /// nothing to destroy. If the lock cannot be acquired (another instance holds it), the lock
@@ -2688,8 +2688,8 @@ pub fn destroy_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
         // Files that don't parse as DB files are skipped (not deleted).
     }
 
-    // Unlock and delete the lock file, then remove the directory.
-    // Ignore errors from unlock/lock-delete/rmdir — the state is already gone.
+    // Unlock and delete the lock file, then remove the directory. Errors are ignored: the
+    // database's files are already gone, and rmdir fails by design when foreign files remain.
     let _ = env.unlock(lock);
     let _ = env.delete(&lockname);
     let _ = env.rmdir(dir);
@@ -4016,6 +4016,47 @@ mod tests {
             assert!(db.get(b"key2").is_none());
             assert!(db.get(b"key3").is_none());
         }
+    }
+
+    #[cfg(feature = "fs")]
+    #[test]
+    fn test_destroy_db_keeps_foreign_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-leveldb-destroy-foreign-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let opt = Options {
+            env: Arc::new(crate::env::disk_env::PosixDiskEnv::new()),
+            create_if_missing: true,
+            ..Options::default()
+        };
+        {
+            let db = DB::open(&dir, opt.clone()).unwrap();
+            db.put(b"key", b"val").unwrap();
+        }
+        std::fs::write(dir.join("notes.txt"), b"not ours").unwrap();
+        std::fs::create_dir(dir.join("subdir")).unwrap();
+        std::fs::write(dir.join("subdir").join("inner.txt"), b"not ours").unwrap();
+
+        destroy_db(&dir, opt.clone()).unwrap();
+
+        let mut left = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        left.sort();
+        assert_eq!(left, ["notes.txt", "subdir"]);
+        assert!(dir.join("subdir").join("inner.txt").exists());
+
+        std::fs::remove_file(dir.join("notes.txt")).unwrap();
+        std::fs::remove_file(dir.join("subdir").join("inner.txt")).unwrap();
+        std::fs::remove_dir(dir.join("subdir")).unwrap();
+        destroy_db(&dir, opt).unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]
