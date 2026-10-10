@@ -290,15 +290,36 @@ impl From<NewFile> for FileMetaData {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum FileType {
-    Log,
-    DBLock,
-    Table,
-    Descriptor,
+/// A file of a database directory, as [`parse_file_name`] recognises it from its name.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ParsedName {
+    /// A write-ahead log, `NNNNNN.log`.
+    Log(FileNum),
+    /// A table, `NNNNNN.ldb` or the legacy `NNNNNN.sst`.
+    Table(FileNum),
+    /// A temporary file, `NNNNNN.dbtmp`.
+    Temp(FileNum),
+    /// A MANIFEST, `MANIFEST-NNNNNN`.
+    Descriptor(FileNum),
+    /// `CURRENT`, naming the live MANIFEST.
     Current,
-    Temp,
+    /// `LOCK`.
+    Lock,
+    /// The informational log, `LOG` or `LOG.old`.
     InfoLog,
+}
+
+impl ParsedName {
+    /// The file's number, if its name has one.
+    pub fn number(self) -> Option<FileNum> {
+        match self {
+            ParsedName::Log(n)
+            | ParsedName::Table(n)
+            | ParsedName::Temp(n)
+            | ParsedName::Descriptor(n) => Some(n),
+            ParsedName::Current | ParsedName::Lock | ParsedName::InfoLog => None,
+        }
+    }
 }
 
 /// Parses a file number consisting solely of ASCII digits. Unlike `from_str_radix`, a leading
@@ -310,20 +331,20 @@ fn parse_file_number(s: &str) -> Option<FileNum> {
     s.parse().ok()
 }
 
-pub fn parse_file_name<P: AsRef<Path>>(ff: P) -> Result<(FileNum, FileType)> {
+pub fn parse_file_name<P: AsRef<Path>>(ff: P) -> Result<ParsedName> {
     let Some(f) = ff.as_ref().to_str() else {
         return err(StatusCode::InvalidArgument, "file name is not valid UTF-8");
     };
     if f == "CURRENT" {
-        return Ok((0, FileType::Current));
+        return Ok(ParsedName::Current);
     } else if f == "LOCK" {
-        return Ok((0, FileType::DBLock));
+        return Ok(ParsedName::Lock);
     } else if f == "LOG" || f == "LOG.old" {
-        return Ok((0, FileType::InfoLog));
+        return Ok(ParsedName::InfoLog);
     } else if f.starts_with("MANIFEST-") {
         if let Some(ix) = f.find('-') {
             if let Some(num) = parse_file_number(&f[ix + 1..]) {
-                return Ok((num, FileType::Descriptor));
+                return Ok(ParsedName::Descriptor(num));
             }
             return err(
                 StatusCode::InvalidArgument,
@@ -334,18 +355,15 @@ pub fn parse_file_name<P: AsRef<Path>>(ff: P) -> Result<(FileNum, FileType)> {
     } else if let Some(ix) = f.find('.') {
         // 00012345.log 00123.sst ...
         if let Some(num) = parse_file_number(&f[0..ix]) {
-            let typ = match &f[ix + 1..] {
-                "log" => FileType::Log,
-                "sst" | "ldb" => FileType::Table,
-                "dbtmp" => FileType::Temp,
-                _ => {
-                    return err(
-                        StatusCode::InvalidArgument,
-                        "unknown numbered file extension",
-                    )
-                }
+            return match &f[ix + 1..] {
+                "log" => Ok(ParsedName::Log(num)),
+                "sst" | "ldb" => Ok(ParsedName::Table(num)),
+                "dbtmp" => Ok(ParsedName::Temp(num)),
+                _ => err(
+                    StatusCode::InvalidArgument,
+                    "unknown numbered file extension",
+                ),
             };
-            return Ok((num, typ));
         }
         return err(
             StatusCode::InvalidArgument,
@@ -379,14 +397,14 @@ mod tests {
     #[test]
     fn test_types_parse_file_name() {
         for c in &[
-            ("CURRENT", (0, FileType::Current)),
-            ("LOCK", (0, FileType::DBLock)),
-            ("LOG", (0, FileType::InfoLog)),
-            ("LOG.old", (0, FileType::InfoLog)),
-            ("MANIFEST-01234", (1234, FileType::Descriptor)),
-            ("001122.sst", (1122, FileType::Table)),
-            ("001122.ldb", (1122, FileType::Table)),
-            ("001122.dbtmp", (1122, FileType::Temp)),
+            ("CURRENT", ParsedName::Current),
+            ("LOCK", ParsedName::Lock),
+            ("LOG", ParsedName::InfoLog),
+            ("LOG.old", ParsedName::InfoLog),
+            ("MANIFEST-01234", ParsedName::Descriptor(1234)),
+            ("001122.sst", ParsedName::Table(1122)),
+            ("001122.ldb", ParsedName::Table(1122)),
+            ("001122.dbtmp", ParsedName::Temp(1122)),
         ] {
             assert_eq!(parse_file_name(c.0).unwrap(), c.1);
         }
@@ -400,28 +418,22 @@ mod tests {
     #[test]
     fn test_cpp_port_filename_parse() {
         // Successful parses.
-        let cases: &[(&str, u64, FileType)] = &[
-            ("100.log", 100, FileType::Log),
-            ("0.log", 0, FileType::Log),
-            ("0.sst", 0, FileType::Table),
-            ("0.ldb", 0, FileType::Table),
-            ("CURRENT", 0, FileType::Current),
-            ("LOCK", 0, FileType::DBLock),
-            ("MANIFEST-2", 2, FileType::Descriptor),
-            ("MANIFEST-7", 7, FileType::Descriptor),
-            ("LOG", 0, FileType::InfoLog),
-            ("LOG.old", 0, FileType::InfoLog),
-            (
-                "18446744073709551615.log",
-                18446744073709551615u64,
-                FileType::Log,
-            ),
+        let cases: &[(&str, ParsedName)] = &[
+            ("100.log", ParsedName::Log(100)),
+            ("0.log", ParsedName::Log(0)),
+            ("0.sst", ParsedName::Table(0)),
+            ("0.ldb", ParsedName::Table(0)),
+            ("CURRENT", ParsedName::Current),
+            ("LOCK", ParsedName::Lock),
+            ("MANIFEST-2", ParsedName::Descriptor(2)),
+            ("MANIFEST-7", ParsedName::Descriptor(7)),
+            ("LOG", ParsedName::InfoLog),
+            ("LOG.old", ParsedName::InfoLog),
+            ("18446744073709551615.log", ParsedName::Log(u64::MAX)),
         ];
-        for (fname, num, typ) in cases {
-            let (n, t) =
-                parse_file_name(fname).unwrap_or_else(|_| panic!("failed to parse {fname}"));
-            assert_eq!(t, *typ, "type mismatch for {fname}");
-            assert_eq!(n, *num, "number mismatch for {fname}");
+        for (fname, parsed) in cases {
+            let p = parse_file_name(fname).unwrap_or_else(|_| panic!("failed to parse {fname}"));
+            assert_eq!(p, *parsed, "mismatch for {fname}");
         }
 
         // Errors.

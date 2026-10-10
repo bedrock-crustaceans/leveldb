@@ -27,7 +27,7 @@ use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::key_types::{parse_internal_key, InternalKey, LookupKey, ValueType};
 use crate::util::merging_iter::MergingIter;
 use crate::util::types::{
-    parse_file_name, share, FileNum, FileType, LdbIterator, Level, NewFile, PerLevel,
+    parse_file_name, share, FileNum, LdbIterator, Level, NewFile, ParsedName, PerLevel,
     SequenceNumber, Shared, L0_SLOWDOWN_WRITES_TRIGGER, L0_STOP_WRITES_TRIGGER,
     MAX_SEQUENCE_NUMBER,
 };
@@ -787,12 +787,15 @@ impl DBInner {
         let mut log_files = vec![];
 
         for file in &filenames {
-            if let Ok((num, typ)) = parse_file_name(file) {
+            let Ok(parsed) = parse_file_name(file) else {
+                continue;
+            };
+            if let Some(num) = parsed.number() {
                 expected.remove(&num);
-                if typ == FileType::Log && {
-                    let vs = self.vset.read();
-                    num >= vs.log_num || num == vs.prev_log_num
-                } {
+            }
+            if let ParsedName::Log(num) = parsed {
+                let vs = self.vset.read();
+                if num >= vs.log_num || num == vs.prev_log_num {
                     log_files.push(num);
                 }
             }
@@ -1001,41 +1004,26 @@ impl DBInner {
         let files = self.vset.write().live_files();
         let filenames = self.opt.env.children(Path::new(&self.path))?;
         for name in filenames {
-            if let Ok((num, typ)) = parse_file_name(&name) {
-                match typ {
-                    FileType::Log => {
-                        if num >= self.vset.read().log_num {
-                            continue;
-                        }
-                    }
-                    FileType::Descriptor => {
-                        if num >= self.vset.read().manifest_num {
-                            continue;
-                        }
-                    }
-                    FileType::Table => {
-                        if files.contains(&num) {
-                            continue;
-                        }
-                    }
-                    // NOTE: In this non-concurrent implementation, we likely never find temp
-                    // files.
-                    FileType::Temp => {
-                        if files.contains(&num) {
-                            continue;
-                        }
-                    }
-                    FileType::Current | FileType::DBLock | FileType::InfoLog => continue,
-                }
+            let Ok(parsed) = parse_file_name(&name) else {
+                continue;
+            };
+            let keep = match parsed {
+                ParsedName::Log(num) => num >= self.vset.read().log_num,
+                ParsedName::Descriptor(num) => num >= self.vset.read().manifest_num,
+                // NOTE: In this non-concurrent implementation, we likely never find temp files.
+                ParsedName::Table(num) | ParsedName::Temp(num) => files.contains(&num),
+                ParsedName::Current | ParsedName::Lock | ParsedName::InfoLog => true,
+            };
+            if keep {
+                continue;
+            }
 
-                // If we're here, delete this file.
-                if typ == FileType::Table {
-                    let _ = self.cache.evict(num);
-                }
-                log!(self.opt.log, "Deleting file type={:?} num={}", typ, num);
-                if let Err(e) = self.opt.env.delete(&self.path.join(&name)) {
-                    log!(self.opt.log, "Deleting file num={} failed: {}", num, e);
-                }
+            if let ParsedName::Table(num) = parsed {
+                let _ = self.cache.evict(num);
+            }
+            log!(self.opt.log, "Deleting file {:?}", parsed);
+            if let Err(e) = self.opt.env.delete(&self.path.join(&name)) {
+                log!(self.opt.log, "Deleting file {:?} failed: {}", parsed, e);
             }
         }
         Ok(())
@@ -3080,8 +3068,8 @@ pub fn destroy_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
 
     // Delete all recognized DB files except the lock file.
     for child in &children {
-        if let Ok((_num, typ)) = parse_file_name(child) {
-            if typ == FileType::DBLock {
+        if let Ok(parsed) = parse_file_name(child) {
+            if parsed == ParsedName::Lock {
                 // Lock file is deleted last.
                 continue;
             }
@@ -3144,22 +3132,20 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
     let mut next_file_number: FileNum = 1;
 
     for file in &filenames {
-        if let Ok((num, typ)) = parse_file_name(file) {
-            match typ {
-                FileType::Descriptor => {
-                    manifests.push(file.clone());
-                }
-                _ => {
-                    if num + 1 > next_file_number {
-                        next_file_number = num + 1;
-                    }
-                    match typ {
-                        FileType::Log => log_numbers.push(num),
-                        FileType::Table => table_numbers.push(num),
-                        _ => {} // Ignore other files
-                    }
-                }
-            }
+        let Ok(parsed) = parse_file_name(file) else {
+            continue;
+        };
+        if let ParsedName::Descriptor(_) = parsed {
+            manifests.push(file.clone());
+            continue;
+        }
+        if let Some(num) = parsed.number() {
+            next_file_number = next_file_number.max(num + 1);
+        }
+        match parsed {
+            ParsedName::Log(num) => log_numbers.push(num),
+            ParsedName::Table(num) => table_numbers.push(num),
+            _ => {} // Ignore other files
         }
     }
 
@@ -4492,7 +4478,7 @@ mod tests {
             .children(Path::new("db"))
             .unwrap()
             .into_iter()
-            .filter(|f| matches!(parse_file_name(f), Ok((_, FileType::Log))))
+            .filter(|f| matches!(parse_file_name(f), Ok(ParsedName::Log(_))))
             .max()
             .unwrap();
         prepend_empty_log_record(opt.env.as_ref(), &Path::new("db").join(wal));
@@ -4810,9 +4796,9 @@ mod tests {
 
         // Delete CURRENT and MANIFEST files to simulate a lost descriptor.
         for child in &children {
-            if let Ok((_, typ)) = parse_file_name(child) {
-                match typ {
-                    FileType::Current | FileType::Descriptor => {
+            if let Ok(parsed) = parse_file_name(child) {
+                match parsed {
+                    ParsedName::Current | ParsedName::Descriptor(_) => {
                         let _ = env.delete(&Path::new(dbname).join(child));
                     }
                     _ => {}
@@ -4872,7 +4858,7 @@ mod tests {
             .children(Path::new(dbname))
             .unwrap()
             .into_iter()
-            .filter(|f| matches!(parse_file_name(f), Ok((_, FileType::Log))))
+            .filter(|f| matches!(parse_file_name(f), Ok(ParsedName::Log(_))))
             .max()
             .unwrap();
         let wal = Path::new(dbname).join(wal);
@@ -4918,7 +4904,7 @@ mod tests {
             .unwrap()
             .iter()
             .filter(|c| c.extension().is_some_and(|e| e == "ldb"))
-            .map(|c| parse_file_name(c).unwrap().0)
+            .map(|c| parse_file_name(c).unwrap().number().unwrap())
             .collect();
         assert_eq!(ldb.len(), 1);
         let num = ldb[0];
@@ -4962,9 +4948,9 @@ mod tests {
                 .children(dbname)
                 .unwrap()
                 .into_iter()
-                .find(|c| matches!(parse_file_name(c), Ok((_, FileType::Table))))
+                .find(|c| matches!(parse_file_name(c), Ok(ParsedName::Table(_))))
                 .unwrap();
-            let num = parse_file_name(&table).unwrap().0;
+            let num = parse_file_name(&table).unwrap().number().unwrap();
             let path = dbname.join(&table);
             let mut contents = vec![];
             env.open_sequential_file(&path)
@@ -5692,11 +5678,7 @@ mod tests {
             .children(Path::new("flush_to_l0"))
             .unwrap()
             .into_iter()
-            .filter(|f| {
-                parse_file_name(f)
-                    .map(|(_, t)| t == FileType::Table)
-                    .unwrap_or(false)
-            })
+            .filter(|f| matches!(parse_file_name(f), Ok(ParsedName::Table(_))))
             .count();
         assert!(table_files >= 1, "flush did not produce an SSTable");
 
@@ -6105,19 +6087,17 @@ mod tests {
     // manifest/temp/CURRENT are covered in version_set.rs, table/legacy-sst in table_cache.rs.
     #[test]
     fn test_cpp_port_filename_construction_log_lock() {
-        use crate::util::types::parse_file_name;
+        use crate::util::types::{parse_file_name, ParsedName};
 
         let fname = log_file_name(Path::new("foo"), 192);
         assert_eq!(fname.parent().unwrap(), Path::new("foo"));
-        let (num, typ) = parse_file_name(fname.file_name().unwrap()).unwrap();
-        assert_eq!(num, 192);
-        assert_eq!(typ, crate::util::types::FileType::Log);
+        let parsed = parse_file_name(fname.file_name().unwrap()).unwrap();
+        assert_eq!(parsed, ParsedName::Log(192));
 
         let fname = lock_file_name(Path::new("foo"));
         assert_eq!(fname.parent().unwrap(), Path::new("foo"));
-        let (num, typ) = parse_file_name(fname.file_name().unwrap()).unwrap();
-        assert_eq!(num, 0);
-        assert_eq!(typ, crate::util::types::FileType::DBLock);
+        let parsed = parse_file_name(fname.file_name().unwrap()).unwrap();
+        assert_eq!(parsed, ParsedName::Lock);
     }
 }
 

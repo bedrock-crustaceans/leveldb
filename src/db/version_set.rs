@@ -12,7 +12,7 @@ use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::key_types::{parse_internal_key, InternalKey, UserKey};
 use crate::util::merging_iter::MergingIter;
 use crate::util::types::{
-    parse_file_name, share, FileMetaData, FileNum, FileType, LdbIterator, Level, PerLevel, Shared,
+    parse_file_name, share, FileMetaData, FileNum, LdbIterator, Level, ParsedName, PerLevel, Shared,
 };
 
 use std::cmp::Ordering;
@@ -808,10 +808,10 @@ impl VersionSet {
             return false;
         }
         // The original doesn't reuse manifests; we do.
-        if let Ok((num, typ)) = parse_file_name(current_manifest_base) {
-            if typ != FileType::Descriptor {
+        if let Ok(parsed) = parse_file_name(current_manifest_base) {
+            let ParsedName::Descriptor(num) = parsed else {
                 return false;
-            }
+            };
             if let Ok(size) = self.opt.env.size_of(Path::new(current_manifest_path)) {
                 if size >= self.opt.max_file_size {
                     return false;
@@ -2117,25 +2117,22 @@ mod tests {
     // table_cache.rs / db_impl.rs's own tests.
     #[test]
     fn test_cpp_port_filename_construction_manifest_temp_current() {
-        use crate::util::types::parse_file_name;
+        use crate::util::types::{parse_file_name, ParsedName};
 
         let fname = manifest_file_name("foo", 2);
         assert_eq!(fname.parent().unwrap(), Path::new("foo"));
-        let (num, typ) = parse_file_name(fname.file_name().unwrap()).unwrap();
-        assert_eq!(num, 2);
-        assert_eq!(typ, crate::util::types::FileType::Descriptor);
+        let parsed = parse_file_name(fname.file_name().unwrap()).unwrap();
+        assert_eq!(parsed, ParsedName::Descriptor(2));
 
         let fname = temp_file_name("tmp", 999);
         assert_eq!(fname.parent().unwrap(), Path::new("tmp"));
-        let (num, typ) = parse_file_name(fname.file_name().unwrap()).unwrap();
-        assert_eq!(num, 999);
-        assert_eq!(typ, crate::util::types::FileType::Temp);
+        let parsed = parse_file_name(fname.file_name().unwrap()).unwrap();
+        assert_eq!(parsed, ParsedName::Temp(999));
 
         let fname = current_file_name("foo");
         assert_eq!(fname.parent().unwrap(), Path::new("foo"));
-        let (num, typ) = parse_file_name(fname.file_name().unwrap()).unwrap();
-        assert_eq!(num, 0);
-        assert_eq!(typ, crate::util::types::FileType::Current);
+        let parsed = parse_file_name(fname.file_name().unwrap()).unwrap();
+        assert_eq!(parsed, ParsedName::Current);
     }
 
     #[test]
