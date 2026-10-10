@@ -16,6 +16,32 @@ I do care, however, about bug reports.
 
 Working fairly well. Please file an issue if you encounter problems.
 
+## Usage
+
+```rust
+use rusty_leveldb::DB;
+
+// Options::default() stores the database on disk instead.
+let db = DB::open("mydatabase", rusty_leveldb::in_memory()).unwrap();
+db.put(b"Hello", b"World").unwrap();
+assert_eq!(db.get(b"Hello").as_deref(), Some(&b"World"[..]));
+db.close().unwrap();
+```
+
+* `get` returns `None` for a failed read as well as a missing key; `get_into`
+  and `get_at` (at a snapshot) return the error.
+* `close` flushes the memtable and releases the database lock. Dropping the
+  handle releases the lock too, leaving unflushed writes in the log for the
+  next open.
+* `Options::compaction_mode` selects who compacts: a background thread (the
+  default, as in LevelDB), the writing thread (`Inline`), or the caller
+  (`Manual`, via `maybe_compact`, the time-bounded `compact_step` and
+  `compact_range`).
+* `get_property` reports LevelDB's `leveldb.num-files-at-level<N>`,
+  `leveldb.stats`, `leveldb.sstables` and `leveldb.approximate-memory-usage`.
+
+See the [crate documentation](https://docs.rs/rusty-leveldb) for more.
+
 ## Goals
 
 Some of the goals of this implementation are

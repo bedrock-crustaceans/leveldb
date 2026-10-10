@@ -1299,7 +1299,8 @@ impl DBInner {
         self.get_internal(snapshot.sequence(), key)
     }
 
-    /// get is a simplified version of get_at(), translating errors to None.
+    /// get reads the latest value for `key`. A read error (e.g. a corrupt block) is reported as
+    /// `None`, like a missing key; `get_into` and `get_at` return it instead.
     pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         let (seq, mem, imm, current) = {
             let core = self.core.lock();

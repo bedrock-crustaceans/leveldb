@@ -46,18 +46,21 @@ pub enum CompactionMode {
     Inline,
 
     /// No background thread is spawned and NO automatic level compaction is ever performed. The
-    /// user is fully in control: call [`DB::compact_range`] and/or [`DB::maybe_compact`] to drive
-    /// compaction. Memtable flushes still happen inline when the write path *must* rotate the
-    /// memtable (otherwise, once the memtable filled, writes could never proceed) — this is the
-    /// one piece of compaction that Manual mode cannot avoid.
+    /// user is fully in control: call [`DB::compact_range`], [`DB::maybe_compact`] and/or
+    /// [`DB::compact_step`] to drive compaction. Memtable flushes still happen inline when the
+    /// write path *must* rotate the memtable (otherwise, once the memtable filled, writes could
+    /// never proceed) — this is the one piece of compaction that Manual mode cannot avoid.
     ///
     /// IMPORTANT: the L0 slowdown/stop write throttles are DISABLED in this mode. L0 files grow
     /// **unbounded** until the user compacts. Reads remain correct at all times, but get slower as
     /// L0 accumulates (every L0 file may have to be consulted). It is the user's responsibility to
-    /// call [`DB::maybe_compact`] (or [`DB::compact_range`]) periodically to keep L0 in check.
+    /// compact periodically to keep L0 in check; [`DB::get_property`] with
+    /// `"leveldb.num-files-at-level0"` reports how many files it holds.
     ///
     /// [`DB::compact_range`]: crate::DBInner::compact_range
     /// [`DB::maybe_compact`]: crate::DBInner::maybe_compact
+    /// [`DB::compact_step`]: crate::DBInner::compact_step
+    /// [`DB::get_property`]: crate::DBInner::get_property
     Manual,
 }
 
