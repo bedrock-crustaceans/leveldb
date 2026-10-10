@@ -1262,17 +1262,16 @@ impl DBInner {
             }
         }
 
-        // Do the version lookup holding only this Version's *read* lock (shared): multiple
-        // concurrent readers may search it at once. The seek charge is atomic (charge_seek), so no
-        // Version write lock is taken across the I/O.
-        let (result, candidate) = {
-            let v = current.read();
-            // A read error (corrupt block, checksum mismatch, failed decompression) must propagate
-            // to the caller; only a miss or a deletion yields `None`. Swallowing the error here
-            // would turn undecodable data into a silent "key not found".
-            let (value, stats) = v.get(lkey.internal_key())?;
-            (value, crate::db::version::charge_seek(stats))
-        };
+        // The Version is read-locked only to pick the candidate tables, not while they are read: a
+        // reader parked on the lock across slow I/O would stall the Version's writers (a flush's
+        // log_and_apply, note_seek_compaction below), and every reader queued behind them.
+        // `current` keeps the Version, and so its files, alive until the search is done.
+        let lookup = current.read().lookup(lkey.internal_key());
+        // A read error (corrupt block, checksum mismatch, failed decompression) must propagate to
+        // the caller; only a miss or a deletion yields `None`. Swallowing the error here would turn
+        // undecodable data into a silent "key not found".
+        let (result, stats) = lookup.get(lkey.internal_key())?;
+        let candidate = crate::db::version::charge_seek(stats);
 
         // Rare path: a file's seek budget hit zero. Escalate to a brief Version *write* lock to
         // record the seek-compaction candidate, then take the core lock briefly to schedule a

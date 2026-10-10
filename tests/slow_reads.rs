@@ -201,3 +201,51 @@ fn slow_table_open_does_not_block_reads_of_other_tables() {
         "get(zzz) waited for another table's open"
     );
 }
+
+/// A flush installs a new version, which must not wait for a reader of the current one.
+#[test]
+fn slow_read_does_not_block_flush() {
+    let (env, gate) = gated_env();
+    let db = open(&env);
+    two_tables(&db);
+
+    let (slow_db, other_db) = (db.clone(), db.clone());
+    let flushed = while_slow_read_blocked(
+        &gate,
+        move || assert_eq!(slow_db.get(b"aaa"), Some(b"1".to_vec())),
+        move || {
+            other_db.put(b"mmm", b"3").unwrap();
+            other_db.flush()
+        },
+    );
+    assert!(flushed.is_some(), "flush waited for a table read");
+    flushed.unwrap().unwrap();
+}
+
+/// Marking a seek-compaction candidate write-locks the current version, which must not wait for a
+/// reader of it (and, while waiting, hold up every later reader).
+#[test]
+fn slow_read_does_not_block_seek_compaction() {
+    let (env, gate) = gated_env();
+    let db = open(&env);
+    // The newer table spans "b" without holding it, so every get(b) reads it first, misses, and
+    // charges it a seek.
+    db.put(b"b", b"old").unwrap();
+    db.flush().unwrap();
+    db.put(b"a", b"new").unwrap();
+    db.put(b"c", b"new").unwrap();
+    db.flush().unwrap();
+
+    let (slow_db, other_db) = (db.clone(), db.clone());
+    let done = while_slow_read_blocked(
+        &gate,
+        move || assert_eq!(slow_db.get(b"b"), Some(b"old".to_vec())),
+        move || {
+            // A table's seek budget is at least 100, so this exhausts it.
+            for _ in 0..200 {
+                assert_eq!(other_db.get(b"b"), Some(b"old".to_vec()));
+            }
+        },
+    );
+    assert!(done.is_some(), "seek charging waited for a table read");
+}

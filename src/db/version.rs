@@ -70,61 +70,21 @@ impl Version {
     }
 
     /// get returns the value for the specified key using the persistent tables contained in this
-    /// Version.
-    ///
-    /// The returned GetStats records the first file that was read if at least two files were
-    /// consulted, whether the key was found, deleted or missing. DBImpl::do_get charges that file
-    /// a seek, which is what drives seek-compaction.
+    /// Version; see `TableLookup::get`.
+    #[cfg(test)]
     pub fn get(&self, key: InternalKey<'_>) -> Result<(Option<Vec<u8>>, GetStats)> {
-        let levels = self.get_overlapping(key);
-        let ikey = key;
-        let ukey = parse_internal_key(ikey).2;
+        self.lookup(key).get(key)
+    }
 
-        let mut stats = GetStats {
-            file: None,
-            level: 0,
-        };
-        let mut first_file: Option<(FileMetaHandle, usize)> = None;
-
-        for (level, files) in levels.iter().enumerate() {
-            for f in files {
-                // The first file read is charged once a second file has to be consulted.
-                if stats.file.is_none() {
-                    if let Some((file, file_level)) = first_file.take() {
-                        stats = GetStats {
-                            file: Some(file),
-                            level: file_level,
-                        };
-                    } else {
-                        first_file = Some((f.clone(), level));
-                    }
-                }
-
-                // The table returns both key and value. Since lookups use InternalKey, the found
-                // entry's user key must be checked against the target (get() just returns the
-                // next-bigger key).
-                let f_num = f.read().num;
-                // A read error (corrupt block, checksum mismatch, failed decompression) must
-                // propagate; only a genuine miss (`Ok(None)`) continues the search, otherwise
-                // undecodable data would masquerade as an absent key.
-                if let Some((k, v)) = self.table_cache.get_table(f_num)?.get(ikey)? {
-                    // No need to check the sequence number; get() will not return an entry with a
-                    // higher sequence number than the one in the supplied key.
-                    let (typ, _, foundkey) = parse_internal_key(&k);
-                    if typ == ValueType::TypeValue
-                        && self.user_cmp.cmp(foundkey, ukey) == Ordering::Equal
-                    {
-                        return Ok((Some(v), stats));
-                    } else if typ == ValueType::TypeDeletion
-                        && self.user_cmp.cmp(foundkey, ukey) == Ordering::Equal
-                    {
-                        // The key itself has been deleted; stop looking.
-                        return Ok((None, stats));
-                    }
-                }
-            }
+    /// lookup captures the tables that may hold `key`, so that they can be searched without
+    /// borrowing (or locking) this Version. The caller must keep the Version alive until the
+    /// search is done, or its files may be deleted as obsolete.
+    pub fn lookup(&self, key: InternalKey<'_>) -> TableLookup {
+        TableLookup {
+            levels: self.get_overlapping(key),
+            table_cache: self.table_cache.clone(),
+            user_cmp: self.user_cmp.clone(),
         }
-        Ok((None, stats))
     }
 
     /// get_overlapping returns the files overlapping key in each level.
@@ -281,9 +241,8 @@ impl Version {
     /// compaction candidates. It returns true if a compaction makes sense.
     ///
     /// This is the `&mut self` convenience path (used by tests). The concurrent-read path in
-    /// DBImpl::get_internal instead calls the free `charge_seek` under a Version *read* lock (the
-    /// atomic decrement needs no write lock) and only escalates to `note_seek_compaction` under a
-    /// write lock when a candidate actually appears.
+    /// DBInner::do_get instead calls the free `charge_seek`, which takes no Version lock, and only
+    /// escalates to `note_seek_compaction` under a write lock when a candidate actually appears.
     pub fn update_stats(&mut self, stats: GetStats) -> bool {
         if let Some((file, level)) = charge_seek(stats) {
             return self.note_seek_compaction(file, level);
@@ -456,11 +415,75 @@ impl Version {
     }
 }
 
+/// The tables a point lookup must consult, captured from a Version by `Version::lookup`.
+pub struct TableLookup {
+    levels: [Vec<FileMetaHandle>; NUM_LEVELS],
+    table_cache: Arc<TableCache>,
+    user_cmp: Arc<dyn Cmp + Send + Sync>,
+}
+
+impl TableLookup {
+    /// get searches the captured tables for `key`.
+    ///
+    /// The returned GetStats records the first file that was read if at least two files were
+    /// consulted, whether the key was found, deleted or missing. DBImpl::do_get charges that file
+    /// a seek, which is what drives seek-compaction.
+    pub fn get(&self, key: InternalKey<'_>) -> Result<(Option<Vec<u8>>, GetStats)> {
+        let ikey = key;
+        let ukey = parse_internal_key(ikey).2;
+
+        let mut stats = GetStats {
+            file: None,
+            level: 0,
+        };
+        let mut first_file: Option<(FileMetaHandle, usize)> = None;
+
+        for (level, files) in self.levels.iter().enumerate() {
+            for f in files {
+                // The first file read is charged once a second file has to be consulted.
+                if stats.file.is_none() {
+                    if let Some((file, file_level)) = first_file.take() {
+                        stats = GetStats {
+                            file: Some(file),
+                            level: file_level,
+                        };
+                    } else {
+                        first_file = Some((f.clone(), level));
+                    }
+                }
+
+                // The table returns both key and value. Since lookups use InternalKey, the found
+                // entry's user key must be checked against the target (get() just returns the
+                // next-bigger key).
+                let f_num = f.read().num;
+                // A read error (corrupt block, checksum mismatch, failed decompression) must
+                // propagate; only a genuine miss (`Ok(None)`) continues the search, otherwise
+                // undecodable data would masquerade as an absent key.
+                if let Some((k, v)) = self.table_cache.get_table(f_num)?.get(ikey)? {
+                    // No need to check the sequence number; get() will not return an entry with a
+                    // higher sequence number than the one in the supplied key.
+                    let (typ, _, foundkey) = parse_internal_key(&k);
+                    if typ == ValueType::TypeValue
+                        && self.user_cmp.cmp(foundkey, ukey) == Ordering::Equal
+                    {
+                        return Ok((Some(v), stats));
+                    } else if typ == ValueType::TypeDeletion
+                        && self.user_cmp.cmp(foundkey, ukey) == Ordering::Equal
+                    {
+                        // The key itself has been deleted; stop looking.
+                        return Ok((None, stats));
+                    }
+                }
+            }
+        }
+        Ok((None, stats))
+    }
+}
+
 /// charge_seek atomically charges the seek recorded in `stats` against the file it points at: it
 /// decrements the file's seek budget first, then tests whether the budget has hit zero. The
 /// decrement is done through a shared reference (the FileMetaHandle read lock + the `AtomicUsize`),
-/// so it can run while a concurrent reader holds only the Version's *read* lock during
-/// table-cache/disk I/O -- no Version write lock is taken here.
+/// so it needs no lock on the Version.
 ///
 /// NOTE: the decrement is guarded to fire only while the budget is `> 0`, since `allowed_seeks` is
 /// unsigned and must not underflow. `fetch_update` returns Err when the closure yields None
