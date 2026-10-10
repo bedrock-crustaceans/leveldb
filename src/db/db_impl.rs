@@ -702,7 +702,7 @@ impl DBInner {
         let mut dropped_any = false;
 
         loop {
-            // read() returns Ok(None) for a clean EOF (including a writer that crashed mid-record,
+            // read() returns Ok(false) for a clean EOF (including a writer that crashed mid-record,
             // treated as a clean truncation), and Err only for a genuine read error. In-log
             // corruption is skipped by the reader and handled by report_log_corruption.
             //
@@ -714,11 +714,11 @@ impl DBInner {
                 dropped_any = true;
                 self.report_log_corruption(&filename, dropped.bytes, dropped.reason)?;
             }
-            let Some(len) = read? else {
+            if !read? {
                 break;
-            };
+            }
             if let Err(e) = batch.set_contents(&scratch) {
-                self.report_log_corruption(&filename, len, e)?;
+                self.report_log_corruption(&filename, scratch.len(), e)?;
                 continue;
             }
             // The batch bytes come straight off disk and may be corrupt. A malformed batch
@@ -3173,8 +3173,8 @@ fn convert_log_to_table(
             );
         }
         match read {
-            Ok(None) => break,
-            Ok(Some(_)) => {}
+            Ok(false) => break,
+            Ok(true) => {}
             Err(e) => {
                 log!(
                     opt.log,
@@ -3602,7 +3602,7 @@ mod tests {
             let mut reader = LogReader::new(env.open_sequential_file(&manifest).unwrap(), true);
             let mut names = vec![];
             let mut record = vec![];
-            while reader.read(&mut record).unwrap().is_some() {
+            while reader.read(&mut record).unwrap() {
                 let edit = VersionEdit::decode_from(&record).unwrap();
                 names.extend(edit.comparator_name().map(str::to_string));
             }

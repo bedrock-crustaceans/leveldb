@@ -709,7 +709,7 @@ impl VersionSet {
                 if let Some(dropped) = logreader.take_dropped().into_iter().next() {
                     return Err(dropped.reason.annotate(descfilename.display().to_string()));
                 }
-                if read.is_none() {
+                if !read {
                     break;
                 }
                 let edit = VersionEdit::decode_from(&buf)?;
