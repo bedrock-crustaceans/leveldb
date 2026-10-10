@@ -210,7 +210,10 @@ impl VersionEdit {
         let mut reader = src;
         let mut ve = VersionEdit::new();
 
-        while let Ok(tag) = reader.read_varint::<u32>() {
+        while !reader.is_empty() {
+            let Ok(tag) = reader.read_varint::<u32>() else {
+                return err(StatusCode::Corruption, "Invalid tag");
+            };
             if let Some(tag) = tag_to_enum(tag) {
                 match tag {
                     EditTag::Comparator => {
@@ -459,6 +462,24 @@ mod tests {
         edit.set_next_file(K_BIG + 200);
         edit.set_last_seq(K_BIG + 1000);
         test_encode_decode(&edit);
+    }
+
+    #[test]
+    fn test_version_edit_decode_rejects_truncated_tag() {
+        // 0x80 is a varint continuation byte with nothing following it.
+        let e = VersionEdit::decode_from(&[0x80])
+            .err()
+            .expect("decode must fail");
+        assert_eq!(e.code, StatusCode::Corruption);
+
+        let mut ve = VersionEdit::new();
+        ve.set_log_num(5);
+        let mut encoded = ve.encode();
+        encoded.push(0x80);
+        let e = VersionEdit::decode_from(&encoded)
+            .err()
+            .expect("decode must fail");
+        assert_eq!(e.code, StatusCode::Corruption);
     }
 
     #[test]
