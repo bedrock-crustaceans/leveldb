@@ -9,8 +9,12 @@
 //!     fault-injecting env; NewFileErrorDuringWrite and
 //!     CompactionInputErrorParanoid are NOT ported -- see the report.
 //!   * `Property("leveldb.num-files-at-level N")` -> `get_property`.
+//!   * C++ reads skip block checksums by default (`ReadOptions`), compactions
+//!     included unless `paranoid_checks` is set; ours verify them unless
+//!     `verify_checksums` is off. Ports whose bounds depend on reading through
+//!     a corrupt block (TableFile, CompactionInputError) turn it off.
 //!   * Survivor-count bounds: our port lands exactly where C++ does -- the
-//!     table-corruption cases (Check(90,99)->95, Check(95,99)->98) and even the
+//!     table-corruption cases (Check(90,99)->99, Check(95,99)->98) and even the
 //!     WAL-corruption `Recovery` case (Check(36,36)->36) match, since we share
 //!     the 32KiB WAL block layout and the same block-skip recovery behaviour.
 //!     All bounds are kept verbatim from the C++ test.
@@ -372,14 +376,17 @@ fn corrupted_descriptor_last_record() {
 
 #[test]
 fn table_file() {
-    let c = Corrupter::new();
+    let mut c = Corrupter::new();
+    // C++ Check() reads with default ReadOptions, which skip block checksums;
+    // with them verified, iteration stops at the corrupt block instead.
+    c.opts.verify_checksums = false;
+    c.reopen();
     c.build(100);
     c.compact_mem();
     c.compact_all();
 
     c.corrupt(FileType::Table, 100, 1);
-    // Matches the C++ Check(90, 99): a single-byte table corruption degrades
-    // one block, losing a handful of keys.
+    // Matches the C++ Check(90, 99): the flipped byte garbles one value.
     c.check(90, 99);
 }
 
@@ -405,7 +412,11 @@ fn table_file_repair() {
 
 #[test]
 fn compaction_input_error() {
-    let c = Corrupter::new();
+    let mut c = Corrupter::new();
+    // As in table_file: C++ reads, compactions included, skip block checksums
+    // unless paranoid_checks is set, so the corruption only garbles a value.
+    c.opts.verify_checksums = false;
+    c.reopen();
     c.build(10);
     c.compact_mem();
     // The flushed table is pushed down to the deepest level a memtable flush may reach.

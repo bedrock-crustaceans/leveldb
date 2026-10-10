@@ -90,11 +90,11 @@ pub trait LdbIterator {
 
     // default implementations.
 
-    /// Returns the first error this iterator hit reading its source (e.g. a corrupt block or an
-    /// unreadable table), if any. The error is sticky: it is still reported after `reset()` and
-    /// seeks. Running out of entries therefore does not mean the data is exhausted: callers must
-    /// check `status()` to tell a complete scan apart from one that missed data. Mirrors LevelDB's
-    /// `Iterator::status()`.
+    /// Returns the error that stopped this iterator, if any. An iterator that cannot read its
+    /// source (e.g. a corrupt block or an unreadable table) becomes `!valid()` at that point and
+    /// stays stopped, reporting the error here, even across `reset()` and seeks. `!valid()` alone
+    /// therefore does not mean the data is exhausted: callers must check `status()` to tell the
+    /// end of the data apart from a failure. Mirrors LevelDB's `Iterator::status()`.
     ///
     /// The default is for iterators over in-memory data, which cannot fail.
     fn status(&self) -> Result<()> {

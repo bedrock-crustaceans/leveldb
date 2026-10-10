@@ -200,6 +200,17 @@ impl Table {
             index_block: self.indexblock.iter(),
             table: self.clone(),
             err: None,
+            skip_unreadable_blocks: false,
+        }
+    }
+
+    /// Like `iter`, but steps over data blocks that cannot be read instead of stopping at the
+    /// first one, as LevelDB's TwoLevelIterator does; `status()` still reports the first error.
+    /// Only meant for salvaging what is left of a damaged table.
+    pub fn salvage_iter(&self) -> TableIterator {
+        TableIterator {
+            skip_unreadable_blocks: true,
+            ..self.iter()
         }
     }
 
@@ -284,9 +295,13 @@ pub struct TableIterator {
     current_block: Option<BlockIter>,
     current_block_off: usize,
     index_block: BlockIter,
-    /// The first error hit reading a data block. As in LevelDB's TwoLevelIterator, the iterator
-    /// carries on with the next block.
+    /// The first error hit reading a data block. Unlike LevelDB's TwoLevelIterator, which records
+    /// it but carries on with the next block, the iterator stops there for good (unless
+    /// `skip_unreadable_blocks`): the entries after it would otherwise be presented as if nothing
+    /// were missing.
     err: Option<Status>,
+    /// Set for `Table::salvage_iter`: record the first error but move on to the next block.
+    skip_unreadable_blocks: bool,
 }
 
 impl TableIterator {
@@ -326,6 +341,11 @@ impl TableIterator {
         self.err.get_or_insert(e);
     }
 
+    // Whether an error has ended the iteration.
+    fn stopped(&self) -> bool {
+        self.err.is_some() && !self.skip_unreadable_blocks
+    }
+
     // Drops the current data block, recording the error it stopped at, if any (LevelDB's
     // SetDataIterator).
     fn release_block(&mut self) {
@@ -335,11 +355,14 @@ impl TableIterator {
     }
 
     // Moves to the first entry of the next data block that has one (LevelDB's
-    // SkipEmptyDataBlocksForward). Blocks that fail to load are skipped, and their error recorded;
-    // the iterator is reset once the index is exhausted.
+    // SkipEmptyDataBlocksForward). The iterator is reset once the index is exhausted, and stops at
+    // a block that cannot be read.
     fn skip_empty_blocks_forward(&mut self) {
         while !self.valid() {
             self.release_block();
+            if self.stopped() {
+                return;
+            }
             match self.skip_to_next_entry() {
                 Ok(true) => {
                     self.current_block.as_mut().unwrap().advance();
@@ -354,11 +377,14 @@ impl TableIterator {
     }
 
     // Moves to the last entry of the previous data block that has one (LevelDB's
-    // SkipEmptyDataBlocksBackward). Blocks that fail to load are skipped, and their error
-    // recorded; the iterator is reset once the start of the index is passed.
+    // SkipEmptyDataBlocksBackward). The iterator is reset once the start of the index is passed,
+    // and stops at a block that cannot be read.
     fn skip_empty_blocks_backward(&mut self) {
         while !self.valid() {
             self.release_block();
+            if self.stopped() {
+                return;
+            }
             if !self.index_block.prev() {
                 self.reset();
                 return;
@@ -392,6 +418,9 @@ impl LdbIterator for TableIterator {
     // A call to valid() after seeking is necessary to ensure that the seek worked (e.g., no error
     // while reading from disk)
     fn seek(&mut self, to: &[u8]) {
+        if self.stopped() {
+            return;
+        }
         self.release_block();
         self.index_block.seek(to);
 
@@ -443,6 +472,9 @@ impl LdbIterator for TableIterator {
     }
 
     fn seek_to_last(&mut self) {
+        if self.stopped() {
+            return;
+        }
         self.release_block();
         self.index_block.seek_to_last();
         if !self.index_block.valid() {
@@ -956,6 +988,11 @@ mod tests {
         );
     }
 
+    fn assert_stopped(iter: &TableIterator) {
+        assert!(!iter.valid());
+        assert_corruption(iter);
+    }
+
     fn assert_corruption(iter: &TableIterator) {
         let e = iter
             .status()
@@ -963,10 +1000,10 @@ mod tests {
         assert_eq!(e.code, error::StatusCode::Corruption, "{e}");
     }
 
-    // Iteration in either direction skips a data block that cannot be read, as LevelDB does, but
-    // reports it.
+    // An unreadable data block stops iteration with an error instead of being skipped: a caller
+    // must be able to tell a table it read completely from one it did not.
     #[test]
-    fn test_table_iterator_skips_and_reports_unreadable_block() {
+    fn test_table_iterator_stops_at_unreadable_block() {
         // build_data() makes three data blocks; the second one holds "bsr".."xzz".
         let (src, size) = build_table_with_corrupt_block(1);
         let bc = share(Cache::new(128));
@@ -974,18 +1011,40 @@ mod tests {
 
         let mut iter = table.iter();
         let keys: Vec<_> = LdbIteratorIter::wrap(&mut iter).map(|(k, _)| k).collect();
-        assert_eq!(keys, vec![&b"abc"[..], b"abd", b"bcd", b"zzz"]);
-        assert_corruption(&iter);
+        assert_eq!(keys, vec![&b"abc"[..], b"abd", b"bcd"]);
+        assert_stopped(&iter);
+
+        // The error is sticky: restarting or seeking around the bad block does not hide it.
+        iter.seek_to_first();
+        assert_stopped(&iter);
+        iter.seek(b"zzz");
+        assert_stopped(&iter);
+        iter.seek_to_last();
+        assert_stopped(&iter);
+
+        // Seeking into the bad block stops there too.
+        let mut iter = table.iter();
+        iter.seek(b"bsr");
+        assert_stopped(&iter);
+
+        // A seek that never touches it is fine.
+        let mut iter = table.iter();
+        iter.seek(b"abd");
+        assert_eq!(current_key_val(&iter).unwrap().0, b"abd");
+        assert!(iter.status().is_ok());
+    }
+
+    #[test]
+    fn test_table_iterator_backward_stops_at_unreadable_block() {
+        let (src, size) = build_table_with_corrupt_block(1);
+        let bc = share(Cache::new(128));
+        let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
 
         let mut iter = table.iter();
         iter.seek_to_last();
-        let mut keys = vec![current_key_val(&iter).unwrap().0];
-        assert!(iter.status().is_ok());
-        while iter.prev() {
-            keys.push(current_key_val(&iter).unwrap().0);
-        }
-        assert_eq!(keys, vec![&b"zzz"[..], b"bcd", b"abd", b"abc"]);
-        assert_corruption(&iter);
+        assert_eq!(current_key_val(&iter).unwrap().0, b"zzz");
+        assert!(!iter.prev());
+        assert_stopped(&iter);
 
         // The last data block holds only "zzz".
         let (src, size) = build_table_with_corrupt_block(2);
@@ -994,17 +1053,35 @@ mod tests {
 
         let mut iter = table.iter();
         iter.seek_to_last();
-        assert_eq!(
-            current_key_val(&iter).map(|(k, _)| k),
-            Some(b"xzz".to_vec())
-        );
+        assert_stopped(&iter);
+    }
+
+    // A salvaging iterator steps over an unreadable block in either direction but reports it.
+    #[test]
+    fn test_table_salvage_iter_skips_unreadable_block() {
+        let (src, size) = build_table_with_corrupt_block(1);
+        let bc = share(Cache::new(128));
+        let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
+
+        let mut iter = table.salvage_iter();
+        let keys: Vec<_> = LdbIteratorIter::wrap(&mut iter).map(|(k, _)| k).collect();
+        assert_eq!(keys, vec![&b"abc"[..], b"abd", b"bcd", b"zzz"]);
+        assert_corruption(&iter);
+
+        let mut iter = table.salvage_iter();
+        iter.seek_to_last();
+        let mut keys = vec![current_key_val(&iter).unwrap().0];
+        while iter.prev() {
+            keys.push(current_key_val(&iter).unwrap().0);
+        }
+        assert_eq!(keys, vec![&b"zzz"[..], b"bcd", b"abd", b"abc"]);
         assert_corruption(&iter);
     }
 
-    // A data block that passes its checksum but holds a corrupt entry is reported like an
+    // A data block that passes its checksum but holds a corrupt entry stops the iterator like an
     // unreadable one.
     #[test]
-    fn test_table_iterator_reports_bad_entry() {
+    fn test_table_iterator_stops_at_bad_entry() {
         let mut opt = options::for_test();
         opt.block_restart_interval = 2;
         opt.block_size = 32;
@@ -1032,8 +1109,7 @@ mod tests {
 
         let table = Table::new_raw(opt, share(Cache::new(128)), wrap_buffer(src), size).unwrap();
         let mut iter = table.iter();
-        let keys: Vec<_> = LdbIteratorIter::wrap(&mut iter).map(|(k, _)| k).collect();
-        assert_eq!(keys, vec![&b"bsr"[..], b"xyz", b"xzz", b"zzz"]);
+        assert!(!iter.advance());
         let e = iter.status().unwrap_err();
         assert!(e.err.contains("bad entry in block"), "{e}");
         assert!(table.get(b"abc").is_err());
@@ -1122,10 +1198,10 @@ mod tests {
         assert!(table.filters.is_some());
         assert_eq!(table.filters.as_ref().unwrap().num(), 1);
 
-        // The first block fails its checksum and is skipped.
+        // The first block fails its checksum, so the iterator stops before yielding anything.
         let mut iter = table.iter();
-        assert_eq!(LdbIteratorIter::wrap(&mut iter).count(), 4);
-        assert_corruption(&iter);
+        assert_eq!(LdbIteratorIter::wrap(&mut iter).count(), 0);
+        assert_stopped(&iter);
     }
 
     // verify_checksums (true by default) must detect a corrupted block; turning it off must skip

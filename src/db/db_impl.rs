@@ -3302,7 +3302,7 @@ fn scan_table(
 
     // Open the table through the cache and iterate.
     let tbl = cache.write().get_table(num)?;
-    let mut iter = tbl.iter();
+    let mut iter = tbl.salvage_iter();
 
     let mut entries: usize = 0;
     let mut smallest: Option<Vec<u8>> = None;
@@ -3372,7 +3372,7 @@ fn rebuild_table(
     let built = (|| -> Result<(usize, usize)> {
         let f = opt.env.open_writable_file(&copy)?;
         let mut builder = TableBuilder::new(opt.clone(), BufWriter::new(f));
-        let mut iter = tbl.iter();
+        let mut iter = tbl.salvage_iter();
         while let Some((k, v)) = iter.next() {
             builder.add(&k, &v)?;
         }
