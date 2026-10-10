@@ -5,7 +5,7 @@ use crate::util::types::{FileMetaData, FileNum, SequenceNumber};
 use integer_encoding::{VarIntReader, VarIntWriter};
 
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::Write;
 
 #[derive(PartialEq, Debug, Clone)]
 pub struct CompactionPointer {
@@ -39,21 +39,16 @@ fn tag_to_enum(t: u32) -> Option<EditTag> {
     }
 }
 
-fn read_length_prefixed<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
-    if let Ok(klen) = reader.read_varint() {
-        let mut keybuf = vec![0; klen];
-
-        if let Ok(l) = reader.read(&mut keybuf) {
-            if l != klen {
-                return err(StatusCode::IOError, "Couldn't read full key");
-            }
-            Ok(keybuf)
-        } else {
-            err(StatusCode::IOError, "Couldn't read key")
-        }
-    } else {
-        err(StatusCode::IOError, "Couldn't read key length")
+fn read_length_prefixed(reader: &mut &[u8]) -> Result<Vec<u8>> {
+    let Ok(len) = reader.read_varint::<usize>() else {
+        return err(StatusCode::IOError, "Couldn't read key length");
+    };
+    if len > reader.len() {
+        return err(StatusCode::Corruption, "Length prefix exceeds input");
     }
+    let (data, rest) = reader.split_at(len);
+    *reader = rest;
+    Ok(data.to_vec())
 }
 
 /// Manages changes to the set of managed SSTables and logfiles.
@@ -311,7 +306,10 @@ mod tests {
     use super::VersionEdit;
 
     use crate::util::cmp::{Cmp, DefaultCmp};
+    use crate::util::error::StatusCode;
     use crate::util::types::FileMetaData;
+
+    use integer_encoding::VarIntWriter;
 
     #[test]
     fn test_version_edit_encode_decode() {
@@ -449,5 +447,17 @@ mod tests {
         edit.set_next_file(K_BIG + 200);
         edit.set_last_seq(K_BIG + 1000);
         test_encode_decode(&edit);
+    }
+
+    #[test]
+    fn test_version_edit_decode_rejects_oversized_length_prefix() {
+        // A Comparator tag whose length prefix (2^63) far exceeds the remaining input.
+        let mut buf = vec![1u8];
+        buf.write_varint(1u64 << 63).unwrap();
+
+        let e = VersionEdit::decode_from(&buf)
+            .err()
+            .expect("decode must fail");
+        assert_eq!(e.code, StatusCode::Corruption);
     }
 }
