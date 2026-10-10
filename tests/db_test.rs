@@ -24,9 +24,11 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use rusty_leveldb::compressor::{NoneCompressor, SnappyCompressor};
 use rusty_leveldb::env::Env;
 use rusty_leveldb::{
-    Cmp, CompactionMode, DBIterator, FilterPolicy, LdbIterator, MemEnv, Options, DB,
+    Cmp, CompactionMode, CompressorId, CompressorList, DBIterator, FilterPolicy, LdbIterator,
+    MemEnv, Options, DB,
 };
 use std::cmp::Ordering;
 
@@ -847,6 +849,47 @@ fn db_open_options() {
     };
     let db = DB::open(name, opts).unwrap();
     drop(db);
+}
+
+// Not in C++: there the compressor is a fixed enum; here a block is decoded by the compressor
+// registered under its stored id, whatever `Options::compressor` writes new blocks with.
+#[test]
+fn reopen_with_different_compressor_reads_existing_tables() {
+    let env = Arc::new(MemEnv::new());
+    let name = "dbt_reopen_compressor";
+    let opts_with = |compressor: u8, list: CompressorList| Options {
+        env: env.clone(),
+        compressor,
+        compressor_list: Arc::new(list),
+        compaction_mode: CompactionMode::Inline,
+        ..Options::default()
+    };
+    let value = vec![b'x'; 1000];
+
+    let db = DB::open(
+        name,
+        opts_with(SnappyCompressor::ID, CompressorList::default()),
+    )
+    .unwrap();
+    db.put(b"key", &value).unwrap();
+    db.flush().unwrap();
+    drop(db);
+
+    // Without snappy registered the table cannot be read, so the block really is compressed.
+    let mut none_only = CompressorList::new();
+    none_only.set(NoneCompressor);
+    let db = DB::open(name, opts_with(NoneCompressor::ID, none_only)).unwrap();
+    let mut buf = b"stale".to_vec();
+    assert!(db.get_into(b"key", &mut buf).is_err());
+    assert!(buf.is_empty());
+    drop(db);
+
+    let db = DB::open(
+        name,
+        opts_with(NoneCompressor::ID, CompressorList::default()),
+    )
+    .unwrap();
+    assert_eq!(db.get(b"key"), Some(value));
 }
 
 #[test]
