@@ -21,7 +21,7 @@ crate-type = ["cdylib", "rlib"]
 crc32c = "0.6.8"
 integer-encoding = "3.0"
 parking_lot = "0.12"
-rand = "0.8.5"
+rand = "0.10"
 snap = "1.0"
 
 zstd = { optional = true, version = "0.13" }

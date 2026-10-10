@@ -28,7 +28,7 @@
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
-use rand::{Rng, SeedableRng};
+use rand::{Rng, RngExt, SeedableRng};
 
 use rusty_leveldb::{in_memory, WriteBatch, DB};
 
@@ -58,7 +58,7 @@ fn key_for(i: usize) -> Vec<u8> {
 }
 
 fn gen_value(rng: &mut impl Rng, len: usize) -> Vec<u8> {
-    (0..len).map(|_| rng.gen()).collect()
+    (0..len).map(|_| rng.random()).collect()
 }
 
 fn fresh_db() -> DB {
@@ -261,7 +261,7 @@ fn readrandom(c: &mut Criterion) {
     let mut rng = StdRng::seed_from_u64(23);
     c.bench_function("readrandom", |b| {
         b.iter_batched(
-            || rng.gen_range(0..READ_N),
+            || rng.random_range(0..READ_N),
             |i| {
                 criterion::black_box(db.get(&key_for(i)));
             },
@@ -276,7 +276,7 @@ fn readmissing(c: &mut Criterion) {
     c.bench_function("readmissing", |b| {
         b.iter_batched(
             // Keys beyond the filled range are guaranteed absent.
-            || rng.gen_range(READ_N..READ_N * 2),
+            || rng.random_range(READ_N..READ_N * 2),
             |i| {
                 criterion::black_box(db.get(&key_for(i)));
             },
@@ -292,7 +292,7 @@ fn readhot(c: &mut Criterion) {
     let mut rng = StdRng::seed_from_u64(31);
     c.bench_function("readhot", |b| {
         b.iter_batched(
-            || rng.gen_range(0..hot_range),
+            || rng.random_range(0..hot_range),
             |i| {
                 criterion::black_box(db.get(&key_for(i)));
             },
@@ -306,7 +306,7 @@ fn seekrandom(c: &mut Criterion) {
     let mut rng = StdRng::seed_from_u64(37);
     c.bench_function("seekrandom", |b| {
         b.iter_batched(
-            || key_for(rng.gen_range(0..READ_N)),
+            || key_for(rng.random_range(0..READ_N)),
             |key| {
                 let mut it = db.new_iter().expect("new_iter");
                 it.seek(&key);

@@ -176,7 +176,7 @@ pub fn test_iterator_matches_model<It: LdbIterator>(
     mut make_iter: impl FnMut() -> It,
     rnd: &mut crate::rand::rngs::StdRng,
 ) {
-    use crate::rand::RngCore;
+    use crate::rand::Rng;
 
     fn check_pos<It: LdbIterator>(
         it: &It,

@@ -1,5 +1,5 @@
 use crate::rand::rngs::StdRng;
-use crate::rand::{RngCore, SeedableRng};
+use crate::rand::{Rng, SeedableRng};
 use crate::util::cmp::Cmp;
 use crate::util::types::LdbIterator;
 

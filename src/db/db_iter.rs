@@ -13,9 +13,8 @@ use std::iter::FusedIterator;
 use std::mem;
 use std::sync::{Arc, Weak};
 
-use rand::Rng;
-
-const READ_BYTES_PERIOD: isize = 1 << 20;
+// An `i32` because `rand` (0.9+) does not sample the platform-dependent `isize`.
+const READ_BYTES_PERIOD: i32 = 1 << 20;
 
 /// Where a `DBIterator` is.
 enum State {
@@ -499,7 +498,8 @@ impl fmt::Debug for DBIterator {
 }
 
 fn random_period() -> isize {
-    rand::thread_rng().gen_range(0..2 * READ_BYTES_PERIOD)
+    isize::try_from(rand::random_range(0..2 * READ_BYTES_PERIOD))
+        .expect("isize is at least 32 bits wide on every supported target")
 }
 
 #[cfg(test)]

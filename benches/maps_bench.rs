@@ -7,20 +7,20 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use criterion::{criterion_group, criterion_main, Criterion};
-use rand::Rng;
+use rand::{Rng, RngExt};
 
 use rusty_leveldb::__internal::SkipMap;
 use rusty_leveldb::DefaultCmp;
 
-fn gen_key_val<R: Rng>(gen: &mut R, keylen: usize, vallen: usize) -> (Vec<u8>, Vec<u8>) {
+fn gen_key_val<R: Rng>(rng: &mut R, keylen: usize, vallen: usize) -> (Vec<u8>, Vec<u8>) {
     let mut key = Vec::with_capacity(keylen);
     let mut val = Vec::with_capacity(vallen);
 
     for _i in 0..keylen {
-        key.push(gen.gen_range(b'a'..=b'z'));
+        key.push(rng.random_range(b'a'..=b'z'));
     }
     for _i in 0..vallen {
-        val.push(gen.gen_range(b'a'..=b'z'));
+        val.push(rng.random_range(b'a'..=b'z'));
     }
     (key, val)
 }
@@ -35,22 +35,22 @@ fn insert_10<F: FnMut(Vec<u8>, Vec<u8>)>(mut insert: F, mut k: Vec<u8>, v: &[u8]
 }
 
 fn bench_gen_key_val(c: &mut Criterion) {
-    let mut gen = rand::thread_rng();
+    let mut rng = rand::rng();
     c.bench_function("gen_key_val", |b| {
         b.iter(|| {
-            let (k, _v) = gen_key_val(&mut gen, 10, 10);
+            let (k, _v) = gen_key_val(&mut rng, 10, 10);
             criterion::black_box(k.len());
         });
     });
 }
 
 fn bench_skipmap_insert(c: &mut Criterion) {
-    let mut gen = rand::thread_rng();
+    let mut rng = rand::rng();
     let skm = SkipMap::new(Arc::new(DefaultCmp));
 
     c.bench_function("skipmap_insert_10", |b| {
         b.iter(|| {
-            let (k, v) = gen_key_val(&mut gen, 10, 10);
+            let (k, v) = gen_key_val(&mut rng, 10, 10);
             insert_10(
                 |k, v| {
                     let _ = skm.insert(k, v);
@@ -63,12 +63,12 @@ fn bench_skipmap_insert(c: &mut Criterion) {
 }
 
 fn bench_hashmap_insert(c: &mut Criterion) {
-    let mut gen = rand::thread_rng();
+    let mut rng = rand::rng();
     let mut hm = HashMap::new();
 
     c.bench_function("hashmap_insert_10", |b| {
         b.iter(|| {
-            let (k, v) = gen_key_val(&mut gen, 10, 10);
+            let (k, v) = gen_key_val(&mut rng, 10, 10);
             insert_10(
                 |k, v| {
                     hm.insert(k, v);
@@ -81,12 +81,12 @@ fn bench_hashmap_insert(c: &mut Criterion) {
 }
 
 fn bench_btree_insert(c: &mut Criterion) {
-    let mut gen = rand::thread_rng();
+    let mut rng = rand::rng();
     let mut btm = BTreeMap::new();
 
     c.bench_function("btreemap_insert_10", |b| {
         b.iter(|| {
-            let (k, v) = gen_key_val(&mut gen, 10, 10);
+            let (k, v) = gen_key_val(&mut rng, 10, 10);
             insert_10(
                 |k, v| {
                     btm.insert(k, v);
@@ -101,7 +101,7 @@ fn bench_btree_insert(c: &mut Criterion) {
 /// Compare `SkipMap` vs. `HashMap` vs. `BTreeMap` lookups on a pre-populated map of `N` entries.
 fn bench_lookup(c: &mut Criterion) {
     const N: usize = 10_000;
-    let mut gen = rand::thread_rng();
+    let mut rng = rand::rng();
 
     let skm = SkipMap::new(Arc::new(DefaultCmp));
     let mut hm = HashMap::new();
@@ -109,7 +109,7 @@ fn bench_lookup(c: &mut Criterion) {
     let mut keys = Vec::with_capacity(N);
 
     for _ in 0..N {
-        let (k, v) = gen_key_val(&mut gen, 10, 10);
+        let (k, v) = gen_key_val(&mut rng, 10, 10);
         let _ = skm.insert(k.clone(), v.clone());
         hm.insert(k.clone(), v.clone());
         btm.insert(k.clone(), v.clone());

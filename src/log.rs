@@ -1568,16 +1568,16 @@ mod tests {
 
     #[test]
     fn test_cpp_port_log_random_read() {
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
 
         // Like RandomSkewedString: lengths are skewed towards short records, but range from empty
         // to records spanning several blocks.
         let mut rng = rand::rngs::StdRng::seed_from_u64(301);
         let records: Vec<Vec<u8>> = (0..500)
             .map(|_| {
-                let max_len = 1usize << rng.gen_range(0..=17);
-                let len = rng.gen_range(0..max_len);
-                (0..len).map(|_| rng.gen()).collect()
+                let max_len = 1usize << rng.random_range(0..=17);
+                let len = rng.random_range(0..max_len);
+                (0..len).map(|_| rng.random()).collect()
             })
             .collect();
         let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();

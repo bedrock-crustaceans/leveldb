@@ -1654,7 +1654,7 @@ mod tests {
     #[test]
     fn test_cpp_port_table_randomized_model() {
         use crate::rand::rngs::StdRng;
-        use crate::rand::{RngCore, SeedableRng};
+        use crate::rand::{Rng, SeedableRng};
         use crate::util::test_util::test_iterator_matches_model;
         use std::collections::BTreeMap;
 
