@@ -62,7 +62,7 @@ const MAX_INLINE_COMPACTION_ROUNDS: u32 = 10_000;
 /// (see `DbCore::writers`) or by the single-threaded open/recovery/close paths: "protected by being
 /// the front writer". During a group commit the front writer appends to the WAL with the core lock
 /// RELEASED, and the log mutex -- which is effectively uncontended, since only one writer is ever
-/// the front writer -- provides the exclusion that `&mut` used to.
+/// the front writer -- provides the exclusion.
 struct LogState {
     log: Option<WalWriter>,
     log_num: Option<FileNum>,
@@ -939,7 +939,8 @@ impl DBInner {
         core: MutexGuard<'a, DbCore>,
         w: &Arc<Writer>,
     ) -> (MutexGuard<'a, DbCore>, Result<()>, Arc<Writer>) {
-        // MakeRoomForWrite may temporarily release the core lock (for the 1ms slowdown sleep).
+        // make_room_for_write may release the core lock to sleep, or to wait for or run a
+        // compaction.
         let (mut core, room) = self.make_room_for_write(core, false);
 
         let mut status: Result<()>;
@@ -1559,7 +1560,7 @@ impl DBInner {
     /// hang forever. Instead:
     ///   * imm-pending: flush `imm` to L0 INLINE (under the driver lease), on this thread.
     ///   * stop-trigger (Inline only): drive automatic compactions INLINE until L0 is back under
-    ///     the stop trigger -- the pre-background bounded-loop behavior.
+    ///     the stop trigger.
     ///   * Manual mode DISABLES the slowdown/stop throttles entirely (L0 grows unbounded); it still
     ///     flushes `imm` inline on rotation, because otherwise a full memtable could never drain.
     /// The 1ms slowdown sleep is kept (Inline), still with the core lock released.
@@ -1842,8 +1843,9 @@ impl DBInner {
     }
 
     /// record_background_error latches the first background compaction failure and wakes everyone
-    /// so no writer or waiter hangs. Once latched, `maybe_schedule` stops scheduling and every
-    /// write fails fast with this error, instead of a background compaction failing silently.
+    /// so no writer or waiter hangs. Once latched, `maybe_schedule_compaction` stops scheduling
+    /// and every write fails fast with this error, instead of a background compaction failing
+    /// silently.
     fn record_background_error(&self, core: &mut DbCore, e: Status) {
         if core.bg_error.is_none() {
             log!(self.opt.log, "Background compaction error latched: {}", e);
@@ -2716,7 +2718,8 @@ impl DBInner {
                 *last_seq_for_key = MAX_SEQUENCE_NUMBER;
             }
 
-            // We can omit the key under the following conditions:
+            // A newer entry for this user key is visible to every live snapshot, so this one is
+            // hidden.
             if *last_seq_for_key <= cs.smallest_seq {
                 *last_seq_for_key = seq;
                 input.advance();
@@ -2811,8 +2814,7 @@ impl DBInner {
         cs.current_output().size = bytes;
 
         if entries > 0 {
-            // Verify that table can be used. (Separating get_table() because borrowing in an if
-            // let expression is dangerous).
+            // Verify that the new table can be opened.
             let r = self.cache.get_table(output_num);
             if let Err(e) = r {
                 log!(self.opt.log, "New table can't be read: {}", e);
@@ -5399,7 +5401,7 @@ mod tests {
         let db = DB::open("bg_error_latch", options::for_test()).unwrap();
         db.put(b"before", b"ok").unwrap();
 
-        // Latch a background error directly (test-only; same field RecordBackgroundError sets).
+        // Latch a background error directly (test-only; same field record_background_error sets).
         {
             let mut core = db.core.lock();
             core.bg_error = Some(Status::new(StatusCode::IOError, "injected bg failure"));
@@ -5661,8 +5663,9 @@ mod tests {
     }
 
     // Inline mode spawns NO background thread, yet a heavy write workload (tiny write buffer, like
-    // the l0_backpressure test) completes with L0 kept bounded by inline compaction, and every
-    // write is readable. The compaction runs synchronously on the writer's own thread.
+    // test_db_impl_l0_backpressure_keeps_l0_bounded) completes with L0 kept bounded by inline
+    // compaction, and every write is readable. The compaction runs synchronously on the writer's
+    // own thread.
     #[test]
     fn test_db_impl_inline_no_thread_and_l0_bounded() {
         let mut opt = inline_opts();
