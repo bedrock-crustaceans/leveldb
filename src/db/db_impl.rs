@@ -1201,18 +1201,14 @@ impl DBInner {
         // Do the version lookup holding only this Version's *read* lock (shared): multiple
         // concurrent readers may search it at once. The seek charge is atomic (charge_seek), so no
         // Version write lock is taken across the I/O.
-        let mut result = None;
-        let mut candidate = None;
-        {
+        let (result, candidate) = {
             let v = current.read();
             // A read error (corrupt block, checksum mismatch, failed decompression) must propagate
-            // to the caller; only a genuine miss (`Ok(None)`) leaves `result` unset. Swallowing the
-            // error here would turn undecodable data into a silent "key not found".
-            if let Some((value, stats)) = v.get(lkey.internal_key())? {
-                result = Some(value);
-                candidate = crate::db::version::charge_seek(stats);
-            }
-        }
+            // to the caller; only a miss or a deletion yields `None`. Swallowing the error here
+            // would turn undecodable data into a silent "key not found".
+            let (value, stats) = v.get(lkey.internal_key())?;
+            (value, crate::db::version::charge_seek(stats))
+        };
 
         // Rare path: a file's seek budget hit zero. Escalate to a brief Version *write* lock to
         // record the seek-compaction candidate, then take the core lock briefly to schedule a
@@ -3482,8 +3478,8 @@ mod tests {
                     .write()
                     .get(LookupKey::new(b"abc", 1).internal_key())
                     .unwrap()
-                    .unwrap()
                     .0
+                    .unwrap()
                     .as_slice()
             );
             db.put(b"abe", b"def").unwrap();
@@ -3805,6 +3801,29 @@ mod tests {
         assert!(!env.exists(Path::new(&table_file_name(name, 4))).unwrap());
         assert!(!env.exists(Path::new(&table_file_name(name, 5))).unwrap());
         assert!(env.exists(Path::new(&table_file_name(name, 13))).unwrap());
+    }
+
+    #[test]
+    fn test_db_impl_get_miss_charges_seek() {
+        // "aay" lies within L0 files 2 and 1 and L1 file 3, but none of them holds it. Like a hit
+        // that needed a second file, each miss charges the first file read.
+        let db = build_db().0;
+        let allowed_seeks = |db: &DB| {
+            let v = db.current();
+            let v = v.read();
+            let f = v.files[0].iter().find(|f| f.read().num == 2).unwrap();
+            let n = f
+                .read()
+                .allowed_seeks
+                .load(std::sync::atomic::Ordering::SeqCst);
+            n
+        };
+
+        let before = allowed_seeks(&db);
+        for _ in 0..3 {
+            assert!(db.get(b"aay").is_none());
+        }
+        assert_eq!(before - 3, allowed_seeks(&db));
     }
 
     #[test]

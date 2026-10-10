@@ -62,43 +62,33 @@ impl Version {
     /// get returns the value for the specified key using the persistent tables contained in this
     /// Version.
     ///
-    /// The returned GetStats records the first file that was read while at least two files were
-    /// consulted: the first matching file is remembered, and it is only charged for a seek (via
-    /// update_stats) once a second file has to be searched. DBImpl::get_internal feeds this stat
-    /// back into update_stats, which is what drives seek-compaction.
-    pub fn get(&self, key: InternalKey<'_>) -> Result<Option<(Vec<u8>, GetStats)>> {
+    /// The returned GetStats records the first file that was read if at least two files were
+    /// consulted, whether the key was found, deleted or missing. DBImpl::do_get charges that file
+    /// a seek, which is what drives seek-compaction.
+    pub fn get(&self, key: InternalKey<'_>) -> Result<(Option<Vec<u8>>, GetStats)> {
         let levels = self.get_overlapping(key);
         let ikey = key;
         let ukey = parse_internal_key(ikey).2;
 
-        // first_file/first_file_level remember the first file read for this key, and matches
-        // counts how many files were searched. The seek charge is only applied to the first file
-        // once at least two files were read.
-        let mut first_file: Option<FileMetaHandle> = None;
-        let mut first_file_level: usize = 0;
-        let mut matches: usize = 0;
+        let mut stats = GetStats {
+            file: None,
+            level: 0,
+        };
+        let mut first_file: Option<(FileMetaHandle, usize)> = None;
 
         for (level, files) in levels.iter().enumerate() {
             for f in files {
-                matches += 1;
-                if first_file.is_none() {
-                    first_file = Some(f.clone());
-                    first_file_level = level;
+                // The first file read is charged once a second file has to be consulted.
+                if stats.file.is_none() {
+                    if let Some((file, file_level)) = first_file.take() {
+                        stats = GetStats {
+                            file: Some(file),
+                            level: file_level,
+                        };
+                    } else {
+                        first_file = Some((f.clone(), level));
+                    }
                 }
-
-                // The stat charges the first file read, but only if more than one file had to be
-                // consulted overall.
-                let stats = if matches >= 2 {
-                    GetStats {
-                        file: first_file.clone(),
-                        level: first_file_level,
-                    }
-                } else {
-                    GetStats {
-                        file: None,
-                        level: 0,
-                    }
-                };
 
                 // The table returns both key and value. Since lookups use InternalKey, the found
                 // entry's user key must be checked against the target (get() just returns the
@@ -114,17 +104,17 @@ impl Version {
                     if typ == ValueType::TypeValue
                         && self.user_cmp.cmp(foundkey, ukey) == Ordering::Equal
                     {
-                        return Ok(Some((v, stats)));
+                        return Ok((Some(v), stats));
                     } else if typ == ValueType::TypeDeletion
                         && self.user_cmp.cmp(foundkey, ukey) == Ordering::Equal
                     {
                         // The key itself has been deleted; stop looking.
-                        return Ok(None);
+                        return Ok((None, stats));
                     }
                 }
             }
         }
-        Ok(None)
+        Ok((None, stats))
     }
 
     /// get_overlapping returns the files overlapping key in each level.
@@ -899,10 +889,42 @@ mod tests {
         cases
             .iter()
             .for_each(|c| match v.get(LookupKey::new(c.0, c.1).internal_key()) {
-                Ok(Some((val, _))) => assert_eq!(c.2.as_ref().unwrap().as_ref().unwrap(), &val),
-                Ok(None) => assert!(c.2.as_ref().unwrap().as_ref().is_none()),
+                Ok((Some(val), _)) => assert_eq!(c.2.as_ref().unwrap().as_ref().unwrap(), &val),
+                Ok((None, _)) => assert!(c.2.as_ref().unwrap().as_ref().is_none()),
                 Err(_) => assert!(c.2.is_err()),
             });
+    }
+
+    #[test]
+    fn test_version_get_charges_seek_on_miss_and_tombstone() {
+        let (mut v, opt) = make_version();
+        // "aay" lies within L0 files 2 and 1 and L1 file 3, but none of them holds it.
+        let key = LookupKey::new(b"aay", 100);
+        let assert_charges_file_2 = |v: &Version| {
+            let (value, stats) = v.get(key.internal_key()).unwrap();
+            assert!(value.is_none());
+            assert_eq!(2, stats.file.expect("seek must be charged").read().num);
+            assert_eq!(0, stats.level);
+        };
+        assert_charges_file_2(&v);
+
+        // A tombstone for "aay" in L2 ends the same lookup on a deletion instead, hiding the
+        // older value in L3.
+        let tombstone = write_table(
+            opt.env.as_ref(),
+            &[(b"aay", b"", ValueType::TypeDeletion)],
+            1,
+            10,
+        );
+        v.files[2].insert(0, tombstone);
+        let shadowed = write_table(
+            opt.env.as_ref(),
+            &[(b"aay", b"stale", ValueType::TypeValue)],
+            0,
+            11,
+        );
+        v.files[3].insert(0, shadowed);
+        assert_charges_file_2(&v);
     }
 
     #[test]
@@ -1062,10 +1084,8 @@ mod tests {
         let v = make_version().0;
         // "daa"@100 is found immediately in the first (newest) overlapping file, L1 file 4.
         let key = LookupKey::new(b"daa", 100);
-        let (_, stats) = v
-            .get(key.internal_key())
-            .expect("get should not error")
-            .expect("daa should be found");
+        let (value, stats) = v.get(key.internal_key()).expect("get should not error");
+        assert!(value.is_some(), "daa should be found");
         assert!(
             stats.file.is_none(),
             "no seek charge when the value is found in the first file read"
