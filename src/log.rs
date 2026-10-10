@@ -182,6 +182,8 @@ pub struct LogReader<R: Read> {
     resyncing: bool,
     /// Drops recorded since the last `take_dropped`.
     dropped: Vec<Dropped>,
+    /// The file offset just past the last record returned by `read`.
+    last_record_end: usize,
 }
 
 impl<R: Read> LogReader<R> {
@@ -196,6 +198,7 @@ impl<R: Read> LogReader<R> {
             offset_in_file: 0,
             resyncing: false,
             dropped: vec![],
+            last_record_end: 0,
         }
     }
 
@@ -215,6 +218,14 @@ impl<R: Read> LogReader<R> {
                 reason: Status::new(StatusCode::Corruption, reason),
             });
         }
+    }
+
+    /// Returns the file offset just past the last record returned by `read`, or the starting
+    /// offset if none was. Once `read` has reached the end, this is the file's size only if the
+    /// log ends with a complete record: a torn or corrupt tail reads as the end of the log but
+    /// leaves this offset short of it.
+    pub fn last_record_end(&self) -> usize {
+        self.last_record_end
     }
 
     /// read reads the next logical record into `dst`, reassembling it from one
@@ -267,6 +278,7 @@ impl<R: Read> LogReader<R> {
                         dst.drain(0..offset_before);
                         dst_offset -= offset_before;
                     }
+                    self.last_record_end = self.offset_in_file;
                     return Ok(Some(dst_offset));
                 }
                 PhysicalRecord::Last => {
@@ -288,6 +300,7 @@ impl<R: Read> LogReader<R> {
                         dst_offset = offset_before;
                         continue;
                     }
+                    self.last_record_end = self.offset_in_file;
                     return Ok(Some(dst_offset));
                 }
                 PhysicalRecord::First => {
@@ -559,6 +572,7 @@ impl<R: Read + Seek> LogReader<R> {
             offset_in_file: block_start,
             resyncing: initial_offset > 0,
             dropped: vec![],
+            last_record_end: block_start,
         })
     }
 }
@@ -678,6 +692,44 @@ mod tests {
             lw.add_record(r).unwrap();
         }
         assert_eq!(read_all(&lw.dst.0, BLOCK_SIZE, 10), records);
+    }
+
+    #[test]
+    fn test_reader_last_record_end() {
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(b"first").unwrap();
+        lw.add_record(&vec![b'x'; BLOCK_SIZE + 100]).unwrap();
+        let log = lw.dst;
+        let end_of_first = HEADER_SIZE + 5;
+
+        let read_to_end = |bytes: &[u8]| {
+            let mut lr = LogReader::new(bytes, true);
+            let mut dst = vec![];
+            while lr.read(&mut dst).unwrap().is_some() {}
+            lr.last_record_end()
+        };
+        assert_eq!(read_to_end(&log), log.len());
+        assert_eq!(read_to_end(&log[..log.len() - 1]), end_of_first);
+        assert_eq!(read_to_end(&log[..end_of_first + 3]), end_of_first);
+
+        let mut corrupt = log.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xff;
+        assert_eq!(read_to_end(&corrupt), end_of_first);
+
+        // A record ending 3 bytes before a block boundary: the writer pads only when the next
+        // record starts, so the log ends right after it.
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(&vec![b'y'; BLOCK_SIZE - HEADER_SIZE - 3])
+            .unwrap();
+        let near_boundary = lw.dst;
+        assert_eq!(near_boundary.len(), BLOCK_SIZE - 3);
+        assert_eq!(read_to_end(&near_boundary), near_boundary.len());
+
+        // Trailer padding with no record after it (a crash right after padding the block).
+        let mut padded = near_boundary.clone();
+        padded.extend_from_slice(&[0; 3]);
+        assert_eq!(read_to_end(&padded), near_boundary.len());
     }
 
     #[test]

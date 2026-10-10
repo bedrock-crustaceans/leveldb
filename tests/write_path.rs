@@ -18,18 +18,21 @@ fn options(env: Arc<dyn Env + Send + Sync>) -> Options {
     }
 }
 
-/// A `MemEnv` whose WAL (`.log`) files can be made to fail their next write or sync.
+/// A `MemEnv` whose WAL (`.log`) files can be made to fail their next write or sync, or to tear
+/// their next write.
 #[derive(Default)]
 struct FaultyEnv {
     inner: MemEnv,
     fail_next_wal_write: Arc<AtomicBool>,
     fail_next_wal_sync: Arc<AtomicBool>,
+    tear_next_wal_write: Arc<AtomicBool>,
 }
 
 struct FaultyFile {
     inner: Box<dyn WritableFile + Send + Sync>,
     fail_next_write: Option<Arc<AtomicBool>>,
     fail_next_sync: Option<Arc<AtomicBool>>,
+    tear_next_write: Option<Arc<AtomicBool>>,
 }
 
 /// Consumes a pending one-shot fault.
@@ -43,6 +46,13 @@ impl Write for FaultyFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if take_fault(&self.fail_next_write) {
             return Err(io::Error::other("injected WAL write failure"));
+        }
+        if take_fault(&self.tear_next_write) {
+            // A short write that reaches the file, then a failing retry, as when the disk fills.
+            if let Some(fail) = &self.fail_next_write {
+                fail.store(true, Ordering::SeqCst);
+            }
+            return self.inner.write(&buf[..buf.len() / 2]);
         }
         self.inner.write(buf)
     }
@@ -71,6 +81,7 @@ impl FaultyEnv {
             inner,
             fail_next_write: is_wal.then(|| self.fail_next_wal_write.clone()),
             fail_next_sync: is_wal.then(|| self.fail_next_wal_sync.clone()),
+            tear_next_write: is_wal.then(|| self.tear_next_wal_write.clone()),
         })
     }
 }
@@ -386,5 +397,40 @@ fn test_failed_wal_append_poisons_db_and_keeps_log_recoverable() {
             "reuse_logs={reuse_logs}"
         );
         assert_eq!(db.get(b"after_failure"), None, "reuse_logs={reuse_logs}");
+    }
+}
+
+/// A write torn by a full disk leaves half a record at the end of the WAL. Reopening must not
+/// append to that log, or the torn record's header would swallow every write made afterwards.
+#[test]
+fn test_writes_after_reopening_a_torn_wal_survive() {
+    for reuse_logs in [false, true] {
+        let env = Arc::new(FaultyEnv::default());
+        let opts = Options {
+            reuse_logs,
+            ..options(env.clone())
+        };
+        let db = DB::open("torn_wal", opts.clone()).unwrap();
+        db.put(b"a", b"1").unwrap();
+        env.tear_next_wal_write.store(true, Ordering::SeqCst);
+        assert!(db.put(b"torn", &[b'y'; 1000]).is_err());
+        drop(db);
+
+        let db = DB::open("torn_wal", opts.clone()).unwrap();
+        let keys: Vec<String> = (0..50).map(|i| format!("k{i:04}")).collect();
+        for k in &keys {
+            db.put(k.as_bytes(), &[b'x'; 100]).unwrap();
+        }
+        drop(db);
+
+        let db = DB::open("torn_wal", opts).unwrap();
+        assert_eq!(db.get(b"a"), Some(b"1".to_vec()), "reuse_logs={reuse_logs}");
+        assert_eq!(db.get(b"torn"), None, "reuse_logs={reuse_logs}");
+        for k in &keys {
+            assert!(
+                db.get(k.as_bytes()).is_some(),
+                "reuse_logs={reuse_logs}: lost {k}"
+            );
+        }
     }
 }

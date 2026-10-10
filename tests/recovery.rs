@@ -297,9 +297,11 @@ fn duplicate_wal_record() {
     h.close();
     let a = put_batch(1, b"a", b"1");
     let b = put_batch(2, b"b", b"2");
-    write_log_file(&h.env, first_log_file(&h.env), &[a.clone(), a, b]);
+    let log = first_log_file(&h.env);
+    write_log_file(&h.env, log, &[a.clone(), a, b]);
 
     h.open();
+    assert_eq!(first_log_file(&h.env), log);
     assert_eq!(h.get(b"a"), b"1");
     assert_eq!(h.get(b"b"), b"2");
 
@@ -318,13 +320,11 @@ fn writes_after_corrupt_batch_survive_recovery() {
     h.close();
     let mut wrong_count = put_batch(2, b"b", b"2");
     wrong_count[8] = 2; // The fixed32 count follows the 8-byte sequence number.
-    write_log_file(
-        &h.env,
-        first_log_file(&h.env),
-        &[put_batch(1, b"a", b"1"), wrong_count],
-    );
+    let log = first_log_file(&h.env);
+    write_log_file(&h.env, log, &[put_batch(1, b"a", b"1"), wrong_count]);
 
     h.open();
+    assert_eq!(first_log_file(&h.env), log);
     assert_eq!(h.get(b"a"), b"1");
     h.put(b"c", b"3");
     h.open();
@@ -420,6 +420,78 @@ fn replay_continues_past_too_small_record_unless_paranoid() {
     h.open();
     assert_eq!(h.get(b"a"), b"1");
     assert_eq!(h.get(b"b"), b"2");
+}
+
+/// A log whose last record was torn by a crash must not be reused: the torn record reads as the
+/// end of the log, but once writes are appended after it, its header frames them as its payload
+/// and they are lost on the next recovery.
+#[test]
+fn log_not_reused_after_torn_tail() {
+    let b = put_batch(2, b"b", b"2");
+    // Cut inside the record header, and inside its payload.
+    for keep in [3, 7 + b.len() / 2] {
+        let mut h = Harness::new();
+        h.close();
+        let log = first_log_file(&h.env);
+        write_log_file(&h.env, log, &[put_batch(1, b"a", b"1"), b.clone()]);
+        let fname = format!("{}/{:06}.log", DBNAME, log);
+        let torn_len = file_size(&h.env, &fname) - (7 + b.len()) + keep;
+        let mut contents = vec![];
+        h.env
+            .open_sequential_file(Path::new(&fname))
+            .unwrap()
+            .read_to_end(&mut contents)
+            .unwrap();
+        let mut f = h.env.open_writable_file(Path::new(&fname)).unwrap();
+        f.write_all(&contents[..torn_len]).unwrap();
+        f.flush().unwrap();
+        drop(f);
+
+        h.open();
+        assert_eq!(h.get(b"a"), b"1", "keep={keep}");
+        assert_eq!(h.get(b"b"), b"NOT_FOUND", "keep={keep}");
+        h.put(b"c", b"3");
+        h.open();
+        assert_eq!(h.get(b"a"), b"1", "keep={keep}");
+        assert_eq!(h.get(b"c"), b"3", "keep={keep}");
+    }
+}
+
+/// A log the reader had to drop corrupt records from is not reused even if its tail is intact:
+/// recovery writes what it could read to a table and starts a fresh log.
+#[test]
+fn log_not_reused_after_dropped_record() {
+    let mut h = Harness::new();
+    // Enough to span several 32 KiB log blocks.
+    for i in 0..100 {
+        h.put(format!("k{i:03}").as_bytes(), &[b'v'; 1000]);
+    }
+    h.close();
+    let log = first_log_file(&h.env);
+    let fname = format!("{}/{:06}.log", DBNAME, log);
+    let mut contents = vec![];
+    h.env
+        .open_sequential_file(Path::new(&fname))
+        .unwrap()
+        .read_to_end(&mut contents)
+        .unwrap();
+    contents[100] ^= 0xff; // Inside the first record's payload.
+    let mut f = h.env.open_writable_file(Path::new(&fname)).unwrap();
+    f.write_all(&contents).unwrap();
+    f.flush().unwrap();
+    drop(f);
+
+    h.open();
+    assert_ne!(
+        log,
+        first_log_file(&h.env),
+        "reused a log with dropped records"
+    );
+    assert_eq!(h.get(b"k099"), vec![b'v'; 1000]);
+    h.put(b"after", b"1");
+    h.open();
+    assert_eq!(h.get(b"after"), b"1");
+    assert_eq!(h.get(b"k099"), vec![b'v'; 1000]);
 }
 
 #[test]

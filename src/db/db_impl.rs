@@ -577,6 +577,7 @@ impl DBInner {
         let mut compactions = 0;
         let mut max_seq = 0;
         let mut save_manifest = false;
+        let mut dropped_any = false;
 
         loop {
             // read() returns Ok(None) for a clean EOF (including a writer that crashed mid-record,
@@ -588,6 +589,7 @@ impl DBInner {
             // readable prefix would lose the rest.
             let read = logreader.read(&mut scratch);
             for dropped in logreader.take_dropped() {
+                dropped_any = true;
                 self.report_log_corruption(&filename, dropped.bytes, dropped.reason)?;
             }
             let Some(len) = read? else {
@@ -644,10 +646,26 @@ impl DBInner {
             batch.clear();
         }
 
-        // Check if we can reuse the last log file.
-        if self.opt.reuse_logs && is_last && compactions == 0 {
+        // Check if we can reuse the last log file. Only a log from which the reader dropped nothing
+        // and that ends with a complete record is appended to: a torn or corrupt tail reads as the
+        // end of the log, but its header would frame the records appended after it, losing them
+        // on the next recovery. A record the reader returned intact but whose batch is malformed
+        // does not prevent reuse, since the log's framing is still sound.
+        let mut reuse = self.opt.reuse_logs && is_last && compactions == 0;
+        if reuse
+            && (dropped_any
+                || logreader.last_record_end() != self.opt.env.size_of(Path::new(&filename))?)
+        {
+            log!(
+                self.opt.log,
+                "not reusing log file {:?}: it did not replay cleanly to its end",
+                filename
+            );
+            reuse = false;
+        }
+        if reuse {
             log!(self.opt.log, "reusing log file {:?}", filename);
-            let oldsize = self.opt.env.size_of(Path::new(&filename))?;
+            let oldsize = logreader.last_record_end();
             let oldfile = self.opt.env.open_appendable_file(Path::new(&filename))?;
             let lw = LogWriter::new_with_off(BufWriter::new(oldfile), oldsize);
             {
