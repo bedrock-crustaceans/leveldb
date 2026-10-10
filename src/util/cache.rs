@@ -193,6 +193,7 @@ impl<K: Copy + Eq + Hash, T> Cache<K, T> {
     }
 
     /// How many entries the cache currently contains.
+    #[cfg(test)]
     pub fn count(&self) -> usize {
         self.state.lock().list.count()
     }
@@ -203,6 +204,7 @@ impl<K: Copy + Eq + Hash, T> Cache<K, T> {
     }
 
     /// The capacity of this cache, expressed as a BYTE budget.
+    #[cfg(test)]
     pub fn cap(&self) -> usize {
         self.cap
     }

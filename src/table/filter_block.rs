@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use integer_encoding::FixedInt;
 
+/// log2 of FILTER_BASE, the 2 KiB of table data that each filter covers.
 const FILTER_BASE_LOG2: u32 = 11;
-const FILTER_BASE: u32 = 1 << FILTER_BASE_LOG2; // 2 KiB
 
 /// For a given byte offset, returns the index of the filter that includes the key at that offset.
 #[inline]
@@ -174,6 +174,7 @@ impl FilterBlockReader {
     }
 
     /// Returns number of filters
+    #[cfg(test)]
     pub fn num(&self) -> u32 {
         self.num
     }

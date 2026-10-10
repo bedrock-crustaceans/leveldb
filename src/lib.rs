@@ -127,8 +127,6 @@ struct ReadmeDoctests;
 mod db;
 mod log;
 mod options;
-// Has items that only tests use and that are not yet compiled for tests only.
-#[allow(dead_code)]
 mod table;
 mod util;
 

@@ -23,7 +23,7 @@ use integer_encoding::FixedIntWriter;
 /// encoded length.
 pub const FOOTER_LENGTH: usize = 2 * BlockHandle::MAX_ENCODED_LEN;
 pub const FULL_FOOTER_LENGTH: usize = FOOTER_LENGTH + 8;
-pub const MAGIC_FOOTER_NUMBER: u64 = 0xdb4775248b80fb57;
+/// The magic number 0xdb4775248b80fb57, little-endian.
 pub const MAGIC_FOOTER_ENCODED: [u8; 8] = [0x57, 0xfb, 0x80, 0x8b, 0x24, 0x75, 0x47, 0xdb];
 
 pub const TABLE_BLOCK_COMPRESS_LEN: usize = 1;
@@ -154,13 +154,6 @@ impl<Dst: Write> BlockWriter<Dst> {
     }
 }
 
-impl<Dst: Write> TableBuilder<Dst> {
-    pub fn new_no_filter(mut opt: Options, dst: Dst) -> TableBuilder<Dst> {
-        opt.filter_policy = None;
-        TableBuilder::new(opt, dst)
-    }
-}
-
 /// TableBuilder is used for building a new SSTable. It groups entries into blocks,
 /// calculating checksums and bloom filters.
 impl<Dst: Write> TableBuilder<Dst> {
@@ -278,6 +271,7 @@ impl<Dst: Write> TableBuilder<Dst> {
     }
 
     /// Writes the remaining blocks and the footer, flushes `dst` and returns the table size.
+    #[cfg(test)]
     pub fn finish(self) -> Result<usize> {
         self.write_tail().map(|(size, _)| size)
     }

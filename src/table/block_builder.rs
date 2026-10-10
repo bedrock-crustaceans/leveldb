@@ -45,6 +45,7 @@ impl BlockBuilder {
         self.buffer.len() + 4 * self.restarts.len() + 4
     }
 
+    #[cfg(test)]
     pub fn reset(&mut self) {
         self.buffer.clear();
         self.restarts.clear();

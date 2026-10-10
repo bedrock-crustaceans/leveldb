@@ -107,6 +107,7 @@ impl Block {
         }
     }
 
+    #[cfg(test)]
     pub fn contents(&self) -> BlockContents {
         self.block.clone()
     }
@@ -114,10 +115,6 @@ impl Block {
     /// Returns the size of the block's contents in bytes. Used as the cache charge for this block.
     pub fn len(&self) -> usize {
         self.block.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.block.is_empty()
     }
 }
 
