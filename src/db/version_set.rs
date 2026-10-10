@@ -22,8 +22,19 @@ use std::sync::{Arc, Weak};
 
 use parking_lot::RwLock;
 
+/// The files a compaction merges.
+#[derive(Default)]
+pub struct Inputs {
+    /// The files at the compaction's level.
+    pub level: Vec<FileMetaHandle>,
+    /// The files at the level below that overlap them.
+    pub next: Vec<FileMetaHandle>,
+}
+
+/// A planned compaction: which files to merge into which level.
 pub struct Compaction {
     level: Level,
+    output_level: Level,
     max_file_size: usize,
     input_version: Shared<Version>,
     level_ixs: PerLevel<usize>,
@@ -32,10 +43,9 @@ pub struct Compaction {
 
     manual: bool,
 
-    // "parent" inputs from level and level+1.
-    inputs: [Vec<FileMetaHandle>; 2],
+    inputs: Inputs,
     grandparent_ix: usize,
-    /// The files below the output level that the inputs overlap.
+    /// The files below `output_level` that the inputs overlap.
     grandparents: Vec<FileMetaHandle>,
     overlapped_bytes: usize,
     seen_key: bool,
@@ -43,29 +53,35 @@ pub struct Compaction {
 }
 
 impl Compaction {
+    /// Plans a compaction of `inputs` from `level` of `input_version` into the level below.
+    /// `level` must not be the last level.
     // Note: opt.cmp should be the user-supplied or default comparator (not an InternalKeyCmp).
-    pub fn new(opt: &Options, level: Level, input: Shared<Version>) -> Compaction {
+    pub fn new(
+        opt: &Options,
+        input_version: Shared<Version>,
+        level: Level,
+        inputs: Inputs,
+        grandparents: Vec<FileMetaHandle>,
+        manual: bool,
+    ) -> Compaction {
         Compaction {
             level,
+            output_level: level
+                .next()
+                .expect("a compaction never starts at the last level"),
             max_file_size: opt.max_file_size,
-            input_version: input,
+            input_version,
             level_ixs: Default::default(),
             cmp: opt.cmp.clone(),
             icmp: InternalKeyCmp(opt.cmp.clone()),
-            manual: false,
-
-            inputs: Default::default(),
+            manual,
+            inputs,
             grandparent_ix: 0,
-            grandparents: vec![],
+            grandparents,
             overlapped_bytes: 0,
             seen_key: false,
             edit: VersionEdit::new(),
         }
-    }
-
-    fn add_input(&mut self, parent: usize, f: FileMetaHandle) {
-        assert!(parent <= 1);
-        self.inputs[parent].push(f)
     }
 
     pub fn level(&self) -> Level {
@@ -74,20 +90,11 @@ impl Compaction {
 
     /// The level this compaction writes to, the one below `level`.
     pub fn output_level(&self) -> Level {
-        self.level
-            .next()
-            .expect("a compaction never starts at the last level")
+        self.output_level
     }
 
-    pub fn input(&self, parent: usize, ix: usize) -> &FileMetaData {
-        assert!(parent < 2);
-        assert!(ix < self.inputs[parent].len());
-        &self.inputs[parent][ix]
-    }
-
-    pub fn num_inputs(&self, parent: usize) -> usize {
-        assert!(parent < 2);
-        self.inputs[parent].len()
+    pub fn inputs(&self) -> &Inputs {
+        &self.inputs
     }
 
     pub fn edit(&mut self) -> &mut VersionEdit {
@@ -100,9 +107,12 @@ impl Compaction {
 
     /// add_input_deletions marks the current input files as deleted in the inner VersionEdit.
     pub fn add_input_deletions(&mut self) {
-        let levels = [self.level, self.output_level()];
-        for (inputs, level) in self.inputs.iter().zip(levels) {
-            for f in inputs {
+        let inputs = [
+            (self.level, &self.inputs.level),
+            (self.output_level, &self.inputs.next),
+        ];
+        for (level, files) in inputs {
+            for f in files {
                 self.edit.delete_file(level, f.num);
             }
         }
@@ -113,7 +123,7 @@ impl Compaction {
     /// to contain the key.
     pub fn is_base_level_for(&mut self, k: UserKey<'_>) -> bool {
         let v = self.input_version.read();
-        let Some(grandparent_level) = self.output_level().next() else {
+        let Some(grandparent_level) = self.output_level.next() else {
             return true;
         };
         for level in grandparent_level.and_below() {
@@ -137,8 +147,8 @@ impl Compaction {
             return false;
         }
 
-        self.num_inputs(0) == 1
-            && self.num_inputs(1) == 0
+        self.inputs.level.len() == 1
+            && self.inputs.next.is_empty()
             && total_size(self.grandparents.iter())
                 <= max_grandparent_overlap_bytes(self.max_file_size)
     }
@@ -329,51 +339,39 @@ impl VersionSet {
     }
 
     pub fn pick_compaction(&mut self) -> Option<Compaction> {
-        let mut c = Compaction::new(&self.opt, Level::ZERO, self.current.clone());
-        let level;
-
-        {
-            let current = self.current();
-            let current = current.read();
+        let (level, inputs) = {
+            let current = self.current.read();
 
             // Size compaction?
-            if let Some((size_level, _)) = current.size_compaction.filter(|&(_, s)| s >= 1.0) {
-                level = size_level;
-                assert!(level.next().is_some());
-
-                for f in &current.files[level] {
-                    if self.compaction_ptrs[level]
-                        .as_ref()
-                        .is_none_or(|ptr| self.cmp.cmp(&f.largest, ptr) == Ordering::Greater)
-                    {
-                        c.add_input(0, f.clone());
-                        break;
-                    }
-                }
-
-                if c.num_inputs(0) == 0 {
-                    c.add_input(0, current.files[level][0].clone());
-                }
-            } else if let Some((ftc, ftc_level)) = &current.file_to_compact {
-                // Seek compaction?
-                level = *ftc_level;
-                c.add_input(0, ftc.clone());
-            } else {
-                return None;
-            }
-
-            c.level = level;
+            let (level, inputs) =
+                if let Some((level, _)) = current.size_compaction.filter(|&(_, s)| s >= 1.0) {
+                    assert!(level.next().is_some());
+                    let first = current.files[level].iter().find(|f| {
+                        self.compaction_ptrs[level]
+                            .as_ref()
+                            .is_none_or(|ptr| self.cmp.cmp(&f.largest, ptr) == Ordering::Greater)
+                    });
+                    let first = first.unwrap_or(&current.files[level][0]);
+                    (level, vec![first.clone()])
+                } else if let Some((ftc, ftc_level)) = &current.file_to_compact {
+                    // Seek compaction?
+                    (*ftc_level, vec![ftc.clone()])
+                } else {
+                    return None;
+                };
 
             if level == Level::ZERO {
-                let (smallest, largest) = get_range(&self.cmp, c.inputs[0].iter());
-                c.inputs[0] = current.overlapping_inputs(level, Some(&smallest), Some(&largest));
-                assert!(!c.inputs[0].is_empty());
+                let (smallest, largest) = get_range(&self.cmp, inputs.iter());
+                let inputs = current.overlapping_inputs(level, Some(&smallest), Some(&largest));
+                assert!(!inputs.is_empty());
+                (level, inputs)
+            } else {
+                (level, inputs)
             }
-        }
+        };
         // current read guard dropped here before setup_other_inputs acquires it again.
 
-        self.setup_other_inputs(&mut c);
-        Some(c)
+        Some(self.setup_other_inputs(level, inputs, false))
     }
 
     /// compact_range returns a compaction of the files in `level` overlapping [from; to], where a
@@ -400,65 +398,64 @@ impl VersionSet {
             }
         }
 
-        let mut c = Compaction::new(&self.opt, level, self.current.clone());
-        c.inputs[0] = inputs;
-        c.manual = true;
-        self.setup_other_inputs(&mut c);
-        Some(c)
+        Some(self.setup_other_inputs(level, inputs, true))
     }
 
-    fn setup_other_inputs(&mut self, compaction: &mut Compaction) {
+    /// setup_other_inputs plans a compaction of `level_inputs` at `level`, adding the files they
+    /// overlap in the level below, and more files of `level` where that adds no files below.
+    fn setup_other_inputs(
+        &mut self,
+        level: Level,
+        level_inputs: Vec<FileMetaHandle>,
+        manual: bool,
+    ) -> Compaction {
         let current = self.current.read();
 
-        let level = compaction.level;
-        let output_level = compaction.output_level();
+        let output_level = level
+            .next()
+            .expect("a compaction never starts at the last level");
+        let mut inputs = Inputs {
+            level: level_inputs,
+            next: vec![],
+        };
 
         // issue-320 fix: pull in files at `level` that share a user key with the boundary of
-        // inputs[0]. Without this, compaction can drop a newer entry of a user key while an older
-        // same-user-key entry survives in a lower level, resurfacing stale/deleted keys.
-        add_boundary_inputs(&self.cmp, &current.files[level], &mut compaction.inputs[0]);
-        let (mut smallest, mut largest) = get_range(&self.cmp, compaction.inputs[0].iter());
+        // `inputs.level`. Without this, compaction can drop a newer entry of a user key while an
+        // older same-user-key entry survives in a lower level, resurfacing stale/deleted keys.
+        add_boundary_inputs(&self.cmp, &current.files[level], &mut inputs.level);
+        let (mut smallest, mut largest) = get_range(&self.cmp, inputs.level.iter());
 
         // Set up level+1 inputs.
-        compaction.inputs[1] =
-            current.overlapping_inputs(output_level, Some(&smallest), Some(&largest));
-        add_boundary_inputs(
-            &self.cmp,
-            &current.files[output_level],
-            &mut compaction.inputs[1],
-        );
+        inputs.next = current.overlapping_inputs(output_level, Some(&smallest), Some(&largest));
+        add_boundary_inputs(&self.cmp, &current.files[output_level], &mut inputs.next);
 
-        let (mut allstart, mut alllimit) = get_range(
-            &self.cmp,
-            compaction.inputs[0]
-                .iter()
-                .chain(compaction.inputs[1].iter()),
-        );
+        let (mut allstart, mut alllimit) =
+            get_range(&self.cmp, inputs.level.iter().chain(inputs.next.iter()));
 
         // Check if we can add more inputs in the current level without having to compact more
         // inputs from level+1.
-        if !compaction.inputs[1].is_empty() {
+        if !inputs.next.is_empty() {
             let mut expanded0 = current.overlapping_inputs(level, Some(&allstart), Some(&alllimit));
             add_boundary_inputs(&self.cmp, &current.files[level], &mut expanded0);
-            let inputs1_size = total_size(compaction.inputs[1].iter());
+            let inputs1_size = total_size(inputs.next.iter());
             let expanded0_size = total_size(expanded0.iter());
             // ...if we picked up more files in the current level, and the total size is acceptable
-            if expanded0.len() > compaction.num_inputs(0)
+            if expanded0.len() > inputs.level.len()
                 && (inputs1_size + expanded0_size) < 25 * self.opt.max_file_size
             {
                 let (new_start, new_limit) = get_range(&self.cmp, expanded0.iter());
                 let mut expanded1 =
                     current.overlapping_inputs(output_level, Some(&new_start), Some(&new_limit));
                 add_boundary_inputs(&self.cmp, &current.files[output_level], &mut expanded1);
-                if expanded1.len() == compaction.num_inputs(1) {
+                if expanded1.len() == inputs.next.len() {
                     log!(
                         self.opt.log,
                         "Expanding inputs@{} {}+{} ({}+{} bytes) to {}+{} ({}+{} bytes)",
                         level,
-                        compaction.inputs[0].len(),
-                        compaction.inputs[1].len(),
-                        total_size(compaction.inputs[0].iter()),
-                        total_size(compaction.inputs[1].iter()),
+                        inputs.level.len(),
+                        inputs.next.len(),
+                        total_size(inputs.level.iter()),
+                        total_size(inputs.next.iter()),
                         expanded0.len(),
                         expanded1.len(),
                         total_size(expanded0.iter()),
@@ -467,14 +464,10 @@ impl VersionSet {
 
                     smallest = new_start;
                     largest = new_limit;
-                    compaction.inputs[0] = expanded0;
-                    compaction.inputs[1] = expanded1;
-                    let (newallstart, newalllimit) = get_range(
-                        &self.cmp,
-                        compaction.inputs[0]
-                            .iter()
-                            .chain(compaction.inputs[1].iter()),
-                    );
+                    inputs.level = expanded0;
+                    inputs.next = expanded1;
+                    let (newallstart, newalllimit) =
+                        get_range(&self.cmp, inputs.level.iter().chain(inputs.next.iter()));
                     allstart = newallstart;
                     alllimit = newalllimit;
                 }
@@ -483,10 +476,12 @@ impl VersionSet {
 
         // Set the list of grandparent (l+2) inputs to the files overlapped by the current overall
         // range.
-        if let Some(grandparent_level) = output_level.next() {
-            compaction.grandparents =
-                current.overlapping_inputs(grandparent_level, Some(&allstart), Some(&alllimit));
-        }
+        let grandparents = match output_level.next() {
+            Some(grandparent_level) => {
+                current.overlapping_inputs(grandparent_level, Some(&allstart), Some(&alllimit))
+            }
+            None => vec![],
+        };
 
         log!(
             self.opt.log,
@@ -496,8 +491,17 @@ impl VersionSet {
             largest
         );
 
+        let mut compaction = Compaction::new(
+            &self.opt,
+            self.current.clone(),
+            level,
+            inputs,
+            grandparents,
+            manual,
+        );
         compaction.edit().set_compact_pointer(level, &largest);
         self.compaction_ptrs[level] = Some(largest);
+        compaction
     }
 
     /// write_snapshot writes the current version, with all files, to a MANIFEST.
@@ -842,20 +846,20 @@ pub fn make_input_iterator(
     opt: &Options,
 ) -> Result<Box<dyn LdbIterator + Send>> {
     let cap = if c.level == Level::ZERO {
-        c.num_inputs(0) + 1
+        c.inputs.level.len() + 1
     } else {
         2
     };
     let paranoid = opt.paranoid_checks;
     let mut iters: Vec<Box<dyn LdbIterator + Send>> = Vec::with_capacity(cap);
-    for i in 0..2 {
-        if c.num_inputs(i) == 0 {
+    let inputs = [(c.level, &c.inputs.level), (c.output_level, &c.inputs.next)];
+    for (level, files) in inputs {
+        if files.is_empty() {
             continue;
         }
-        if i == 0 && c.level == Level::ZERO {
+        if level == Level::ZERO {
             // Add individual iterators for L0 tables.
-            for fi in 0..c.num_inputs(i) {
-                let f = &c.inputs[i][fi];
+            for f in files {
                 let f_num = f.num;
                 let s = cache.get_table(f_num);
                 match s {
@@ -870,7 +874,7 @@ pub fn make_input_iterator(
             }
         } else {
             // Create concatenating iterator higher levels.
-            let iter = new_version_iter(c.inputs[i].clone(), cache.clone(), opt.cmp.clone());
+            let iter = new_version_iter(files.clone(), cache.clone(), opt.cmp.clone());
             if paranoid {
                 iters.push(Box::new(iter.verifying_checksums()));
             } else {
@@ -1720,8 +1724,8 @@ mod tests {
         // Size compaction
         {
             let c = vs.pick_compaction().unwrap();
-            assert_eq!(2, c.inputs[0].len());
-            assert_eq!(1, c.inputs[1].len());
+            assert_eq!(2, c.inputs.level.len());
+            assert_eq!(1, c.inputs.next.len());
             assert_eq!(0, c.level.as_usize());
         }
         // Seek compaction
@@ -1733,8 +1737,8 @@ mod tests {
             current.write().file_to_compact = Some((fmd, Level::of(1)));
 
             let c = vs.pick_compaction().unwrap();
-            assert_eq!(3, c.inputs[0].len()); // inputs on l+0 are expanded.
-            assert_eq!(1, c.inputs[1].len());
+            assert_eq!(3, c.inputs.level.len()); // inputs on l+0 are expanded.
+            assert_eq!(1, c.inputs.next.len());
             assert_eq!(1, c.level.as_usize());
         }
     }
@@ -1769,8 +1773,8 @@ mod tests {
         );
 
         let c = vs.pick_compaction().unwrap();
-        assert_eq!(vec![1, 2, 3], file_nums(&c.inputs[0]));
-        assert_eq!(vec![4], file_nums(&c.inputs[1]));
+        assert_eq!(vec![1, 2, 3], file_nums(&c.inputs.level));
+        assert_eq!(vec![4], file_nums(&c.inputs.next));
         // The compaction pointer advances to the largest key of the expanded inputs.
         assert_eq!(
             LookupKey::new(b"i", 100).internal_key(),
@@ -1795,7 +1799,7 @@ mod tests {
         );
 
         let c = vs.pick_compaction().unwrap();
-        assert_eq!(vec![1], file_nums(&c.inputs[0]));
+        assert_eq!(vec![1], file_nums(&c.inputs.level));
     }
 
     #[test]
@@ -1812,23 +1816,30 @@ mod tests {
         vs.compaction_ptrs[Level::of(1)] = Some(LookupKey::new(b"d", 100).internal_key().to_vec());
 
         let c = vs.pick_compaction().unwrap();
-        assert_eq!(vec![2], file_nums(&c.inputs[0]));
+        assert_eq!(vec![2], file_nums(&c.inputs.level));
         // The pointer is now past every file, so picking starts over at the first one.
         let c = vs.pick_compaction().unwrap();
-        assert_eq!(vec![1], file_nums(&c.inputs[0]));
+        assert_eq!(vec![1], file_nums(&c.inputs.level));
     }
 
     #[test]
     fn test_compaction_should_stop_before_grandparent_overlap() {
         let mut opt = options::for_test();
         opt.max_file_size = 100;
-        let mut c = Compaction::new(&opt, Level::ZERO, new_version_set(&opt).current());
-        c.grandparents = vec![
+        let grandparents = vec![
             sized_file(1, 600, b"a", b"b"),
             sized_file(2, 600, b"c", b"d"),
             sized_file(3, 600, b"e", b"f"),
             sized_file(4, 600, b"g", b"h"),
         ];
+        let mut c = Compaction::new(
+            &opt,
+            new_version_set(&opt).current(),
+            Level::ZERO,
+            Inputs::default(),
+            grandparents,
+            false,
+        );
         let key = |k: &[u8]| LookupKey::new(k, 100).internal_key().to_vec();
 
         // The first key passes grandparent 1, which is not counted.
@@ -1910,8 +1921,8 @@ mod tests {
                     Some(to.internal_key()),
                 )
                 .unwrap();
-            assert_eq!(2, c.inputs[0].len());
-            assert_eq!(1, c.inputs[1].len());
+            assert_eq!(2, c.inputs.level.len());
+            assert_eq!(1, c.inputs.next.len());
             assert_eq!(1, c.grandparents.len());
 
             // compact level 0, but entire range of keys in version.
@@ -1924,8 +1935,8 @@ mod tests {
                     Some(to.internal_key()),
                 )
                 .unwrap();
-            assert_eq!(2, c.inputs[0].len());
-            assert_eq!(1, c.inputs[1].len());
+            assert_eq!(2, c.inputs.level.len());
+            assert_eq!(1, c.inputs.next.len());
             assert_eq!(1, c.grandparents.len());
             iterator_properties(
                 make_input_iterator(&c, &vs.cache, &vs.opt).unwrap(),
@@ -1943,8 +1954,8 @@ mod tests {
                     Some(to.internal_key()),
                 )
                 .unwrap();
-            assert_eq!(3, c.inputs[0].len());
-            assert_eq!(1, c.inputs[1].len());
+            assert_eq!(3, c.inputs.level.len());
+            assert_eq!(1, c.inputs.next.len());
             assert_eq!(0, c.grandparents.len());
             iterator_properties(
                 make_input_iterator(&c, &vs.cache, &vs.opt).unwrap(),
@@ -2009,7 +2020,8 @@ mod tests {
                 )
                 .unwrap();
             for inp in &[(0, 0, 1), (0, 1, 2), (1, 0, 3)] {
-                let f = &c.inputs[inp.0][inp.1];
+                let side = [&c.inputs.level, &c.inputs.next][inp.0];
+                let f = &side[inp.1];
                 assert_eq!(inp.2, f.num);
             }
             c.add_input_deletions();
@@ -2040,7 +2052,7 @@ mod tests {
             )
             .unwrap();
         // The first file alone already reaches max_file_size.
-        assert_eq!(vec![10], file_nums(&c.inputs[0]));
+        assert_eq!(vec![10], file_nums(&c.inputs.level));
     }
 
     // A compaction input that cannot be opened must NEVER be silently dropped: doing so would
@@ -2064,7 +2076,6 @@ mod tests {
             let vs = VersionSet::new("db", opt.clone(), cache);
 
             // L0 compaction referencing a table number that has no backing file.
-            let mut c = Compaction::new(&opt, Level::ZERO, vs.current());
             let missing = FileMetaData {
                 num: 424242,
                 size: 10,
@@ -2072,7 +2083,11 @@ mod tests {
                 largest: LookupKey::new(b"zzz", 1).internal_key().to_vec(),
                 allowed_seeks: AtomicUsize::new(0),
             };
-            c.add_input(0, Arc::new(missing));
+            let inputs = Inputs {
+                level: vec![Arc::new(missing)],
+                next: vec![],
+            };
+            let c = Compaction::new(&opt, vs.current(), Level::ZERO, inputs, vec![], false);
 
             // The open failure must surface as an error rather than a partial (silently truncated)
             // iterator, independent of paranoid_checks.

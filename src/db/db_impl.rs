@@ -1973,8 +1973,8 @@ impl DBInner {
             }
         };
         // The next piece starts at this piece's largest key (that of its last L0-side input file).
-        let ix = compaction.num_inputs(0) - 1;
-        let new_begin = compaction.input(0, ix).largest.clone();
+        let last_input = compaction.inputs().level.last().unwrap();
+        let new_begin = last_input.largest.clone();
 
         core = self.run_compaction_bg(core, compaction);
 
@@ -2113,8 +2113,8 @@ impl DBInner {
     /// apply_trivial_move installs a trivial-move compaction (a single file promoted one level down
     /// with no rewrite). Metadata only -- no table I/O -- so it runs under the core lock.
     fn apply_trivial_move(&self, mut compaction: Compaction) -> Result<()> {
-        assert_eq!(1, compaction.num_inputs(0));
-        let f = compaction.input(0, 0).to_new_file();
+        assert_eq!(1, compaction.inputs().level.len());
+        let f = compaction.inputs().level[0].to_new_file();
         let num = f.num;
         let size = f.size;
         let level = compaction.level();
@@ -2542,9 +2542,9 @@ impl DBInner {
         log!(
             self.opt.log,
             "Compacting {} files at L{} and {} files at L{}",
-            cs.compaction.num_inputs(0),
+            cs.compaction.inputs().level.len(),
             cs.compaction.level(),
-            cs.compaction.num_inputs(1),
+            cs.compaction.inputs().next.len(),
             cs.compaction.output_level()
         );
 
@@ -2711,10 +2711,9 @@ impl DBInner {
             micros: self.opt.env.micros().saturating_sub(cursor.start_ts),
             ..Default::default()
         };
-        for parent in 0..2 {
-            for inp in 0..cs.compaction.num_inputs(parent) {
-                stats.read += cs.compaction.input(parent, inp).size;
-            }
+        let inputs = cs.compaction.inputs();
+        for f in inputs.level.iter().chain(&inputs.next) {
+            stats.read += f.size;
         }
         stats.written = cs.output_bytes();
         Ok(stats)
@@ -2752,9 +2751,9 @@ impl DBInner {
         log!(
             self.opt.log,
             "Compacted {} L{} files + {} L{} files => {}B",
-            cs.compaction.num_inputs(0),
+            cs.compaction.inputs().level.len(),
             cs.compaction.level(),
-            cs.compaction.num_inputs(1),
+            cs.compaction.inputs().next.len(),
             cs.compaction.output_level(),
             cs.output_bytes()
         );
@@ -3438,6 +3437,7 @@ mod tests {
     use super::*;
 
     use crate::db::version::testutil::{file_meta, make_version};
+    use crate::db::version_set::Inputs;
     use crate::env::mem_env::MemEnv;
     use crate::options;
     use crate::util::error::Status;
@@ -4335,7 +4335,15 @@ mod tests {
         let opt = options::for_test();
         let cache = TableCache::new(name, opt.clone(), share(Cache::new(128)), 100);
         let version = share(Version::new(Arc::new(cache), &opt));
-        let mut cs = CompactionState::new(Compaction::new(&opt, Level::of(2), version), 12);
+        let compaction = Compaction::new(
+            &opt,
+            version,
+            Level::of(2),
+            Inputs::default(),
+            vec![],
+            false,
+        );
+        let mut cs = CompactionState::new(compaction, 12);
         cs.allocated = vec![1];
         cs.cleanup(env.as_ref(), name);
 
