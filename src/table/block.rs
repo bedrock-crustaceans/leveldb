@@ -69,13 +69,11 @@ impl Block {
     /// refcounted block contents as this block, meaning that if the iterator isn't released,
     /// the memory occupied by the block isn't, either)
     ///
-    /// If the block contents are corrupt (too short to contain the restart count, or a restart
-    /// count that doesn't fit within the block), this returns an empty iterator that yields no
-    /// entries. This guarantees that reading a corrupt block can never panic.
+    /// If the block's restart array is corrupt (see `valid_restarts`), this returns an empty
+    /// iterator that yields no entries. Together with entry parsing being bounded by the data
+    /// region (see `BlockIter::parse_entry_and_advance`), this guarantees that reading a corrupt
+    /// block can never panic.
     pub fn iter(&self) -> BlockIter {
-        // A valid block has at least a 4-byte restart count at the end. If the restart count
-        // doesn't fit, or claims more restarts than the block can hold, treat the block as
-        // empty/invalid so the iterator yields nothing rather than underflowing.
         let (restart_offset, num_restarts) = self.valid_restarts().unwrap_or((0, 0));
 
         BlockIter {
@@ -94,7 +92,8 @@ impl Block {
     }
 
     /// Returns the (offset of the restarts array, number of restarts) within the block, or None if
-    /// the block is too short or its restart count is impossible (i.e. the block is corrupt).
+    /// the block is corrupt: too short, an impossible restart count, or a first restart point that
+    /// isn't at offset 0 (every builder writes one there, even for an empty block).
     fn valid_restarts(&self) -> Option<(usize, usize)> {
         let len = self.block.len();
         if len < 4 {
@@ -103,10 +102,14 @@ impl Block {
         let restarts = u32::decode_fixed(&self.block[len - 4..]) as usize;
         // The restart array is `restarts` u32s, plus the trailing u32 restart count.
         let max_restarts = (len - 4) / 4;
-        if restarts > max_restarts {
+        if restarts == 0 || restarts > max_restarts {
             return None;
         }
-        Some((len - 4 - 4 * restarts, restarts))
+        let restarts_off = len - 4 - 4 * restarts;
+        if u32::decode_fixed(&self.block[restarts_off..restarts_off + 4]) != 0 {
+            return None;
+        }
+        Some((restarts_off, restarts))
     }
 
     pub fn contents(&self) -> BlockContents {
@@ -320,17 +323,13 @@ impl LdbIterator for BlockIter {
             return false;
         }
 
+        // Restart 0 is at offset 0 (see `Block::valid_restarts`) and orig_offset > 0, so this stops
+        // at index 0 at the latest.
         while self.get_restart_point(self.current_restart_ix) >= orig_offset {
-            if self.current_restart_ix == 0 {
-                self.offset = self.restarts_off;
-                self.current_restart_ix = self.number_restarts();
-                break;
-            }
             self.current_restart_ix -= 1;
         }
 
         self.offset = self.get_restart_point(self.current_restart_ix);
-        assert!(self.offset < orig_offset);
 
         let mut result;
 
@@ -535,6 +534,38 @@ mod tests {
         assert!(!it.valid());
         it.seek_to_last();
         assert!(!it.valid());
+    }
+
+    #[test]
+    fn test_block_corrupt_first_restart_not_at_zero() {
+        // Two well-formed entries ("a" at 0, "b" at 5), but every restart point lies past the data
+        // region instead of the first one being at offset 0. The count of 10 is at least the second
+        // entry's offset: prev() from "b" used to read the count as a restart offset and assert.
+        let mut data: Vec<u8> = vec![0, 1, 1, b'a', b'v', 0, 1, 1, b'b', b'v'];
+        for _ in 0..10 {
+            data.extend_from_slice(&100u32.to_le_bytes());
+        }
+        data.extend_from_slice(&10u32.to_le_bytes());
+        let block = Block::new(options::for_test(), Arc::new(data));
+        let mut it = block.iter();
+
+        assert!(!it.advance());
+        it.seek_to_last();
+        assert!(!it.valid());
+        assert!(!it.prev());
+        assert!(!it.valid());
+    }
+
+    #[test]
+    fn test_block_corrupt_zero_restarts_with_entries() {
+        // Entries followed by a restart count of zero and no restart array.
+        let mut data: Vec<u8> = vec![0, 1, 1, b'a', b'v', 0, 1, 1, b'b', b'v'];
+        data.extend_from_slice(&0u32.to_le_bytes());
+        let block = Block::new(options::for_test(), Arc::new(data));
+        let mut it = block.iter();
+
+        assert_eq!(it.next(), None);
+        assert!(!it.prev());
     }
 
     /// Build a single-entry block by hand from raw header bytes. `entry_header` is the
@@ -816,6 +847,54 @@ mod proptests {
     /// Upper bound on iterations to detect infinite loops.
     const MAX_ITER: usize = 100_000;
 
+    /// Builds a valid block, then replaces every restart point after the first according to
+    /// `restart_muts` and XORs up to three bytes of the data region according to `flips`.
+    fn build_corrupted_block(
+        kvs: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+        restart_interval: usize,
+        restart_muts: &[(u8, u32)],
+        flips: &[(prop::sample::Index, u8)],
+    ) -> Block {
+        let mut opt = options::for_test();
+        opt.block_restart_interval = restart_interval;
+        let mut builder = BlockBuilder::new(opt.clone());
+        for (k, v) in kvs {
+            builder.add(k, v);
+        }
+        let mut data = (*builder.finish()).clone();
+
+        let len = data.len();
+        let num_restarts = u32::decode_fixed(&data[len - 4..]) as usize;
+        let restarts_off = len - 4 - 4 * num_restarts;
+        for (i, &(kind, r)) in (1..num_restarts).zip(restart_muts) {
+            let restart = match kind {
+                0 => 0,
+                1 => r % (restarts_off as u32 + 1),
+                2 => restarts_off as u32,
+                3 => u32::MAX,
+                4 => len as u32 + r % 16,
+                5 => r,
+                _ => continue,
+            };
+            let at = restarts_off + 4 * i;
+            data[at..at + 4].copy_from_slice(&restart.to_le_bytes());
+        }
+        if restarts_off > 0 {
+            for (ix, mask) in flips {
+                data[ix.index(restarts_off)] ^= mask;
+            }
+        }
+        Block::new(opt, Arc::new(data))
+    }
+
+    fn assert_iter_consistent(it: &BlockIter) {
+        if it.valid() {
+            assert!(it.val_offset <= it.offset && it.offset <= it.restarts_off);
+            assert!(it.current().is_some());
+        }
+        assert!(it.num_restarts == 0 || it.current_restart_ix < it.num_restarts);
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -850,6 +929,41 @@ mod proptests {
             while it.prev() {
                 count += 1;
                 assert!(count <= MAX_ITER, "prev traversal did not terminate");
+            }
+        }
+
+        /// A structurally valid block with corrupted restart points and data bytes must keep the
+        /// iterator's position consistent under any sequence of operations, and never panic.
+        #[test]
+        fn block_corrupt_restarts_and_data_consistent(
+            kvs in proptest::collection::btree_map(
+                proptest::collection::vec(b'a'..=b'd', 1..6),
+                proptest::collection::vec(any::<u8>(), 0..6),
+                0..24,
+            ),
+            restart_interval in 1usize..=3,
+            restart_muts in proptest::collection::vec((0u8..7, any::<u32>()), 0..24),
+            flips in proptest::collection::vec((any::<prop::sample::Index>(), 1u8..=255), 0..=3),
+            ops in proptest::collection::vec(
+                (0u8..5, proptest::collection::vec(b'a'..=b'd', 0..6)),
+                0..60,
+            ),
+        ) {
+            let block = build_corrupted_block(&kvs, restart_interval, &restart_muts, &flips);
+            let mut it = block.iter();
+            for (op, key) in ops {
+                match op {
+                    0 => {
+                        it.advance();
+                    }
+                    1 => {
+                        it.prev();
+                    }
+                    2 => it.seek(&key),
+                    3 => it.seek_to_last(),
+                    _ => it.reset(),
+                }
+                assert_iter_consistent(&it);
             }
         }
 
