@@ -430,7 +430,7 @@ impl VersionSet {
             let mut total = 0;
             for i in 0..inputs.len() {
                 total += inputs[i].read().size;
-                if total > self.opt.max_file_size {
+                if total >= self.opt.max_file_size {
                     inputs.truncate(i + 1);
                     break;
                 }
@@ -1258,7 +1258,7 @@ mod tests {
     use crate::util::cmp::DefaultCmp;
     use crate::util::key_types::LookupKey;
     use crate::util::test_util::LdbIteratorIter;
-    use crate::util::types::FileMetaData;
+    use crate::util::types::{FileMetaData, MAX_SEQUENCE_NUMBER};
 
     use std::io::Read;
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -1311,6 +1311,40 @@ mod tests {
                 .into(),
             ..Default::default()
         })
+    }
+
+    /// sized_file returns a file of `size` bytes spanning the user keys [smallest, largest].
+    fn sized_file(num: u64, size: usize, smallest: &[u8], largest: &[u8]) -> FileMetaHandle {
+        share(FileMetaData {
+            num,
+            size,
+            smallest: LookupKey::new(smallest, 100).internal_key().to_vec(),
+            largest: LookupKey::new(largest, 100).internal_key().to_vec(),
+            ..Default::default()
+        })
+    }
+
+    /// version_set_with returns a VersionSet whose current version holds the given
+    /// `(level, file)` pairs.
+    fn version_set_with(opt: &Options, files: Vec<(usize, FileMetaHandle)>) -> VersionSet {
+        let cache = share(TableCache::new(
+            "db",
+            opt.clone(),
+            share(Cache::new(128)),
+            100,
+        ));
+        let mut vs = VersionSet::new("db", opt.clone(), cache.clone());
+        let mut v = Version::new(cache, opt);
+        for (level, f) in files {
+            v.files[level].push(f);
+        }
+        vs.finalize(&mut v);
+        vs.add_version(v);
+        vs
+    }
+
+    fn file_nums(files: &[FileMetaHandle]) -> Vec<FileNum> {
+        files.iter().map(|f| f.read().num).collect()
     }
 
     #[test]
@@ -1831,6 +1865,28 @@ mod tests {
             c.add_input_deletions();
             assert_eq!(23, c.edit().encode().len())
         }
+    }
+
+    #[test]
+    fn test_version_set_compact_range_stops_at_max_file_size() {
+        let mut opt = options::for_test();
+        opt.max_file_size = 1000;
+        let mut vs = version_set_with(
+            &opt,
+            vec![
+                (1, sized_file(10, 1000, b"a", b"b")),
+                (1, sized_file(11, 1000, b"c", b"d")),
+                (1, sized_file(12, 1000, b"e", b"f")),
+            ],
+        );
+
+        let from = LookupKey::new(b"a", MAX_SEQUENCE_NUMBER);
+        let to = LookupKey::new(b"z", 0);
+        let c = vs
+            .compact_range(1, Some(from.internal_key()), Some(to.internal_key()))
+            .unwrap();
+        // The first file alone already reaches max_file_size.
+        assert_eq!(vec![10], file_nums(&c.inputs[0]));
     }
 
     // A compaction input that cannot be opened must NEVER be silently dropped: doing so would
