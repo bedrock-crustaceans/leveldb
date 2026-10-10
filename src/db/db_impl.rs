@@ -529,31 +529,22 @@ impl DBInner {
         let mut compactions = 0;
         let mut max_seq = 0;
         let mut save_manifest = false;
-        // Set when replay stops before the end of the log. Such a log must not be reused: new
-        // writes appended after its unreadable tail would be lost on the next recovery.
-        let mut stopped_early = false;
 
         loop {
             // read() returns Ok(0) for a clean EOF (including a writer that crashed mid-record,
             // treated as a clean truncation), and Err only for a genuine read error. In-log
             // corruption is skipped by the reader and handled by report_log_corruption.
+            //
+            // A read error fails recovery even without paranoid_checks (LevelDB ignores it unless
+            // paranoid_checks): the log is deleted once recovery succeeds, so replaying only the
+            // readable prefix would lose the rest.
             let read = logreader.read(&mut scratch);
             for dropped in logreader.take_dropped() {
                 self.report_log_corruption(&filename, dropped.bytes, dropped.reason)?;
             }
-            let len = match read {
-                Ok(0) => break,
-                Ok(len) => len,
-                Err(e) => {
-                    log!(
-                        self.opt.log,
-                        "error reading log file {:06}, stopping replay at first corruption: {}",
-                        log_num,
-                        e
-                    );
-                    stopped_early = true;
-                    break;
-                }
+            let len = match read? {
+                0 => break,
+                len => len,
             };
             if len < 12 {
                 self.report_log_corruption(
@@ -613,7 +604,7 @@ impl DBInner {
         }
 
         // Check if we can reuse the last log file.
-        if self.opt.reuse_logs && is_last && compactions == 0 && !stopped_early {
+        if self.opt.reuse_logs && is_last && compactions == 0 {
             log!(self.opt.log, "reusing log file {:?}", filename);
             let oldsize = self.opt.env.size_of(Path::new(&filename))?;
             let oldfile = self.opt.env.open_appendable_file(Path::new(&filename))?;

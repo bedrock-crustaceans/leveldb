@@ -16,11 +16,11 @@
 //!     dropped.
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rusty_leveldb::env::Env;
-use rusty_leveldb::{CompactionMode, MemEnv, Options, StatusCode, WriteBatch, DB};
+use rusty_leveldb::env::{Env, FileLock, Logger, RandomAccess, WritableFile};
+use rusty_leveldb::{CompactionMode, MemEnv, Options, Result, StatusCode, WriteBatch, DB};
 
 const DBNAME: &str = "recovery_test";
 
@@ -479,4 +479,119 @@ fn manifest_missing() {
     // Opening with the MANIFEST removed must fail (Corruption in C++).
     let res = DB::open(DBNAME, base_options(h.env.clone()));
     assert!(res.is_err(), "open must fail when MANIFEST is missing");
+}
+
+/// An Env whose sequential reads of WAL files fail after the first `readable` bytes.
+struct FailingLogReadEnv {
+    inner: Arc<MemEnv>,
+    readable: usize,
+}
+
+struct FailingReader {
+    inner: Box<dyn Read + Send>,
+    readable: usize,
+}
+
+impl Read for FailingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.readable == 0 {
+            return Err(std::io::Error::other("injected read error"));
+        }
+        let len = buf.len().min(self.readable);
+        let n = self.inner.read(&mut buf[..len])?;
+        self.readable -= n;
+        Ok(n)
+    }
+}
+
+impl Env for FailingLogReadEnv {
+    fn open_sequential_file(&self, p: &Path) -> Result<Box<dyn Read + Send>> {
+        let f = self.inner.open_sequential_file(p)?;
+        if p.extension().is_some_and(|ext| ext == "log") {
+            return Ok(Box::new(FailingReader {
+                inner: f,
+                readable: self.readable,
+            }));
+        }
+        Ok(f)
+    }
+    fn open_random_access_file(&self, p: &Path) -> Result<Box<dyn RandomAccess + Send + Sync>> {
+        self.inner.open_random_access_file(p)
+    }
+    fn open_writable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
+        self.inner.open_writable_file(p)
+    }
+    fn open_appendable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
+        self.inner.open_appendable_file(p)
+    }
+    fn exists(&self, p: &Path) -> Result<bool> {
+        self.inner.exists(p)
+    }
+    fn children(&self, p: &Path) -> Result<Vec<PathBuf>> {
+        self.inner.children(p)
+    }
+    fn size_of(&self, p: &Path) -> Result<usize> {
+        self.inner.size_of(p)
+    }
+    fn delete(&self, p: &Path) -> Result<()> {
+        self.inner.delete(p)
+    }
+    fn mkdir(&self, p: &Path) -> Result<()> {
+        self.inner.mkdir(p)
+    }
+    fn rmdir(&self, p: &Path) -> Result<()> {
+        self.inner.rmdir(p)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn lock(&self, p: &Path) -> Result<FileLock> {
+        self.inner.lock(p)
+    }
+    fn unlock(&self, l: FileLock) -> Result<()> {
+        self.inner.unlock(l)
+    }
+    fn new_logger(&self, p: &Path) -> Result<Logger> {
+        self.inner.new_logger(p)
+    }
+    fn micros(&self) -> u64 {
+        self.inner.micros()
+    }
+    fn sleep_for(&self, micros: u32) {
+        self.inner.sleep_for(micros)
+    }
+}
+
+// A WAL that can't be read must fail the open: replaying only its readable prefix would flush
+// that prefix to a table and then delete the log, losing the rest for good.
+#[test]
+fn wal_read_error_fails_open() {
+    const NUM: usize = 100;
+    let mut h = Harness::new();
+    for i in 0..NUM {
+        h.put(format!("key{i:04}").as_bytes(), b"value");
+    }
+    h.close();
+
+    let failing = Options {
+        env: Arc::new(FailingLogReadEnv {
+            inner: h.env.clone(),
+            readable: 1000,
+        }),
+        reuse_logs: false,
+        ..base_options(h.env.clone())
+    };
+    match DB::open(DBNAME, failing) {
+        Ok(_) => panic!("open must fail when the WAL can't be read"),
+        Err(err) => assert_eq!(err.code, StatusCode::IOError, "{err}"),
+    }
+
+    h.open();
+    for i in 0..NUM {
+        assert_eq!(
+            h.get(format!("key{i:04}").as_bytes()),
+            b"value",
+            "key{i:04}"
+        );
+    }
 }
