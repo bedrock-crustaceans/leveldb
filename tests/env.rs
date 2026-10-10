@@ -310,6 +310,16 @@ fn delete_missing_file_is_not_found() {
 }
 
 #[test]
+fn mkdir_over_existing_file_is_already_exists() {
+    for_each_env("mkdir_over_file", |label, env, dir| {
+        let path = dir.join("f");
+        write_file(env, &path, b"x");
+        let e = env.mkdir(&path).unwrap_err();
+        assert_eq!(e.code, StatusCode::AlreadyExists, "{label}: {e}");
+    });
+}
+
+#[test]
 fn rename_replaces_existing_target() {
     for_each_env("rename_replaces", |label, env, dir| {
         let (x, y) = (dir.join("x"), dir.join("y"));

@@ -109,10 +109,21 @@ pub fn err<T>(code: StatusCode, msg: &str) -> Result<T> {
     Err(Status::new(code, msg))
 }
 
+/// Converts an `io::Error` by its [`io::ErrorKind`], keeping its text as the message:
+///
+/// | `io::ErrorKind`    | `StatusCode`       |
+/// |--------------------|--------------------|
+/// | `NotFound`         | `NotFound`         |
+/// | `AlreadyExists`    | `AlreadyExists`    |
+/// | `InvalidData`      | `Corruption`       |
+/// | `InvalidInput`     | `InvalidArgument`  |
+/// | `PermissionDenied` | `PermissionDenied` |
+/// | anything else      | `IOError`          |
 impl From<io::Error> for Status {
     fn from(e: io::Error) -> Status {
         let c = match e.kind() {
             io::ErrorKind::NotFound => StatusCode::NotFound,
+            io::ErrorKind::AlreadyExists => StatusCode::AlreadyExists,
             io::ErrorKind::InvalidData => StatusCode::Corruption,
             io::ErrorKind::InvalidInput => StatusCode::InvalidArgument,
             io::ErrorKind::PermissionDenied => StatusCode::PermissionDenied,
@@ -132,6 +143,26 @@ impl From<snap::Error> for Status {
 #[cfg(test)]
 mod tests {
     use super::{Status, StatusCode};
+    use std::io;
+
+    #[test]
+    fn test_from_io_error_maps_kind_to_code() {
+        for (kind, code) in [
+            (io::ErrorKind::NotFound, StatusCode::NotFound),
+            (io::ErrorKind::AlreadyExists, StatusCode::AlreadyExists),
+            (io::ErrorKind::InvalidData, StatusCode::Corruption),
+            (io::ErrorKind::InvalidInput, StatusCode::InvalidArgument),
+            (
+                io::ErrorKind::PermissionDenied,
+                StatusCode::PermissionDenied,
+            ),
+            (io::ErrorKind::TimedOut, StatusCode::IOError),
+        ] {
+            let s = Status::from(io::Error::new(kind, "m"));
+            assert_eq!(s, Status::new(code, "m"), "{kind:?}");
+        }
+    }
+
     #[test]
     fn test_status_to_string() {
         let s = Status::new(StatusCode::InvalidData, "Invalid data!");
