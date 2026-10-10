@@ -647,6 +647,35 @@ fn approximate_offset_past_unshortened_separator() {
     assert!(between(size, 1000, 1100), "{}", size);
 }
 
+/// A block size smaller than an empty block's size estimate once made the table builder write an
+/// empty first data block, whose empty index key made the table unreadable from either end.
+#[test]
+fn iter_with_tiny_block_size() {
+    let h = Harness::with_opts("dbt_iter_tiny_block_size", |o| Options {
+        block_size: 1,
+        ..o
+    });
+    h.put(b"b", b"vb");
+    h.put(b"f", b"vf");
+    h.compact_mem();
+    h.put(b"c", b"vc");
+
+    let mut iter = h.db().new_iter().unwrap();
+    iter.seek_to_last();
+    assert_eq!(iter_status(&iter), "f->vf");
+    iter.prev();
+    assert_eq!(iter_status(&iter), "c->vc");
+    iter.advance();
+    assert_eq!(iter_status(&iter), "f->vf");
+
+    iter.seek_to_first();
+    assert_eq!(iter_status(&iter), "b->vb");
+    iter.advance();
+    assert_eq!(iter_status(&iter), "c->vc");
+    iter.prev();
+    assert_eq!(iter_status(&iter), "b->vb");
+}
+
 #[test]
 fn iter_small_and_large_mix() {
     let h = Harness::new("dbt_iter_mix");

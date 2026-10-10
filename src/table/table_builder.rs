@@ -175,7 +175,10 @@ impl<Dst: Write> TableBuilder<Dst> {
             }
         }
 
-        if self.data_block.as_ref().unwrap().size_estimate() > self.opt.block_size {
+        // LevelDB flushes right after the add that fills a block; this does it before the next
+        // add instead, as the separator needs the next key.
+        let data_block = self.data_block.as_ref().unwrap();
+        if data_block.entries() > 0 && data_block.size_estimate() >= self.opt.block_size {
             self.write_data_block(key)?;
         }
 
@@ -401,6 +404,40 @@ mod tests {
         // storing it uncompressed (NoCompression), producing a slightly smaller table than if the
         // (bloated) snappy output were kept.
         assert_eq!(221, actual);
+    }
+
+    // Number of data blocks flushed so far (each one has an index entry).
+    fn flushed_blocks<W: Write>(b: &TableBuilder<W>) -> usize {
+        b.index_block.as_ref().unwrap().entries()
+    }
+
+    #[test]
+    fn test_table_builder_flushes_at_block_size() {
+        let mut opt = options::for_test();
+        opt.compressor = compressor::NoneCompressor::ID;
+        // A block holding the single entry "a" -> "" is 12 bytes: a 4-byte entry, one 4-byte
+        // restart point and the 4-byte restart count.
+        opt.block_size = 12;
+        let mut d = Vec::new();
+        let mut b = TableBuilder::new_raw(opt, &mut d);
+        for k in [b"a", b"b", b"c"] {
+            b.add(k, b"").unwrap();
+        }
+        assert_eq!(flushed_blocks(&b), 2);
+    }
+
+    #[test]
+    fn test_table_builder_never_flushes_an_empty_block() {
+        let mut opt = options::for_test();
+        // Smaller than even an empty block's size estimate.
+        opt.block_size = 1;
+        let mut d = Vec::new();
+        let mut b = TableBuilder::new_raw(opt, &mut d);
+        for k in [b"a", b"b", b"c"] {
+            b.add(k, b"").unwrap();
+        }
+        assert_eq!(flushed_blocks(&b), 2);
+        assert_eq!(b.data_block.as_ref().unwrap().entries(), 1);
     }
 
     #[test]
