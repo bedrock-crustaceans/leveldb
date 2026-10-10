@@ -94,15 +94,15 @@ pub fn mcpe_options(compression_level: u8) -> Options {
     opt
 }
 
-/// Path to world's db folder
-const PATH: &str = "mcpe_db";
+/// Name of the demo world's db folder, created under the system temp directory.
+const DB_DIR: &str = "rusty-leveldb-mcpe_db";
 
 /// Mojang use `DefaultLevel` for world compression
 const COMPRESSION_LEVEL: u8 = CompressionLevel::DefaultLevel as u8;
 
 fn main() {
     let opt = mcpe_options(COMPRESSION_LEVEL);
-    let db = DB::open(PATH, opt).unwrap();
+    let db = DB::open(std::env::temp_dir().join(DB_DIR), opt).unwrap();
     db.put(b"~local_player", b"NBT data goes here").unwrap();
     let value = db.get(b"~local_player").unwrap();
     assert_eq!(value, b"NBT data goes here");

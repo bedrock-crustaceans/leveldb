@@ -44,7 +44,7 @@ fn read(db: &mut DB, n: usize) -> usize {
 fn main() {
     let n = 1_000_000;
     let m = 10;
-    let path = "stresstestdb";
+    let path = std::env::temp_dir().join("rusty-leveldb-stresstest");
     let mut entries = 0;
 
     for i in 0..m {
@@ -52,7 +52,7 @@ fn main() {
             compressor: Some(compressor::SnappyCompressor::ID),
             ..Default::default()
         };
-        let mut db = DB::open(path, opt).unwrap();
+        let mut db = DB::open(&path, opt).unwrap();
         write(&mut db, n);
         entries += n;
         println!("Wrote {} entries ({}/{})", entries, i + 1, m);

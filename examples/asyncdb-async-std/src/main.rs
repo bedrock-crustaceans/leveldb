@@ -2,7 +2,9 @@ use rusty_leveldb::{AsyncDB, Options};
 
 #[async_std::main]
 async fn main() {
-    let adb = AsyncDB::open("testdb", Options::default())
+    // A demo database: keep it out of the working directory.
+    let path = std::env::temp_dir().join("rusty-leveldb-asyncdb-async-std");
+    let adb = AsyncDB::open(path, Options::default())
         .await
         .expect("open()");
 

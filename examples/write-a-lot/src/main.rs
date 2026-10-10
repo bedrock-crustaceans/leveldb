@@ -30,7 +30,7 @@ fn main() {
         compressor: Some(compressor::SnappyCompressor::ID),
         ..Default::default()
     };
-    let mut db = DB::open("test1", opt).unwrap();
+    let mut db = DB::open(std::env::temp_dir().join("rusty-leveldb-write-a-lot"), opt).unwrap();
 
     fill_db(&mut db, 32768).unwrap();
 

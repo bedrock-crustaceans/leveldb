@@ -1,3 +1,7 @@
 target
 **/*.rs.bk
 **/Cargo.lock
+# Databases the examples create in the working directory when run
+/wordsdb/
+/httpdb/
+/tooldb/
