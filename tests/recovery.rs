@@ -93,7 +93,14 @@ fn file_size(env: &MemEnv, fname: &str) -> usize {
 fn put_batch(seq: u64, key: &[u8], val: &[u8]) -> Vec<u8> {
     let mut batch = WriteBatch::default();
     batch.put(key, val);
-    batch.encode(seq)
+    encode(&batch, seq)
+}
+
+/// Returns `batch`'s serialized form with `seq` in its header's 8-byte sequence number.
+fn encode(batch: &WriteBatch, seq: u64) -> Vec<u8> {
+    let mut encoded = batch.as_bytes().to_vec();
+    encoded[..8].copy_from_slice(&seq.to_le_bytes());
+    encoded
 }
 
 /// Writes log file `num` holding each of `records` as a single FULL record of the log format.
@@ -358,7 +365,7 @@ fn wrong_count_batch(seq: u64, keys: &[&[u8]]) -> Vec<u8> {
     for key in keys {
         batch.put(key, b"v");
     }
-    let mut encoded = batch.encode(seq);
+    let mut encoded = encode(&batch, seq);
     encoded[8] += 1; // The fixed32 count follows the 8-byte sequence number.
     encoded
 }

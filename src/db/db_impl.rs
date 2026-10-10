@@ -503,8 +503,8 @@ impl DB {
     /// Applies a [`WriteBatch`] atomically. With `sync`, the write-ahead log is synced to disk
     /// before this returns; without it, the write has the durability of [`put`](DB::put).
     ///
-    /// Concurrent writers are grouped into a single log write (group commit). A malformed batch
-    /// is rejected with `Corruption` before it is queued, so it never reaches the database.
+    /// Concurrent writers are grouped into a single log write (group commit). As a defensive check,
+    /// the batch is validated before it is queued and rejected with `Corruption` if malformed.
     pub fn write(&self, batch: WriteBatch, sync: bool) -> Result<()> {
         self.inner.write(batch, sync)
     }
@@ -1088,8 +1088,8 @@ impl DBInner {
     /// then re-locks, advances `last_seq`, and wakes every writer in the group with the shared
     /// result.
     ///
-    /// A malformed batch (see [`WriteBatch::set_contents`]) is rejected with `Corruption` before it
-    /// is queued, so it never reaches the WAL or the memtable.
+    /// `validate` is a defensive check: batches built through the public API are well-formed, but
+    /// a malformed one must never reach the WAL or the memtable.
     pub(crate) fn write(&self, batch: WriteBatch, sync: bool) -> Result<()> {
         batch.validate()?;
         let w = Writer::new(WriterKind::Write { batch, sync });

@@ -4,22 +4,32 @@ use crate::util::error::{err, Result, StatusCode};
 use crate::util::key_types::ValueType;
 use crate::util::types::SequenceNumber;
 
+use std::fmt;
 use std::io::Write;
 
 const SEQNUM_OFFSET: usize = 0;
 const COUNT_OFFSET: usize = 8;
 const HEADER_SIZE: usize = 12;
 
-/// A WriteBatch contains entries to be written to a MemTable (for example) in a compact form.
+/// A set of puts and deletes that [`DB::write`](crate::DB::write) applies atomically.
 ///
-/// The storage format is (with the respective length in bytes)
+/// The serialized form ([`as_bytes`](WriteBatch::as_bytes)) is LevelDB's, as stored in the
+/// write-ahead log (with the respective length in bytes):
 ///
 /// [seq: 8, count: 4] followed by `count` records of
 /// [tag: 1, keylen: ~var, key: keylen, vallen: ~var, val: vallen]
 ///
 /// The 12-byte header is always present.
+#[derive(Clone)]
 pub struct WriteBatch {
     entries: Vec<u8>,
+}
+
+/// One operation of a [`WriteBatch`], as yielded by [`WriteBatch::iter`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchOp<'a> {
+    Put { key: &'a [u8], value: &'a [u8] },
+    Delete { key: &'a [u8] },
 }
 
 impl WriteBatch {
@@ -31,12 +41,29 @@ impl WriteBatch {
         WriteBatch { entries: v }
     }
 
+    /// Parses a serialized batch, such as one returned by [`as_bytes`](WriteBatch::as_bytes).
+    /// Fails with `Corruption` unless `bytes` holds a header and exactly as many well-formed
+    /// records as the header's count. The header's sequence number is kept, but
+    /// [`DB::write`](crate::DB::write) replaces it.
+    pub fn from_bytes(bytes: &[u8]) -> Result<WriteBatch> {
+        let mut batch = WriteBatch::new();
+        batch.set_contents(bytes)?;
+        batch.validate()?;
+        Ok(batch)
+    }
+
+    /// Returns the batch's serialized form (see [`WriteBatch`]).
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.entries
+    }
+
     /// Initializes a WriteBatch with a serialized WriteBatch.
     ///
     /// Contents too short to hold the 12-byte header are rejected with `Corruption` and leave the
-    /// batch unchanged. The records themselves are not checked here: `DB::write` rejects a
-    /// malformed batch, and `insert_into_memtable` reports one as `Corruption`.
-    pub fn set_contents(&mut self, from: &[u8]) -> Result<()> {
+    /// batch unchanged. The records themselves are not checked here, so recovery can replay a
+    /// damaged log record up to its first bad entry: `DB::write` rejects a malformed batch, and
+    /// `insert_into_memtable` reports one as `Corruption`. Use `from_bytes` for a checked parse.
+    pub(crate) fn set_contents(&mut self, from: &[u8]) -> Result<()> {
         if from.len() < HEADER_SIZE {
             return err(StatusCode::Corruption, "malformed WriteBatch (too small)");
         }
@@ -107,11 +134,25 @@ impl WriteBatch {
     }
 
     /// Returns the sequence number stored in the batch header.
-    pub fn sequence(&self) -> SequenceNumber {
+    pub(crate) fn sequence(&self) -> SequenceNumber {
         u64::decode_fixed(&self.entries[SEQNUM_OFFSET..SEQNUM_OFFSET + 8])
     }
 
-    pub fn iter<'a>(&'a self) -> WriteBatchIter<'a> {
+    /// Returns the batch's operations in the order they were added.
+    pub fn iter(&self) -> impl Iterator<Item = BatchOp<'_>> {
+        // Every batch built through the public API (`new`, `put`, `delete`, `append`,
+        // `from_bytes`) is well-formed, so decoding cannot fail here.
+        self.records()
+            .map_while(|r| r.ok())
+            .map(|(key, value)| match value {
+                Some(value) => BatchOp::Put { key, value },
+                None => BatchOp::Delete { key },
+            })
+    }
+
+    /// Decodes the records one by one, reporting a malformed one as `Corruption` (a batch read
+    /// back from a damaged log may hold one).
+    pub(crate) fn records(&self) -> WriteBatchIter<'_> {
         WriteBatchIter {
             batch: self,
             ix: HEADER_SIZE,
@@ -121,7 +162,7 @@ impl WriteBatch {
     /// Checks that the batch holds exactly `count()` well-formed records.
     pub(crate) fn validate(&self) -> Result<()> {
         let mut found: u32 = 0;
-        for entry in self.iter() {
+        for entry in self.records() {
             entry?;
             found += 1;
         }
@@ -146,7 +187,7 @@ impl WriteBatch {
     ) -> Result<u32> {
         let mut found: u32 = 0;
         let mut duplicates: u32 = 0;
-        for entry in self.iter() {
+        for entry in self.records() {
             let (k, v) = entry?;
             found += 1;
             let inserted = match v {
@@ -165,7 +206,7 @@ impl WriteBatch {
         Ok(duplicates)
     }
 
-    pub fn encode(mut self, seq: SequenceNumber) -> Vec<u8> {
+    pub(crate) fn encode(mut self, seq: SequenceNumber) -> Vec<u8> {
         self.set_sequence(seq);
         self.entries
     }
@@ -193,7 +234,15 @@ impl Default for WriteBatch {
     }
 }
 
-pub struct WriteBatchIter<'a> {
+impl fmt::Debug for WriteBatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("WriteBatch")
+            .field(&self.iter().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+pub(crate) struct WriteBatchIter<'a> {
     batch: &'a WriteBatch,
     ix: usize,
 }
@@ -295,11 +344,11 @@ mod tests {
 
         eprintln!("{:?}", b.entries);
         assert_eq!(b.approximate_size(), 49);
-        assert_eq!(b.iter().count(), 5);
+        assert_eq!(b.records().count(), 5);
 
         let mut i = 0;
 
-        for entry in b.iter() {
+        for entry in b.records() {
             let (k, v) = entry.unwrap();
             assert_eq!(k, entries[i].0);
 
@@ -452,6 +501,114 @@ mod tests {
         for bad in [truncated, wrong_count] {
             assert_eq!(bad.validate().unwrap_err().code, StatusCode::Corruption);
         }
+    }
+
+    #[test]
+    fn test_from_bytes_round_trips_and_validates() {
+        let mut b = WriteBatch::new();
+        b.put(b"k", b"v");
+        b.delete(b"d");
+        let parsed = WriteBatch::from_bytes(b.as_bytes()).unwrap();
+        assert_eq!(parsed.as_bytes(), b.as_bytes());
+        assert_eq!(
+            parsed.iter().collect::<Vec<_>>(),
+            [
+                BatchOp::Put {
+                    key: b"k",
+                    value: b"v"
+                },
+                BatchOp::Delete { key: b"d" },
+            ]
+        );
+
+        let bytes = b.as_bytes();
+        let mut wrong_count = bytes.to_vec();
+        wrong_count[COUNT_OFFSET] += 1;
+        for bad in [&bytes[..5], &bytes[..bytes.len() - 1], &wrong_count[..]] {
+            let e = WriteBatch::from_bytes(bad).unwrap_err();
+            assert_eq!(e.code, StatusCode::Corruption);
+        }
+    }
+
+    #[test]
+    fn test_clone_and_debug() {
+        let mut b = WriteBatch::new();
+        b.put(b"k", b"v");
+        let c = b.clone();
+        b.delete(b"k");
+        assert_eq!(c.count(), 1);
+        assert_eq!(
+            format!("{:?}", c),
+            "WriteBatch([Put { key: [107], value: [118] }])"
+        );
+    }
+
+    /// A batch holding a single `key => value` put whose header claims `count` entries. Only the
+    /// crate can build one: `from_bytes` rejects it.
+    fn batch_with_count(key: &[u8], value: &[u8], count: u32) -> WriteBatch {
+        let mut good = WriteBatch::default();
+        good.put(key, value);
+        let mut bytes = good.encode(0);
+        bytes[8..12].copy_from_slice(&count.to_le_bytes());
+        let mut bad = WriteBatch::default();
+        bad.set_contents(&bytes).unwrap();
+        bad
+    }
+
+    fn db_options(env: std::sync::Arc<dyn crate::env::Env + Send + Sync>) -> crate::Options {
+        crate::Options {
+            env,
+            create_if_missing: true,
+            ..crate::Options::default()
+        }
+    }
+
+    #[test]
+    fn test_write_rejects_batch_with_wrong_count_without_logging_it() {
+        use crate::{MemEnv, DB};
+        use std::sync::Arc;
+
+        let env = Arc::new(MemEnv::new());
+        let db = DB::open("wrong_count", db_options(env.clone())).unwrap();
+        db.put(b"a", b"1").unwrap();
+
+        let r = db.write(batch_with_count(b"x", b"y", 5), true);
+        assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
+
+        db.put(b"b", b"2").unwrap();
+        drop(db);
+
+        let db = DB::open("wrong_count", db_options(env)).unwrap();
+        assert_eq!(db.get(b"a"), Some(b"1".to_vec()));
+        assert_eq!(db.get(b"x"), None);
+        assert_eq!(db.get(b"b"), Some(b"2".to_vec()));
+    }
+
+    #[test]
+    fn test_write_after_rejected_batch_does_not_reuse_its_entries() {
+        use crate::{MemEnv, DB};
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let db = Arc::new(DB::open("rejected_batch", db_options(Arc::new(MemEnv::new()))).unwrap());
+
+        assert!(db
+            .write(batch_with_count(b"dup", b"bad", 2), false)
+            .is_err());
+        assert_eq!(db.get(b"dup"), None);
+
+        // Run the put on another thread, so a wedged writer queue fails the test instead of
+        // hanging it.
+        let db2 = db.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(db2.put(b"dup", b"good"));
+        });
+        let r = rx.recv_timeout(Duration::from_secs(5)).ok();
+        assert!(r
+            .expect("put after a rejected batch hung or panicked")
+            .is_ok());
+        assert_eq!(db.get(b"dup"), Some(b"good".to_vec()));
     }
 
     // Ports of the reference write batch tests below.
@@ -649,7 +806,7 @@ mod proptests {
             let _ = b.sequence();
 
             // Iterate: each item is Ok or Err, never panics.
-            for entry in b.iter() {
+            for entry in b.records() {
                 let _ = entry;
             }
 
@@ -693,7 +850,7 @@ mod proptests {
             assert_eq!(b2.count() as usize, expected.len());
             assert_eq!(b2.sequence(), 42);
 
-            let recovered: Vec<(Vec<u8>, Option<Vec<u8>>)> = b2.iter()
+            let recovered: Vec<(Vec<u8>, Option<Vec<u8>>)> = b2.records()
                 .map(|r| {
                     let (k, v) = r.expect("roundtrip entry must be Ok");
                     (k.to_vec(), v.map(|v| v.to_vec()))

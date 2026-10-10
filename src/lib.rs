@@ -138,7 +138,7 @@ pub use asyncdb::tokio::AsyncDB;
 pub use db::db_impl::{destroy_db, repair_db, DB};
 pub use db::db_iter::DBIterator;
 pub use db::snapshot::Snapshot;
-pub use db::write_batch::WriteBatch;
+pub use db::write_batch::{BatchOp, WriteBatch};
 pub use util::compressor::{Compressor, CompressorId};
 
 #[cfg(feature = "fs")]
