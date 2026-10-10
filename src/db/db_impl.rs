@@ -117,9 +117,12 @@ struct DbCore {
     grouped_commits: u64,
 
     // -- Background compaction state --
-    /// True while a compaction has been handed to the background thread and has not yet finished a
-    /// round. Prevents double-scheduling.
-    bg_compaction_scheduled: bool,
+    /// Background mode only: true while a compaction has been handed to the background thread and
+    /// has not yet finished a round. Prevents double-scheduling.
+    bg_scheduled: bool,
+    /// Inline/Manual mode only: true while a foreground caller holds the compaction driver lease
+    /// (see `with_driver_lease`).
+    inline_lease: bool,
     /// Set by `close` or `Drop` to tell the background thread (and any waiter) to stop. Once set,
     /// every write, flush and compaction fails fast.
     shutting_down: bool,
@@ -223,13 +226,13 @@ impl ManualCompaction {
 /// version install is forbidden.
 ///   * `Background` (default): the dedicated thread is the ONLY driver. Foreground paths
 ///     (`make_room_for_write` stalls, `flush`, `compact_range`, `maybe_compact`) merely SCHEDULE
-///     (`bg_compaction_scheduled = true`) and WAIT on `bg_cv`; they never install. The scheduled
+///     (`bg_scheduled = true`) and WAIT on `bg_cv`; they never install. The scheduled
 ///     flag also prevents double-scheduling, so the one thread runs one round at a time.
 ///   * `Inline` / `Manual`: NO thread exists. Foreground callers drive compaction themselves. To
 ///     keep the "one driver" invariant, every inline driver first takes the driver *lease* — it
-///     sets `bg_compaction_scheduled` (repurposed as a plain mutex-style flag, since no thread
-///     reads it) under `core`, waiting on `bg_cv` while another driver holds it. The lease is held
-///     across the whole drive (even while `core` is released for file I/O) and released with a
+///     sets `inline_lease` under `core`, waiting on `bg_cv` while another driver holds it. The
+///     lease is held across the whole drive (even while `core` is released for file I/O) and
+///     released with a
 ///     `notify_all`. Because the writer queue serializes front writers AND every inline driver
 ///     (`make_room_for_write`, `flush`/`compact_range` after their barrier, and `maybe_compact`)
 ///     funnels through this lease, no two inline drivers can install concurrently — even though
@@ -260,8 +263,8 @@ pub struct DBInner {
     /// Condvar for background compaction, paired with `core`. It carries BOTH directions of the
     /// hand-off; a single dedicated condvar with `notify_all` + predicate re-checks is race-free and
     /// avoids mixing background signalling with writer signalling on `write_cv`:
-    ///   * the background thread waits on it for "there is work to do" (`bg_compaction_scheduled`
-    ///     or `shutting_down`);
+    ///   * the background thread waits on it for "there is work to do" (`bg_scheduled` or
+    ///     `shutting_down`);
     ///   * foreground waiters (`make_room_for_write`'s stop/imm stalls, `compact_range`, `flush`)
     ///     wait on it for "background work finished".
     /// Every state change that could satisfy any waiter's predicate is made under `core` and
@@ -475,7 +478,8 @@ impl DBInner {
                 file_lock: None,
                 writers: VecDeque::new(),
                 grouped_commits: 0,
-                bg_compaction_scheduled: false,
+                bg_scheduled: false,
+                inline_lease: false,
                 shutting_down: false,
                 bg_error: None,
                 manual: None,
@@ -1702,13 +1706,12 @@ impl DBInner {
     /// maybe_schedule_compaction wakes the background compaction thread if there is work to do and
     /// none is already in flight. Must be called with the core lock held.
     fn maybe_schedule_compaction(&self, core: &mut DbCore) {
-        // In Inline/Manual mode there is no background thread to wake, and `bg_compaction_scheduled`
-        // is repurposed as the inline-driver lease -- so scheduling here would be meaningless at
-        // best and would wedge the lease at worst. Inline drivers run compaction directly instead.
-        if self.opt.compaction_mode != CompactionMode::Background {
-            return;
+        match self.opt.compaction_mode {
+            CompactionMode::Background => {}
+            // No thread to wake: inline drivers run compaction directly instead.
+            CompactionMode::Inline | CompactionMode::Manual => return,
         }
-        if core.bg_compaction_scheduled || core.shutting_down || core.bg_error.is_some() {
+        if core.bg_scheduled || core.shutting_down || core.bg_error.is_some() {
             return;
         }
         let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
@@ -1716,16 +1719,15 @@ impl DBInner {
         if !needs {
             return;
         }
-        core.bg_compaction_scheduled = true;
+        core.bg_scheduled = true;
         self.bg_cv.notify_all();
     }
 
     /// with_driver_lease runs `drive` holding the single inline-compaction-driver lease
-    /// (Inline/Manual mode), then releases it and wakes any waiting driver. The lease reuses
-    /// `bg_compaction_scheduled` as a plain mutex-style flag: since no background thread exists in
-    /// these modes, nothing else reads it, so setting it here serializes every inline driver
-    /// against every other. If another driver already holds the lease, this waits on `bg_cv`
-    /// (releasing `core`) until it is released. The lease is held for the entire drive -- including
+    /// (Inline/Manual mode), then releases it and wakes any waiting driver. The `inline_lease` flag
+    /// serializes every inline driver against every other. If another driver already holds the
+    /// lease, this waits on `bg_cv` (releasing `core`) until it is released. The lease is held for
+    /// the entire drive -- including
     /// the windows where `drive` releases `core` for file I/O -- so no two drivers ever install
     /// version edits concurrently.
     ///
@@ -1740,10 +1742,11 @@ impl DBInner {
         mut core: MutexGuard<'a, DbCore>,
         drive: impl FnOnce(MutexGuard<'a, DbCore>) -> MutexGuard<'a, DbCore>,
     ) -> MutexGuard<'a, DbCore> {
-        while core.bg_compaction_scheduled && !core.shutting_down {
+        debug_assert!(self.opt.compaction_mode != CompactionMode::Background);
+        while core.inline_lease && !core.shutting_down {
             self.bg_cv.wait(&mut core);
         }
-        core.bg_compaction_scheduled = true;
+        core.inline_lease = true;
         let mut core = match panic::catch_unwind(AssertUnwindSafe(|| drive(core))) {
             Ok(core) => core,
             Err(payload) => {
@@ -1752,13 +1755,13 @@ impl DBInner {
                     &mut core,
                     panic_status("compaction panicked", &*payload),
                 );
-                core.bg_compaction_scheduled = false;
+                core.inline_lease = false;
                 drop(core);
                 self.bg_cv.notify_all();
                 panic::resume_unwind(payload);
             }
         };
-        core.bg_compaction_scheduled = false;
+        core.inline_lease = false;
         self.bg_cv.notify_all();
         core
     }
@@ -1812,7 +1815,7 @@ impl DBInner {
     fn background_loop(&self) {
         let mut core = self.core.lock();
         loop {
-            while !core.shutting_down && !core.bg_compaction_scheduled {
+            while !core.shutting_down && !core.bg_scheduled {
                 self.bg_cv.wait(&mut core);
             }
             if core.shutting_down {
@@ -1832,7 +1835,7 @@ impl DBInner {
             // Clear the scheduled flag, then re-evaluate: a writer may have queued more work while
             // we ran with the lock released, and a finished compaction may have cascaded into
             // another.
-            core.bg_compaction_scheduled = false;
+            core.bg_scheduled = false;
             self.maybe_schedule_compaction(&mut core);
             // Wake make_room_for_write / compact_range / flush waiters.
             self.bg_cv.notify_all();
@@ -2277,7 +2280,7 @@ impl DBInner {
         loop {
             core.check_usable()?;
             let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
-            let busy = core.bg_compaction_scheduled
+            let busy = core.bg_scheduled
                 || core.imm.is_some()
                 || manual_pending
                 || self.vset.read().needs_compaction();
@@ -2309,7 +2312,7 @@ impl DBInner {
         if self.opt.compaction_mode == CompactionMode::Background {
             core.check_usable()?;
             self.maybe_schedule_compaction(&mut core);
-            return Ok(self.compaction_pending(&core) || core.bg_compaction_scheduled);
+            return Ok(self.compaction_pending(&core) || core.bg_scheduled);
         }
 
         let deadline = Instant::now() + budget;
@@ -3544,7 +3547,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
         let mut core = db.core.lock();
         loop {
-            if !core.bg_compaction_scheduled && core.imm.is_none() {
+            if !core.bg_scheduled && core.imm.is_none() {
                 return true;
             }
             let now = std::time::Instant::now();
@@ -3552,7 +3555,7 @@ mod tests {
                 return false;
             }
             let res = db.bg_cv.wait_for(&mut core, deadline - now);
-            if res.timed_out() && core.bg_compaction_scheduled {
+            if res.timed_out() && core.bg_scheduled {
                 // fall through to re-check at loop top
             }
         }
@@ -5958,7 +5961,7 @@ mod tests {
         db.maybe_compact().unwrap();
         {
             let core = db.core.lock();
-            assert!(!core.bg_compaction_scheduled);
+            assert!(!core.bg_scheduled);
             assert!(core.imm.is_none());
         }
         assert!(!db.vset.read().needs_compaction());
