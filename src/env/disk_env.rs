@@ -37,6 +37,13 @@ fn lock_key(p: &Path) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+fn held_by_this_process() -> Status {
+    Status::new(
+        StatusCode::LockError,
+        "lock on database is already held by this process",
+    )
+}
+
 /// DiskWritableFile wraps a std::fs::File so that `sync()` can issue a real
 /// `fsync` (via `File::sync_all`) on the underlying handle. `sync_all` syncs
 /// both data and metadata.
@@ -218,10 +225,7 @@ impl Env for PosixDiskEnv {
             {
                 let mut globally_locked = LOCKED_FILES.lock();
                 if !globally_locked.insert(key.clone()) {
-                    return Err(Status::new(
-                        StatusCode::LockError,
-                        "lock on database is already held by this process",
-                    ));
+                    return Err(held_by_this_process());
                 }
             }
 
@@ -253,7 +257,7 @@ impl Env for PosixDiskEnv {
             };
             Ok(lock)
         } else {
-            Err(Status::new(StatusCode::AlreadyExists, "Lock is held"))
+            Err(held_by_this_process())
         }
     }
     fn unlock(&self, l: FileLock) -> Result<()> {
@@ -400,6 +404,21 @@ mod tests {
         }
 
         assert!(env.delete(name).is_ok());
+    }
+
+    #[test]
+    fn test_relocking_on_same_env_is_lock_error() {
+        let env = PosixDiskEnv::new();
+        let dir = unique_temp_dir("relock-same-env");
+        env.mkdir(&dir).unwrap();
+        let path = dir.join("LOCK");
+
+        let lock = env.lock(&path).unwrap();
+        assert_eq!(env.lock(&path).err().unwrap().code, StatusCode::LockError);
+
+        env.unlock(lock).unwrap();
+        env.delete(&path).unwrap();
+        env.rmdir(&dir).unwrap();
     }
 
     #[test]
