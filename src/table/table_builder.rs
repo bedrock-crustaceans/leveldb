@@ -9,11 +9,12 @@ use crate::table::filter_block::FilterBlockBuilder;
 use crate::util::cmp::InternalKeyCmp;
 use crate::util::compressor::{self, Compressor, CompressorId};
 use crate::util::crc;
-use crate::util::error::{err, Result, StatusCode};
+use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::key_types::InternalKey;
 
 use std::cmp::Ordering;
 use std::io::Write;
+use std::mem;
 use std::sync::Arc;
 
 use integer_encoding::FixedIntWriter;
@@ -86,151 +87,29 @@ impl Footer {
 /// 0xdb4775248b80fb57.
 pub struct TableBuilder<Dst: Write> {
     opt: Options,
-    dst: Dst,
+    file: BlockWriter<Dst>,
 
-    offset: usize,
     num_entries: usize,
     prev_block_last_key: Vec<u8>,
 
-    data_block: Option<BlockBuilder>,
-    index_block: Option<BlockBuilder>,
-    filter_block: Option<FilterBlockBuilder>,
+    data_block: BlockBuilder,
+    index_block: BlockBuilder,
+    filter_block: FilterBlockBuilder,
+
+    /// The first error from flushing a data block. That block's entries are lost by then, so
+    /// every later `add`/`finish` returns this error rather than build a table without them.
+    failed: Option<Status>,
 }
 
-impl<Dst: Write> TableBuilder<Dst> {
-    pub fn new_no_filter(mut opt: Options, dst: Dst) -> TableBuilder<Dst> {
-        opt.filter_policy = Arc::new(NoFilterPolicy::new());
-        TableBuilder::new(opt, dst)
-    }
+/// Writes table blocks to `dst`, tracking the number of bytes written so far.
+struct BlockWriter<Dst: Write> {
+    dst: Dst,
+    offset: usize,
 }
 
-/// TableBuilder is used for building a new SSTable. It groups entries into blocks,
-/// calculating checksums and bloom filters.
-impl<Dst: Write> TableBuilder<Dst> {
-    /// Create a new table builder.
-    /// The comparator in opt will be wrapped in a InternalKeyCmp, and the filter policy
-    /// in an InternalFilterPolicy.
-    pub fn new(mut opt: Options, dst: Dst) -> TableBuilder<Dst> {
-        opt.cmp = Arc::new(InternalKeyCmp(opt.cmp.clone()));
-        opt.filter_policy = Arc::new(InternalFilterPolicy::new(opt.filter_policy));
-        TableBuilder::new_raw(opt, dst)
-    }
-
-    /// Like new(), but doesn't wrap the comparator in an InternalKeyCmp (for testing)
-    pub fn new_raw(opt: Options, dst: Dst) -> TableBuilder<Dst> {
-        // As in LevelDB, every index entry is a restart point.
-        let index_opt = Options {
-            block_restart_interval: 1,
-            ..opt.clone()
-        };
-        TableBuilder {
-            opt: opt.clone(),
-            dst,
-            offset: 0,
-            prev_block_last_key: vec![],
-            num_entries: 0,
-            data_block: Some(BlockBuilder::new(opt.clone())),
-            filter_block: Some(FilterBlockBuilder::new(opt.filter_policy.clone())),
-            index_block: Some(BlockBuilder::new(index_opt)),
-        }
-    }
-
-    pub fn entries(&self) -> usize {
-        self.num_entries
-    }
-
-    pub fn size_estimate(&self) -> usize {
-        let mut size = 0;
-        if let Some(ref b) = self.data_block {
-            size += b.size_estimate();
-        }
-        if let Some(ref b) = self.index_block {
-            size += b.size_estimate();
-        }
-        if let Some(ref b) = self.filter_block {
-            size += b.size_estimate();
-        }
-        size + self.offset + FULL_FOOTER_LENGTH
-    }
-
-    /// Add a key to the table. The key as to be lexically greater or equal to the last one added.
-    pub fn add(&mut self, key: InternalKey<'_>, val: &[u8]) -> Result<()> {
-        assert!(self.data_block.is_some());
-
-        // Keys must be added in strictly increasing order. The DB always feeds keys in memtable
-        // iteration order, so an out-of-order key indicates a programming bug rather than corrupt
-        // external data. Since `add` already returns a Result, this is surfaced as an error instead
-        // of panicking in release builds.
-        // The last key added is the current data block's last key (if it has entries), otherwise
-        // the last key of the previous block.
-        let data_block = self.data_block.as_ref().unwrap();
-        let last_key = if data_block.entries() > 0 {
-            Some(data_block.last_key())
-        } else if !self.prev_block_last_key.is_empty() {
-            Some(self.prev_block_last_key.as_slice())
-        } else {
-            None
-        };
-        if let Some(last_key) = last_key {
-            if self.opt.cmp.cmp(last_key, key) != Ordering::Less {
-                return err(
-                    StatusCode::InvalidArgument,
-                    "TableBuilder::add: keys must be added in strictly increasing order",
-                );
-            }
-        }
-
-        // LevelDB flushes right after the add that fills a block; this does it before the next
-        // add instead, as the separator needs the next key.
-        let data_block = self.data_block.as_ref().unwrap();
-        if data_block.entries() > 0 && data_block.size_estimate() >= self.opt.block_size {
-            self.write_data_block(key)?;
-        }
-
-        let dblock = &mut self.data_block.as_mut().unwrap();
-
-        if let Some(ref mut fblock) = self.filter_block {
-            fblock.add_key(key);
-        }
-
-        self.num_entries += 1;
-        dblock.add(key, val);
-        Ok(())
-    }
-
-    /// Writes an index entry for the current data_block where `next_key` is the first key of the
-    /// next block.
-    /// Calls write_block() for writing the block to disk.
-    fn write_data_block(&mut self, next_key: InternalKey<'_>) -> Result<()> {
-        assert!(self.data_block.is_some());
-
-        let block = self.data_block.take().unwrap();
-        let sep = self.opt.cmp.find_shortest_sep(block.last_key(), next_key);
-        self.prev_block_last_key = Vec::from(block.last_key());
-        let contents = block.finish();
-
-        let compressor_list = self.opt.compressor_list.clone();
-        let compressor = compressor_list.get(self.opt.compressor)?;
-
-        let handle = self.write_block(contents, (self.opt.compressor, compressor))?;
-
-        let mut handle_enc = [0_u8; 16];
-        let enc_len = handle.encode_to(&mut handle_enc);
-
-        self.index_block
-            .as_mut()
-            .unwrap()
-            .add(&sep, &handle_enc[0..enc_len]);
-        self.data_block = Some(BlockBuilder::new(self.opt.clone()));
-
-        if let Some(ref mut fblock) = self.filter_block {
-            fblock.start_block(self.offset);
-        }
-
-        Ok(())
-    }
-
-    /// Calculates the checksum, writes the block to disk and updates the offset.
+impl<Dst: Write> BlockWriter<Dst> {
+    /// Compresses `block` if worthwhile, writes it with its trailer (compression type and
+    /// checksum) and returns its handle.
     fn write_block(
         &mut self,
         block: BlockContents,
@@ -266,76 +145,186 @@ impl<Dst: Write> TableBuilder<Dst> {
 
         Ok(handle)
     }
+}
 
-    /// Writes the remaining blocks and the footer, flushes `dst` and returns the table size.
-    pub fn finish(mut self) -> Result<usize> {
-        self.write_tail()
+impl<Dst: Write> TableBuilder<Dst> {
+    pub fn new_no_filter(mut opt: Options, dst: Dst) -> TableBuilder<Dst> {
+        opt.filter_policy = Arc::new(NoFilterPolicy::new());
+        TableBuilder::new(opt, dst)
+    }
+}
+
+/// TableBuilder is used for building a new SSTable. It groups entries into blocks,
+/// calculating checksums and bloom filters.
+impl<Dst: Write> TableBuilder<Dst> {
+    /// Create a new table builder.
+    /// The comparator in opt will be wrapped in a InternalKeyCmp, and the filter policy
+    /// in an InternalFilterPolicy.
+    pub fn new(mut opt: Options, dst: Dst) -> TableBuilder<Dst> {
+        opt.cmp = Arc::new(InternalKeyCmp(opt.cmp.clone()));
+        opt.filter_policy = Arc::new(InternalFilterPolicy::new(opt.filter_policy));
+        TableBuilder::new_raw(opt, dst)
     }
 
-    fn write_tail(&mut self) -> Result<usize> {
-        assert!(self.data_block.is_some());
+    /// Like new(), but doesn't wrap the comparator in an InternalKeyCmp (for testing)
+    pub fn new_raw(opt: Options, dst: Dst) -> TableBuilder<Dst> {
+        // As in LevelDB, every index entry is a restart point.
+        let index_opt = Options {
+            block_restart_interval: 1,
+            ..opt.clone()
+        };
+        TableBuilder {
+            opt: opt.clone(),
+            file: BlockWriter { dst, offset: 0 },
+            prev_block_last_key: vec![],
+            num_entries: 0,
+            data_block: BlockBuilder::new(opt.clone()),
+            filter_block: FilterBlockBuilder::new(opt.filter_policy.clone()),
+            index_block: BlockBuilder::new(index_opt),
+            failed: None,
+        }
+    }
 
-        let compressor_list = self.opt.compressor_list.clone();
-        let compressor_id_pair = (
-            self.opt.compressor,
-            compressor_list.get(self.opt.compressor)?,
-        );
+    pub fn entries(&self) -> usize {
+        self.num_entries
+    }
+
+    pub fn size_estimate(&self) -> usize {
+        self.data_block.size_estimate()
+            + self.index_block.size_estimate()
+            + self.filter_block.size_estimate()
+            + self.file.offset
+            + FULL_FOOTER_LENGTH
+    }
+
+    /// Add a key to the table. The key as to be lexically greater or equal to the last one added.
+    pub fn add(&mut self, key: InternalKey<'_>, val: &[u8]) -> Result<()> {
+        if let Some(ref e) = self.failed {
+            return Err(e.clone());
+        }
+
+        // Keys must be added in strictly increasing order. The DB always feeds keys in memtable
+        // iteration order, so an out-of-order key indicates a programming bug rather than corrupt
+        // external data. Since `add` already returns a Result, this is surfaced as an error instead
+        // of panicking in release builds.
+        // The last key added is the current data block's last key (if it has entries), otherwise
+        // the last key of the previous block.
+        let last_key = if self.data_block.entries() > 0 {
+            Some(self.data_block.last_key())
+        } else if !self.prev_block_last_key.is_empty() {
+            Some(self.prev_block_last_key.as_slice())
+        } else {
+            None
+        };
+        if let Some(last_key) = last_key {
+            if self.opt.cmp.cmp(last_key, key) != Ordering::Less {
+                return err(
+                    StatusCode::InvalidArgument,
+                    "TableBuilder::add: keys must be added in strictly increasing order",
+                );
+            }
+        }
+
+        // LevelDB flushes right after the add that fills a block; this does it before the next
+        // add instead, as the separator needs the next key.
+        if self.data_block.entries() > 0 && self.data_block.size_estimate() >= self.opt.block_size {
+            if let Err(e) = self.write_data_block(key) {
+                self.failed = Some(e.clone());
+                return Err(e);
+            }
+        }
+
+        self.filter_block.add_key(key);
+        self.num_entries += 1;
+        self.data_block.add(key, val);
+        Ok(())
+    }
+
+    /// Writes the current data block and its index entry, where `next_key` is the first key of
+    /// the next block, and starts a new data block.
+    fn write_data_block(&mut self, next_key: InternalKey<'_>) -> Result<()> {
+        let block = mem::replace(&mut self.data_block, BlockBuilder::new(self.opt.clone()));
+        let sep = self.opt.cmp.find_shortest_sep(block.last_key(), next_key);
+        self.prev_block_last_key = Vec::from(block.last_key());
+        let contents = block.finish();
+
+        let compressor = self.opt.compressor_list.get(self.opt.compressor)?;
+        let handle = self
+            .file
+            .write_block(contents, (self.opt.compressor, compressor))?;
+
+        let mut handle_enc = [0_u8; 16];
+        let enc_len = handle.encode_to(&mut handle_enc);
+
+        self.index_block.add(&sep, &handle_enc[0..enc_len]);
+        self.filter_block.start_block(self.file.offset);
+
+        Ok(())
+    }
+
+    /// Writes the remaining blocks and the footer, flushes `dst` and returns the table size.
+    pub fn finish(self) -> Result<usize> {
+        self.write_tail().map(|(size, _)| size)
+    }
+
+    /// Like `finish`, but also returns the destination.
+    fn write_tail(mut self) -> Result<(usize, Dst)> {
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
 
         // If there's a pending data block, write it
-        if self.data_block.as_ref().unwrap().entries() > 0 {
+        if self.data_block.entries() > 0 {
             // Find a key reliably past the last key
-            let key_past_last = self
-                .opt
-                .cmp
-                .find_short_succ(self.data_block.as_ref().unwrap().last_key());
+            let key_past_last = self.opt.cmp.find_short_succ(self.data_block.last_key());
             self.write_data_block(&key_past_last)?;
         }
 
-        // Create metaindex block
-        let mut meta_ix_block = BlockBuilder::new(self.opt.clone());
+        let TableBuilder {
+            opt,
+            mut file,
+            index_block,
+            filter_block,
+            ..
+        } = self;
+        let compressor_id_pair = (opt.compressor, opt.compressor_list.get(opt.compressor)?);
 
-        if self.filter_block.is_some() {
-            // if there's a filter block, write the filter block and add it to the metaindex block.
-            let fblock = self.filter_block.take().unwrap();
-            let filter_key = format!("filter.{}", fblock.filter_name());
-            let fblock_data = fblock.finish();
-            let fblock_handle = self.write_block(
-                fblock_data.into(),
-                (compressor::NoneCompressor::ID, &compressor::NoneCompressor),
-            )?;
+        // Write the filter block and add it to the metaindex block.
+        let mut meta_ix_block = BlockBuilder::new(opt.clone());
+        let filter_key = format!("filter.{}", filter_block.filter_name());
+        let fblock_handle = file.write_block(
+            filter_block.finish().into(),
+            (compressor::NoneCompressor::ID, &compressor::NoneCompressor),
+        )?;
 
-            let mut handle_enc = [0_u8; 16];
-            let enc_len = fblock_handle.encode_to(&mut handle_enc);
-
-            meta_ix_block.add(filter_key.as_bytes(), &handle_enc[0..enc_len]);
-        }
+        let mut handle_enc = [0_u8; 16];
+        let enc_len = fblock_handle.encode_to(&mut handle_enc);
+        meta_ix_block.add(filter_key.as_bytes(), &handle_enc[0..enc_len]);
 
         // write metaindex block
-        let meta_ix = meta_ix_block.finish();
-        let meta_ix_handle = self.write_block(meta_ix, compressor_id_pair)?;
+        let meta_ix_handle = file.write_block(meta_ix_block.finish(), compressor_id_pair)?;
 
         // write index block
-        let index_cont = self.index_block.take().unwrap().finish();
-        let ix_handle = self.write_block(index_cont, compressor_id_pair)?;
+        let ix_handle = file.write_block(index_block.finish(), compressor_id_pair)?;
 
         // write footer.
         let footer = Footer::new(meta_ix_handle, ix_handle);
         let mut buf = [0; FULL_FOOTER_LENGTH];
         footer.encode(&mut buf);
 
-        self.dst.write_all(&buf)?;
-        self.offset += buf.len();
-        self.dst.flush()?;
-        Ok(self.offset)
+        file.dst.write_all(&buf)?;
+        file.offset += buf.len();
+        file.dst.flush()?;
+        Ok((file.offset, file.dst))
     }
 }
 
 impl<Dst: WritableFile> TableBuilder<Dst> {
     /// Like [`finish`](Self::finish), but also syncs the table to durable storage, as required
     /// before a version edit may reference it.
-    pub fn finish_and_sync(mut self) -> Result<usize> {
-        let size = self.write_tail()?;
-        self.dst.sync()?;
+    pub fn finish_and_sync(self) -> Result<usize> {
+        let (size, mut dst) = self.write_tail()?;
+        dst.sync()?;
         Ok(size)
     }
 }
@@ -403,7 +392,6 @@ mod tests {
         let estimate = b.size_estimate();
 
         assert_eq!(143, estimate);
-        assert!(b.filter_block.is_some());
 
         let actual = b.finish().unwrap();
         // The small data block does not compress by more than 12.5%, so the builder falls back to
@@ -414,7 +402,7 @@ mod tests {
 
     // Number of data blocks flushed so far (each one has an index entry).
     fn flushed_blocks<W: Write>(b: &TableBuilder<W>) -> usize {
-        b.index_block.as_ref().unwrap().entries()
+        b.index_block.entries()
     }
 
     #[test]
@@ -443,7 +431,7 @@ mod tests {
             b.add(k, b"").unwrap();
         }
         assert_eq!(flushed_blocks(&b), 2);
-        assert_eq!(b.data_block.as_ref().unwrap().entries(), 1);
+        assert_eq!(b.data_block.entries(), 1);
     }
 
     // A writer that accepts at most 7 bytes per `write` call, as `Write` allows.
@@ -468,6 +456,48 @@ mod tests {
 
         assert_eq!(size, w.0.len());
         assert!(Footer::decode(&w.0[size - FULL_FOOTER_LENGTH..]).is_some());
+    }
+
+    // A writer whose first `write` call fails and whose later calls succeed.
+    struct FailOnceWriter {
+        failed: bool,
+        written: Vec<u8>,
+    }
+    impl Write for FailOnceWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if !self.failed {
+                self.failed = true;
+                return Err(std::io::Error::other("injected write failure"));
+            }
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_table_builder_reports_write_error_on_later_calls() {
+        let mut opt = options::for_test();
+        opt.block_size = 1;
+        let mut w = FailOnceWriter {
+            failed: false,
+            written: Vec::new(),
+        };
+        let mut b = TableBuilder::new_raw(opt, &mut w);
+        b.add(b"a", b"").unwrap();
+        // Flushes the block holding "a", whose write fails.
+        let first = b.add(b"b", b"").unwrap_err();
+        assert_eq!(first.code, StatusCode::IOError);
+
+        // The block holding "a" is lost, so the builder must keep failing instead of writing a
+        // table that silently lacks it, even though the writer has recovered.
+        assert_eq!(b.add(b"c", b"").unwrap_err(), first);
+        // Must not panic after a failure.
+        let _ = b.size_estimate();
+        assert_eq!(b.finish().unwrap_err(), first);
+        assert!(w.written.is_empty());
     }
 
     /// Pins the exact bytes of a small table (several snappy-compressed and uncompressed data
