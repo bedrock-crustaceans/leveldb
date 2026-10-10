@@ -14,8 +14,8 @@ use crate::util::error::{err, Result, StatusCode};
 use integer_encoding::FixedInt;
 use std::sync::Arc;
 
-/// Reads a serialized filter block from a file and returns a FilterBlockReader using `policy`. The
-/// block is checked and decoded like any other table block.
+/// Reads a serialized filter block from a file and returns a `FilterBlockReader` using `policy`.
+/// The block is checked and decoded like any other table block.
 pub fn read_filter_block(
     compressors: &CompressorList,
     verify_checksums: bool,
@@ -63,32 +63,26 @@ pub fn read_block_contents(
     source_size: usize,
 ) -> Result<Vec<u8>> {
     let trailer_size =
-        (table_builder::TABLE_BLOCK_COMPRESS_LEN + table_builder::TABLE_BLOCK_CKSUM_LEN) as u64;
-    let total_read_size = match location.size().checked_add(trailer_size) {
-        Some(sz) => sz,
-        None => {
-            return err(
-                StatusCode::Corruption,
-                &format!("block handle size overflow at offset {}", location.offset()),
-            )
-        }
+        table_builder::TABLE_BLOCK_COMPRESS_LEN + table_builder::TABLE_BLOCK_CKSUM_LEN;
+    // The block and its trailer must lie within the source. Its size is a usize, so a handle
+    // whose offset or size doesn't fit in one, or overflows one, lies past its end.
+    let sizes = usize::try_from(location.size()).ok().and_then(|data_size| {
+        let total_read_size = data_size.checked_add(trailer_size)?;
+        let end = usize::try_from(location.offset())
+            .ok()?
+            .checked_add(total_read_size)?;
+        (end <= source_size).then_some((data_size, total_read_size))
+    });
+    let Some((data_size, total_read_size)) = sizes else {
+        return err(
+            StatusCode::Corruption,
+            &format!(
+                "block handle at offset {} with size {} extends past the end of the source",
+                location.offset(),
+                location.size()
+            ),
+        );
     };
-    match location.offset().checked_add(total_read_size) {
-        Some(end) if end <= source_size as u64 => {}
-        _ => {
-            return err(
-                StatusCode::Corruption,
-                &format!(
-                    "block handle at offset {} with size {} extends past the end of the source",
-                    location.offset(),
-                    location.size()
-                ),
-            )
-        }
-    }
-    // The block lies within the source, so these fit in a usize.
-    let data_size = location.size() as usize;
-    let total_read_size = total_read_size as usize;
 
     let mut combined_buf = vec![0; total_read_size];
     let bytes_read = f.read_at(location.offset(), &mut combined_buf)?;
