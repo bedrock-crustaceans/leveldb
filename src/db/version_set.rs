@@ -560,7 +560,7 @@ impl VersionSet {
         {
             let mut builder = Builder::new();
             builder.apply(&edit, &mut self.compaction_ptrs);
-            builder.save_to(&self.cmp, self.current.as_ref().unwrap(), &mut v)?;
+            builder.save_to(&self.cmp, &self.current.as_ref().unwrap().read(), &mut v)?;
         }
         self.finalize(&mut v);
 
@@ -782,7 +782,7 @@ impl VersionSet {
         }
 
         let mut v = Version::new(self.cache.clone(), &self.opt);
-        builder.save_to(&self.cmp, self.current.as_ref().unwrap(), &mut v)?;
+        builder.save_to(&self.cmp, &self.current.as_ref().unwrap().read(), &mut v)?;
         self.finalize(&mut v);
         self.add_version(v);
         self.manifest_num = self.next_file_num - 1;
@@ -973,26 +973,21 @@ impl Builder {
     }
 
     /// save_to saves the edits applied to the builder to v, adding all non-deleted files from
-    /// Version base to v. Returns `Err(Corruption)` if the resulting files violate the
-    /// no-overlap invariant for level>0, since that state can only be reached via a corrupt
-    /// MANIFEST.
-    fn save_to(
-        &mut self,
-        cmp: &InternalKeyCmp,
-        base: &Shared<Version>,
-        v: &mut Version,
-    ) -> Result<()> {
+    /// Version base to v. base is only read: it may be the published current Version. Returns
+    /// `Err(Corruption)` if the resulting files violate the no-overlap invariant for level>0,
+    /// since that state can only be reached via a corrupt MANIFEST.
+    fn save_to(&mut self, cmp: &InternalKeyCmp, base: &Version, v: &mut Version) -> Result<()> {
         for level in 0..NUM_LEVELS {
             sort_files_by_smallest(cmp, &mut self.added[level]);
-            // The base version should already have sorted files.
-            sort_files_by_smallest(cmp, &mut base.write().files[level]);
-
-            let added = self.added[level].clone();
-            let basefiles = base.read().files[level].clone();
+            let basefiles = &base.files[level];
+            // Every Version's files come out of an earlier save_to, so they are already sorted.
+            debug_assert!(basefiles.windows(2).all(|w| {
+                cmp.cmp(&w[0].read().smallest, &w[1].read().smallest) != Ordering::Greater
+            }));
             v.files[level].reserve(basefiles.len() + self.added[level].len());
 
-            let iadded = added.into_iter();
-            let ibasefiles = basefiles.into_iter();
+            let iadded = self.added[level].iter().cloned();
+            let ibasefiles = basefiles.iter().cloned();
             let merged = merge_iters(iadded, ibasefiles, |a, b| {
                 let a_smallest = a.read().smallest.clone();
                 let b_smallest = b.read().smallest.clone();
@@ -1454,7 +1449,6 @@ mod tests {
     #[test]
     fn test_version_set_builder() {
         let (v, opt) = make_version();
-        let v = share(v);
 
         let fmd = FileMetaData {
             num: 21,
@@ -2115,6 +2109,26 @@ mod tests {
         let (num, typ) = parse_file_name(fname.file_name().unwrap()).unwrap();
         assert_eq!(num, 0);
         assert_eq!(typ, crate::util::types::FileType::Current);
+    }
+
+    #[test]
+    fn test_log_and_apply_does_not_lock_current_version_for_writing() {
+        let (_, opt) = make_version();
+        let mut vs = new_version_set(&opt);
+        let current = vs.current();
+        let reader = current.read();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut ve = VersionEdit::new();
+            ve.add_file(1, sized_file(5, 100, b"a", b"b").read().clone());
+            tx.send(vs.log_and_apply(ve)).unwrap();
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(10));
+        drop(reader);
+        result
+            .expect("log_and_apply blocked on a reader of the current Version")
+            .unwrap();
     }
 
     // A MANIFEST is trusted, unvalidated input -- corruption (bit rot, truncation, a
