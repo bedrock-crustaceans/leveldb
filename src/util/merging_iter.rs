@@ -133,7 +133,9 @@ impl MergingIter {
             }
         }
 
-        self.current = Some(next_ix);
+        // With every child exhausted the merge is invalid, as if reset(): the next advance()
+        // restarts from the first entry instead of moving one stale child.
+        self.current = Some(next_ix).filter(|&ix| self.iters[ix].valid());
     }
 }
 
@@ -405,5 +407,35 @@ mod tests {
         assert_eq!(current_key(&iter), Some(b"a".to_vec()));
         assert!(!iter.prev());
         assert!(!iter.valid());
+    }
+
+    fn b_d_and_a_c() -> MergingIter {
+        let val = b"def";
+        let it1 = TestLdbIter::new(vec![(b("b"), val), (b("d"), val)]);
+        let it2 = TestLdbIter::new(vec![(b("a"), val), (b("c"), val)]);
+        MergingIter::new(Arc::new(DefaultCmp), vec![Box::new(it1), Box::new(it2)])
+    }
+
+    fn all_keys() -> Vec<Vec<u8>> {
+        vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]
+    }
+
+    #[test]
+    fn test_merging_advance_after_prev_off_the_front_restarts() {
+        let mut iter = b_d_and_a_c();
+        iter.seek_to_first();
+        assert!(!iter.prev());
+        assert!(!iter.valid());
+        let keys: Vec<_> = LdbIteratorIter::wrap(&mut iter).map(|(k, _)| k).collect();
+        assert_eq!(keys, all_keys());
+    }
+
+    #[test]
+    fn test_merging_advance_after_running_off_the_end_restarts() {
+        let mut iter = b_d_and_a_c();
+        assert_eq!(LdbIteratorIter::wrap(&mut iter).count(), 4);
+        assert!(!iter.valid());
+        let keys: Vec<_> = LdbIteratorIter::wrap(&mut iter).map(|(k, _)| k).collect();
+        assert_eq!(keys, all_keys());
     }
 }
