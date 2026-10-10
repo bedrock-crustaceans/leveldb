@@ -333,7 +333,7 @@ mod tests {
     use super::*;
 
     use std::convert::AsRef;
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::iter::FromIterator;
 
     fn unique_temp_dir(name: &str) -> PathBuf {
@@ -549,81 +549,6 @@ mod tests {
         assert!(!env.exists(&dir).unwrap());
     }
 
-    // Ports of the reference Env test suite below.
-    //
-    // Tests covering background thread-pool scheduling are skipped: this
-    // `Env` trait doesn't expose that API. A large randomized read/write
-    // round-trip test is also skipped, since it overlaps the round-tripping
-    // already exercised by test_files/test_writable_file_sync above and
-    // log.rs's proptests, without needing a slow (~10 MiB) randomized case.
-
-    #[test]
-    fn test_cpp_port_env_open_non_existent_file() {
-        let env = PosixDiskEnv::new();
-        let name = Path::new("nonexistent-file-for-env-test.xyz");
-        assert!(!env.exists(name).unwrap());
-
-        match env.open_random_access_file(name) {
-            Err(e) => assert_eq!(e.code, crate::util::error::StatusCode::NotFound),
-            Ok(_) => panic!("expected NotFound error"),
-        }
-
-        match env.open_sequential_file(name) {
-            Err(e) => assert_eq!(e.code, crate::util::error::StatusCode::NotFound),
-            Ok(_) => panic!("expected NotFound error"),
-        }
-    }
-
-    #[test]
-    fn test_cpp_port_env_reopen_writable_file() {
-        let env = PosixDiskEnv::new();
-        let name = Path::new("reopen_writable_file_test.txt");
-        let _ = env.delete(name);
-
-        {
-            let mut f = env.open_writable_file(name).unwrap();
-            f.write_all(b"hello world!").unwrap();
-        }
-        {
-            // Reopening via open_writable_file must truncate, not append.
-            let mut f = env.open_writable_file(name).unwrap();
-            f.write_all(b"42").unwrap();
-        }
-
-        let mut got = String::new();
-        env.open_sequential_file(name)
-            .unwrap()
-            .read_to_string(&mut got)
-            .unwrap();
-        assert_eq!(got, "42");
-        let _ = env.delete(name);
-    }
-
-    #[test]
-    fn test_cpp_port_env_reopen_appendable_file() {
-        let env = PosixDiskEnv::new();
-        let name = Path::new("reopen_appendable_file_test.txt");
-        let _ = env.delete(name);
-
-        {
-            let mut f = env.open_appendable_file(name).unwrap();
-            f.write_all(b"hello world!").unwrap();
-        }
-        {
-            // Reopening via open_appendable_file must append, not truncate.
-            let mut f = env.open_appendable_file(name).unwrap();
-            f.write_all(b"42").unwrap();
-        }
-
-        let mut got = String::new();
-        env.open_sequential_file(name)
-            .unwrap()
-            .read_to_string(&mut got)
-            .unwrap();
-        assert_eq!(got, "hello world!42");
-        let _ = env.delete(name);
-    }
-
     #[cfg(unix)]
     #[test]
     fn test_disk_env_non_utf8_paths() {
@@ -647,4 +572,6 @@ mod tests {
         assert_eq!(StatusCode::InvalidArgument, e.code);
         assert!(!env.exists(&p).unwrap());
     }
+
+    // The util/env_test.cc ports run against both Envs in tests/env.rs.
 }
