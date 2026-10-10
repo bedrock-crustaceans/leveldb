@@ -1,0 +1,203 @@
+//! A table read stuck in the Env must stall only the call that issued it, not unrelated reads,
+//! writes or flushes. Each scenario parks one thread inside `RandomAccess::read_at` and then checks,
+//! under a time limit, that another thread can still make progress.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rusty_leveldb::env::{Env, FileLock, Logger, RandomAccess, WritableFile};
+use rusty_leveldb::{CompactionMode, MemEnv, Options, Result, DB};
+
+/// Name of the thread whose table reads block.
+const SLOW_THREAD: &str = "slow-reader";
+const LIMIT: Duration = Duration::from_secs(5);
+
+/// Parks every `read_at` issued by the `SLOW_THREAD` thread until `release` is set.
+#[derive(Default)]
+struct Gate {
+    entered: AtomicBool,
+    release: AtomicBool,
+}
+
+impl Gate {
+    fn wait_until_entered(&self) {
+        let start = Instant::now();
+        while !self.entered.load(Ordering::SeqCst) {
+            assert!(start.elapsed() < LIMIT, "slow thread never reached read_at");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+struct GatedFile {
+    inner: Box<dyn RandomAccess + Send + Sync>,
+    gate: Arc<Gate>,
+}
+
+impl RandomAccess for GatedFile {
+    fn read_at(&self, off: usize, dst: &mut [u8]) -> Result<usize> {
+        if thread::current().name() == Some(SLOW_THREAD) {
+            self.gate.entered.store(true, Ordering::SeqCst);
+            while !self.gate.release.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        self.inner.read_at(off, dst)
+    }
+}
+
+struct GatedEnv {
+    inner: MemEnv,
+    gate: Arc<Gate>,
+}
+
+impl Env for GatedEnv {
+    fn open_sequential_file(&self, p: &Path) -> Result<Box<dyn Read + Send>> {
+        self.inner.open_sequential_file(p)
+    }
+    fn open_random_access_file(&self, p: &Path) -> Result<Box<dyn RandomAccess + Send + Sync>> {
+        Ok(Box::new(GatedFile {
+            inner: self.inner.open_random_access_file(p)?,
+            gate: self.gate.clone(),
+        }))
+    }
+    fn open_writable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
+        self.inner.open_writable_file(p)
+    }
+    fn open_appendable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
+        self.inner.open_appendable_file(p)
+    }
+    fn exists(&self, p: &Path) -> Result<bool> {
+        self.inner.exists(p)
+    }
+    fn children(&self, p: &Path) -> Result<Vec<PathBuf>> {
+        self.inner.children(p)
+    }
+    fn size_of(&self, p: &Path) -> Result<usize> {
+        self.inner.size_of(p)
+    }
+    fn delete(&self, p: &Path) -> Result<()> {
+        self.inner.delete(p)
+    }
+    fn mkdir(&self, p: &Path) -> Result<()> {
+        self.inner.mkdir(p)
+    }
+    fn rmdir(&self, p: &Path) -> Result<()> {
+        self.inner.rmdir(p)
+    }
+    fn rename(&self, a: &Path, b: &Path) -> Result<()> {
+        self.inner.rename(a, b)
+    }
+    fn lock(&self, p: &Path) -> Result<FileLock> {
+        self.inner.lock(p)
+    }
+    fn unlock(&self, l: FileLock) -> Result<()> {
+        self.inner.unlock(l)
+    }
+    fn new_logger(&self, p: &Path) -> Result<Logger> {
+        self.inner.new_logger(p)
+    }
+    fn micros(&self) -> u64 {
+        self.inner.micros()
+    }
+    fn sleep_for(&self, micros: u32) {
+        self.inner.sleep_for(micros)
+    }
+}
+
+fn gated_env() -> (Arc<GatedEnv>, Arc<Gate>) {
+    let gate = Arc::new(Gate::default());
+    let env = GatedEnv {
+        inner: MemEnv::new(),
+        gate: gate.clone(),
+    };
+    (Arc::new(env), gate)
+}
+
+fn open(env: &Arc<GatedEnv>) -> Arc<DB> {
+    let mut o = Options {
+        env: env.clone(),
+        ..Options::default()
+    };
+    o.compaction_mode = CompactionMode::Manual;
+    // Every data block read goes to the Env instead of being served from the block cache.
+    o.block_cache_capacity_bytes = 1;
+    Arc::new(DB::open("db", o).unwrap())
+}
+
+/// Starts `slow` on the `SLOW_THREAD` thread, waits until it is parked in `read_at`, then runs
+/// `other` on another thread. Returns `other`'s result, or `None` if it did not finish within
+/// `LIMIT`. The slow thread is released and joined before returning either way.
+fn while_slow_read_blocked<T: Send + 'static>(
+    gate: &Gate,
+    slow: impl FnOnce() + Send + 'static,
+    other: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let slow = thread::Builder::new()
+        .name(SLOW_THREAD.into())
+        .spawn(slow)
+        .unwrap();
+    gate.wait_until_entered();
+
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(other());
+    });
+    let result = rx.recv_timeout(LIMIT).ok();
+
+    gate.release.store(true, Ordering::SeqCst);
+    slow.join().unwrap();
+    result
+}
+
+/// Writes "aaa" and "zzz" into two tables with disjoint key ranges.
+fn two_tables(db: &DB) {
+    db.put(b"aaa", b"1").unwrap();
+    db.flush().unwrap();
+    db.put(b"zzz", b"2").unwrap();
+    db.flush().unwrap();
+}
+
+#[test]
+fn slow_read_does_not_block_reads_of_other_tables() {
+    let (env, gate) = gated_env();
+    let db = open(&env);
+    two_tables(&db);
+
+    let (slow_db, other_db) = (db.clone(), db.clone());
+    let got = while_slow_read_blocked(
+        &gate,
+        move || assert_eq!(slow_db.get(b"aaa"), Some(b"1".to_vec())),
+        move || other_db.get(b"zzz"),
+    );
+    assert_eq!(
+        got,
+        Some(Some(b"2".to_vec())),
+        "get(zzz) waited for a read of another table"
+    );
+}
+
+#[test]
+fn slow_table_open_does_not_block_reads_of_other_tables() {
+    let (env, gate) = gated_env();
+    two_tables(&open(&env));
+    // Reopen so that neither table is in the table cache: the slow read parks while opening it.
+    let db = open(&env);
+
+    let (slow_db, other_db) = (db.clone(), db.clone());
+    let got = while_slow_read_blocked(
+        &gate,
+        move || assert_eq!(slow_db.get(b"aaa"), Some(b"1".to_vec())),
+        move || other_db.get(b"zzz"),
+    );
+    assert_eq!(
+        got,
+        Some(Some(b"2".to_vec())),
+        "get(zzz) waited for another table's open"
+    );
+}

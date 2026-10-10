@@ -232,7 +232,7 @@ pub struct DBInner {
 
     /// The WAL, owned by the front writer (see `LogState`).
     log: Mutex<LogState>,
-    cache: Shared<TableCache>,
+    cache: Arc<TableCache>,
     /// The table cache's block cache, kept here so reading its usage never waits on a table open.
     block_cache: Shared<Cache<Block>>,
     vset: Shared<VersionSet>,
@@ -428,7 +428,7 @@ impl DBInner {
         // The block cache capacity is a BYTE budget; pass it through directly. Blocks are charged
         // their byte size at insert time (see table_reader::read_block).
         let block_cache = share(Cache::new(opt.block_cache_capacity_bytes));
-        let cache = share(TableCache::new(
+        let cache = Arc::new(TableCache::new(
             name,
             opt.clone(),
             block_cache.clone(),
@@ -782,7 +782,7 @@ impl DBInner {
 
                 // If we're here, delete this file.
                 if typ == FileType::Table {
-                    let _ = self.cache.write().evict(num);
+                    let _ = self.cache.evict(num);
                 }
                 log!(self.opt.log, "Deleting file type={:?} num={}", typ, num);
                 if let Err(e) = self.opt.env.delete(&self.path.join(&name)) {
@@ -2563,7 +2563,7 @@ impl DBInner {
             return Ok(None);
         }
 
-        let cache_result = self.cache.write().get_table(num);
+        let cache_result = self.cache.get_table(num);
         if let Err(e) = cache_result {
             log!(
                 self.opt.log,
@@ -2814,7 +2814,7 @@ impl DBInner {
         if entries > 0 {
             // Verify that table can be used. (Separating get_table() because borrowing in an if
             // let expression is dangerous).
-            let r = self.cache.write().get_table(output_num);
+            let r = self.cache.get_table(output_num);
             if let Err(e) = r {
                 log!(self.opt.log, "New table can't be read: {}", e);
                 return Err(e);
@@ -3162,7 +3162,7 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
         verify_checksums: opt.verify_checksums || opt.paranoid_checks,
         ..opt.clone()
     };
-    let cache = share(TableCache::new(
+    let cache = Arc::new(TableCache::new(
         &dbname,
         scan_opt,
         share(Cache::new(opt.block_cache_capacity_bytes)),
@@ -3307,7 +3307,7 @@ struct RepairTableInfo {
 fn scan_table(
     dbname: &Path,
     opt: &Options,
-    cache: &Shared<TableCache>,
+    cache: &Arc<TableCache>,
     num: FileNum,
     next_file_number: &mut FileNum,
 ) -> Result<RepairTableInfo> {
@@ -3321,7 +3321,7 @@ fn scan_table(
     };
 
     // Open the table through the cache and iterate.
-    let tbl = cache.write().get_table(num)?;
+    let tbl = cache.get_table(num)?;
     let mut iter = tbl.salvage_iter();
 
     let mut entries: usize = 0;
@@ -3984,7 +3984,7 @@ mod tests {
 
         {
             // Read table back in.
-            let mut tc = TableCache::new("db", opt.clone(), share(Cache::new(128)), 100);
+            let tc = TableCache::new("db", opt.clone(), share(Cache::new(128)), 100);
             let tbl = tc.get_table(123).unwrap();
             assert_eq!(mt.len(), LdbIteratorIter::wrap(&mut tbl.iter()).count());
         }
@@ -4004,7 +4004,7 @@ mod tests {
                 .write_all(&buf)
                 .unwrap();
 
-            let mut tc = TableCache::new("db", opt.clone(), share(Cache::new(128)), 100);
+            let tc = TableCache::new("db", opt.clone(), share(Cache::new(128)), 100);
             let tbl = tc.get_table(123).unwrap();
             // The last two entries are skipped due to the corruption above.
             assert_eq!(
@@ -4291,7 +4291,7 @@ mod tests {
         );
         assert_eq!(
             7,
-            LdbIteratorIter::wrap(&mut db.cache.write().get_table(3).unwrap().iter()).count()
+            LdbIteratorIter::wrap(&mut db.cache.get_table(3).unwrap().iter()).count()
         );
     }
 

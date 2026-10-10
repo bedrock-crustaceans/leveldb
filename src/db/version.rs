@@ -27,7 +27,7 @@ pub struct GetStats {
 }
 
 pub struct Version {
-    table_cache: Shared<TableCache>,
+    table_cache: Arc<TableCache>,
     user_cmp: Arc<dyn Cmp + Send + Sync>,
     max_file_size: usize,
     pub files: [Vec<FileMetaHandle>; NUM_LEVELS],
@@ -46,7 +46,7 @@ type UserRange = (Option<Vec<u8>>, Option<Vec<u8>>);
 struct DoSearchResult(Option<UserRange>, Vec<FileMetaHandle>);
 
 impl Version {
-    pub fn new(cache: Shared<TableCache>, opt: &Options) -> Version {
+    pub fn new(cache: Arc<TableCache>, opt: &Options) -> Version {
         Version {
             table_cache: cache,
             user_cmp: opt.cmp.clone(),
@@ -107,7 +107,7 @@ impl Version {
                 // A read error (corrupt block, checksum mismatch, failed decompression) must
                 // propagate; only a genuine miss (`Ok(None)`) continues the search, otherwise
                 // undecodable data would masquerade as an absent key.
-                if let Some((k, v)) = self.table_cache.write().get(f_num, ikey)? {
+                if let Some((k, v)) = self.table_cache.get_table(f_num)?.get(ikey)? {
                     // No need to check the sequence number; get() will not return an entry with a
                     // higher sequence number than the one in the supplied key.
                     let (typ, _, foundkey) = parse_internal_key(&k);
@@ -443,7 +443,7 @@ impl Version {
         let mut iters: Vec<Box<dyn LdbIterator + Send>> = vec![];
         for f in &self.files[0] {
             let f_num = f.read().num;
-            iters.push(Box::new(self.table_cache.write().get_table(f_num)?.iter()));
+            iters.push(Box::new(self.table_cache.get_table(f_num)?.iter()));
         }
 
         for l in 1..NUM_LEVELS {
@@ -495,7 +495,7 @@ pub(crate) fn charge_seek(stats: GetStats) -> Option<(FileMetaHandle, usize)> {
 /// files.
 pub fn new_version_iter(
     files: Vec<FileMetaHandle>,
-    cache: Shared<TableCache>,
+    cache: Arc<TableCache>,
     ucmp: Arc<dyn Cmp + Send + Sync>,
 ) -> VersionIter {
     VersionIter {
@@ -517,7 +517,7 @@ pub struct VersionIter {
     // NOTE: could change this to Rc to support modification of the file set after creation of the
     // iterator, but Versions should be immutable.
     files: Vec<FileMetaHandle>,
-    cache: Shared<TableCache>,
+    cache: Arc<TableCache>,
     cmp: InternalKeyCmp,
 
     current: Option<TableIterator>,
@@ -546,7 +546,7 @@ impl VersionIter {
     /// be opened.
     fn open_table(&mut self, ix: usize) -> Option<TableIterator> {
         let file_num = self.files[ix].read().num;
-        let table = self.cache.write().get_table(file_num);
+        let table = self.cache.get_table(file_num);
         match table {
             Ok(tbl) if self.verify_checksums => Some(tbl.verifying_iter()),
             Ok(tbl) => Some(tbl.iter()),
@@ -907,7 +907,7 @@ pub mod testutil {
         let t9 = write_table(env.as_ref(), f9, 1, 9);
 
         let cache = TableCache::new("db", opts.clone(), share(Cache::new(128)), 100);
-        let mut v = Version::new(share(cache), &opts);
+        let mut v = Version::new(Arc::new(cache), &opts);
         v.files[0] = vec![t1, t2];
         v.files[1] = vec![t3, t4, t5];
         v.files[2] = vec![t6, t7];

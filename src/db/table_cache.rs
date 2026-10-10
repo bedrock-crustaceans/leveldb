@@ -7,7 +7,6 @@ use crate::table::block::Block;
 use crate::table::table_reader::Table;
 use crate::util::cache::{self, Cache};
 use crate::util::error::{err, Result, StatusCode};
-use crate::util::key_types::InternalKey;
 use crate::util::types::{FileNum, Shared};
 
 use integer_encoding::FixedIntWriter;
@@ -15,6 +14,8 @@ use integer_encoding::FixedIntWriter;
 use std::convert::AsRef;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 pub fn table_file_name<P: AsRef<Path>>(name: P, num: FileNum) -> PathBuf {
     assert!(num > 0);
@@ -35,9 +36,11 @@ fn filenum_to_key(num: FileNum) -> cache::CacheKey {
     buf
 }
 
+/// TableCache is shared by every reader and the compaction path, and locks itself: its mutex is held
+/// only to look a table up or insert it, never while a table is opened or read.
 pub struct TableCache {
     dbname: PathBuf,
-    cache: Cache<Table>,
+    cache: Mutex<Cache<Arc<Table>>>,
     block_cache: Shared<Cache<Block>>,
     opts: Options,
 }
@@ -54,32 +57,34 @@ impl TableCache {
     ) -> TableCache {
         TableCache {
             dbname: db.as_ref().to_owned(),
-            cache: Cache::new(entries),
+            cache: Mutex::new(Cache::new(entries)),
             block_cache,
             opts: opt,
         }
     }
 
-    pub fn get(
-        &mut self,
-        file_num: FileNum,
-        key: InternalKey<'_>,
-    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
-        let tbl = self.get_table(file_num)?;
-        tbl.get(key)
-    }
-
     /// Return a table from cache, or open the backing file, then cache and return it.
-    pub fn get_table(&mut self, file_num: FileNum) -> Result<Table> {
+    pub fn get_table(&self, file_num: FileNum) -> Result<Arc<Table>> {
         let key = filenum_to_key(file_num);
-        if let Some(t) = self.cache.get(&key) {
+        let cached = self.cache.lock().get(&key).cloned();
+        if let Some(t) = cached {
+            return Ok(t);
+        }
+        // Opened without the lock, so a slow open delays only the readers of this table. Threads
+        // racing to open the same table all succeed; the first insert wins.
+        let table = Arc::new(self.open_table(file_num)?);
+        let mut cache = self.cache.lock();
+        if let Some(t) = cache.get(&key) {
             return Ok(t.clone());
         }
-        self.open_table(file_num)
+        // The table cache bounds the number of open table files, so each table is charged 1 and the
+        // cache capacity (`entries`) acts as a max entry count.
+        cache.insert(&key, table.clone(), 1);
+        Ok(table)
     }
 
     /// Open a table on the file system and read it.
-    fn open_table(&mut self, file_num: FileNum) -> Result<Table> {
+    fn open_table(&self, file_num: FileNum) -> Result<Table> {
         let mut name = table_file_name(&self.dbname, file_num);
         // Newer databases name table files `.ldb`; fall back to the legacy `.sst` name (used by
         // very old LevelDB databases) when the `.ldb` file is absent. New files are always written
@@ -97,16 +102,16 @@ impl TableCache {
         }
         let file: Arc<dyn crate::env::RandomAccess + Send + Sync> =
             Arc::from(self.opts.env.open_random_access_file(path)?);
-        let table = Table::new(self.opts.clone(), self.block_cache.clone(), file, file_size)?;
-        // The table cache bounds the number of open table files, so each table is charged 1 and the
-        // cache capacity (`entries`) acts as a max entry count.
-        self.cache
-            .insert(&filenum_to_key(file_num), table.clone(), 1);
-        Ok(table)
+        Table::new(self.opts.clone(), self.block_cache.clone(), file, file_size)
     }
 
-    pub fn evict(&mut self, file_num: FileNum) -> Result<()> {
-        if self.cache.remove(&filenum_to_key(file_num)).is_some() {
+    pub fn evict(&self, file_num: FileNum) -> Result<()> {
+        if self
+            .cache
+            .lock()
+            .remove(&filenum_to_key(file_num))
+            .is_some()
+        {
             Ok(())
         } else {
             err(StatusCode::NotFound, "table not present in cache")
@@ -176,8 +181,8 @@ mod tests {
         assert!(opt.env.exists(tblpath).unwrap());
         assert!(opt.env.size_of(tblpath).unwrap() > 20);
 
-        let mut cache = TableCache::new(dbname, opt.clone(), bc, 10);
-        assert!(cache.cache.get(&filenum_to_key(123)).is_none());
+        let cache = TableCache::new(dbname, opt.clone(), bc, 10);
+        assert!(cache.cache.lock().get(&filenum_to_key(123)).is_none());
         assert_eq!(
             LdbIteratorIter::wrap(&mut cache.get_table(123).unwrap().iter()).count(),
             4
@@ -188,10 +193,15 @@ mod tests {
             4
         );
 
-        assert!(cache.cache.get(&filenum_to_key(123)).is_some());
+        assert!(cache.cache.lock().get(&filenum_to_key(123)).is_some());
+        // Lookups share the cached table rather than reopening it.
+        assert!(Arc::ptr_eq(
+            &cache.get_table(123).unwrap(),
+            &cache.get_table(123).unwrap()
+        ));
         assert!(cache.evict(123).is_ok());
         assert!(cache.evict(123).is_err());
-        assert!(cache.cache.get(&filenum_to_key(123)).is_none());
+        assert!(cache.cache.lock().get(&filenum_to_key(123)).is_none());
     }
 
     #[test]
@@ -214,7 +224,7 @@ mod tests {
             .exists(Path::new(&table_file_name(dbname, 321)))
             .unwrap());
 
-        let mut cache = TableCache::new(dbname, opt.clone(), bc, 10);
+        let cache = TableCache::new(dbname, opt.clone(), bc, 10);
         assert_eq!(
             LdbIteratorIter::wrap(&mut cache.get_table(321).unwrap().iter()).count(),
             4

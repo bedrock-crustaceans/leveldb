@@ -173,7 +173,7 @@ pub struct VersionSet {
     dbname: PathBuf,
     opt: Options,
     cmp: InternalKeyCmp,
-    cache: Shared<TableCache>,
+    cache: Arc<TableCache>,
 
     pub next_file_num: u64,
     pub manifest_num: u64,
@@ -210,7 +210,7 @@ pub struct VersionSet {
 impl VersionSet {
     // Note: opt.cmp should not contain an InternalKeyCmp at this point, but instead the default or
     // user-supplied one.
-    pub fn new<P: AsRef<Path>>(db: P, opt: Options, cache: Shared<TableCache>) -> VersionSet {
+    pub fn new<P: AsRef<Path>>(db: P, opt: Options, cache: Arc<TableCache>) -> VersionSet {
         let v = share(Version::new(cache.clone(), &opt));
         let initial = Arc::downgrade(&v);
         VersionSet {
@@ -343,7 +343,7 @@ impl VersionSet {
                 } else {
                     let f_num = fg.num;
                     drop(fg);
-                    if let Ok(tbl) = self.cache.write().get_table(f_num) {
+                    if let Ok(tbl) = self.cache.get_table(f_num) {
                         offset += tbl.approx_offset_of(key);
                     }
                 }
@@ -896,7 +896,7 @@ impl VersionSet {
                 for fi in 0..c.num_inputs(i) {
                     let f = &c.inputs[i][fi];
                     let f_num = f.read().num;
-                    let s = self.cache.write().get_table(f_num);
+                    let s = self.cache.get_table(f_num);
                     match s {
                         Ok(tbl) if paranoid => iters.push(Box::new(tbl.verifying_iter())),
                         Ok(tbl) => iters.push(Box::new(tbl.iter())),
@@ -1343,7 +1343,7 @@ mod tests {
     /// version_set_with returns a VersionSet whose current version holds the given
     /// `(level, file)` pairs.
     fn version_set_with(opt: &Options, files: Vec<(usize, FileMetaHandle)>) -> VersionSet {
-        let cache = share(TableCache::new(
+        let cache = Arc::new(TableCache::new(
             "db",
             opt.clone(),
             share(Cache::new(128)),
@@ -1511,7 +1511,7 @@ mod tests {
         assert_eq!(1, b.added[1].len());
 
         let mut v2 = Version::new(
-            share(TableCache::new(
+            Arc::new(TableCache::new(
                 "db",
                 opt.clone(),
                 share(Cache::new(128)),
@@ -1537,7 +1537,7 @@ mod tests {
         let mut vs = VersionSet::new(
             "db",
             opt.clone(),
-            share(TableCache::new(
+            Arc::new(TableCache::new(
                 "db",
                 opt.clone(),
                 share(Cache::new(128)),
@@ -1673,7 +1673,7 @@ mod tests {
 
     fn new_version_set(opt: &Options) -> VersionSet {
         let cache = TableCache::new("db", opt.clone(), share(Cache::new(128)), 100);
-        VersionSet::new("db", opt.clone(), share(cache))
+        VersionSet::new("db", opt.clone(), Arc::new(cache))
     }
 
     /// failed_manifest_install returns a VersionSet whose install of a fresh MANIFEST failed in the
@@ -1731,7 +1731,7 @@ mod tests {
         let opt = options::for_test();
         set_current_file(opt.env.as_ref(), "db", 19).unwrap();
         let cache = TableCache::new("db", opt.clone(), share(Cache::new(128)), 100);
-        let mut vs = VersionSet::new("db", opt, share(cache));
+        let mut vs = VersionSet::new("db", opt, Arc::new(cache));
 
         let e = vs.recover().expect_err("recover must fail");
         assert_eq!(StatusCode::Corruption, e.code);
@@ -1743,7 +1743,7 @@ mod tests {
         let mut vs = VersionSet::new(
             "db",
             opt.clone(),
-            share(TableCache::new("db", opt, share(Cache::new(128)), 100)),
+            Arc::new(TableCache::new("db", opt, share(Cache::new(128)), 100)),
         );
         vs.add_version(v);
         // live_files()
@@ -1771,7 +1771,7 @@ mod tests {
         let mut vs = VersionSet::new(
             "db",
             opt.clone(),
-            share(TableCache::new("db", opt, share(Cache::new(128)), 100)),
+            Arc::new(TableCache::new("db", opt, share(Cache::new(128)), 100)),
         );
 
         v.compaction_score = Some(2.0);
@@ -1931,7 +1931,7 @@ mod tests {
         let mut vs = VersionSet::new(
             "db",
             opt.clone(),
-            share(TableCache::new("db", opt, share(Cache::new(128)), 100)),
+            Arc::new(TableCache::new("db", opt, share(Cache::new(128)), 100)),
         );
         time_test!();
         vs.add_version(v);
@@ -2083,7 +2083,7 @@ mod tests {
             let mut opt = options::for_test();
             opt.paranoid_checks = paranoid;
 
-            let cache = share(TableCache::new(
+            let cache = Arc::new(TableCache::new(
                 "db",
                 opt.clone(),
                 share(Cache::new(128)),
@@ -2149,7 +2149,7 @@ mod tests {
         let mut vs = VersionSet::new(
             "corrupt-manifest-db",
             opt.clone(),
-            share(TableCache::new(
+            Arc::new(TableCache::new(
                 "corrupt-manifest-db",
                 opt.clone(),
                 share(Cache::new(128)),
