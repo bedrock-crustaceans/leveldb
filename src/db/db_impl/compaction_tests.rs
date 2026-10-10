@@ -489,3 +489,76 @@ fn test_memtable_flush_write_failure() {
         f.assert_failed_cleanly(tables_before, 0..400);
     }
 }
+
+fn table_files(db: &DB, name: &str) -> Vec<PathBuf> {
+    let mut tables: Vec<PathBuf> = db
+        .opt
+        .env
+        .children(Path::new(name))
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "ldb"))
+        .collect();
+    tables.sort();
+    tables
+}
+
+/// Opens a `Manual`-mode database whose level 0 is due for compaction, with a corrupt block in
+/// its newest table.
+fn db_with_corrupt_l0_table(name: &str) -> DB {
+    let mut opt = options::for_test();
+    opt.log = None;
+    opt.compaction_mode = CompactionMode::Manual;
+    let db = DB::open(name, opt.clone()).unwrap();
+    // The first two flushes are placed in levels 2 and 1; the other four overlap them.
+    for _ in 0..6 {
+        for i in 0..200 {
+            db.put(format!("k{:04}", i).as_bytes(), &value(i)).unwrap();
+        }
+        db.flush().unwrap();
+    }
+    assert_eq!(files_per_level(&db)[0], 4);
+
+    let newest = Path::new(name).join(table_files(&db, name).pop().unwrap());
+    let mut contents = vec![];
+    opt.env
+        .open_sequential_file(&newest)
+        .unwrap()
+        .read_to_end(&mut contents)
+        .unwrap();
+    let mid = contents.len() / 2;
+    contents[mid] ^= 0x80;
+    let mut f = opt.env.open_writable_file(&newest).unwrap();
+    f.write_all(&contents).unwrap();
+    f.flush().unwrap();
+    db
+}
+
+/// A compaction whose input stops at a read error fails, whether it runs in one go or in
+/// `compact_step` slices: its outputs are deleted, its inputs kept, and the error latched.
+/// Treating the error as the end of the input would drop the rest of the input for good.
+#[test]
+fn test_compaction_input_error() {
+    for stepped in [false, true] {
+        let db = db_with_corrupt_l0_table("corrupt_input");
+        let levels = files_per_level(&db);
+        let tables = table_files(&db, "corrupt_input");
+
+        let r = if stepped {
+            loop {
+                match db.compact_step(Duration::ZERO) {
+                    Ok(true) => continue,
+                    r => break r.map(|_| ()),
+                }
+            }
+        } else {
+            db.maybe_compact()
+        };
+
+        let e = r.expect_err("the compaction must fail");
+        assert_eq!(e.code, StatusCode::Corruption, "{e}");
+        assert_eq!(files_per_level(&db), levels);
+        assert_eq!(table_files(&db, "corrupt_input"), tables);
+        assert_eq!(db.put(b"later", b"x").unwrap_err(), e);
+    }
+}

@@ -6,8 +6,7 @@
 //! Adaptation notes:
 //!   * The C++ fixture uses `test::ErrorEnv` (fault injection on writable
 //!     files). RecoverWriteError is ported in `tests/db_test.rs` alongside its
-//!     fault-injecting env; NewFileErrorDuringWrite and
-//!     CompactionInputErrorParanoid are NOT ported -- see the report.
+//!     fault-injecting env; NewFileErrorDuringWrite is NOT ported.
 //!   * `Property("leveldb.num-files-at-level N")` -> `get_property`.
 //!   * C++ reads skip block checksums by default (`ReadOptions`), compactions
 //!     included unless `paranoid_checks` is set; ours verify them unless
@@ -546,6 +545,19 @@ fn table_file_repair() {
     c.check(95, 99);
 }
 
+fn table_files(c: &Corrupter) -> Vec<String> {
+    let mut tables: Vec<String> = c
+        .env
+        .children(Path::new(DBNAME))
+        .unwrap()
+        .into_iter()
+        .map(|f| f.to_string_lossy().into_owned())
+        .filter(|f| f.ends_with(".ldb"))
+        .collect();
+    tables.sort();
+    tables
+}
+
 #[test]
 fn compaction_input_error() {
     let mut c = Corrupter::new();
@@ -568,6 +580,92 @@ fn compaction_input_error() {
     // Force compactions by writing lots of values.
     c.build(10000);
     c.check(10000, 10000);
+}
+
+fn compaction_input_error_paranoid(verify_checksums: bool) {
+    let mut c = Corrupter::new();
+    c.opts.paranoid_checks = true;
+    c.opts.verify_checksums = verify_checksums;
+    c.opts.write_buffer_size = 512 << 10;
+    c.reopen();
+
+    // Make multiple inputs so we need to compact.
+    for _ in 0..2 {
+        c.build(10);
+        c.compact_mem();
+        c.corrupt(FileType::Table, 100, 1);
+    }
+    let db = c.db.as_ref().unwrap();
+    let err = db
+        .compact_range(None, None)
+        .expect_err("compacting a corrupt table must fail");
+    assert_eq!(err.code, StatusCode::Corruption, "{err}");
+
+    // Write must fail because of corrupted table.
+    assert!(
+        db.put(&key(5), &value(5)).is_err(),
+        "write did not fail in corrupted paranoid db"
+    );
+}
+
+#[test]
+fn compaction_input_error_paranoid_default_checksums() {
+    compaction_input_error_paranoid(true);
+}
+
+// A compaction over a block that cannot be read must fail, keeping its inputs and installing
+// nothing. Treating the block as the end of the input used to replace the table with one missing
+// the block's keys (and every key after it), so the data was gone for good.
+#[test]
+fn compaction_input_error_keeps_inputs() {
+    let mut c = Corrupter::new();
+    // Two overlapping tables, so that compact_range merges them.
+    for _ in 0..2 {
+        c.build(100);
+        c.compact_mem();
+    }
+    c.corrupt(FileType::Table, 50 * VALUE_SIZE as i64, 1);
+    c.reopen();
+    let tables = table_files(&c);
+    assert_eq!(tables.len(), 2);
+
+    let db = c.db.as_ref().unwrap();
+    let err = db
+        .compact_range(None, None)
+        .expect_err("compacting a corrupt table must fail");
+    assert_eq!(err.code, StatusCode::Corruption, "{err}");
+    assert_eq!(table_files(&c), tables);
+    // The error is latched, as for any failed background compaction.
+    assert_eq!(db.put(b"k", b"v").unwrap_err(), err);
+
+    // Only the keys in the corrupt block are unreadable.
+    c.reopen();
+    let db = c.db.as_ref().unwrap();
+    let readable = (0..100).filter(|&i| db.get(&key(i)).is_some()).count();
+    assert!(readable >= 95, "only {readable} keys readable");
+}
+
+// The open's initial compaction failing on a corrupt input is latched like a
+// background one: the database opens and stays readable, but writes fail.
+#[test]
+fn compaction_input_error_during_open() {
+    let mut c = Corrupter::new();
+    c.opts.compaction_mode = CompactionMode::Manual;
+    c.reopen();
+    // Enough overlapping flushes to leave four tables in level 0.
+    for _ in 0..6 {
+        c.build(10);
+        c.db.as_ref().unwrap().flush().unwrap();
+    }
+    c.corrupt(FileType::Table, 100, 1);
+    let tables = table_files(&c);
+
+    c.reopen();
+    assert_eq!(table_files(&c), tables);
+    let db = c.db.as_ref().unwrap();
+    assert_eq!(db.get(&key(9)).as_deref(), Some(value(9).as_slice()));
+    let err = db.put(&key(5), &value(5)).unwrap_err();
+    assert_eq!(err.code, StatusCode::Corruption, "{err}");
 }
 
 #[test]

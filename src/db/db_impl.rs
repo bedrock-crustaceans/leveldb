@@ -330,8 +330,10 @@ impl DB {
         // Run any initial compaction SYNCHRONOUSLY before the background thread exists, so that a
         // freshly opened DB is quiescent (background thread idle, nothing scheduled). Unit tests
         // that poke compaction state and call `maybe_do_compaction` directly then never race the
-        // background thread.
-        inner.maybe_do_compaction()?;
+        // background thread. As in LevelDB, a failed compaction (e.g. over a corrupt input table)
+        // doesn't fail the open: it is latched in `bg_error`, which fails writes but leaves the
+        // data readable.
+        let _ = inner.maybe_do_compaction();
 
         // Spawn the long-lived background compaction thread now that recovery/initial compaction is
         // done -- ONLY in Background mode. In Inline/Manual mode no thread exists; foreground calls
@@ -2095,9 +2097,15 @@ impl DBInner {
     /// maybe_do_compaction runs compaction SYNCHRONOUSLY (holding the core lock across the work).
     /// `&self` entry point used by `open` (before the background thread exists) and by unit tests
     /// that poke compaction state and expect deterministic, immediate results.
+    ///
+    /// A failure is latched in `bg_error` as on the background thread, so later writes fail too.
     fn maybe_do_compaction(&self) -> Result<()> {
         let mut core = self.core.lock();
-        self.maybe_do_compaction_locked(&mut core)
+        let r = self.maybe_do_compaction_locked(&mut core);
+        if let Err(e) = &r {
+            self.record_background_error(&mut core, e.clone());
+        }
+        r
     }
 
     /// maybe_do_compaction_locked is the synchronous compaction driver; runs with the core lock
@@ -2472,7 +2480,11 @@ impl DBInner {
                         "Compaction finished: {}",
                         self.vset.read().current_summary()
                     );
-                    self.delete_obsolete_files(core)
+                    // The compaction is installed; failing to delete its inputs only wastes space.
+                    if let Err(e) = self.delete_obsolete_files(core) {
+                        log!(self.opt.log, "Error deleting obsolete files: {}", e);
+                    }
+                    Ok(())
                 }
             }
         }
@@ -2630,6 +2642,8 @@ impl DBInner {
     /// continue_compaction_work runs the merge loop from `cursor`. It returns `true` once the input
     /// is exhausted, or `false` when `deadline` passed first; the cursor then holds where to resume.
     /// It always merges a few entries before checking the deadline, so every call makes progress.
+    /// An input that stops at a read error fails the compaction, so that it installs nothing and
+    /// keeps its input files.
     fn continue_compaction_work(
         &self,
         cs: &mut CompactionState,
@@ -2756,6 +2770,7 @@ impl DBInner {
 
             input.advance();
         }
+        input.status()?;
         Ok(true)
     }
 
@@ -2789,9 +2804,6 @@ impl DBInner {
         let output_num = cs.current_output().num;
         assert!(output_num > 0);
 
-        // NOTE: does not check whether the input iterator ended in an error status; that would
-        // require extending the LdbIterator interface. A corruption partway through the input
-        // could therefore go unnoticed here.
         let b = cs.builder.take().unwrap();
         let entries = b.entries();
         let bytes = b.finish_and_sync()?;
@@ -2904,6 +2916,8 @@ impl CompactionState {
 
     /// cleanup cleans up after an aborted compaction.
     fn cleanup<P: AsRef<Path>>(&mut self, env: &dyn Env, name: P) {
+        // Close the unfinished output before deleting it.
+        self.builder = None;
         for o in self.outputs.drain(..) {
             let name = table_file_name(name.as_ref(), o.num);
             let _ = env.delete(&name);
