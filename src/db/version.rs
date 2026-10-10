@@ -388,6 +388,7 @@ impl Version {
 
     /// new_concat_iter returns an iterator that iterates over the files in a level. Note that this
     /// only really makes sense for levels > 0.
+    #[cfg(test)]
     fn new_concat_iter(&self, level: usize) -> VersionIter {
         new_version_iter(
             self.files[level].clone(),
@@ -398,16 +399,49 @@ impl Version {
 
     /// new_iters returns a set of iterators that can be merged to yield all entries in this
     /// version.
+    #[cfg(test)]
     pub fn new_iters(&self) -> Result<Vec<Box<dyn LdbIterator + Send>>> {
+        self.tables().new_iters()
+    }
+
+    /// tables captures this Version's tables, so that iterators over them can be built without
+    /// borrowing (or locking) this Version. The caller must keep the Version alive until the
+    /// iterators are dropped, or their files may be deleted as obsolete.
+    pub fn tables(&self) -> VersionTables {
+        VersionTables {
+            files: self.files.clone(),
+            table_cache: self.table_cache.clone(),
+            user_cmp: self.user_cmp.clone(),
+        }
+    }
+}
+
+/// All tables of a Version, captured by `Version::tables`.
+pub struct VersionTables {
+    files: [Vec<FileMetaHandle>; NUM_LEVELS],
+    table_cache: Arc<TableCache>,
+    user_cmp: Arc<dyn Cmp + Send + Sync>,
+}
+
+impl VersionTables {
+    /// new_iters returns a set of iterators that can be merged to yield all entries in the
+    /// captured tables. Level-0 tables are opened here; the other levels open theirs as they are
+    /// iterated.
+    pub fn new_iters(self) -> Result<Vec<Box<dyn LdbIterator + Send>>> {
+        let [level0, rest @ ..] = self.files;
         let mut iters: Vec<Box<dyn LdbIterator + Send>> = vec![];
-        for f in &self.files[0] {
+        for f in &level0 {
             let f_num = f.read().num;
             iters.push(Box::new(self.table_cache.get_table(f_num)?.iter()));
         }
 
-        for l in 1..NUM_LEVELS {
-            if !self.files[l].is_empty() {
-                iters.push(Box::new(self.new_concat_iter(l)));
+        for files in rest {
+            if !files.is_empty() {
+                iters.push(Box::new(new_version_iter(
+                    files,
+                    self.table_cache.clone(),
+                    self.user_cmp.clone(),
+                )));
             }
         }
 

@@ -1453,10 +1453,7 @@ impl DBInner {
     /// iterator sees a coherent view even while writers run concurrently (newly-inserted keys may or
     /// may not appear).
     pub fn new_iter_at(&self, ss: Snapshot) -> Result<DBIterator> {
-        let (merge, version) = {
-            let core = self.core.lock();
-            self.merge_iterators(&core)?
-        };
+        let (merge, version) = self.merge_iterators()?;
         Ok(DBIterator::new(
             self.opt.cmp.clone(),
             self.this.clone(),
@@ -1467,30 +1464,32 @@ impl DBInner {
     }
 
     /// merge_iterators produces a MergingIter merging the entries in the memtable, the immutable
-    /// memtable, and table files from all levels. Called with the core lock held so the captured set
-    /// is consistent.
+    /// memtable, and table files from all levels. The memtables and the current version are
+    /// captured together under one brief core lock so the set is consistent; the tables are opened
+    /// after it is released (and without the Version's lock), so a slow open does not hold up
+    /// writers, snapshots or flushes.
     ///
     /// Returns the merging iterator together with the `Shared<Version>` it was built from, so the
     /// caller (a DBIterator) can hold a strong reference to that version for its whole lifetime.
     /// That keeps the version registered as live in the VersionSet and prevents
     /// delete_obsolete_files from removing the sstables the iterator still reads.
-    fn merge_iterators(&self, core: &DbCore) -> Result<(MergingIter, Shared<Version>)> {
+    fn merge_iterators(&self) -> Result<(MergingIter, Shared<Version>)> {
         let mut iters: Vec<Box<dyn LdbIterator + Send>> = vec![];
-        if core.mem.len() > 0 {
-            iters.push(Box::new(core.mem.iter()));
-        }
-        if let Some(ref imm) = core.imm {
-            if imm.len() > 0 {
-                iters.push(Box::new(imm.iter()));
+        let current = {
+            let core = self.core.lock();
+            if core.mem.len() > 0 {
+                iters.push(Box::new(core.mem.iter()));
             }
-        }
+            if let Some(ref imm) = core.imm {
+                if imm.len() > 0 {
+                    iters.push(Box::new(imm.iter()));
+                }
+            }
+            self.vset.read().current()
+        };
 
-        // Add iterators for table files.
-        let current = self.vset.read().current();
-        {
-            let v = current.read();
-            iters.extend(v.new_iters()?);
-        }
+        let tables = current.read().tables();
+        iters.extend(tables.new_iters()?);
 
         Ok((MergingIter::new(self.internal_cmp.clone(), iters), current))
     }

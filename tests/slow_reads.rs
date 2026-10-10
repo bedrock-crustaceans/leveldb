@@ -249,3 +249,35 @@ fn slow_read_does_not_block_seek_compaction() {
     );
     assert!(done.is_some(), "seek charging waited for a table read");
 }
+
+/// new_iter opens every level-0 table up front; that must not hold up snapshots or writes.
+#[test]
+fn slow_table_open_in_new_iter_does_not_block_writes() {
+    let (env, gate) = gated_env();
+    {
+        let db = open(&env);
+        // A flush goes below level 0 unless it overlaps a table there, so repeating the same key
+        // eventually leaves a table in level 0.
+        while db.get_property("leveldb.num-files-at-level0").as_deref() == Some("0") {
+            db.put(b"k", b"v").unwrap();
+            db.flush().unwrap();
+        }
+    }
+    // Reopen so that new_iter has to open the level-0 table rather than find it cached.
+    let db = open(&env);
+
+    let (slow_db, other_db) = (db.clone(), db.clone());
+    let wrote = while_slow_read_blocked(
+        &gate,
+        move || drop(slow_db.new_iter().unwrap()),
+        move || {
+            drop(other_db.get_snapshot());
+            other_db.put(b"x", b"y")
+        },
+    );
+    assert!(
+        wrote.is_some(),
+        "a write waited for new_iter to open a table"
+    );
+    wrote.unwrap().unwrap();
+}
