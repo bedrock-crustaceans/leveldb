@@ -65,3 +65,7 @@ members = [
 # examples/asyncdb-tokio and examples/asyncdb-async-std are not members: Cargo unifies features
 # across a workspace, and the two enable different, mutually exclusive async backends. Each is its
 # own workspace; build it with e.g. `cargo build --manifest-path examples/asyncdb-tokio/Cargo.toml`.
+
+[lints.clippy]
+# Pedantic is the baseline; a lint may be allowed per item only with a comment saying why.
+pedantic = { level = "warn", priority = -1 }
