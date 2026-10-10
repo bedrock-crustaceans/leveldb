@@ -3,7 +3,7 @@ use crate::util::types::LdbIterator;
 
 use std::cmp::Ordering;
 
-/// TestLdbIter is an LdbIterator over a vector, to be used for testing purposes.
+/// `TestLdbIter` is an `LdbIterator` over a vector, to be used for testing purposes.
 pub struct TestLdbIter<'a> {
     v: Vec<(&'a [u8], &'a [u8])>,
     pos: TestPos,
@@ -70,7 +70,7 @@ impl LdbIterator for TestLdbIter<'_> {
     }
 }
 
-/// LdbIteratorIter implements std::iter::Iterator for an LdbIterator.
+/// `LdbIteratorIter` implements `std::iter::Iterator` for an `LdbIterator`.
 pub struct LdbIteratorIter<'a, It: 'a> {
     inner: &'a mut It,
 }
@@ -185,9 +185,9 @@ pub fn test_iterator_matches_model<It: LdbIterator>(
         model_pos: usize,
     ) {
         if model_pos >= keys.len() {
-            assert!(!it.valid(), "expected invalid at model_pos {}", model_pos);
+            assert!(!it.valid(), "expected invalid at model_pos {model_pos}");
         } else {
-            assert!(it.valid(), "expected valid at model_pos {}", model_pos);
+            assert!(it.valid(), "expected valid at model_pos {model_pos}");
             let (ik, iv) = it.current().unwrap();
             assert_eq!(ik, keys[model_pos]);
             assert_eq!(&iv, model.get(&keys[model_pos]).unwrap());
@@ -199,7 +199,7 @@ pub fn test_iterator_matches_model<It: LdbIterator>(
         let mut it = make_iter();
         assert!(!it.valid());
         it.seek_to_first();
-        for (k, v) in model.iter() {
+        for (k, v) in model {
             assert!(it.valid());
             let (ik, iv) = it.current().unwrap();
             assert_eq!(&ik, k);

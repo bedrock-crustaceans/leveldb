@@ -32,13 +32,23 @@ pub(crate) const NO_COMPRESSION: u8 = 0;
 /// ```
 ///
 /// Compressors are shared by every thread using a database, hence `Send + Sync`. See
-/// [crate::CompressorList] for usage
+/// [`CompressorList`](crate::CompressorList) for usage.
 pub trait Compressor: Send + Sync {
     /// Compresses a table block. The table keeps the result only if it is smaller than the block
     /// by more than 1/8; otherwise the block is stored uncompressed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the block cannot be compressed. The table builder passes it on, so
+    /// writing the table fails.
     fn encode(&self, block: &[u8]) -> crate::Result<Vec<u8>>;
 
     /// Decompresses a block that `encode` produced.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `block` is not valid compressed data, which reading the table reports
+    /// for that block. The built-in compressors return `StatusCode::Corruption`.
     fn decode(&self, block: &[u8]) -> crate::Result<Vec<u8>>;
 }
 
@@ -85,7 +95,7 @@ impl Compressor for SnappyCompressor {
             .map_err(|e| {
                 crate::Status::new(
                     crate::StatusCode::Corruption,
-                    &format!("corrupted compressed block contents: {}", e),
+                    &format!("corrupted compressed block contents: {e}"),
                 )
             })
     }

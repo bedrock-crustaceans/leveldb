@@ -67,7 +67,8 @@ impl Tag {
 
     /// The value type, or `None` if the type byte is unknown (a corrupt entry).
     pub fn value_type(self) -> Option<ValueType> {
-        ValueType::try_from(self.0 as u8).ok()
+        // The type is the lowest byte.
+        ValueType::try_from(self.0.to_le_bytes()[0]).ok()
     }
 }
 
@@ -85,7 +86,7 @@ macro_rules! byte_key {
             /// Views `bytes` as this kind of key without checking its format.
             pub fn from_bytes(bytes: &[u8]) -> &$name {
                 // SAFETY: `$name` is a `repr(transparent)` wrapper around `[u8]`.
-                unsafe { &*(bytes as *const [u8] as *const $name) }
+                unsafe { &*(std::ptr::from_ref::<[u8]>(bytes) as *const $name) }
             }
 
             pub fn as_bytes(&self) -> &[u8] {
@@ -350,9 +351,9 @@ impl fmt::Debug for UserKeyBuf {
     }
 }
 
-/// A LookupKey is the first part of a memtable key, consisting of [keylen: varint32, key: *u8,
-/// tag: u64]
-/// keylen is the length of key plus 8 (for the tag; this for LevelDB compatibility)
+/// A `LookupKey` is the first part of a memtable key, consisting of `[keylen: varint32, key: *u8,
+/// tag: u64]`.
+/// `keylen` is the length of key plus 8 (for the tag; this for LevelDB compatibility)
 #[derive(Clone, Debug)]
 pub struct LookupKey {
     key: Vec<u8>,
@@ -509,7 +510,8 @@ fn decode_keylen(src: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
-/// cmp_memtable_key efficiently compares two memtable keys by only parsing what's actually needed.
+/// `cmp_memtable_key` efficiently compares two memtable keys by only parsing what's actually
+/// needed.
 pub fn cmp_memtable_key(ucmp: &dyn Cmp, a: &MemtableKey, b: &MemtableKey) -> Ordering {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     // This is invoked from the comparator (which must return an Ordering), so it cannot surface a
@@ -548,8 +550,8 @@ pub fn cmp_memtable_key(ucmp: &dyn Cmp, a: &MemtableKey, b: &MemtableKey) -> Ord
     }
 }
 
-/// cmp_internal_key efficiently compares keys in InternalKey format by only parsing the parts that
-/// are actually needed for a comparison.
+/// `cmp_internal_key` efficiently compares keys in `InternalKey` format by only parsing the parts
+/// that are actually needed for a comparison.
 pub fn cmp_internal_key(ucmp: &dyn Cmp, a: &InternalKey, b: &InternalKey) -> Ordering {
     // Invoked from a comparator, so it can't surface Corruption. Guard against keys shorter than
     // the 8-byte tag (which would underflow) by falling back to a raw byte comparison.
@@ -562,10 +564,10 @@ pub fn cmp_internal_key(ucmp: &dyn Cmp, a: &InternalKey, b: &InternalKey) -> Ord
         Ordering::Equal => {
             // Only the sequence number is needed for tie-breaking; read it directly so a corrupt
             // type byte doesn't matter.
-            let seqa = atag.seq();
-            let seqb = btag.seq();
+            let aseq = atag.seq();
+            let bseq = btag.seq();
             // reverse comparison!
-            seqb.cmp(&seqa)
+            bseq.cmp(&aseq)
         }
     }
 }
@@ -588,12 +590,14 @@ pub fn debug_internal_key(ikey: &InternalKey) -> String {
 
 /// Escapes non-printable bytes as `\xNN` (LevelDB's `EscapeString`).
 fn escape(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
     let mut s = String::with_capacity(bytes.len());
     for &b in bytes {
         if (b' '..=b'~').contains(&b) {
-            s.push(b as char);
+            s.push(char::from(b));
         } else {
-            s.push_str(&format!("\\x{b:02x}"));
+            write!(s, "\\x{b:02x}").expect("writing to a String cannot fail");
         }
     }
     s
@@ -708,8 +712,9 @@ mod tests {
         );
         // keylen says 8 (user key empty + tag) but the tag bytes are missing: key-only result,
         // no panic.
-        let (ulen, _, tag, vlen, _) = parse_memtable_key(MemtableKey::from_bytes(&[8, 1, 2, 3]));
-        assert_eq!((ulen, tag, vlen), (0, Tag::from_u64(0), 0));
+        let (key_len, _, tag, val_len, _) =
+            parse_memtable_key(MemtableKey::from_bytes(&[8, 1, 2, 3]));
+        assert_eq!((key_len, tag, val_len), (0, Tag::from_u64(0), 0));
     }
 
     #[test]
@@ -730,9 +735,10 @@ mod tests {
             ValueType::TypeValue,
             SequenceNumber::of(231),
         );
-        let (ulen, uoff, tag, vlen, voff) = parse_memtable_key(MemtableKey::from_bytes(&mk));
-        assert_eq!(&mk[uoff..uoff + ulen], "abc".as_bytes());
-        assert_eq!(&mk[voff..voff + vlen], "123".as_bytes());
+        let (key_len, key_off, tag, val_len, val_off) =
+            parse_memtable_key(MemtableKey::from_bytes(&mk));
+        assert_eq!(&mk[key_off..key_off + key_len], "abc".as_bytes());
+        assert_eq!(&mk[val_off..val_off + val_len], "123".as_bytes());
         assert_eq!(tag.value_type(), Some(ValueType::TypeValue));
         assert_eq!(tag.seq(), SequenceNumber::of(231));
     }
@@ -883,9 +889,10 @@ mod proptests {
         ) {
             let vt = if is_value { ValueType::TypeValue } else { ValueType::TypeDeletion };
             let mk = build_memtable_key(&key, &value, vt, SequenceNumber::of(seq));
-            let (ulen, uoff, tag, vlen, voff) = parse_memtable_key(MemtableKey::from_bytes(&mk));
-            assert_eq!(&mk[uoff..uoff + ulen], key.as_slice());
-            assert_eq!(&mk[voff..voff + vlen], value.as_slice());
+            let (key_len, key_off, tag, val_len, val_off) =
+                parse_memtable_key(MemtableKey::from_bytes(&mk));
+            assert_eq!(&mk[key_off..key_off + key_len], key.as_slice());
+            assert_eq!(&mk[val_off..val_off + val_len], value.as_slice());
             assert_eq!(tag.value_type(), Some(vt));
             assert_eq!(tag.seq(), SequenceNumber::of(seq));
         }

@@ -18,7 +18,7 @@ pub trait Cmp {
     /// Return the shortest byte string that compares "Greater" to the argument.
     fn find_short_succ(&self, key: &[u8]) -> Vec<u8>;
 
-    /// A unique identifier for a comparator. A comparator wrapper (like MemtableKeyCmp) may
+    /// A unique identifier for a comparator. A comparator wrapper (like `MemtableKeyCmp`) may
     /// return the id of its inner comparator.
     fn id(&self) -> &'static str;
 }
@@ -57,9 +57,9 @@ impl Cmp for DefaultCmp {
         if diff_at < min {
             let diff = a[diff_at];
             if diff < 0xff && diff + 1 < b[diff_at] {
-                let mut sep = Vec::from(&a[0..diff_at + 1]);
+                let mut sep = Vec::from(&a[..=diff_at]);
                 sep[diff_at] += 1;
-                assert!(self.cmp(&sep, b) == Ordering::Less);
+                assert_eq!(self.cmp(&sep, b), Ordering::Less);
                 return sep;
             }
         }
@@ -83,9 +83,8 @@ impl Cmp for DefaultCmp {
             sep[i] += 1;
             if self.cmp(&sep, b) == Ordering::Less {
                 return sep;
-            } else {
-                sep[i] -= 1;
             }
+            sep[i] -= 1;
         }
 
         // Backup case: either `a` is full of 0xff, or all different places are less than 2
@@ -128,14 +127,14 @@ impl Cmp for InternalKeyCmp {
     }
 
     fn find_shortest_sep(&self, a: &[u8], b: &[u8]) -> Vec<u8> {
-        let keya = InternalKey::from_bytes(a).user_key().as_bytes();
-        let keyb = InternalKey::from_bytes(b).user_key().as_bytes();
-        let sep: Vec<u8> = self.0.find_shortest_sep(keya, keyb);
+        let start_ukey = InternalKey::from_bytes(a).user_key().as_bytes();
+        let limit_ukey = InternalKey::from_bytes(b).user_key().as_bytes();
+        let sep: Vec<u8> = self.0.find_shortest_sep(start_ukey, limit_ukey);
 
         // Like LevelDB, only a strictly shorter user key replaces `a`; any other result (an
         // equal-length or widened key) is discarded. It is tagged with the maximum sequence
         // number so that it sorts before every entry of its user key.
-        if sep.len() < keya.len() && self.0.cmp(keya, &sep) == Ordering::Less {
+        if sep.len() < start_ukey.len() && self.0.cmp(start_ukey, &sep) == Ordering::Less {
             return LookupKey::new(&sep, types::SequenceNumber::MAX)
                 .internal_key()
                 .as_bytes()
@@ -318,34 +317,28 @@ mod tests {
     #[test]
     fn test_cmp_internalkeycmp() {
         let cmp = InternalKeyCmp(Arc::new(DefaultCmp));
-        // a < b < c
-        let a = LookupKey::new("abc".as_bytes(), SequenceNumber::of(2))
+        // abc@2 < abc@1 < abd@3: the newer entry of a user key sorts first.
+        let newer_abc = LookupKey::new("abc".as_bytes(), SequenceNumber::of(2))
             .internal_key()
             .as_bytes()
             .to_vec();
-        let b = LookupKey::new("abc".as_bytes(), SequenceNumber::of(1))
+        let older_abc = LookupKey::new("abc".as_bytes(), SequenceNumber::of(1))
             .internal_key()
             .as_bytes()
             .to_vec();
-        let c = LookupKey::new("abd".as_bytes(), SequenceNumber::of(3))
+        let abd = LookupKey::new("abd".as_bytes(), SequenceNumber::of(3))
             .internal_key()
             .as_bytes()
             .to_vec();
-        let d = "xyy".as_bytes();
-        let e = "xyz".as_bytes();
+        let xyy = UserKey::from_bytes(b"xyy");
+        let xyz = UserKey::from_bytes(b"xyz");
 
-        assert_eq!(Ordering::Less, cmp.cmp(&a, &b));
-        assert_eq!(Ordering::Equal, cmp.cmp(&a, &a));
-        assert_eq!(Ordering::Greater, cmp.cmp(&b, &a));
-        assert_eq!(Ordering::Less, cmp.cmp(&a, &c));
-        assert_eq!(
-            Ordering::Less,
-            cmp.user_compare(UserKey::from_bytes(d), UserKey::from_bytes(e))
-        );
-        assert_eq!(
-            Ordering::Greater,
-            cmp.user_compare(UserKey::from_bytes(e), UserKey::from_bytes(d))
-        );
+        assert_eq!(Ordering::Less, cmp.cmp(&newer_abc, &older_abc));
+        assert_eq!(Ordering::Equal, cmp.cmp(&newer_abc, &newer_abc));
+        assert_eq!(Ordering::Greater, cmp.cmp(&older_abc, &newer_abc));
+        assert_eq!(Ordering::Less, cmp.cmp(&newer_abc, &abd));
+        assert_eq!(Ordering::Less, cmp.user_compare(xyy, xyz));
+        assert_eq!(Ordering::Greater, cmp.user_compare(xyz, xyy));
     }
 
     #[test]

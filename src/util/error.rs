@@ -4,7 +4,7 @@ use std::fmt::{self, Display, Formatter};
 use std::io;
 use std::result;
 
-/// StatusCode describes various failure modes of database operations.
+/// `StatusCode` describes various failure modes of database operations.
 ///
 /// It displays as its variant name, e.g. `NotFound`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -55,6 +55,7 @@ impl Display for Status {
 impl Error for Status {}
 
 impl Status {
+    #[must_use]
     pub fn new(code: StatusCode, msg: &str) -> Status {
         Status {
             code,
@@ -62,16 +63,19 @@ impl Status {
         }
     }
 
+    #[must_use]
     pub fn code(&self) -> StatusCode {
         self.code
     }
 
     /// The message, without the code.
+    #[must_use]
     pub fn message(&self) -> &str {
         &self.err
     }
 
     /// Prepends `msg` to the message, keeping the code.
+    #[must_use]
     pub fn annotate<S: AsRef<str>>(self, msg: S) -> Status {
         let err = if self.err.is_empty() {
             msg.as_ref().to_owned()

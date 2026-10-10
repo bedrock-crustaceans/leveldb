@@ -20,6 +20,9 @@ impl Level {
     pub const ZERO: Level = Level(0);
 
     /// Returns `level` if it is below `NUM_LEVELS`.
+    // `level < NUM_LEVELS` (7) is checked first, so the cast is lossless; `u8::try_from` is not
+    // `const`.
+    #[allow(clippy::cast_possible_truncation)]
     pub const fn new(level: usize) -> Option<Level> {
         if level < NUM_LEVELS {
             Some(Level(level as u8))
@@ -50,7 +53,7 @@ impl Level {
 
     /// This level and every level below it.
     pub fn and_below(self) -> impl Iterator<Item = Level> {
-        (self.0..NUM_LEVELS as u8).map(Level)
+        (self.as_usize()..NUM_LEVELS).filter_map(Level::new)
     }
 }
 
@@ -117,6 +120,7 @@ impl SequenceNumber {
     pub const MAX: SequenceNumber = SequenceNumber((1 << 56) - 1);
 
     /// Returns `n` as a sequence number, or `None` if it is greater than [`SequenceNumber::MAX`].
+    #[must_use]
     pub const fn new(n: u64) -> Option<SequenceNumber> {
         if n <= SequenceNumber::MAX.0 {
             Some(SequenceNumber(n))
@@ -126,16 +130,23 @@ impl SequenceNumber {
     }
 
     /// Unwraps `SequenceNumber::new(n)`; for tests that name sequence numbers by value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n` is greater than [`SequenceNumber::MAX`].
     #[cfg(test)]
+    #[must_use]
     pub fn of(n: u64) -> SequenceNumber {
         SequenceNumber::new(n).expect("sequence number out of range")
     }
 
+    #[must_use]
     pub const fn get(self) -> u64 {
         self.0
     }
 
     /// Returns `self + n`, or `None` if that is greater than [`SequenceNumber::MAX`].
+    #[must_use]
     pub const fn checked_add(self, n: u64) -> Option<SequenceNumber> {
         match self.0.checked_add(n) {
             Some(sum) => SequenceNumber::new(sum),
@@ -165,9 +176,9 @@ impl From<SequenceNumber> for u64 {
 /// A shared thingy with interior mutability.
 ///
 /// `Arc<RwLock<T>>` rather than `Rc<RefCell<T>>` so that types containing `Shared<T>` are
-/// `Send + Sync` when `T: Send + Sync`. RwLock is chosen over Mutex because many access sites are
-/// read-only and RwLock allows concurrent readers, mirroring RefCell's multi-immutable-borrow
-/// semantics.
+/// `Send + Sync` when `T: Send + Sync`. `RwLock` is chosen over `Mutex` because many access sites
+/// are read-only and `RwLock` allows concurrent readers, mirroring `RefCell`'s
+/// multi-immutable-borrow semantics.
 pub type Shared<T> = Arc<RwLock<T>>;
 
 pub fn share<T>(t: T) -> Arc<RwLock<T>> {
@@ -243,9 +254,9 @@ pub(crate) trait LdbIterator {
         Ok(())
     }
 
-    /// next is like Iterator::next(). It's implemented here because Rust disallows implementing a
-    /// foreign trait for any type, thus we can't do `impl<T: LdbIterator> Iterator<Item=Vec<u8>>
-    /// for T {}`.
+    /// `next` is like `Iterator::next()`. It's implemented here because Rust disallows implementing
+    /// a foreign trait for any type, thus we can't do
+    /// `impl<T: LdbIterator> Iterator<Item=Vec<u8>> for T {}`.
     ///
     /// `None` may also mean that the iterator stopped at an error; see `status()`.
     fn next(&mut self) -> Option<(Vec<u8>, Vec<u8>)> {
@@ -270,10 +281,10 @@ impl LdbIterator for Box<dyn LdbIterator + Send> {
         self.as_ref().current_entry()
     }
     fn seek(&mut self, key: &[u8]) {
-        self.as_mut().seek(key)
+        self.as_mut().seek(key);
     }
     fn reset(&mut self) {
-        self.as_mut().reset()
+        self.as_mut().reset();
     }
     fn valid(&self) -> bool {
         self.as_ref().valid()
@@ -282,10 +293,10 @@ impl LdbIterator for Box<dyn LdbIterator + Send> {
         self.as_mut().prev()
     }
     fn seek_to_last(&mut self) {
-        self.as_mut().seek_to_last()
+        self.as_mut().seek_to_last();
     }
     fn seek_to_first(&mut self) {
-        self.as_mut().seek_to_first()
+        self.as_mut().seek_to_first();
     }
     fn status(&self) -> Result<()> {
         self.as_ref().status()
@@ -342,7 +353,7 @@ impl std::fmt::Debug for FileNum {
     }
 }
 
-/// A table file as a VersionEdit records it in the MANIFEST, apart from its level.
+/// A table file as a `VersionEdit` records it in the MANIFEST, apart from its level.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NewFile {
     pub num: FileNum,
