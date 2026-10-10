@@ -3226,7 +3226,7 @@ mod tests {
     use super::testutil::{build_db, set_file_to_compact};
     use super::*;
 
-    use crate::db::version::testutil::make_version;
+    use crate::db::version::testutil::{make_version, new_file};
     use crate::env::mem_env::MemEnv;
     use crate::options;
     use crate::util::error::Status;
@@ -3370,6 +3370,28 @@ mod tests {
             }
             assert_eq!(names, ["leveldb.BytewiseComparator"], "{manifest:?}");
         }
+    }
+
+    #[test]
+    fn test_db_impl_open_rejects_manifest_level_out_of_range() {
+        let name = "db";
+        let opt = options::for_test();
+        let mut ve = VersionEdit::new();
+        ve.set_comparator_name(opt.cmp.id());
+        ve.set_log_num(0);
+        ve.set_next_file(11);
+        ve.set_last_seq(30);
+        ve.add_file(99, new_file(1, b"a", 1, b"b", 2).read().clone());
+
+        let manifest = manifest_file_name(name, 10);
+        let manifest_file = opt.env.open_writable_file(Path::new(&manifest)).unwrap();
+        let mut lw = LogWriter::new(manifest_file);
+        lw.add_record(&ve.encode()).unwrap();
+        lw.flush().unwrap();
+        set_current_file(opt.env.as_ref(), name, 10).unwrap();
+
+        let e = DB::open(name, opt).err().expect("open must fail");
+        assert_eq!(e.code, StatusCode::Corruption);
     }
 
     #[test]

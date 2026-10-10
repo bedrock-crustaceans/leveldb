@@ -1,6 +1,6 @@
 use crate::util::error::{err, Result, StatusCode};
 use crate::util::key_types::InternalKey;
-use crate::util::types::{FileMetaData, FileNum, SequenceNumber};
+use crate::util::types::{FileMetaData, FileNum, SequenceNumber, NUM_LEVELS};
 
 use integer_encoding::{VarIntReader, VarIntWriter};
 
@@ -49,6 +49,28 @@ fn read_length_prefixed(reader: &mut &[u8]) -> Result<Vec<u8>> {
     let (data, rest) = reader.split_at(len);
     *reader = rest;
     Ok(data.to_vec())
+}
+
+/// Reads a length-prefixed internal key, which must at least hold its 8-byte sequence/type tag.
+fn read_internal_key(reader: &mut &[u8]) -> Result<Vec<u8>> {
+    let key = read_length_prefixed(reader)?;
+    if key.len() < 8 {
+        return err(StatusCode::Corruption, "Internal key too short");
+    }
+    Ok(key)
+}
+
+fn read_level(reader: &mut &[u8]) -> Result<usize> {
+    let Ok(level) = reader.read_varint::<usize>() else {
+        return err(StatusCode::IOError, "Couldn't read level");
+    };
+    if level >= NUM_LEVELS {
+        return err(
+            StatusCode::Corruption,
+            &format!("Level {} out of range", level),
+        );
+    }
+    Ok(level)
 }
 
 /// Manages changes to the set of managed SSTables and logfiles.
@@ -233,52 +255,41 @@ impl VersionEdit {
                     }
 
                     EditTag::CompactPointer => {
-                        if let Ok(lvl) = reader.read_varint() {
-                            let key = read_length_prefixed(&mut reader)?;
-
-                            ve.compaction_ptrs
-                                .push(CompactionPointer { level: lvl, key });
-                        } else {
-                            return err(StatusCode::IOError, "Couldn't read level");
-                        }
+                        let level = read_level(&mut reader)?;
+                        let key = read_internal_key(&mut reader)?;
+                        ve.compaction_ptrs.push(CompactionPointer { level, key });
                     }
 
                     EditTag::DeletedFile => {
-                        if let Ok(lvl) = reader.read_varint() {
-                            if let Ok(num) = reader.read_varint() {
-                                ve.deleted.insert((lvl, num));
-                            } else {
-                                return err(StatusCode::IOError, "Couldn't read file num");
-                            }
+                        let lvl = read_level(&mut reader)?;
+                        if let Ok(num) = reader.read_varint() {
+                            ve.deleted.insert((lvl, num));
                         } else {
-                            return err(StatusCode::IOError, "Couldn't read level");
+                            return err(StatusCode::IOError, "Couldn't read file num");
                         }
                     }
 
                     EditTag::NewFile => {
-                        if let Ok(lvl) = reader.read_varint() {
-                            if let Ok(num) = reader.read_varint() {
-                                if let Ok(size) = reader.read_varint() {
-                                    let smallest = read_length_prefixed(&mut reader)?;
-                                    let largest = read_length_prefixed(&mut reader)?;
-                                    ve.new_files.push((
-                                        lvl,
-                                        FileMetaData {
-                                            num,
-                                            size,
-                                            smallest,
-                                            largest,
-                                            allowed_seeks: std::sync::atomic::AtomicUsize::new(0),
-                                        },
-                                    ))
-                                } else {
-                                    return err(StatusCode::IOError, "Couldn't read file size");
-                                }
+                        let lvl = read_level(&mut reader)?;
+                        if let Ok(num) = reader.read_varint() {
+                            if let Ok(size) = reader.read_varint() {
+                                let smallest = read_internal_key(&mut reader)?;
+                                let largest = read_internal_key(&mut reader)?;
+                                ve.new_files.push((
+                                    lvl,
+                                    FileMetaData {
+                                        num,
+                                        size,
+                                        smallest,
+                                        largest,
+                                        allowed_seeks: std::sync::atomic::AtomicUsize::new(0),
+                                    },
+                                ))
                             } else {
-                                return err(StatusCode::IOError, "Couldn't read file num");
+                                return err(StatusCode::IOError, "Couldn't read file size");
                             }
                         } else {
-                            return err(StatusCode::IOError, "Couldn't read file level");
+                            return err(StatusCode::IOError, "Couldn't read file num");
                         }
                     }
                 }
@@ -307,7 +318,8 @@ mod tests {
 
     use crate::util::cmp::{Cmp, DefaultCmp};
     use crate::util::error::StatusCode;
-    use crate::util::types::FileMetaData;
+    use crate::util::key_types::LookupKey;
+    use crate::util::types::{FileMetaData, NUM_LEVELS};
 
     use integer_encoding::VarIntWriter;
 
@@ -318,17 +330,17 @@ mod tests {
         ve.set_comparator_name(DefaultCmp.id());
         ve.set_log_num(123);
         ve.set_next_file(456);
-        ve.set_compact_pointer(0, &[0, 1, 2]);
-        ve.set_compact_pointer(1, &[3, 4, 5]);
-        ve.set_compact_pointer(2, &[6, 7, 8]);
+        ve.set_compact_pointer(0, &[0, 1, 2, 3, 4, 5, 6, 7]);
+        ve.set_compact_pointer(1, &[3, 4, 5, 6, 7, 8, 9, 10]);
+        ve.set_compact_pointer(2, &[6, 7, 8, 9, 10, 11, 12, 13]);
         ve.add_file(
             0,
             FileMetaData {
                 allowed_seeks: std::sync::atomic::AtomicUsize::new(12345),
                 num: 901,
                 size: 234,
-                smallest: vec![5, 6, 7],
-                largest: vec![8, 9, 0],
+                smallest: vec![5, 6, 7, 8, 9, 10, 11, 12],
+                largest: vec![8, 9, 0, 1, 2, 3, 4, 5],
             },
         );
         ve.delete_file(1, 132);
@@ -345,21 +357,21 @@ mod tests {
             decoded.compaction_ptrs[0],
             CompactionPointer {
                 level: 0,
-                key: vec![0, 1, 2],
+                key: vec![0, 1, 2, 3, 4, 5, 6, 7],
             }
         );
         assert_eq!(
             decoded.compaction_ptrs[1],
             CompactionPointer {
                 level: 1,
-                key: vec![3, 4, 5],
+                key: vec![3, 4, 5, 6, 7, 8, 9, 10],
             }
         );
         assert_eq!(
             decoded.compaction_ptrs[2],
             CompactionPointer {
                 level: 2,
-                key: vec![6, 7, 8],
+                key: vec![6, 7, 8, 9, 10, 11, 12, 13],
             }
         );
         assert_eq!(decoded.new_files.len(), 1);
@@ -371,8 +383,8 @@ mod tests {
                     allowed_seeks: std::sync::atomic::AtomicUsize::new(0),
                     num: 901,
                     size: 234,
-                    smallest: vec![5, 6, 7],
-                    largest: vec![8, 9, 0],
+                    smallest: vec![5, 6, 7, 8, 9, 10, 11, 12],
+                    largest: vec![8, 9, 0, 1, 2, 3, 4, 5],
                 }
             )
         );
@@ -459,5 +471,58 @@ mod tests {
             .err()
             .expect("decode must fail");
         assert_eq!(e.code, StatusCode::Corruption);
+    }
+
+    fn file_meta(smallest: &[u8], largest: &[u8]) -> FileMetaData {
+        FileMetaData {
+            allowed_seeks: std::sync::atomic::AtomicUsize::new(0),
+            num: 1,
+            size: 1,
+            smallest: smallest.to_vec(),
+            largest: largest.to_vec(),
+        }
+    }
+
+    fn assert_decode_corruption(ve: &VersionEdit) {
+        let e = VersionEdit::decode_from(&ve.encode())
+            .err()
+            .expect("decode must fail");
+        assert_eq!(e.code, StatusCode::Corruption);
+    }
+
+    #[test]
+    fn test_version_edit_decode_rejects_out_of_range_level() {
+        let key = LookupKey::new(b"k", 1).internal_key().to_vec();
+
+        let mut ve = VersionEdit::new();
+        ve.set_compact_pointer(NUM_LEVELS, &key);
+        assert_decode_corruption(&ve);
+
+        let mut ve = VersionEdit::new();
+        ve.delete_file(NUM_LEVELS, 1);
+        assert_decode_corruption(&ve);
+
+        let mut ve = VersionEdit::new();
+        ve.add_file(NUM_LEVELS, file_meta(&key, &key));
+        assert_decode_corruption(&ve);
+    }
+
+    #[test]
+    fn test_version_edit_decode_rejects_short_internal_keys() {
+        let key = LookupKey::new(b"k", 1).internal_key().to_vec();
+        // Shorter than the 8-byte sequence/type tag every internal key ends with.
+        let short = b"short";
+
+        let mut ve = VersionEdit::new();
+        ve.set_compact_pointer(0, short);
+        assert_decode_corruption(&ve);
+
+        let mut ve = VersionEdit::new();
+        ve.add_file(0, file_meta(short, &key));
+        assert_decode_corruption(&ve);
+
+        let mut ve = VersionEdit::new();
+        ve.add_file(0, file_meta(&key, short));
+        assert_decode_corruption(&ve);
     }
 }
