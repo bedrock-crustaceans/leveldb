@@ -122,18 +122,26 @@ impl WriteBatch {
     /// originate from on-disk (untrusted-after-corruption) bytes during WAL
     /// replay, so any malformed record results in a `Corruption` error rather
     /// than a panic or a silently corrupt memtable.
-    pub fn insert_into_memtable(&self, mut seq: SequenceNumber, mt: &MemTable) -> Result<()> {
+    ///
+    /// An entry whose (key, sequence number, type) is already in `mt` can only come from a
+    /// replayed log that repeats a record. Re-inserting it would change nothing, so it is
+    /// skipped; the number of skipped entries is returned.
+    pub fn insert_into_memtable(&self, mut seq: SequenceNumber, mt: &MemTable) -> Result<u32> {
         if self.entries.len() < HEADER_SIZE {
             return err(StatusCode::Corruption, "malformed WriteBatch (too small)");
         }
 
         let mut found: u32 = 0;
+        let mut duplicates: u32 = 0;
         for entry in self.iter() {
             let (k, v) = entry?;
             found += 1;
-            match v {
+            let inserted = match v {
                 Some(v_) => mt.add(seq, ValueType::TypeValue, k, v_),
                 None => mt.add(seq, ValueType::TypeDeletion, k, b""),
+            };
+            if !inserted {
+                duplicates += 1;
             }
             seq += 1;
         }
@@ -141,7 +149,7 @@ impl WriteBatch {
         if found != self.count() {
             return err(StatusCode::Corruption, "WriteBatch has wrong count");
         }
-        Ok(())
+        Ok(duplicates)
     }
 
     pub fn encode(mut self, seq: SequenceNumber) -> Vec<u8> {
@@ -315,6 +323,21 @@ mod tests {
         let mt = memtable_for_test();
         b.insert_into_memtable(10, &mt).unwrap();
         // 3 entries inserted at sequence 10, 11, 12.
+        assert_eq!(mt.len(), 3);
+    }
+
+    /// Replaying the same batch twice (a WAL that repeats a record) skips and counts the
+    /// repeated entries instead of panicking; entries not yet present are still inserted.
+    #[test]
+    fn test_insert_into_memtable_duplicate() {
+        let mut b = WriteBatch::new();
+        b.put(b"key1", b"val1");
+        b.delete(b"key2");
+
+        let mt = memtable_for_test();
+        assert_eq!(b.insert_into_memtable(10, &mt), Ok(0));
+        b.put(b"key3", b"val3");
+        assert_eq!(b.insert_into_memtable(10, &mt), Ok(2));
         assert_eq!(mt.len(), 3);
     }
 

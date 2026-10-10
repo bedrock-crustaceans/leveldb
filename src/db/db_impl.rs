@@ -525,6 +525,9 @@ impl DBInner {
         let mut compactions = 0;
         let mut max_seq = 0;
         let mut save_manifest = false;
+        // Set when replay stops before the end of the log. Such a log must not be reused: new
+        // writes appended after its unreadable tail would be lost on the next recovery.
+        let mut stopped_early = false;
 
         loop {
             // read() returns Ok(0) for a clean EOF (including a writer that crashed mid-record,
@@ -543,6 +546,7 @@ impl DBInner {
                         log_num,
                         e
                     );
+                    stopped_early = true;
                     break;
                 }
             };
@@ -559,15 +563,27 @@ impl DBInner {
             // The batch bytes come straight off disk and may be corrupt. A malformed batch
             // surfaces a Corruption error here; replay of the (now untrustworthy) tail of the log
             // stops, continuing with what was recovered so far, rather than panicking.
-            if let Err(e) = batch.insert_into_memtable(batch.sequence(), &mem) {
-                log!(
-                    self.opt.log,
-                    "corruption in log file {:06}, stopping replay: {}",
-                    log_num,
-                    e
-                );
-                batch.clear();
-                break;
+            match batch.insert_into_memtable(batch.sequence(), &mem) {
+                Ok(0) => {}
+                Ok(duplicates) => {
+                    log!(
+                        self.opt.log,
+                        "log file {:06}: skipped {} entries already replayed",
+                        log_num,
+                        duplicates
+                    );
+                }
+                Err(e) => {
+                    log!(
+                        self.opt.log,
+                        "corruption in log file {:06}, stopping replay: {}",
+                        log_num,
+                        e
+                    );
+                    batch.clear();
+                    stopped_early = true;
+                    break;
+                }
             }
 
             let last_seq = batch.sequence() + batch.count() as u64 - 1;
@@ -592,7 +608,7 @@ impl DBInner {
         }
 
         // Check if we can reuse the last log file.
-        if self.opt.reuse_logs && is_last && compactions == 0 {
+        if self.opt.reuse_logs && is_last && compactions == 0 && !stopped_early {
             log!(self.opt.log, "reusing log file {:?}", filename);
             let oldsize = self.opt.env.size_of(Path::new(&filename))?;
             let oldfile = self.opt.env.open_appendable_file(Path::new(&filename))?;
@@ -794,7 +810,11 @@ impl DBInner {
             if status.is_ok() {
                 // WAL-before-memtable: the record is durable (or at least buffered/fsynced) before
                 // it becomes visible.
-                status = group.insert_into_memtable(seq_start, &mem);
+                status = group
+                    .insert_into_memtable(seq_start, &mem)
+                    .map(|duplicates| {
+                        debug_assert_eq!(duplicates, 0, "fresh sequence numbers collided");
+                    });
             }
 
             core = self.core.lock();
@@ -3147,7 +3167,7 @@ mod tests {
         let mt = MemTable::new(options::for_test().cmp);
         let mut i = 1;
         for k in ["abc", "def", "ghi", "jkl", "mno", "aabc", "test123"].iter() {
-            mt.add(i, ValueType::TypeValue, k.as_bytes(), b"looooongval");
+            assert!(mt.add(i, ValueType::TypeValue, k.as_bytes(), b"looooongval"));
             i += 1;
         }
         mt

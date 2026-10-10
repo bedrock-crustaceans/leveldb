@@ -51,7 +51,13 @@ fn bench_skipmap_insert(c: &mut Criterion) {
     c.bench_function("skipmap_insert_10", |b| {
         b.iter(|| {
             let (k, v) = gen_key_val(&mut gen, 10, 10);
-            insert_10(|k, v| skm.insert(k, v), k, v);
+            insert_10(
+                |k, v| {
+                    skm.insert(k, v);
+                },
+                k,
+                v,
+            );
         })
     });
 }

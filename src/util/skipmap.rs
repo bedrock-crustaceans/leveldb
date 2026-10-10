@@ -181,13 +181,14 @@ impl SkipMap {
         self.map.contains(key)
     }
 
-    /// inserts a key into the table. key may not be empty.
+    /// inserts a key into the table. key may not be empty. Returns false, leaving the table
+    /// unchanged, if a key comparing equal to `key` is already present.
     ///
     /// Takes `&self`: writes are serialized by an internal mutex, so a `SkipMap` can be shared
     /// (e.g. via `Clone`) and written from one thread while others read concurrently.
-    pub fn insert(&self, key: Vec<u8>, val: Vec<u8>) {
+    pub fn insert(&self, key: Vec<u8>, val: Vec<u8>) -> bool {
         assert!(!key.is_empty());
-        self.map.insert(key, val);
+        self.map.insert(key, val)
     }
 
     pub fn iter(&self) -> SkipMapIter {
@@ -320,9 +321,9 @@ impl InnerSkipMap {
         }
     }
 
-    /// Inserts a new key/value. Requires the caller-provided invariant that nothing equal to `key`
-    /// is already present (asserted). Single-writer: serialized by `writer`.
-    fn insert(&self, key: Vec<u8>, val: Vec<u8>) {
+    /// Inserts a new key/value, or returns false if a key equal to `key` is already present.
+    /// Single-writer: serialized by `writer`.
+    fn insert(&self, key: Vec<u8>, val: Vec<u8>) -> bool {
         assert!(!key.is_empty());
 
         // Acquire the single-writer lock; also gives us the RNG.
@@ -332,12 +333,10 @@ impl InnerSkipMap {
         let mut prev: [*mut Node; MAX_HEIGHT] = [self.head; MAX_HEIGHT];
         let x = self.find_greater_or_equal_with_prev(&key, &mut prev);
 
-        // Our data structure does not allow duplicate insertion.
         // SAFETY: `x`, if non-null, is a valid published node.
-        assert!(
-            x.is_null() || self.cmp.cmp(&unsafe { &*x }.key, &key) != Ordering::Equal,
-            "No duplicates allowed"
-        );
+        if !x.is_null() && self.cmp.cmp(&unsafe { &*x }.key, &key) == Ordering::Equal {
+            return false;
+        }
 
         let height = random_height(&mut rand);
         let cur_max = self.max_height.load(atomic::Ordering::Relaxed);
@@ -378,6 +377,7 @@ impl InnerSkipMap {
         self.len.fetch_add(1, atomic::Ordering::Relaxed);
         self.approx_mem
             .fetch_add(added_mem, atomic::Ordering::Relaxed);
+        true
     }
 
     /// Runs through the skipmap and prints everything including addresses.
@@ -508,12 +508,18 @@ pub mod tests {
     }
 
     #[test]
-    #[should_panic]
     fn test_no_dupes() {
         let skm = make_skipmap();
-        // this should panic
-        skm.insert("abc".as_bytes().to_vec(), "def".as_bytes().to_vec());
-        skm.insert("abf".as_bytes().to_vec(), "def".as_bytes().to_vec());
+        assert!(!skm.insert(b"abc".to_vec(), b"other".to_vec()));
+        assert!(!skm.insert(b"abf".to_vec(), b"other".to_vec()));
+        assert_eq!(skm.len(), 26);
+        let mut it = skm.iter();
+        it.seek(b"abc");
+        assert_eq!(
+            current_key_val(&it),
+            Some((b"abc".to_vec(), b"def".to_vec()))
+        );
+        assert!(skm.insert(b"abca".to_vec(), b"def".to_vec()));
     }
 
     #[test]
@@ -1077,8 +1083,8 @@ pub mod tests {
         }
 
         // `writers` threads each insert a disjoint key range (encoded so ranges never overlap
-        // and there are no duplicate keys across threads, satisfying SkipMap::insert's no-dupes
-        // requirement) via the *same* SkipMap handle, racing on the internal writer mutex.
+        // and there are no duplicate keys across threads, so every SkipMap::insert succeeds)
+        // via the *same* SkipMap handle, racing on the internal writer mutex.
         let mut writer_handles = Vec::new();
         for w in 0..writers {
             let skm = skm.clone();

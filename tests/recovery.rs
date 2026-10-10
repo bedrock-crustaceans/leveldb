@@ -22,7 +22,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rusty_leveldb::env::Env;
-use rusty_leveldb::{CompactionMode, MemEnv, Options, DB};
+use rusty_leveldb::{CompactionMode, MemEnv, Options, WriteBatch, DB};
 
 const DBNAME: &str = "recovery_test";
 
@@ -82,6 +82,34 @@ fn manifest_file_name(env: &MemEnv) -> String {
 
 fn file_size(env: &MemEnv, fname: &str) -> usize {
     env.size_of(Path::new(fname)).unwrap()
+}
+
+/// Encodes a batch that puts `key` = `val` at sequence `seq`.
+fn put_batch(seq: u64, key: &[u8], val: &[u8]) -> Vec<u8> {
+    let mut batch = WriteBatch::default();
+    batch.put(key, val);
+    batch.encode(seq)
+}
+
+/// Writes log file `num` holding each of `records` as a single FULL record of the log format.
+/// The records must all fit in the first 32KiB block.
+fn write_log_file(env: &MemEnv, num: u64, records: &[Vec<u8>]) {
+    const FULL: u8 = 1;
+    let mut f = env
+        .open_writable_file(&Path::new(DBNAME).join(format!("{:06}.log", num)))
+        .unwrap();
+    for payload in records {
+        let mut crc_input = vec![FULL];
+        crc_input.extend_from_slice(payload);
+        let crc = crc32c::crc32c(&crc_input);
+        let masked_crc = ((crc >> 15) | (crc << 17)).wrapping_add(0xa282ead8);
+
+        f.write_all(&masked_crc.to_le_bytes()).unwrap();
+        f.write_all(&(payload.len() as u16).to_le_bytes()).unwrap();
+        f.write_all(&[FULL]).unwrap();
+        f.write_all(payload).unwrap();
+    }
+    f.flush().unwrap();
 }
 
 // --- Test harness -----------------------------------------------------------
@@ -260,6 +288,51 @@ fn multiple_mem_tables() {
         let buf = format!("{:050}", i).into_bytes();
         assert_eq!(h.get(&buf), buf, "mismatch at {}", i);
     }
+}
+
+/// A WAL holding the same batch twice (e.g. a retried append) repeats every (key, sequence) pair.
+/// Release builds of C++ LevelDB replay it and the records after it; so must we, without
+/// panicking the memtable insert.
+#[test]
+fn duplicate_wal_record() {
+    let mut h = Harness::new();
+    h.close();
+    let a = put_batch(1, b"a", b"1");
+    let b = put_batch(2, b"b", b"2");
+    write_log_file(&h.env, first_log_file(&h.env), &[a.clone(), a, b]);
+
+    h.open();
+    assert_eq!(h.get(b"a"), b"1");
+    assert_eq!(h.get(b"b"), b"2");
+
+    // The batch after the duplicate advanced the sequence number, so this write is not shadowed;
+    // the log was reused, so it survives the next recovery.
+    h.put(b"b", b"3");
+    h.open();
+    assert_eq!(h.get(b"a"), b"1");
+    assert_eq!(h.get(b"b"), b"3");
+}
+
+/// A log whose replay stopped at a corrupt batch must not be reused: writes appended after the
+/// corruption would never be replayed.
+#[test]
+fn log_not_reused_after_corrupt_batch() {
+    let mut h = Harness::new();
+    h.close();
+    let mut wrong_count = put_batch(2, b"b", b"2");
+    wrong_count[8] = 2; // The fixed32 count follows the 8-byte sequence number.
+    write_log_file(
+        &h.env,
+        first_log_file(&h.env),
+        &[put_batch(1, b"a", b"1"), wrong_count],
+    );
+
+    h.open();
+    assert_eq!(h.get(b"a"), b"1");
+    h.put(b"c", b"3");
+    h.open();
+    assert_eq!(h.get(b"a"), b"1");
+    assert_eq!(h.get(b"c"), b"3");
 }
 
 #[test]

@@ -44,7 +44,10 @@ impl MemTable {
         self.map.approx_memory()
     }
 
-    pub fn add(&self, seq: SequenceNumber, t: ValueType, key: UserKey<'_>, value: &[u8]) {
+    /// Adds an entry. Returns false, leaving the memtable unchanged, if an entry with the same
+    /// key, sequence number and type is already present.
+    #[must_use]
+    pub fn add(&self, seq: SequenceNumber, t: ValueType, key: UserKey<'_>, value: &[u8]) -> bool {
         self.map
             .insert(build_memtable_key(key, value, t, seq), Vec::new())
     }
@@ -162,7 +165,7 @@ mod tests {
         ];
 
         for e in entries.iter() {
-            mt.add(e.1, e.0, e.2.as_bytes(), e.3.as_bytes());
+            assert!(mt.add(e.1, e.0, e.2.as_bytes(), e.3.as_bytes()));
         }
         mt
     }
@@ -176,12 +179,12 @@ mod tests {
     #[test]
     fn test_memtable_add() {
         let mt = MemTable::new(options::for_test().cmp);
-        mt.add(
+        assert!(mt.add(
             123,
             ValueType::TypeValue,
             "abc".as_bytes(),
             "123".as_bytes(),
-        );
+        ));
 
         assert_eq!(
             mt.map.iter().next().unwrap().0,
@@ -365,9 +368,22 @@ mod tests {
         ];
 
         for e in entries.iter() {
-            mt.add(e.0, ValueType::TypeValue, e.1.as_bytes(), e.2.as_bytes());
+            assert!(mt.add(e.0, ValueType::TypeValue, e.1.as_bytes(), e.2.as_bytes()));
         }
 
         test_iterator_properties(mt.iter());
+    }
+
+    #[test]
+    fn test_memtable_add_duplicate() {
+        let mt = MemTable::new(options::for_test().cmp);
+        assert!(mt.add(7, ValueType::TypeValue, b"abc", b"first"));
+        assert!(!mt.add(7, ValueType::TypeValue, b"abc", b"second"));
+        assert!(mt.add(8, ValueType::TypeValue, b"abc", b"third"));
+        assert_eq!(mt.len(), 2);
+        assert_eq!(
+            mt.get(&LookupKey::new(b"abc", 7)).0,
+            Some(b"first".to_vec())
+        );
     }
 }
