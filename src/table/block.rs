@@ -89,7 +89,7 @@ impl Block {
             current_restart_ix: 0,
 
             key: Vec::new(),
-            val_offset: 0,
+            val_offset: None,
             error: restarts.is_none().then_some("bad block contents"),
         }
     }
@@ -162,8 +162,9 @@ pub struct BlockIter {
 
     /// We assemble the key from two parts usually, so we keep the current full key here.
     key: Vec<u8>,
-    /// Offset of the current value within the block.
-    val_offset: usize,
+    /// Offset of the current entry's value within the block (the value ends at `offset`), or
+    /// None if the iterator isn't positioned on an entry.
+    val_offset: Option<usize>,
     /// Set once the block turns out to be corrupt; the iterator then stays invalid.
     error: Option<&'static str>,
 }
@@ -257,7 +258,7 @@ impl BlockIter {
             return None;
         }
 
-        self.val_offset = val_offset;
+        self.val_offset = Some(val_offset);
         self.offset = next_offset;
 
         Some((shared, non_shared, valsize, i))
@@ -317,7 +318,7 @@ impl LdbIterator for BlockIter {
     fn reset(&mut self) {
         self.offset = 0;
         self.current_entry_offset = 0;
-        self.val_offset = 0;
+        self.val_offset = None;
         self.current_restart_ix = 0;
         self.key.clear();
     }
@@ -397,21 +398,16 @@ impl LdbIterator for BlockIter {
         }
     }
 
-    /// An entry's value always follows its non-empty header, so `val_offset` is 0 exactly when the
-    /// iterator isn't positioned on an entry. (The key can't tell: an empty key is legal.)
     fn valid(&self) -> bool {
-        self.val_offset > 0
+        self.val_offset.is_some()
     }
 
     fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        if self.valid() {
-            Some((
-                self.key.clone(),
-                self.block[self.val_offset..self.offset].to_vec(),
-            ))
-        } else {
-            None
-        }
+        let val_offset = self.val_offset?;
+        Some((
+            self.key.clone(),
+            self.block[val_offset..self.offset].to_vec(),
+        ))
     }
 
     // Seeks to the last restart point, then linearly advances to the final entry of the block.
@@ -1036,8 +1032,8 @@ mod proptests {
     }
 
     fn assert_iter_consistent(it: &BlockIter) {
-        if it.valid() {
-            assert!(it.val_offset <= it.offset && it.offset <= it.restarts_off);
+        if let Some(val_offset) = it.val_offset {
+            assert!(val_offset <= it.offset && it.offset <= it.restarts_off);
             assert!(it.current().is_some());
         }
         assert!(it.num_restarts == 0 || it.current_restart_ix < it.num_restarts);
