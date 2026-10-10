@@ -374,8 +374,8 @@ pub struct DBInner {
 pub struct DB {
     inner: Arc<DBInner>,
     /// The background compaction thread. `None` for bare `DB::new` handles (used only by unit tests
-    /// that drive compaction synchronously), in Inline/Manual mode, and once joined by `close` or
-    /// `Drop`.
+    /// that drive compaction on the test thread), in Inline/Manual mode, and once joined by `close`
+    /// or `Drop`.
     bg_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -389,7 +389,7 @@ impl Deref for DB {
 impl DB {
     /// new initializes a new DB object, but doesn't touch disk and does NOT spawn the background
     /// compaction thread (that happens in `open`). Bare `DB::new` handles are used by unit tests
-    /// that drive compaction synchronously via `maybe_do_compaction`.
+    /// that drive compaction on the test thread.
     fn new<P: AsRef<Path>>(name: P, opt: Options) -> DB {
         DB {
             inner: Arc::new_cyclic(|this| DBInner::new(name, opt, this.clone())),
@@ -428,13 +428,13 @@ impl DB {
         }
 
         inner.delete_obsolete_files(&inner.core.lock())?;
-        // Run any initial compaction SYNCHRONOUSLY before the background thread exists, so that a
+        // Run one round of any initial compaction before the background thread exists, so that a
         // freshly opened DB is quiescent (background thread idle, nothing scheduled). Unit tests
-        // that poke compaction state and call `maybe_do_compaction` directly then never race the
-        // background thread. As in LevelDB, a failed compaction (e.g. over a corrupt input table)
-        // doesn't fail the open: it is latched in `bg_error`, which fails writes but leaves the
-        // data readable.
-        let _ = inner.maybe_do_compaction();
+        // that poke compaction state and drive a round themselves then never race the background
+        // thread. Nothing else can reach the DB yet, so this needs no driver lease. As in LevelDB,
+        // a failed compaction (e.g. over a corrupt input table) doesn't fail the open: it is
+        // latched in `bg_error`, which fails writes but leaves the data readable.
+        drop(inner.background_compaction(inner.core.lock()));
 
         // Spawn the long-lived background compaction thread now that recovery/initial compaction is
         // done -- ONLY in Background mode. In Inline/Manual mode no thread exists; foreground calls
@@ -1994,7 +1994,7 @@ impl DBInner {
 
     /// run_compaction_bg runs a single already-picked compaction on the background thread. Trivial
     /// moves are installed under the core lock (metadata only). A real compaction releases the core
-    /// lock for the heavy table-building I/O (`do_compaction_work(bg=true)`), then re-acquires it to
+    /// lock for the heavy table-building I/O (`do_compaction_work`), then re-acquires it to
     /// install the results and delete obsolete files. Errors are latched via record_background_error.
     fn run_compaction_bg<'a>(
         &'a self,
@@ -2017,7 +2017,7 @@ impl DBInner {
 
         // Release the core lock for the heavy compaction I/O. Writers and readers run meanwhile.
         drop(core);
-        let work = self.do_compaction_work(&mut state, true);
+        let work = self.do_compaction_work(&mut state);
         let core = self.core.lock();
         self.complete_compaction(core, state, level, work)
     }
@@ -2112,8 +2112,7 @@ impl DBInner {
     }
 
     /// apply_trivial_move installs a trivial-move compaction (a single file promoted one level down
-    /// with no rewrite). Metadata only -- no table I/O -- so it runs under the core lock on either
-    /// the foreground (sync path) or background thread.
+    /// with no rewrite). Metadata only -- no table I/O -- so it runs under the core lock.
     fn apply_trivial_move(&self, mut compaction: Compaction) -> Result<()> {
         assert_eq!(1, compaction.num_inputs(0));
         let f = compaction.input(0, 0);
@@ -2149,41 +2148,6 @@ impl DBInner {
                 );
                 Ok(())
             }
-        }
-    }
-
-    /// maybe_do_compaction runs compaction SYNCHRONOUSLY (holding the core lock across the work).
-    /// `&self` entry point used by `open` (before the background thread exists) and by unit tests
-    /// that poke compaction state and expect deterministic, immediate results.
-    ///
-    /// A failure is latched in `bg_error` as on the background thread, so later writes fail too.
-    fn maybe_do_compaction(&self) -> Result<()> {
-        let mut core = self.core.lock();
-        let r = self.maybe_do_compaction_locked(&mut core);
-        if let Err(e) = &r {
-            self.record_background_error(&mut core, e.clone());
-        }
-        r
-    }
-
-    /// maybe_do_compaction_locked is the synchronous compaction driver; runs with the core lock
-    /// held throughout (used only by the open path and tests; the background thread uses
-    /// background_compaction instead, which releases the lock for I/O).
-    fn maybe_do_compaction_locked(&self, core: &mut DbCore) -> Result<()> {
-        if core.imm.is_some() {
-            self.compact_memtable(core)?;
-        }
-        // After compacting a memtable into an L0 file, it is possible that the L0 files need to be
-        // merged and promoted.
-        if self.vset.read().needs_compaction() {
-            let c = self.vset.write().pick_compaction();
-            if let Some(c) = c {
-                self.start_compaction(core, c)
-            } else {
-                Ok(())
-            }
-        } else {
-            Ok(())
         }
     }
 
@@ -2456,7 +2420,6 @@ impl DBInner {
         let work = match self.continue_compaction_work(
             &mut stepped.state,
             &mut stepped.cursor,
-            true,
             deadline,
         ) {
             Ok(false) => {
@@ -2470,87 +2433,6 @@ impl DBInner {
         };
         let core = self.core.lock();
         self.complete_compaction(core, stepped.state, level, work)
-    }
-
-    /// start_compaction dispatches the different kinds of compactions depending on the current
-    /// state of the database. SYNCHRONOUS path: runs with the core lock held throughout (open path
-    /// and tests). The background thread uses run_compaction_bg instead.
-    fn start_compaction(&self, core: &mut DbCore, compaction: Compaction) -> Result<()> {
-        if compaction.is_trivial_move() {
-            self.apply_trivial_move(compaction)
-        } else {
-            let smallest = if core.snaps.empty() {
-                self.vset.read().last_seq
-            } else {
-                core.snaps.oldest()
-            };
-            let level = compaction.level();
-            let mut state = CompactionState::new(compaction, smallest);
-            let work = self.do_compaction_work(&mut state, false);
-            let allocated = state.allocated.clone();
-            match work {
-                Err(e) => {
-                    state.cleanup(self.opt.env.as_ref(), &self.path);
-                    self.clear_pending_outputs(&allocated);
-                    log!(self.opt.log, "Compaction work failed: {}", e);
-                    // Install the version edit only when the compaction status is ok: doing so
-                    // here would delete the input files while having zero or partial outputs,
-                    // causing data loss. Cleanup has already run above, so propagate the error.
-                    Err(e)
-                }
-                Ok(stats) => {
-                    // Charged to the level written, as LevelDB does.
-                    Self::add_stats(core, level + 1, stats);
-                    let install = self.install_compaction_results(state);
-                    self.clear_pending_outputs(&allocated);
-                    install?;
-                    log!(
-                        self.opt.log,
-                        "Compaction finished: {}",
-                        self.vset.read().current_summary()
-                    );
-                    // The compaction is installed; failing to delete its inputs only wastes space.
-                    if let Err(e) = self.delete_obsolete_files(core) {
-                        log!(self.opt.log, "Error deleting obsolete files: {}", e);
-                    }
-                    Ok(())
-                }
-            }
-        }
-    }
-
-    /// compact_memtable flushes the immutable memtable to L0 SYNCHRONOUSLY (core lock held). Used by
-    /// the open path and tests; the background thread uses bg_compact_memtable instead.
-    fn compact_memtable(&self, core: &mut DbCore) -> Result<()> {
-        assert!(core.imm.is_some());
-
-        let mut ve = VersionEdit::new();
-        let base = self.current();
-
-        let imm = core.imm.take().unwrap();
-        let mut pending_l0 = None;
-        match self.write_l0_table(&imm, &mut ve, Some(&base)) {
-            Err(e) => {
-                core.imm = Some(imm);
-                return Err(e);
-            }
-            Ok(Some((level, stats, num))) => {
-                pending_l0 = Some(num);
-                Self::add_stats(core, level, stats);
-            }
-            Ok(None) => {}
-        }
-        let logn = self.log.lock().num;
-        ve.set_log_num(logn);
-        let applied = self.vset.write().log_and_apply(ve);
-        if let Some(num) = pending_l0 {
-            self.clear_pending_outputs(&[num]);
-        }
-        applied?;
-        if let Err(e) = self.delete_obsolete_files(core) {
-            log!(self.opt.log, "Error deleting obsolete files: {}", e);
-        }
-        Ok(())
     }
 
     /// write_l0_table writes the given memtable to a table file. It does NOT touch the core lock
@@ -2629,13 +2511,13 @@ impl DBInner {
     }
 
     /// do_compaction_work performs the heavy merge of a compaction's input files into new output
-    /// tables. It does NOT hold the core lock while iterating (only vset/cache/table I/O). When
-    /// `bg` is true it periodically re-acquires the core lock to (a) abort promptly on shutdown and
-    /// (b) flush a newly-frozen memtable so writers don't stall during a long compaction. Returns
-    /// the compaction's stats; the caller adds them to `cstats` under the core lock.
-    fn do_compaction_work(&self, cs: &mut CompactionState, bg: bool) -> Result<CompactionStats> {
+    /// tables. It does NOT hold the core lock while iterating (only vset/cache/table I/O), but
+    /// periodically re-acquires it to (a) abort promptly on shutdown and (b) flush a newly-frozen
+    /// memtable so writers don't stall during a long compaction. Returns the compaction's stats;
+    /// the caller adds them to `cstats` under the core lock.
+    fn do_compaction_work(&self, cs: &mut CompactionState) -> Result<CompactionStats> {
         let mut cursor = self.start_compaction_work(cs)?;
-        self.continue_compaction_work(cs, &mut cursor, bg, None)?;
+        self.continue_compaction_work(cs, &mut cursor, None)?;
         self.finish_compaction_work(cs, &cursor)
     }
 
@@ -2677,7 +2559,6 @@ impl DBInner {
         &self,
         cs: &mut CompactionState,
         cursor: &mut MergeCursor,
-        bg: bool,
         deadline: Option<Instant>,
     ) -> Result<bool> {
         let MergeCursor {
@@ -2690,7 +2571,7 @@ impl DBInner {
         let mut merged: u32 = 0;
 
         // Periodic background bookkeeping counter, checked every 1024 iterations of the merge loop
-        // to re-check shutdown and flush a newly-frozen memtable. Only used when `bg` is true.
+        // to re-check shutdown and flush a newly-frozen memtable.
         let mut since_check: u32 = 0;
 
         while input.valid() {
@@ -2700,27 +2581,25 @@ impl DBInner {
                     return Ok(false);
                 }
             }
-            if bg {
-                since_check += 1;
-                if since_check >= 1024 {
-                    since_check = 0;
-                    let mut core = self.core.lock();
-                    if core.shutting_down {
-                        // Abort a long compaction promptly so Drop's join doesn't wait behind it.
-                        return err(
-                            StatusCode::IOError,
-                            "compaction aborted: database is shutting down",
-                        );
-                    }
-                    // If a writer has frozen a new memtable while we run, flush it first so writers
-                    // don't stall behind this big compaction.
-                    if core.imm.is_some() {
-                        core = self.bg_compact_memtable(core);
-                        // Wake make_room_for_write waiters that were stalled on the imm flush.
-                        self.bg_cv.notify_all();
-                    }
-                    drop(core);
+            since_check += 1;
+            if since_check >= 1024 {
+                since_check = 0;
+                let mut core = self.core.lock();
+                if core.shutting_down {
+                    // Abort a long compaction promptly so Drop's join doesn't wait behind it.
+                    return err(
+                        StatusCode::IOError,
+                        "compaction aborted: database is shutting down",
+                    );
                 }
+                // If a writer has frozen a new memtable while we run, flush it first so writers
+                // don't stall behind this big compaction.
+                if core.imm.is_some() {
+                    core = self.bg_compact_memtable(core);
+                    // Wake make_room_for_write waiters that were stalled on the imm flush.
+                    self.bg_cv.notify_all();
+                }
+                drop(core);
             }
             let (key_bytes, val_bytes) = input.current().expect("Iterator should be valid here");
 
@@ -2881,8 +2760,8 @@ impl Drop for DB {
     fn drop(&mut self) {
         // Signal the background compaction thread to stop, wake it (and any waiter), and join it.
         // The background loop re-checks `shutting_down` after every wait AND periodically inside a
-        // long compaction (do_compaction_work bg check), so the join never waits behind a huge
-        // compaction.
+        // long compaction (continue_compaction_work's periodic check), so the join never waits
+        // behind a huge compaction.
         {
             let mut core = self.inner.core.lock();
             core.shutting_down = true;
@@ -3602,6 +3481,17 @@ mod tests {
         mt
     }
 
+    /// compact_once runs a pending memtable flush, then one automatic compaction round, on the test
+    /// thread. Returns the error it latched, if any.
+    fn compact_once(db: &DB) -> Result<()> {
+        let mut core = db.core.lock();
+        if core.imm.is_some() {
+            core = db.background_compaction(core);
+        }
+        let core = db.background_compaction(core);
+        core.bg_error.clone().map_or(Ok(()), Err)
+    }
+
     /// wait_for_quiescence blocks (up to `timeout_ms`) until the background compaction thread has no
     /// scheduled work and no immutable memtable pending -- i.e. all background compaction has drained.
     /// Returns true on quiescence, false on timeout. Used by tests that trigger background work and
@@ -4166,7 +4056,7 @@ mod tests {
     fn test_db_impl_compact_single_file() {
         let mut db = build_db().0;
         set_file_to_compact(&mut db, 4);
-        db.maybe_do_compaction().unwrap();
+        compact_once(&db).unwrap();
 
         let env = &db.opt.env;
         let name = &db.path;
@@ -4249,7 +4139,8 @@ mod tests {
             assert_eq!(4, core.mem.len());
             let imm = mem::replace(&mut core.mem, MemTable::new(db.opt.cmp.clone()));
             core.imm = Some(imm);
-            db.compact_memtable(&mut core).unwrap();
+            let core = db.bg_compact_memtable(core);
+            assert!(core.bg_error.is_none(), "{:?}", core.bg_error);
         }
 
         eprintln!(
@@ -4269,7 +4160,7 @@ mod tests {
             v.file_to_compact_lvl = 2;
         }
 
-        db.maybe_do_compaction().unwrap();
+        compact_once(&db).unwrap();
 
         {
             let v = db.current();
@@ -4326,14 +4217,13 @@ mod tests {
 
         // Trigger a memtable rotation. make_room_for_write does not flush synchronously -- it
         // rotates `mem` into `imm` and schedules the background thread. This DB was built with
-        // `DB::new`, which has NO background thread, so drive the flush synchronously via
-        // maybe_do_compaction instead.
+        // `DB::new`, which has NO background thread, so drive the flush on this thread instead.
         {
             let core = db.core.lock();
             let (_core, r) = db.make_room_for_write(core, true);
             r.unwrap();
         }
-        db.maybe_do_compaction().unwrap();
+        compact_once(&db).unwrap();
         assert_eq!(0, db.core.lock().mem.len());
         assert!(db
             .opt
@@ -4370,7 +4260,7 @@ mod tests {
         // version's files alive, so 000003.ldb would not be deleted while a strong reference to the
         // pre-compaction version is still in scope.
 
-        db.maybe_do_compaction().unwrap();
+        compact_once(&db).unwrap();
 
         assert!(!db
             .opt
@@ -4408,7 +4298,7 @@ mod tests {
         db.vset.write().add_version(v);
         db.vset.write().next_file_num = 10;
 
-        db.maybe_do_compaction().unwrap();
+        compact_once(&db).unwrap();
 
         assert!(opt.env.exists(&Path::new("db").join("000006.ldb")).unwrap());
         assert!(!opt.env.exists(&Path::new("db").join("000010.ldb")).unwrap());
