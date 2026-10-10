@@ -1010,8 +1010,8 @@ impl DBInner {
     ) -> (WriteBatch, Arc<Writer>, bool) {
         let mut group = WriteBatch::new();
         let leader_inner = leader.inner.lock();
-        let mut size = leader_inner.batch.byte_size();
-        group.append_batch(&leader_inner.batch);
+        let mut size = leader_inner.batch.approximate_size();
+        group.append(&leader_inner.batch);
         drop(leader_inner);
 
         let mut max_size = 1 << 20;
@@ -1033,12 +1033,12 @@ impl DBInner {
                 break;
             }
             let wi = w.inner.lock();
-            size += wi.batch.byte_size();
+            size += wi.batch.approximate_size();
             if size > max_size {
                 // Do not make the batch too big.
                 break;
             }
-            group.append_batch(&wi.batch);
+            group.append(&wi.batch);
             drop(wi);
             last_writer = w.clone();
             grouped = true;

@@ -162,6 +162,30 @@ fn batch_with_count(key: &[u8], value: &[u8], count: u32) -> WriteBatch {
 }
 
 #[test]
+fn test_appended_batch_writes_both_batches_in_order() {
+    let mut a = WriteBatch::new();
+    a.put(b"k", b"from a");
+    a.put(b"only_a", b"1");
+    let mut b = WriteBatch::new();
+    b.put(b"k", b"from b");
+    b.delete(b"only_a");
+    b.put(b"only_b", b"2");
+
+    let expected_size =
+        a.approximate_size() + b.approximate_size() - WriteBatch::new().approximate_size();
+    a.append(&b);
+    assert_eq!(a.count(), 5);
+    assert_eq!(a.approximate_size(), expected_size);
+    assert_eq!(b.count(), 3, "the appended batch is left unchanged");
+
+    let db = DB::open("append", options(Arc::new(MemEnv::new()))).unwrap();
+    db.write(a, false).unwrap();
+    assert_eq!(db.get(b"k"), Some(b"from b".to_vec()));
+    assert_eq!(db.get(b"only_a"), None);
+    assert_eq!(db.get(b"only_b"), Some(b"2".to_vec()));
+}
+
+#[test]
 fn test_write_rejects_batch_with_wrong_count_without_logging_it() {
     let env = Arc::new(MemEnv::new());
     let db = DB::open("wrong_count", options(env.clone())).unwrap();

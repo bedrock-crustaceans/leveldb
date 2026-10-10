@@ -23,7 +23,8 @@ pub struct WriteBatch {
 }
 
 impl WriteBatch {
-    pub(crate) fn new() -> WriteBatch {
+    /// Returns an empty batch.
+    pub fn new() -> WriteBatch {
         let mut v = Vec::with_capacity(128);
         v.resize(HEADER_SIZE, 0);
 
@@ -73,7 +74,7 @@ impl WriteBatch {
     }
 
     /// Clear the contents of a WriteBatch, resetting it back to an empty (header-only) batch
-    /// that can be reused for further `put`/`delete`/`append_batch` calls.
+    /// that can be reused for further `put`/`delete`/`append` calls.
     ///
     /// NOTE: must resize back to HEADER_SIZE rather than just clearing the buffer. `put`/`delete`/
     /// `count`/`set_count` all assume the header is always present (indices 0..12 exist); clearing
@@ -86,7 +87,9 @@ impl WriteBatch {
         self.entries.resize(HEADER_SIZE, 0);
     }
 
-    pub(crate) fn byte_size(&self) -> usize {
+    /// Returns the size of the batch's serialized form in bytes. An empty batch is its 12-byte
+    /// header.
+    pub fn approximate_size(&self) -> usize {
         self.entries.len()
     }
 
@@ -172,12 +175,9 @@ impl WriteBatch {
         bytes
     }
 
-    /// Appends all records from `src` into this batch, preserving order, and bumps this batch's
-    /// entry count by `src`'s count. Used to merge several queued writers' batches into a single
-    /// group batch. The resulting header count equals the sum of both batches' counts, so a
-    /// subsequent `insert_into_memtable` / WAL append sees the correct number of entries.
-    pub(crate) fn append_batch(&mut self, src: &WriteBatch) {
-        let total = self.count() + src.count();
+    /// Appends the entries of `src` after this batch's own, leaving `src` unchanged.
+    pub fn append(&mut self, src: &WriteBatch) {
+        let total = self.count().wrapping_add(src.count());
         self.entries.extend_from_slice(&src.entries[HEADER_SIZE..]);
         self.set_count(total);
     }
@@ -290,7 +290,7 @@ mod tests {
         }
 
         eprintln!("{:?}", b.entries);
-        assert_eq!(b.byte_size(), 49);
+        assert_eq!(b.approximate_size(), 49);
         assert_eq!(b.iter().count(), 5);
 
         let mut i = 0;
@@ -544,43 +544,56 @@ mod tests {
         b1.set_sequence(200);
         b2.set_sequence(300);
 
-        b1.append_batch(&b2);
+        b1.append(&b2);
         assert_eq!(print_contents(&b1), "");
 
         b2.put(b"a", b"va");
-        b1.append_batch(&b2);
+        b1.append(&b2);
         assert_eq!(print_contents(&b1), "Put(a, va)@200");
 
         b2.clear();
         b2.put(b"b", b"vb");
-        b1.append_batch(&b2);
+        b1.append(&b2);
         assert_eq!(print_contents(&b1), "Put(a, va)@200Put(b, vb)@201");
 
         b2.delete(b"foo");
-        b1.append_batch(&b2);
+        b1.append(&b2);
         assert_eq!(
             print_contents(&b1),
             "Put(a, va)@200Put(b, vb)@202Put(b, vb)@201Delete(foo)@203"
         );
     }
 
-    // This port exposes the equivalent as `byte_size`, the raw encoded buffer
-    // length -- there's no separate approximation vs. exact size distinction here.
+    /// A forged count must not panic; `DB::write` rejects the resulting mismatch.
+    #[test]
+    fn test_append_wraps_a_forged_count() {
+        let mut header = [0u8; HEADER_SIZE];
+        header[COUNT_OFFSET..].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut forged = WriteBatch::new();
+        forged.set_contents(&header).unwrap();
+        let mut one = WriteBatch::new();
+        one.put(b"k", b"v");
+
+        forged.append(&one);
+        assert_eq!(forged.count(), 0);
+        assert!(forged.validate().is_err());
+    }
+
     #[test]
     fn test_cpp_port_write_batch_approximate_size() {
         let mut b = WriteBatch::new();
-        let empty_size = b.byte_size();
+        let empty_size = b.approximate_size();
 
         b.put(b"foo", b"bar");
-        let one_key_size = b.byte_size();
+        let one_key_size = b.approximate_size();
         assert!(empty_size < one_key_size);
 
         b.put(b"baz", b"boo");
-        let two_keys_size = b.byte_size();
+        let two_keys_size = b.approximate_size();
         assert!(one_key_size < two_keys_size);
 
         b.delete(b"box");
-        let post_delete_size = b.byte_size();
+        let post_delete_size = b.approximate_size();
         assert!(two_keys_size < post_delete_size);
     }
 
