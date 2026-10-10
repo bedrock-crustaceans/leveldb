@@ -17,9 +17,10 @@
 //!   * `GetProperty("leveldb.num-files-at-level N")` / `FilesPerLevel()` /
 //!     `TEST_NewInternalIterator` (AllEntriesFor) are not public, so cases that
 //!     assert per-level file layout or internal version chains (DeletionMarkers,
-//!     HiddenValuesAreRemoved, ManualCompaction, GetEncountersEmptyLevel,
-//!     OverlapInLevel0) are not ported here -- see the report. Total table-file
-//!     count is obtained by listing `.ldb` children through the Env.
+//!     ManualCompaction, GetEncountersEmptyLevel, OverlapInLevel0) are not
+//!     ported here -- see the report. HiddenValuesAreRemoved is ported with
+//!     approximate sizes standing in for AllEntriesFor. Total table-file count
+//!     is obtained by listing `.ldb` children through the Env.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -396,6 +397,28 @@ fn iterate_over_empty_snapshot() {
     let mut it2 = h.db().new_iter_at(snapshot).unwrap();
     it2.seek_to_first();
     assert!(!it2.valid());
+}
+
+/// HiddenValuesAreRemoved, observed through approximate sizes: compaction keeps a value shadowed
+/// by a newer write while a snapshot can still read it, and drops it once the snapshot is released.
+#[test]
+fn hidden_values_are_removed() {
+    let h = Harness::new("dbt_hidden_values");
+    h.put(b"foo", &vec![b'x'; 100_000]);
+    let snapshot = h.db().get_snapshot();
+    h.put(b"foo", b"tiny");
+    h.compact_mem();
+    h.compact(b"", b"\xff");
+
+    let hidden = h.db().get_at(&snapshot, b"foo").unwrap().unwrap();
+    assert_eq!(hidden.len(), 100_000);
+    let with_snapshot = h.size(b"a", b"z");
+    drop(snapshot);
+    h.compact(b"", b"\xff");
+    let without_snapshot = h.size(b"a", b"z");
+
+    assert!(with_snapshot > 50_000, "{with_snapshot}");
+    assert!(without_snapshot < 10_000, "{without_snapshot}");
 }
 
 // --- level / file selection -------------------------------------------------
