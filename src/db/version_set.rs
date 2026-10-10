@@ -13,7 +13,7 @@ use crate::util::key_types::{parse_internal_key, InternalKey, UserKey};
 use crate::util::merging_iter::MergingIter;
 use crate::util::types::{
     parse_file_name, share, FileMetaData, FileNum, LdbIterator, Level, ParsedName, PerLevel,
-    Shared, L0_COMPACTION_TRIGGER,
+    SequenceNumber, Shared, L0_COMPACTION_TRIGGER,
 };
 
 use std::cmp::Ordering;
@@ -211,7 +211,7 @@ pub struct VersionSet {
     /// The number of the MANIFEST to write to. Until `recover` reserves one, the first MANIFEST
     /// of a new database.
     pub manifest_num: FileNum,
-    pub last_seq: u64,
+    last_seq: SequenceNumber,
     /// The oldest WAL that is not yet compacted into a table, if any.
     pub log_num: Option<FileNum>,
     pub prev_log_num: Option<FileNum>,
@@ -325,6 +325,21 @@ impl VersionSet {
         let shared = share(v);
         self.live_versions.push(Arc::downgrade(&shared));
         self.current = shared;
+    }
+
+    /// The sequence number of the newest write.
+    pub fn last_sequence(&self) -> SequenceNumber {
+        self.last_seq
+    }
+
+    /// Accounts for `n` more writes.
+    pub fn advance_last_sequence(&mut self, n: u64) {
+        self.last_seq += n;
+    }
+
+    /// Raises the last sequence number to `seq`, unless it is already past it.
+    pub fn raise_last_sequence_to(&mut self, seq: SequenceNumber) {
+        self.last_seq = self.last_seq.max(seq);
     }
 
     pub fn new_file_number(&mut self) -> FileNum {
@@ -1532,7 +1547,7 @@ mod tests {
             vs.recover().unwrap();
             assert_eq!(FileNum::new(10), vs.log_num);
             assert_eq!(21, vs.next_file_num.get());
-            assert_eq!(30, vs.last_seq);
+            assert_eq!(30, vs.last_sequence());
             assert_eq!(0, vs.current.read().files[Level::ZERO].len());
             assert_eq!(0, vs.current.read().files[Level::of(1)].len());
             assert_eq!(35, write_snapshot(&mut vs).unwrap());
@@ -1559,7 +1574,7 @@ mod tests {
             // next_file_num and last_seq are untouched by log_and_apply
             assert_eq!(21, vs.new_file_number().get());
             assert_eq!(22, vs.next_file_num.get());
-            assert_eq!(30, vs.last_seq);
+            assert_eq!(30, vs.last_sequence());
             // the following fields are touched by log_and_apply.
             assert_eq!(FileNum::new(11), vs.log_num);
 

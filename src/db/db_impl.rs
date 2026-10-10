@@ -819,9 +819,7 @@ impl DBInner {
             self.vset.write().mark_file_number_used(log_files[i]);
         }
 
-        if self.vset.read().last_seq < max_seq {
-            self.vset.write().last_seq = max_seq;
-        }
+        self.vset.write().raise_last_sequence_to(max_seq);
 
         Ok(save_manifest)
     }
@@ -1170,7 +1168,7 @@ impl DBInner {
             status = Err(e);
         } else {
             // Build the merged group batch, assign sequence numbers.
-            let seq_start = self.vset.read().last_seq + 1;
+            let seq_start = self.vset.read().last_sequence() + 1;
             let WriteGroup {
                 batch: group,
                 len: group_len,
@@ -1213,7 +1211,7 @@ impl DBInner {
             // lock, so a concurrent reader capturing last_seq never observes half a group. Advance
             // it even when the write failed: the group's record may already be in the WAL, and a
             // later write reusing its sequence numbers would replay as duplicate internal keys.
-            self.vset.write().last_seq += count;
+            self.vset.write().advance_last_sequence(count);
         }
         (core, status, len)
     }
@@ -1505,7 +1503,7 @@ impl DBInner {
         let (seq, mem, imm, current) = {
             let core = self.core.lock();
             // last_seq is read under the core lock so it is consistent with the captured mem/imm.
-            let seq = self.vset.read().last_seq;
+            let seq = self.vset.read().last_sequence();
             let (mem, imm, current) = self.capture(&core);
             (seq, mem, imm, current)
         };
@@ -1523,7 +1521,7 @@ impl DBInner {
         buf.clear();
         let (seq, mem, imm, current) = {
             let core = self.core.lock();
-            let seq = self.vset.read().last_seq;
+            let seq = self.vset.read().last_sequence();
             let (mem, imm, current) = self.capture(&core);
             (seq, mem, imm, current)
         };
@@ -1686,7 +1684,7 @@ impl DBInner {
     pub(crate) fn get_snapshot(&self) -> Snapshot {
         let mut core = self.core.lock();
         // last_seq under the core lock is consistent with concurrent writers' visibility.
-        let seq = self.vset.read().last_seq;
+        let seq = self.vset.read().last_sequence();
         core.snaps.new_snapshot(seq)
     }
 }
@@ -2116,7 +2114,7 @@ impl DBInner {
             return core;
         }
         let smallest = if core.snaps.empty() {
-            self.vset.read().last_seq
+            self.vset.read().last_sequence()
         } else {
             core.snaps.oldest()
         };
@@ -2478,7 +2476,7 @@ impl DBInner {
             return core;
         }
         let smallest = if core.snaps.empty() {
-            self.vset.read().last_seq
+            self.vset.read().last_sequence()
         } else {
             core.snaps.oldest()
         };
@@ -4111,14 +4109,14 @@ mod tests {
         // On MemEnv sync() is a no-op success, so this exercises the wiring (and
         // the WritableFile::sync trait object dispatch) rather than real fsync.
         let db = build_db().0;
-        let seq_before = db.vset.read().last_seq;
+        let seq_before = db.vset.read().last_sequence();
 
         let mut wb = WriteBatch::new();
         wb.put(b"sync-key", b"sync-val");
         // sync = true takes the log.sync() branch in write().
         db.write(wb, true).unwrap();
 
-        assert_eq!(db.vset.read().last_seq, seq_before + 1);
+        assert_eq!(db.vset.read().last_sequence(), seq_before + 1);
         assert_eq!(b"sync-val", db.get(b"sync-key").unwrap().as_slice());
     }
 
@@ -4126,7 +4124,7 @@ mod tests {
     fn test_db_impl_get_from_table_with_snapshot() {
         let db = build_db().0;
 
-        assert_eq!(30, db.vset.read().last_seq);
+        assert_eq!(30, db.vset.read().last_sequence());
 
         // seq = 31
         db.put(b"xyy", b"123").unwrap();
@@ -5279,7 +5277,7 @@ mod tests {
 
         // last_seq accounts for exactly one entry per put -- no gaps, no double counts.
         let total = threads * per_thread;
-        assert_eq!(db.vset.read().last_seq, total);
+        assert_eq!(db.vset.read().last_sequence(), total);
     }
 
     // Mixed concurrent readers and writers on a shared Arc<DB>. Two writer threads and two
@@ -5372,7 +5370,7 @@ mod tests {
         }
 
         assert_eq!(db.core.lock().grouped_commits, 1);
-        assert_eq!(db.vset.read().last_seq, writers as u64);
+        assert_eq!(db.vset.read().last_sequence(), writers as u64);
         for t in 0..writers {
             assert_eq!(
                 db.get(format!("g{}", t).as_bytes()).as_deref(),
