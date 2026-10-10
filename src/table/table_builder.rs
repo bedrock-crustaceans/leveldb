@@ -19,7 +19,9 @@ use std::sync::Arc;
 
 use integer_encoding::FixedIntWriter;
 
-pub const FOOTER_LENGTH: usize = 40;
+/// The footer without its magic number: the two block handles, zero-padded to their maximum
+/// encoded length.
+pub const FOOTER_LENGTH: usize = 2 * BlockHandle::MAX_ENCODED_LEN;
 pub const FULL_FOOTER_LENGTH: usize = FOOTER_LENGTH + 8;
 pub const MAGIC_FOOTER_NUMBER: u64 = 0xdb4775248b80fb57;
 pub const MAGIC_FOOTER_ENCODED: [u8; 8] = [0x57, 0xfb, 0x80, 0x8b, 0x24, 0x75, 0x47, 0xdb];
@@ -28,7 +30,7 @@ pub const TABLE_BLOCK_COMPRESS_LEN: usize = 1;
 pub const TABLE_BLOCK_CKSUM_LEN: usize = 4;
 
 /// Footer is a helper for encoding/decoding a table footer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct Footer {
     pub meta_index: BlockHandle,
     pub index: BlockHandle,
@@ -65,8 +67,13 @@ impl Footer {
     pub fn encode(&self, to: &mut [u8]) {
         assert!(to.len() >= FOOTER_LENGTH + 8);
 
-        let s1 = self.meta_index.encode_to(to);
-        let s2 = self.index.encode_to(&mut to[s1..]);
+        const HANDLE_LEN: usize = BlockHandle::MAX_ENCODED_LEN;
+        let s1 = self
+            .meta_index
+            .encode_to((&mut to[..HANDLE_LEN]).try_into().unwrap());
+        let s2 = self
+            .index
+            .encode_to((&mut to[s1..s1 + HANDLE_LEN]).try_into().unwrap());
 
         (s1 + s2..FOOTER_LENGTH).for_each(|i| {
             to[i] = 0;
@@ -140,7 +147,7 @@ impl<Dst: Write> BlockWriter<Dst> {
         self.dst.write_all(&[ctype; TABLE_BLOCK_COMPRESS_LEN])?;
         self.dst.write_fixedint(mask_crc(digest.finalize()))?;
 
-        let handle = BlockHandle::new(self.offset, data.len());
+        let handle = BlockHandle::new(self.offset as u64, data.len() as u64);
         self.offset += data.len() + TABLE_BLOCK_COMPRESS_LEN + TABLE_BLOCK_CKSUM_LEN;
 
         Ok(handle)
@@ -253,7 +260,7 @@ impl<Dst: Write> TableBuilder<Dst> {
             .file
             .write_block(contents, (self.opt.compressor, compressor))?;
 
-        let mut handle_enc = [0_u8; 16];
+        let mut handle_enc = [0_u8; BlockHandle::MAX_ENCODED_LEN];
         let enc_len = handle.encode_to(&mut handle_enc);
 
         self.index_block.add(&sep, &handle_enc[0..enc_len]);
@@ -297,7 +304,7 @@ impl<Dst: Write> TableBuilder<Dst> {
             (compressor::NoneCompressor::ID, &compressor::NoneCompressor),
         )?;
 
-        let mut handle_enc = [0_u8; 16];
+        let mut handle_enc = [0_u8; BlockHandle::MAX_ENCODED_LEN];
         let enc_len = fblock_handle.encode_to(&mut handle_enc);
         meta_ix_block.add(filter_key.as_bytes(), &handle_enc[0..enc_len]);
 
@@ -592,23 +599,23 @@ mod proptests {
         /// A correctly encoded footer must round-trip through decode.
         #[test]
         fn footer_roundtrip(
-            meta_off in 0u64..1_000_000,
-            meta_sz in 0u64..1_000_000,
-            ix_off in 0u64..1_000_000,
-            ix_sz in 0u64..1_000_000,
+            meta_off in any::<u64>(),
+            meta_sz in any::<u64>(),
+            ix_off in any::<u64>(),
+            ix_sz in any::<u64>(),
         ) {
             let f = Footer::new(
-                BlockHandle::new(meta_off as usize, meta_sz as usize),
-                BlockHandle::new(ix_off as usize, ix_sz as usize),
+                BlockHandle::new(meta_off, meta_sz),
+                BlockHandle::new(ix_off, ix_sz),
             );
             let mut buf = [0u8; FULL_FOOTER_LENGTH];
             f.encode(&mut buf);
 
             let f2 = Footer::decode(&buf).expect("round-trip decode must succeed");
-            assert_eq!(f2.meta_index.offset(), meta_off as usize);
-            assert_eq!(f2.meta_index.size(), meta_sz as usize);
-            assert_eq!(f2.index.offset(), ix_off as usize);
-            assert_eq!(f2.index.size(), ix_sz as usize);
+            assert_eq!(f2.meta_index.offset(), meta_off);
+            assert_eq!(f2.meta_index.size(), meta_sz);
+            assert_eq!(f2.index.offset(), ix_off);
+            assert_eq!(f2.index.size(), ix_sz);
         }
     }
 }

@@ -145,13 +145,13 @@ impl Table {
 
     /// block_cache_handle creates a CacheKey for a block with a given offset to be used in the
     /// block cache.
-    fn block_cache_handle(&self, block_off: usize) -> cache::CacheKey {
+    fn block_cache_handle(&self, block_off: u64) -> cache::CacheKey {
         let mut dst = [0; 2 * 8];
         (&mut dst[..8])
             .write_fixedint(self.cache_id)
             .expect("error writing to vec");
         (&mut dst[8..])
-            .write_fixedint(block_off as u64)
+            .write_fixedint(block_off)
             .expect("error writing to vec");
         dst
     }
@@ -182,14 +182,14 @@ impl Table {
 
         iter.seek(key);
 
-        if let Some((_, val)) = current_key_val(&iter) {
+        let offset = match current_key_val(&iter).and_then(|(_, val)| BlockHandle::decode(&val)) {
+            Some((location, _)) => location.offset(),
             // On a corrupt index entry, fall back to the metaindex offset instead of panicking.
-            if let Some((location, _)) = BlockHandle::decode(&val) {
-                return location.offset();
-            }
-        }
-
-        self.footer.meta_index.offset()
+            None => self.footer.meta_index.offset(),
+        };
+        // Saturate rather than truncate an offset past `usize::MAX` (only possible on 32-bit
+        // targets), which lies beyond any file anyway.
+        usize::try_from(offset).unwrap_or(usize::MAX)
     }
 
     /// Iterators read from the file; thus only one iterator can be borrowed (mutably) per scope
@@ -268,8 +268,9 @@ impl Table {
         // found correct block.
 
         // Check bloom (or whatever) filter
-        if let Some(ref filters) = self.filters {
-            if !filters.key_may_match(handle.offset(), key) {
+        // An offset past `usize::MAX` can't be in this file; `read_block` below reports it.
+        if let (Some(filters), Ok(offset)) = (&self.filters, usize::try_from(handle.offset())) {
+            if !filters.key_may_match(offset, key) {
                 return Ok(None);
             }
         }
@@ -339,7 +340,8 @@ impl TableIterator {
         let block = self.table.read_block(&new_block_handle)?;
 
         self.current_block = Some(block.iter());
-        self.current_block_off = new_block_handle.offset();
+        // `read_block` checked that the block lies within the file.
+        self.current_block_off = new_block_handle.offset() as usize;
 
         Ok(())
     }
@@ -608,7 +610,7 @@ mod tests {
             assert!(index.advance());
         }
         let (handle, _) = BlockHandle::decode(&current_key_val(&index).unwrap().1).unwrap();
-        src[handle.offset()] ^= 0xff;
+        src[handle.offset() as usize] ^= 0xff;
         (src, size)
     }
 
@@ -701,7 +703,7 @@ mod tests {
         table.indexblock = corrupt_index;
 
         // Must fall back to the metaindex offset rather than panicking on the corrupt handle.
-        let fallback = table.footer.meta_index.offset();
+        let fallback = table.footer.meta_index.offset() as usize;
         assert_eq!(table.approx_offset_of(b"abc"), fallback);
     }
 
@@ -1126,7 +1128,7 @@ mod tests {
         .unwrap();
         let (handle, _) = BlockHandle::decode(&table.indexblock.iter().next().unwrap().1).unwrap();
         // The first entry's key length now runs past the block's data region.
-        src[handle.offset() + 1] = 0x7f;
+        src[handle.offset() as usize + 1] = 0x7f;
 
         let table = Table::new_raw(opt, share(Cache::new(128)), wrap_buffer(src), size).unwrap();
         let mut iter = table.iter();
@@ -1236,14 +1238,13 @@ mod tests {
 
         // Decode the footer so we have a real BlockHandle to a stored block (the index block).
         let footer = read_footer(&src as &dyn RandomAccess, size).unwrap();
-        let index_handle = footer.index.clone();
+        let index_handle = footer.index;
 
         // Corrupt the stored CRC trailer of the index block. The trailer sits right after the
         // block data and its 1-byte compression flag. Corrupting only the checksum (not the data)
         // isolates the verify_checksums gate: the block still decompresses fine, but the CRC will
         // no longer match.
-        let cksum_off = index_handle.offset()
-            + index_handle.size()
+        let cksum_off = (index_handle.offset() + index_handle.size()) as usize
             + crate::table::table_builder::TABLE_BLOCK_COMPRESS_LEN;
         src[cksum_off] = src[cksum_off].wrapping_add(1);
 
@@ -1287,7 +1288,7 @@ mod tests {
         // The filter block is written right before the metaindex block; its last byte (base_lg)
         // precedes the 5-byte block trailer.
         let footer = read_footer(&src as &dyn RandomAccess, size).unwrap();
-        let base_lg_off = footer.meta_index.offset()
+        let base_lg_off = footer.meta_index.offset() as usize
             - table_builder::TABLE_BLOCK_COMPRESS_LEN
             - table_builder::TABLE_BLOCK_CKSUM_LEN
             - 1;
@@ -1356,7 +1357,7 @@ mod tests {
         it.advance();
         let (_, val) = current_key_val(&it).unwrap();
         let (data_handle, _) = BlockHandle::decode(&val).unwrap();
-        src[data_handle.offset() + data_handle.size()]
+        src[(data_handle.offset() + data_handle.size()) as usize]
     }
 
     /// A table whose single data block is incompressible must fall back to storing the block

@@ -57,10 +57,9 @@ fn read_block_contents(
     location: &BlockHandle,
     source_size: usize,
 ) -> Result<Vec<u8>> {
-    let data_size = location.size();
     let trailer_size =
-        table_builder::TABLE_BLOCK_COMPRESS_LEN + table_builder::TABLE_BLOCK_CKSUM_LEN;
-    let total_read_size = match data_size.checked_add(trailer_size) {
+        (table_builder::TABLE_BLOCK_COMPRESS_LEN + table_builder::TABLE_BLOCK_CKSUM_LEN) as u64;
+    let total_read_size = match location.size().checked_add(trailer_size) {
         Some(sz) => sz,
         None => {
             return err(
@@ -70,21 +69,24 @@ fn read_block_contents(
         }
     };
     match location.offset().checked_add(total_read_size) {
-        Some(end) if end <= source_size => {}
+        Some(end) if end <= source_size as u64 => {}
         _ => {
             return err(
                 StatusCode::Corruption,
                 &format!(
                     "block handle at offset {} with size {} extends past the end of the source",
                     location.offset(),
-                    data_size
+                    location.size()
                 ),
             )
         }
     }
+    // The block lies within the source, so these fit in a usize.
+    let data_size = location.size() as usize;
+    let total_read_size = total_read_size as usize;
 
     let mut combined_buf = vec![0; total_read_size];
-    let bytes_read = f.read_at(location.offset(), &mut combined_buf)?;
+    let bytes_read = f.read_at(location.offset() as usize, &mut combined_buf)?;
 
     if bytes_read != total_read_size {
         return err(
@@ -141,7 +143,7 @@ mod tests {
     use crate::table::blockhandle::BlockHandle;
 
     // A corrupt on-disk footer/index/metaindex entry can claim a `BlockHandle` size near
-    // `usize::MAX`. `read_table_block` must reject this with `Err(Corruption)` rather than
+    // `u64::MAX`. `read_table_block` must reject this with `Err(Corruption)` rather than
     // overflowing the `data_size + trailer_size` addition (panicking in debug, wrapping silently
     // in release and then slicing out of bounds).
     #[test]
@@ -150,7 +152,7 @@ mod tests {
         let opt = options::for_test();
         // A BlockHandle whose size is astronomically large, as if decoded from a corrupt footer
         // or index entry.
-        let handle = BlockHandle::new(0, usize::MAX - 2);
+        let handle = BlockHandle::new(0, u64::MAX - 2);
 
         let res = read_table_block(
             opt,
@@ -172,7 +174,7 @@ mod tests {
         file.push(block_type);
         file.extend_from_slice(&crate::log::mask_crc(digest.finalize()).to_le_bytes());
 
-        let handle = BlockHandle::new(0, data.len());
+        let handle = BlockHandle::new(0, data.len() as u64);
         let res = read_table_block(
             options::for_test(),
             &file as &dyn crate::env::RandomAccess,
