@@ -3,9 +3,9 @@
 //! and should be easy to use.
 //!
 //! ```
-//! use rusty_leveldb::{LdbIterator, WriteBatch, DB};
+//! use rusty_leveldb::{LdbIterator, Options, WriteBatch, DB};
 //!
-//! let opt = rusty_leveldb::in_memory();
+//! let opt = Options::in_memory();
 //! let db = DB::open("mydatabase", opt).unwrap();
 //!
 //! db.put(b"Hello", b"World").unwrap();
@@ -17,12 +17,19 @@
 //! batch.delete(b"Hello");
 //! db.write(batch, false).unwrap();
 //!
+//! // `entries()` makes a standard iterator; a read error (e.g. a corrupt block) ends it as its
+//! // last item.
+//! for entry in db.new_iter().unwrap().entries() {
+//!     let (key, value) = entry.unwrap();
+//!     assert_eq!((&key[..], &value[..]), (&b"Goodbye"[..], &b"World"[..]));
+//! }
+//!
+//! // The `LdbIterator` methods can also seek and move backwards.
 //! let mut iter = db.new_iter().unwrap();
-//! // Note: For efficiency reasons, it's recommended to use advance() and current() instead of
-//! // next() when iterating over many elements.
-//! assert_eq!((b"Goodbye".to_vec(), b"World".to_vec()), iter.next().unwrap());
-//! assert!(iter.next().is_none());
-//! // The iteration may also end at a read error (e.g. a corrupt block): check for one.
+//! iter.seek(b"Goodbye");
+//! assert_eq!(iter.current(), Some((b"Goodbye".to_vec(), b"World".to_vec())));
+//! assert!(!iter.advance());
+//! // The iteration may also end at a read error: check for one.
 //! iter.status().unwrap();
 //!
 //! db.close().unwrap();
@@ -34,7 +41,8 @@
 //! block). [`DB::try_get`], [`DB::get_into`] and [`DB::get_at`] return a `Result` that tells the
 //! two apart.
 //! Likewise, a [`DBIterator`] that hits a read error stops as if at the end: check
-//! [`LdbIterator::status`], or iterate with [`DBIterator::try_next`].
+//! [`LdbIterator::status`], or iterate with [`DBIterator::try_next`] or
+//! [`DBIterator::entries`].
 //!
 //! # Closing
 //!

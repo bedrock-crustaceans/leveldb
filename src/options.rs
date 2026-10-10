@@ -8,6 +8,7 @@ use crate::Result;
 use crate::{Status, StatusCode};
 
 use std::default::Default;
+use std::fmt;
 use std::sync::Arc;
 
 const KB: usize = 1 << 10;
@@ -25,13 +26,14 @@ const DEFAULT_BITS_PER_KEY: u32 = 10; // NOTE: This may need to be optimized.
 /// extension over upstream LevelDB, which always schedules compaction on a background thread
 /// via the `Env`. Most users should keep the default (`Background`); the other modes exist for
 /// deterministic / single-threaded or fully user-driven operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CompactionMode {
     /// Default. `DB::open` spawns a dedicated background compaction thread (joined on `Drop`).
     /// Automatic memtable flushes and level compactions run on that thread, overlapping
     /// foreground reads and writes: a write only pauses when it hits the L0 slowdown/stop
     /// backpressure and must wait for the background thread to catch up. This is the only mode
     /// that matches upstream LevelDB.
+    #[default]
     Background,
 
     /// No background thread is spawned. All automatic compaction work — memtable flushes AND
@@ -148,6 +150,47 @@ impl Default for Options {
     }
 }
 
+impl Options {
+    /// Returns options that make a database exist purely in memory instead of being stored on
+    /// disk, with every other option at its default. This is useful for testing or ephemeral
+    /// databases. Each call returns a separate in-memory file system.
+    pub fn in_memory() -> Options {
+        Options {
+            env: Arc::new(MemEnv::new()),
+            ..Options::default()
+        }
+    }
+}
+
+// `env` is omitted: `Env` has no way to describe itself.
+impl fmt::Debug for Options {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Options")
+            .field("cmp", &self.cmp.id())
+            .field("log", &self.log)
+            .field("create_if_missing", &self.create_if_missing)
+            .field("error_if_exists", &self.error_if_exists)
+            .field("paranoid_checks", &self.paranoid_checks)
+            .field("verify_checksums", &self.verify_checksums)
+            .field("write_buffer_size", &self.write_buffer_size)
+            .field("max_open_files", &self.max_open_files)
+            .field("max_file_size", &self.max_file_size)
+            .field(
+                "block_cache_capacity_bytes",
+                &self.block_cache_capacity_bytes,
+            )
+            .field("block_size", &self.block_size)
+            .field("block_restart_interval", &self.block_restart_interval)
+            .field("compressor", &self.compressor)
+            .field("compressor_list", &self.compressor_list)
+            .field("reuse_logs", &self.reuse_logs)
+            .field("reuse_manifest", &self.reuse_manifest)
+            .field("filter_policy", &self.filter_policy.name())
+            .field("compaction_mode", &self.compaction_mode)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Customize compressor method for leveldb
 ///
 /// Id 0 is reserved for uncompressed blocks and always resolves to
@@ -215,13 +258,22 @@ impl Default for CompressorList {
     }
 }
 
-/// Returns Options that will cause a database to exist purely in-memory instead of being stored on
-/// disk. This is useful for testing or ephemeral databases.
-pub fn in_memory() -> Options {
-    Options {
-        env: Arc::new(MemEnv::new()),
-        ..Options::default()
+/// Lists the ids that have a compressor, 0 included.
+impl fmt::Debug for CompressorList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("CompressorList")
+            .field(
+                &(0..=u8::MAX)
+                    .filter(|&id| self.is_set(id))
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
     }
+}
+
+/// Same as [`Options::in_memory`].
+pub fn in_memory() -> Options {
+    Options::in_memory()
 }
 
 pub fn for_test() -> Options {
@@ -229,5 +281,38 @@ pub fn for_test() -> Options {
         env: Arc::new(MemEnv::new()),
         log: Some(infolog::stderr()),
         ..Options::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_defaults_and_debug() {
+        assert_eq!(CompactionMode::default(), CompactionMode::Background);
+        assert_eq!(
+            Options::default().compaction_mode,
+            CompactionMode::default()
+        );
+
+        let opt = Options::in_memory();
+        let debug = format!("{:?}", opt);
+        assert!(
+            debug.starts_with("Options { cmp: \"leveldb.BytewiseComparator\""),
+            "{debug}"
+        );
+        assert!(
+            debug.contains("compressor_list: CompressorList([0, 1"),
+            "{debug}"
+        );
+        assert!(debug.contains("compaction_mode: Background"), "{debug}");
+
+        let db = crate::DB::open("debug", opt).unwrap();
+        assert!(format!("{:?}", db).starts_with("DB { path: \"debug\""));
+        let snapshot = db.get_snapshot();
+        assert_eq!(format!("{:?}", snapshot), "Snapshot { sequence: 0 }");
+        let iter = db.new_iter().unwrap();
+        assert!(format!("{:?}", iter).starts_with("DBIterator { snapshot: Snapshot"));
     }
 }

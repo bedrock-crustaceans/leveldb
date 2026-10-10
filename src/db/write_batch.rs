@@ -116,6 +116,7 @@ impl WriteBatch {
 
     /// Returns the size of the batch's serialized form in bytes. An empty batch is its 12-byte
     /// header.
+    #[must_use]
     pub fn approximate_size(&self) -> usize {
         self.entries.len()
     }
@@ -125,6 +126,7 @@ impl WriteBatch {
     }
 
     /// Returns how many operations are in a batch.
+    #[must_use]
     pub fn count(&self) -> u32 {
         u32::decode_fixed(&self.entries[COUNT_OFFSET..COUNT_OFFSET + 4])
     }

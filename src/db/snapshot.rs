@@ -19,6 +19,8 @@ impl Drop for InnerSnapshot {
     }
 }
 
+/// The state of a database at one point in time, from [`DB::get_snapshot`](crate::DB::get_snapshot).
+/// Clones share the snapshot, which is released when the last one is dropped.
 #[derive(Clone)]
 pub struct Snapshot {
     inner: Arc<InnerSnapshot>,
@@ -27,6 +29,14 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn sequence(&self) -> SequenceNumber {
         self.inner.seq
+    }
+}
+
+impl std::fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Snapshot")
+            .field("sequence", &self.sequence())
+            .finish()
     }
 }
 

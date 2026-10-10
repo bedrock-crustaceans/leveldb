@@ -387,6 +387,14 @@ impl std::ops::Deref for DB {
     }
 }
 
+impl std::fmt::Debug for DB {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DB")
+            .field("path", &self.inner.path)
+            .finish_non_exhaustive()
+    }
+}
+
 impl DB {
     /// new initializes a new DB object, but doesn't touch disk and does NOT spawn the background
     /// compaction thread (that happens in `open`). Bare `DB::new` handles are used by unit tests
@@ -553,6 +561,7 @@ impl DB {
     ///
     /// The sizes measure file system space, so if the data compresses by a factor of ten, they
     /// are a tenth of the data's size. Keys that are only in the memtable are not counted.
+    #[must_use]
     pub fn get_approximate_sizes(&self, ranges: &[(&[u8], &[u8])]) -> Vec<u64> {
         self.inner.get_approximate_sizes(ranges)
     }
@@ -566,6 +575,7 @@ impl DB {
     ///   compactions (including memtable flushes) read and wrote.
     /// * `leveldb.sstables`: every table file, level by level, with its size and key range.
     /// * `leveldb.approximate-memory-usage`: the bytes held by the memtables and the block cache.
+    #[must_use]
     pub fn get_property(&self, name: &str) -> Option<String> {
         self.inner.get_property(name)
     }
@@ -587,6 +597,7 @@ impl DB {
     /// Returns a snapshot of the current state, to read the database as it is now with
     /// [`get_at`](DB::get_at) and [`new_iter_at`](DB::new_iter_at). Compaction keeps every entry
     /// the snapshot can see until its last clone is dropped.
+    #[must_use]
     pub fn get_snapshot(&self) -> Snapshot {
         self.inner.get_snapshot()
     }

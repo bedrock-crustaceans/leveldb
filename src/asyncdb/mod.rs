@@ -29,6 +29,7 @@ pub(crate) mod agnostic;
 #[cfg(feature = "asyncdb-agnostic")]
 use self::agnostic::Backend;
 
+use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -119,6 +120,14 @@ impl Drop for AsyncDB {
                 }
             }
         }
+    }
+}
+
+impl fmt::Debug for AsyncDB {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AsyncDB")
+            .field("db", &self.db)
+            .finish_non_exhaustive()
     }
 }
 
@@ -338,6 +347,16 @@ pub struct AsyncIter {
     exhausted: bool,
     // How the iteration ended: `Ok(())`, or the read error that stopped the iterator.
     end: Result<()>,
+}
+
+impl fmt::Debug for AsyncIter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AsyncIter")
+            .field("iter", &self.iter)
+            .field("buffered", &self.buf.len())
+            .field("exhausted", &self.exhausted)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AsyncIter {

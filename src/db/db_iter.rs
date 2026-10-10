@@ -8,6 +8,8 @@ use crate::util::merging_iter::MergingIter;
 use crate::util::types::{Direction, LdbIterator, Shared};
 
 use std::cmp::Ordering;
+use std::fmt;
+use std::iter::FusedIterator;
 use std::mem;
 use std::sync::{Arc, Weak};
 
@@ -94,6 +96,39 @@ impl DBIterator {
             Some(kv) => Ok(Some(kv)),
             None => self.status().map(|()| None),
         }
+    }
+
+    /// Turns the iterator into a standard [`Iterator`] over `(key, value)` entries in key order.
+    ///
+    /// If the iterator is positioned on an entry (e.g. after a [`seek`](LdbIterator::seek)), that
+    /// entry is yielded first, followed by the ones after it. Otherwise (a fresh iterator, or one
+    /// that ran past either end) iteration starts from the first entry. A read error ends the
+    /// iteration: it is yielded once as the last item, and `None` follows.
+    ///
+    /// ```
+    /// # let db = rusty_leveldb::DB::open("entries", rusty_leveldb::in_memory()).unwrap();
+    /// # db.put(b"k", b"v").unwrap();
+    /// for entry in db.new_iter().unwrap().entries() {
+    ///     let (key, value) = entry.unwrap();
+    ///     assert_eq!((&key[..], &value[..]), (&b"k"[..], &b"v"[..]));
+    /// }
+    /// ```
+    pub fn entries(mut self) -> impl FusedIterator<Item = Result<(Vec<u8>, Vec<u8>)>> {
+        // `try_next` advances before reading, so it would skip the entry the iterator is on.
+        let mut current = self.current();
+        let mut done = false;
+        std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            if let Some(kv) = current.take() {
+                return Some(Ok(kv));
+            }
+            let next = self.try_next().transpose();
+            done = !matches!(next, Some(Ok(_)));
+            next
+        })
+        .fuse()
     }
 
     /// record_read_sample records a read sample using the current contents of self.keybuf, which
@@ -353,6 +388,15 @@ impl LdbIterator for DBIterator {
     }
 }
 
+impl fmt::Debug for DBIterator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DBIterator")
+            .field("snapshot", &self.ss)
+            .field("valid", &self.valid)
+            .finish_non_exhaustive()
+    }
+}
+
 fn random_period() -> isize {
     (rand::random::<usize>() % (2 * READ_BYTES_PERIOD as usize)) as isize
 }
@@ -560,6 +604,60 @@ mod tests {
                 assert!(!non_existing.contains(&k));
             }
         }
+    }
+
+    fn entries_db() -> DB {
+        let db = DB::open("entries", options::for_test()).unwrap();
+        for k in [b"a", b"b", b"c"] {
+            db.put(k, k).unwrap();
+        }
+        db
+    }
+
+    fn keys(iter: DBIterator) -> Vec<Vec<u8>> {
+        iter.entries().map(|e| e.unwrap().0).collect()
+    }
+
+    #[test]
+    fn db_iter_entries_from_fresh_iterator() {
+        let db = entries_db();
+        assert_eq!(keys(db.new_iter().unwrap()), [b"a", b"b", b"c"]);
+    }
+
+    #[test]
+    fn db_iter_entries_start_at_the_seeked_entry() {
+        let db = entries_db();
+        let mut iter = db.new_iter().unwrap();
+        iter.seek(b"b");
+        assert_eq!(keys(iter), [b"b", b"c"]);
+
+        let mut iter = db.new_iter().unwrap();
+        iter.seek_to_last();
+        iter.prev();
+        assert_eq!(keys(iter), [b"b", b"c"]);
+    }
+
+    #[test]
+    fn db_iter_entries_restart_when_not_positioned() {
+        let db = entries_db();
+        let mut iter = db.new_iter().unwrap();
+        while iter.advance() {}
+        assert!(!iter.valid());
+        assert_eq!(keys(iter), [b"a", b"b", b"c"]);
+
+        let mut iter = db.new_iter().unwrap();
+        iter.seek(b"z");
+        assert!(!iter.valid());
+        assert_eq!(keys(iter), [b"a", b"b", b"c"]);
+    }
+
+    #[test]
+    fn db_iter_entries_is_fused() {
+        let db = entries_db();
+        let mut entries = db.new_iter().unwrap().entries();
+        assert_eq!(entries.by_ref().count(), 3);
+        assert!(entries.next().is_none());
+        assert!(entries.next().is_none());
     }
 
     #[test]

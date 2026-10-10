@@ -563,6 +563,33 @@ fn try_next_reports_the_read_error() {
 }
 
 #[test]
+fn entries_yields_the_read_error_once() {
+    let mut c = Corrupter::new();
+    c.build(100);
+    c.compact_mem();
+    c.corrupt(FileType::Table, 50 * VALUE_SIZE as i64, 1);
+    c.reopen();
+
+    let mut entries = c.db.as_ref().unwrap().new_iter().unwrap().entries();
+    let n = entries.by_ref().take_while(|e| e.is_ok()).count();
+    assert!(0 < n && n < 100, "{n} entries before the error");
+    // `take_while` consumed the error; the iterator is fused after it.
+    assert!(entries.next().is_none());
+
+    let all: Vec<_> =
+        c.db.as_ref()
+            .unwrap()
+            .new_iter()
+            .unwrap()
+            .entries()
+            .collect();
+    let (err, ok) = all.split_last().unwrap();
+    assert!(ok.iter().all(|e| e.is_ok()));
+    let err = err.as_ref().unwrap_err();
+    assert_eq!(err.code, StatusCode::Corruption, "{err}");
+}
+
+#[test]
 fn table_file_index_data() {
     let mut c = Corrupter::new();
     c.build(10000); // Enough to build multiple tables.
