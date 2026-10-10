@@ -45,7 +45,8 @@ pub struct FileLock {
 /// crash. `flush()` on a `std::fs::File` only pushes bytes into the kernel; it
 /// does NOT guarantee durability. `sync()` is the durability barrier and is
 /// only called where canonical LevelDB calls it (sync writes, MANIFEST
-/// commits), never on every write.
+/// commits, and finished table files before a MANIFEST commit references
+/// them), never on every write.
 pub trait WritableFile: Write {
     /// Flush buffered data and fsync the underlying file so that previously
     /// written data is durable across a crash/power loss.

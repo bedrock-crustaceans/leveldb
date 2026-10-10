@@ -1,3 +1,4 @@
+use crate::env::WritableFile;
 use crate::log::mask_crc;
 use crate::options::Options;
 use crate::table::block::BlockContents;
@@ -258,7 +259,12 @@ impl<Dst: Write> TableBuilder<Dst> {
         Ok(handle)
     }
 
+    /// Writes the remaining blocks and the footer, flushes `dst` and returns the table size.
     pub fn finish(mut self) -> Result<usize> {
+        self.write_tail()
+    }
+
+    fn write_tail(&mut self) -> Result<usize> {
         assert!(self.data_block.is_some());
 
         let compressor_list = self.opt.compressor_list.clone();
@@ -312,6 +318,16 @@ impl<Dst: Write> TableBuilder<Dst> {
         self.offset += self.dst.write(&buf[..])?;
         self.dst.flush()?;
         Ok(self.offset)
+    }
+}
+
+impl<Dst: WritableFile> TableBuilder<Dst> {
+    /// Like [`finish`](Self::finish), but also syncs the table to durable storage, as required
+    /// before a version edit may reference it.
+    pub fn finish_and_sync(mut self) -> Result<usize> {
+        let size = self.write_tail()?;
+        self.dst.sync()?;
+        Ok(size)
     }
 }
 

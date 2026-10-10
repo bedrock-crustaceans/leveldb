@@ -33,7 +33,7 @@ use crate::util::types::{
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter};
 use std::mem;
 use std::ops::{Deref, Drop};
 use std::path::Path;
@@ -2467,8 +2467,7 @@ impl DBInner {
                 cs.outputs.push(fmd);
                 let fname = table_file_name(&self.path, fnum);
                 let f = self.opt.env.open_writable_file(Path::new(&fname))?;
-                let f = Box::new(BufWriter::new(f));
-                cs.builder = Some(TableBuilder::new(self.opt.clone(), f));
+                cs.builder = Some(TableBuilder::new(self.opt.clone(), BufWriter::new(f)));
             }
             if cs.builder.as_ref().unwrap().entries() == 0 {
                 cs.current_output().smallest.clone_from(&key_bytes);
@@ -2520,7 +2519,7 @@ impl DBInner {
         // could therefore go unnoticed here.
         let b = cs.builder.take().unwrap();
         let entries = b.entries();
-        let bytes = b.finish()?;
+        let bytes = b.finish_and_sync()?;
         cs.total_bytes += bytes;
 
         cs.current_output().size = bytes;
@@ -2605,7 +2604,7 @@ struct CompactionState {
     compaction: Compaction,
     smallest_seq: SequenceNumber,
     outputs: Vec<FileMetaData>,
-    builder: Option<TableBuilder<Box<dyn Write + Send>>>,
+    builder: Option<TableBuilder<BufWriter<Box<dyn WritableFile + Send + Sync>>>>,
     total_bytes: usize,
 }
 
@@ -2681,7 +2680,7 @@ pub fn build_table<I: LdbIterator, P: AsRef<Path>>(
                 panic!("Iterator should be valid here");
             }
         }
-        builder.finish()?;
+        builder.finish_and_sync()?;
         Ok(())
     })();
 
