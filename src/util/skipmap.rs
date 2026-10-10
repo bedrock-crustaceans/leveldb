@@ -451,9 +451,8 @@ impl LdbIterator for SkipMapIter {
     fn valid(&self) -> bool {
         !self.current.is_null() && self.current != self.map.head as *const Node
     }
-    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        self.node()
-            .map(|node| (node.key.to_vec(), node.value.to_vec()))
+    fn current_entry(&self) -> Option<(&[u8], &[u8])> {
+        self.node().map(|node| (&*node.key, &*node.value))
     }
     fn seek_to_last(&mut self) {
         // Jump straight to the greatest node via the list's max-level links.
@@ -483,7 +482,6 @@ pub mod tests {
     use crate::options;
     use crate::util::cmp::MemtableKeyCmp;
     use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
-    use crate::util::types::current_key_val;
 
     pub fn make_skipmap() -> SkipMap {
         let skm = SkipMap::new(options::for_test().cmp);
@@ -514,10 +512,7 @@ pub mod tests {
         assert_eq!(skm.len(), 26);
         let mut it = skm.iter();
         it.seek(b"abc");
-        assert_eq!(
-            current_key_val(&it),
-            Some((b"abc".to_vec(), b"def".to_vec()))
-        );
+        assert_eq!(it.current(), Some((b"abc".to_vec(), b"def".to_vec())));
         assert!(skm.insert(b"abca".to_vec(), b"def".to_vec()));
     }
 
@@ -632,18 +627,15 @@ pub mod tests {
 
         iter.next();
         assert!(iter.valid());
-        assert_eq!(current_key_val(&iter).unwrap().0, "aba".as_bytes().to_vec());
+        assert_eq!(iter.current().unwrap().0, "aba".as_bytes().to_vec());
         iter.seek(b"abz");
         assert_eq!(
-            current_key_val(&iter).unwrap(),
+            iter.current().unwrap(),
             ("abz".as_bytes().to_vec(), "def".as_bytes().to_vec())
         );
         // go back to beginning
         iter.seek(b"aba");
-        assert_eq!(
-            current_key_val(&iter).unwrap(),
-            (b"aba".to_vec(), b"def".to_vec())
-        );
+        assert_eq!(iter.current().unwrap(), (b"aba".to_vec(), b"def".to_vec()));
 
         iter.seek(b"");
         assert!(iter.valid());
@@ -653,7 +645,7 @@ pub mod tests {
         while iter.advance() {}
         assert!(!iter.valid());
         assert!(!iter.prev());
-        assert_eq!(current_key_val(&iter), None);
+        assert_eq!(iter.current(), None);
     }
 
     #[test]
@@ -678,7 +670,7 @@ pub mod tests {
         iter.seek(b"abc");
         iter.prev();
         assert_eq!(
-            current_key_val(&iter).unwrap(),
+            iter.current().unwrap(),
             ("abb".as_bytes().to_vec(), "def".as_bytes().to_vec())
         );
     }

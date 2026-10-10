@@ -1,5 +1,5 @@
 use crate::util::cmp::{Cmp, DefaultCmp};
-use crate::util::types::{current_key_val, LdbIterator};
+use crate::util::types::LdbIterator;
 
 use std::cmp::Ordering;
 
@@ -43,9 +43,9 @@ impl LdbIterator for TestLdbIter<'_> {
     fn reset(&mut self) {
         self.pos = TestPos::BeforeFirst;
     }
-    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+    fn current_entry(&self) -> Option<(&[u8], &[u8])> {
         match self.pos {
-            TestPos::At(ix) => Some((self.v[ix].0.to_vec(), self.v[ix].1.to_vec())),
+            TestPos::At(ix) => Some(self.v[ix]),
             _ => None,
         }
     }
@@ -94,15 +94,15 @@ pub fn test_iterator_properties<It: LdbIterator>(mut it: It) {
     assert!(!it.valid());
     assert!(it.advance());
     assert!(it.valid());
-    let first = current_key_val(&it);
+    let first = it.current();
     assert!(it.advance());
-    let second = current_key_val(&it);
+    let second = it.current();
     assert!(it.advance());
-    let third = current_key_val(&it);
+    let third = it.current();
     // fourth (last) element
     assert!(it.advance());
     assert!(it.valid());
-    let fourth = current_key_val(&it);
+    let fourth = it.current();
     // past end is invalid, and stays so
     assert!(!it.advance());
     assert!(!it.valid());
@@ -116,20 +116,20 @@ pub fn test_iterator_properties<It: LdbIterator>(mut it: It) {
     it.seek(&second.as_ref().unwrap().0);
     assert!(it.valid());
     it.prev();
-    assert_eq!(first, current_key_val(&it));
+    assert_eq!(first, it.current());
 
     it.reset();
     assert!(!it.valid());
     assert!(it.advance());
-    assert_eq!(first, current_key_val(&it));
+    assert_eq!(first, it.current());
     assert!(it.advance());
-    assert_eq!(second, current_key_val(&it));
+    assert_eq!(second, it.current());
     assert!(it.advance());
-    assert_eq!(third, current_key_val(&it));
+    assert_eq!(third, it.current());
     assert!(it.prev());
-    assert_eq!(second, current_key_val(&it));
+    assert_eq!(second, it.current());
     assert!(it.prev());
-    assert_eq!(first, current_key_val(&it));
+    assert_eq!(first, it.current());
     // before the first is invalid, and stays so
     assert!(!it.prev());
     assert!(!it.valid());
@@ -145,20 +145,20 @@ pub fn test_iterator_properties<It: LdbIterator>(mut it: It) {
     it.reset();
     assert!(!it.prev());
     assert!(it.advance());
-    assert_eq!(first, current_key_val(&it));
+    assert_eq!(first, it.current());
 
     // seek_to_last lands on the greatest element, and a full reverse scan from there visits
     // fourth, third, second, first (this exercises the seek_to_last primitive on every impl).
     it.reset();
     it.seek_to_last();
     assert!(it.valid());
-    assert_eq!(fourth, current_key_val(&it));
+    assert_eq!(fourth, it.current());
     assert!(it.prev());
-    assert_eq!(third, current_key_val(&it));
+    assert_eq!(third, it.current());
     assert!(it.prev());
-    assert_eq!(second, current_key_val(&it));
+    assert_eq!(second, it.current());
     assert!(it.prev());
-    assert_eq!(first, current_key_val(&it));
+    assert_eq!(first, it.current());
     assert!(!it.prev());
     assert!(!it.valid());
 }
@@ -188,7 +188,7 @@ pub fn test_iterator_matches_model<It: LdbIterator>(
             assert!(!it.valid(), "expected invalid at model_pos {}", model_pos);
         } else {
             assert!(it.valid(), "expected valid at model_pos {}", model_pos);
-            let (ik, iv) = current_key_val(it).unwrap();
+            let (ik, iv) = it.current().unwrap();
             assert_eq!(ik, keys[model_pos]);
             assert_eq!(&iv, model.get(&keys[model_pos]).unwrap());
         }
@@ -201,7 +201,7 @@ pub fn test_iterator_matches_model<It: LdbIterator>(
         it.seek_to_first();
         for (k, v) in model.iter() {
             assert!(it.valid());
-            let (ik, iv) = current_key_val(&it).unwrap();
+            let (ik, iv) = it.current().unwrap();
             assert_eq!(&ik, k);
             assert_eq!(&iv, v);
             it.advance();
@@ -217,7 +217,7 @@ pub fn test_iterator_matches_model<It: LdbIterator>(
             it.seek(last_key);
             for (k, v) in model.iter().rev() {
                 assert!(it.valid());
-                let (ik, iv) = current_key_val(&it).unwrap();
+                let (ik, iv) = it.current().unwrap();
                 assert_eq!(&ik, k);
                 assert_eq!(&iv, v);
                 it.prev();

@@ -263,6 +263,7 @@ impl InternalKeyBuf {
     }
 
     /// Strips the tag; a key too short to hold one becomes the empty user key.
+    #[cfg(test)]
     pub fn into_user_key(mut self) -> UserKeyBuf {
         let ukey_len = self.user_key().len();
         self.0.truncate(ukey_len);
@@ -311,6 +312,7 @@ impl UserKeyBuf {
         self.0.clear();
     }
 
+    #[cfg(test)]
     pub fn into_vec(self) -> Vec<u8> {
         self.0
     }

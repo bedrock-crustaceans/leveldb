@@ -717,9 +717,9 @@ impl LdbIterator for VersionIter {
             }
         }
     }
-    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+    fn current_entry(&self) -> Option<(&[u8], &[u8])> {
         match &self.pos {
-            VersionIterPos::At(_, iter) => iter.current(),
+            VersionIterPos::At(_, iter) => iter.current_entry(),
             _ => None,
         }
     }

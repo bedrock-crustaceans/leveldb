@@ -3,7 +3,7 @@ use crate::db::snapshot::Snapshot;
 use crate::db::version::Version;
 use crate::util::cmp::Cmp;
 use crate::util::error::{Result, Status};
-use crate::util::key_types::{InternalKey, InternalKeyBuf, LookupKey, UserKeyBuf, ValueType};
+use crate::util::key_types::{InternalKey, LookupKey, UserKeyBuf, ValueType};
 use crate::util::merging_iter::MergingIter;
 use crate::util::types::{LdbIterator, Shared};
 
@@ -70,8 +70,6 @@ pub struct DBIterator {
     byte_count: isize,
 
     state: State,
-    // The internal key of the entry the merged iterator was last read at.
-    keybuf: Vec<u8>,
     // While scanning forward: a user key whose entries are hidden by a newer one.
     skip: UserKeyBuf,
 }
@@ -93,7 +91,6 @@ impl DBIterator {
             byte_count: random_period(),
 
             state: State::BeforeFirst,
-            keybuf: vec![],
             skip: UserKeyBuf::default(),
         }
     }
@@ -144,17 +141,23 @@ impl DBIterator {
         .fuse()
     }
 
-    /// record_read_sample records a read sample using the current contents of self.keybuf, which
-    /// should be an InternalKey. Samples are taken once per READ_BYTES_PERIOD bytes on average and
-    /// may schedule a seek compaction (see DBInner::record_read_sample).
-    fn record_read_sample(&mut self, len: usize) {
-        self.byte_count -= len as isize;
-        if self.byte_count < 0 {
-            if let Some(db) = self.db.upgrade() {
-                db.record_read_sample(InternalKey::from_bytes(&self.keybuf));
+    /// Counts `len` bytes read at `key` against `byte_count`, recording a read sample once per
+    /// READ_BYTES_PERIOD bytes on average, which may schedule a seek compaction (see
+    /// DBInner::record_read_sample). Takes the fields it needs, so that `key` can be borrowed from
+    /// the merged iterator.
+    fn record_read_sample(
+        byte_count: &mut isize,
+        db: &Weak<DBInner>,
+        key: &InternalKey,
+        len: usize,
+    ) {
+        *byte_count -= len as isize;
+        if *byte_count < 0 {
+            if let Some(db) = db.upgrade() {
+                db.record_read_sample(key);
             }
-            while self.byte_count < 0 {
-                self.byte_count += random_period();
+            while *byte_count < 0 {
+                *byte_count += random_period();
             }
         }
     }
@@ -171,36 +174,34 @@ impl DBIterator {
     /// Moves to the first visible entry at or after the one the merged iterator is at. With
     /// `skipping`, the entries of user keys up to `self.skip` are hidden.
     fn find_next_user_entry(&mut self, mut skipping: bool) -> bool {
-        while self.iter.valid() {
-            if let Some((key_bytes, val_bytes)) = self.iter.current() {
-                self.keybuf = key_bytes;
-                self.record_read_sample(self.keybuf.len() + val_bytes.len());
-                let entry = match InternalKey::from_bytes(&self.keybuf).parse() {
-                    Ok(entry) => entry,
-                    Err(e) => {
-                        self.state = State::Stopped(e);
-                        return false;
-                    }
-                };
+        while let Some((key, val)) = self.iter.current_entry() {
+            let key = InternalKey::from_bytes(key);
+            Self::record_read_sample(&mut self.byte_count, &self.db, key, key.len() + val.len());
+            let entry = match key.parse() {
+                Ok(entry) => entry,
+                Err(e) => {
+                    self.state = State::Stopped(e);
+                    return false;
+                }
+            };
 
-                // Skip keys with a sequence number after our snapshot.
-                if entry.seq <= self.ss.sequence() {
-                    match entry.value_type {
-                        ValueType::TypeDeletion => {
-                            // Mark current (deleted) key to be skipped.
-                            self.skip.assign(entry.user_key);
-                            skipping = true;
-                        }
-                        ValueType::TypeValue => {
-                            let hidden = skipping
-                                && self
-                                    .cmp
-                                    .cmp(entry.user_key.as_bytes(), self.skip.as_bytes())
-                                    <= Ordering::Equal;
-                            if !hidden {
-                                self.state = State::Forward;
-                                return true;
-                            }
+            // Skip keys with a sequence number after our snapshot.
+            if entry.seq <= self.ss.sequence() {
+                match entry.value_type {
+                    ValueType::TypeDeletion => {
+                        // Mark current (deleted) key to be skipped.
+                        self.skip.assign(entry.user_key);
+                        skipping = true;
+                    }
+                    ValueType::TypeValue => {
+                        let hidden = skipping
+                            && self
+                                .cmp
+                                .cmp(entry.user_key.as_bytes(), self.skip.as_bytes())
+                                <= Ordering::Equal;
+                        if !hidden {
+                            self.state = State::Forward;
+                            return true;
                         }
                     }
                 }
@@ -219,33 +220,37 @@ impl DBIterator {
         // Going backward, a user key's entries come oldest first. Each visible one replaces the
         // previous in key/val (a deletion clears them), until an entry of a smaller user key shows
         // that the last one seen was the newest.
-        while self.iter.valid() {
-            if let Some((key_bytes, val_bytes)) = self.iter.current() {
-                self.keybuf = key_bytes;
-                self.record_read_sample(self.keybuf.len() + val_bytes.len());
-                let entry = match InternalKey::from_bytes(&self.keybuf).parse() {
-                    Ok(entry) => entry,
-                    Err(e) => {
-                        self.state = State::Stopped(e);
-                        return false;
-                    }
-                };
+        while let Some((ikey, ival)) = self.iter.current_entry() {
+            let ikey = InternalKey::from_bytes(ikey);
+            Self::record_read_sample(
+                &mut self.byte_count,
+                &self.db,
+                ikey,
+                ikey.len() + ival.len(),
+            );
+            let entry = match ikey.parse() {
+                Ok(entry) => entry,
+                Err(e) => {
+                    self.state = State::Stopped(e);
+                    return false;
+                }
+            };
 
-                if entry.seq <= self.ss.sequence() {
-                    if value_type != ValueType::TypeDeletion
-                        && self.cmp.cmp(entry.user_key.as_bytes(), key.as_bytes()) == Ordering::Less
-                    {
-                        // We found a non-deleted entry for a previous key (in the previous iteration)
-                        break;
-                    }
-                    value_type = entry.value_type;
-                    if value_type == ValueType::TypeDeletion {
-                        key.clear();
-                        val.clear();
-                    } else {
-                        key.assign(entry.user_key);
-                        val = val_bytes;
-                    }
+            if entry.seq <= self.ss.sequence() {
+                if value_type != ValueType::TypeDeletion
+                    && self.cmp.cmp(entry.user_key.as_bytes(), key.as_bytes()) == Ordering::Less
+                {
+                    // We found a non-deleted entry for a previous key (in the previous iteration)
+                    break;
+                }
+                value_type = entry.value_type;
+                if value_type == ValueType::TypeDeletion {
+                    key.clear();
+                    val.clear();
+                } else {
+                    key.assign(entry.user_key);
+                    val.clear();
+                    val.extend_from_slice(ival);
                 }
             }
             self.iter.prev();
@@ -272,8 +277,11 @@ impl LdbIterator for DBIterator {
             }
             State::Forward => {
                 // Skip the other entries of the current user key.
-                self.skip
-                    .assign(InternalKey::from_bytes(&self.keybuf).user_key());
+                let key = self
+                    .iter
+                    .key()
+                    .expect("the merged iterator is on the entry");
+                self.skip.assign(InternalKey::from_bytes(key).user_key());
                 self.iter.advance();
                 self.find_next_user_entry(true)
             }
@@ -294,16 +302,13 @@ impl LdbIterator for DBIterator {
             }
         }
     }
-    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+    fn current_entry(&self) -> Option<(&[u8], &[u8])> {
         match &self.state {
             State::Forward => {
-                let (key, val) = self.iter.current()?;
-                Some((
-                    InternalKeyBuf::from_vec(key).into_user_key().into_vec(),
-                    val,
-                ))
+                let (key, val) = self.iter.current_entry()?;
+                Some((InternalKey::from_bytes(key).user_key().as_bytes(), val))
             }
-            State::Reverse { key, val } => Some((key.as_bytes().to_vec(), val.clone())),
+            State::Reverse { key, val } => Some((key.as_bytes(), val)),
             _ => None,
         }
     }
@@ -312,14 +317,18 @@ impl LdbIterator for DBIterator {
             State::Forward => {
                 // Move the merged iterator before the current user key's entries.
                 let mut key = mem::take(&mut self.skip);
-                key.assign(InternalKey::from_bytes(&self.keybuf).user_key());
+                let current = self
+                    .iter
+                    .key()
+                    .expect("the merged iterator is on the entry");
+                key.assign(InternalKey::from_bytes(current).user_key());
                 loop {
                     self.iter.prev();
-                    let Some((prev_key, _)) = self.iter.current() else {
+                    let Some(prev_key) = self.iter.key() else {
                         self.state = self.ran_out();
                         return false;
                     };
-                    let prev_key = InternalKey::from_bytes(&prev_key).user_key();
+                    let prev_key = InternalKey::from_bytes(prev_key).user_key();
                     if self.cmp.cmp(prev_key.as_bytes(), key.as_bytes()) == Ordering::Less {
                         break;
                     }
@@ -401,7 +410,7 @@ mod tests {
     use crate::options;
     use crate::util::error::StatusCode;
     use crate::util::test_util::LdbIteratorIter;
-    use crate::util::types::{current_key_val, SequenceNumber};
+    use crate::util::types::SequenceNumber;
 
     #[derive(PartialEq)]
     enum Direction {
@@ -429,7 +438,7 @@ mod tests {
         let mut found = vec![];
         for (k, v) in keys.iter().zip(vals.iter()) {
             assert!(iter.advance());
-            assert_eq!((k.to_vec(), v.to_vec()), current_key_val(&iter).unwrap());
+            assert_eq!((k.to_vec(), v.to_vec()), iter.current().unwrap());
             let entry = db.get(k).expect("key returned by iterator is in database");
             assert_eq!(v.to_vec(), entry);
             found.push((k.to_vec(), v.to_vec()));
@@ -487,7 +496,7 @@ mod tests {
         for d in dirs {
             assert_eq!(
                 (keys[i].to_vec(), vals[i].to_vec()),
-                current_key_val(&iter).unwrap()
+                iter.current().unwrap()
             );
             match *d {
                 Direction::Forward => {
@@ -516,7 +525,7 @@ mod tests {
         for (k, v) in keys.iter().zip(vals.iter()) {
             eprintln!("{:?}", String::from_utf8(k.to_vec()).unwrap());
             iter.seek(k);
-            assert_eq!((k.to_vec(), v.to_vec()), current_key_val(&iter).unwrap());
+            assert_eq!((k.to_vec(), v.to_vec()), iter.current().unwrap());
         }
 
         // seek past last.
@@ -528,10 +537,7 @@ mod tests {
         // Seek skips over deleted entry.
         iter.seek(b"gca");
         assert!(iter.valid());
-        assert_eq!(
-            (b"gda".to_vec(), b"val5".to_vec()),
-            current_key_val(&iter).unwrap()
-        );
+        assert_eq!((b"gda".to_vec(), b"val5".to_vec()), iter.current().unwrap());
     }
 
     #[test]

@@ -188,12 +188,6 @@ impl BlockIter {
         self.reset();
     }
 
-    /// The current entry's key and value, borrowed from the iterator; `current` returns copies.
-    pub fn current_entry(&self) -> Option<(&[u8], &[u8])> {
-        let val_offset = self.val_offset?;
-        Some((&self.key, &self.block[val_offset..self.offset]))
-    }
-
     /// Return the number of restarts in this block. This is validated against the block length
     /// when the iterator is constructed and is 0 for a corrupt/invalid block, so callers that index
     /// the restart array via `get_restart_point()` never read out of bounds.
@@ -425,9 +419,9 @@ impl LdbIterator for BlockIter {
         self.val_offset.is_some()
     }
 
-    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        self.current_entry()
-            .map(|(key, val)| (key.to_vec(), val.to_vec()))
+    fn current_entry(&self) -> Option<(&[u8], &[u8])> {
+        let val_offset = self.val_offset?;
+        Some((&self.key, &self.block[val_offset..self.offset]))
     }
 
     // Seeks to the last restart point, then linearly advances to the final entry of the block.
@@ -476,7 +470,7 @@ mod tests {
     use crate::table::block_builder::BlockBuilder;
     use crate::util::error::StatusCode;
     use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
-    use crate::util::types::{current_key_val, LdbIterator};
+    use crate::util::types::LdbIterator;
 
     fn get_data() -> Vec<(&'static [u8], &'static [u8])> {
         vec![
@@ -814,7 +808,7 @@ mod tests {
         block.prev();
         assert!(block.valid());
         assert_eq!(
-            current_key_val(&block),
+            block.current(),
             Some((b"key1".to_vec(), b"value1".to_vec()))
         );
         block.prev();
@@ -823,7 +817,7 @@ mod tests {
         block.seek_to_last();
         assert!(block.prev());
         assert_eq!(
-            current_key_val(&block),
+            block.current(),
             Some((b"prefix_key2".to_vec(), b"value".to_vec()))
         );
     }
@@ -867,34 +861,34 @@ mod tests {
         block.seek(b"prefix_key2");
         assert!(block.valid());
         assert_eq!(
-            current_key_val(&block),
+            block.current(),
             Some((b"prefix_key2".to_vec(), b"value".to_vec()))
         );
 
         block.seek(b"prefix_key0");
         assert!(block.valid());
         assert_eq!(
-            current_key_val(&block),
+            block.current(),
             Some((b"prefix_key1".to_vec(), b"value".to_vec()))
         );
 
         block.seek(b"key1");
         assert!(block.valid());
         assert_eq!(
-            current_key_val(&block),
+            block.current(),
             Some((b"key1".to_vec(), b"value1".to_vec()))
         );
 
         block.seek(b"prefix_key3");
         assert!(block.valid());
         assert_eq!(
-            current_key_val(&block),
+            block.current(),
             Some((b"prefix_key3".to_vec(), b"value".to_vec()))
         );
 
         block.seek(b"prefix_key8");
         assert!(!block.valid());
-        assert_eq!(current_key_val(&block), None);
+        assert_eq!(block.current(), None);
     }
 
     #[test]
@@ -919,7 +913,7 @@ mod tests {
             block.seek_to_last();
             assert!(block.valid());
             assert_eq!(
-                current_key_val(&block),
+                block.current(),
                 Some((b"prefix_key3".to_vec(), b"value".to_vec()))
             );
         }

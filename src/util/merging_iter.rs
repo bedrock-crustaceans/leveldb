@@ -68,13 +68,10 @@ impl MergingIter {
         } else {
             Ordering::Greater
         };
-        let mut found: Option<(usize, Vec<u8>)> = None;
+        let mut found: Option<(usize, &[u8])> = None;
         for (i, it) in self.iters.iter().enumerate() {
-            if let Some((key, _)) = it.current() {
-                if found
-                    .as_ref()
-                    .is_none_or(|(_, best)| self.cmp.cmp(&key, best) == ord)
-                {
+            if let Some(key) = it.key() {
+                if found.is_none_or(|(_, best)| self.cmp.cmp(key, best) == ord) {
                     found = Some((i, key));
                 }
             }
@@ -89,8 +86,8 @@ impl MergingIter {
                 it.seek(key);
                 // This doesn't work if two iterators are returning the exact same keys. However,
                 // in reality, two entries will always have differing sequence numbers.
-                if let Some((child_key, _)) = it.current() {
-                    if self.cmp.cmp(&child_key, key) == Ordering::Equal {
+                if let Some(child_key) = it.key() {
+                    if self.cmp.cmp(child_key, key) == Ordering::Equal {
                         it.advance();
                     }
                 }
@@ -116,11 +113,12 @@ impl MergingIter {
         }
     }
 
+    /// A copy of child `ix`'s key, to reposition the other children around it.
     fn current_key(&self, ix: usize) -> Vec<u8> {
         self.iters[ix]
-            .current()
+            .key()
             .expect("the current child is on an entry")
-            .0
+            .to_vec()
     }
 }
 
@@ -167,9 +165,9 @@ impl LdbIterator for MergingIter {
         }
         self.pos = Position::BeforeFirst;
     }
-    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+    fn current_entry(&self) -> Option<(&[u8], &[u8])> {
         match self.pos {
-            Position::Fwd(ix) | Position::Rev(ix) => self.iters[ix].current(),
+            Position::Fwd(ix) | Position::Rev(ix) => self.iters[ix].current_entry(),
             _ => None,
         }
     }
@@ -214,7 +212,7 @@ mod tests {
     use crate::util::error::StatusCode;
     use crate::util::skipmap::tests;
     use crate::util::test_util::{test_iterator_properties, LdbIteratorIter, TestLdbIter};
-    use crate::util::types::{current_key_val, LdbIterator};
+    use crate::util::types::LdbIterator;
 
     #[test]
     fn test_merging_one() {
@@ -290,22 +288,19 @@ mod tests {
         assert!(first != third);
         // abb <-
         assert!(miter.prev());
-        assert_eq!(second, current_key_val(&miter));
+        assert_eq!(second, miter.current());
         // aba <-
         assert!(miter.prev());
-        assert_eq!(first, current_key_val(&miter));
+        assert_eq!(first, miter.current());
         // -> abb
         assert!(miter.advance());
-        assert_eq!(second, current_key_val(&miter));
+        assert_eq!(second, miter.current());
         // -> abc
         assert!(miter.advance());
-        assert_eq!(third, current_key_val(&miter));
+        assert_eq!(third, miter.current());
         // -> abd
         assert!(miter.advance());
-        assert_eq!(
-            Some((b("abd").to_vec(), val.to_vec())),
-            current_key_val(&miter)
-        );
+        assert_eq!(Some((b("abd").to_vec(), val.to_vec())), miter.current());
     }
 
     fn b(s: &'static str) -> &'static [u8] {
@@ -339,28 +334,19 @@ mod tests {
         assert!(!iter.valid());
         iter.advance();
         assert!(iter.valid());
-        assert!(current_key_val(&iter).is_some());
+        assert!(iter.current().is_some());
 
         iter.seek(b"abc");
-        assert_eq!(
-            current_key_val(&iter),
-            Some((b("abc").to_vec(), val.to_vec()))
-        );
+        assert_eq!(iter.current(), Some((b("abc").to_vec(), val.to_vec())));
         iter.seek(b"ab0");
-        assert_eq!(
-            current_key_val(&iter),
-            Some((b("aba").to_vec(), val.to_vec()))
-        );
+        assert_eq!(iter.current(), Some((b("aba").to_vec(), val.to_vec())));
         iter.seek(b"abx");
-        assert_eq!(current_key_val(&iter), None);
+        assert_eq!(iter.current(), None);
 
         iter.reset();
         assert!(!iter.valid());
         iter.next();
-        assert_eq!(
-            current_key_val(&iter),
-            Some((b("aba").to_vec(), val.to_vec()))
-        );
+        assert_eq!(iter.current(), Some((b("aba").to_vec(), val.to_vec())));
     }
 
     fn a_c_and_b() -> MergingIter {
@@ -371,7 +357,7 @@ mod tests {
     }
 
     fn current_key(iter: &MergingIter) -> Option<Vec<u8>> {
-        current_key_val(iter).map(|(k, _)| k)
+        iter.current().map(|(k, _)| k)
     }
 
     #[test]
@@ -488,8 +474,8 @@ mod tests {
             let next = self.ix.map_or(0, |i| i + 1);
             self.go_to(Some(next).filter(|&i| i < self.entries.len()))
         }
-        fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-            self.ix.map(|i| (self.entries[i].clone(), vec![]))
+        fn current_entry(&self) -> Option<(&[u8], &[u8])> {
+            self.ix.map(|i| (self.entries[i].as_slice(), &[][..]))
         }
         fn seek(&mut self, key: &[u8]) {
             let ix = self.entries.iter().position(|e| e.as_slice() >= key);

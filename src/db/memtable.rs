@@ -3,7 +3,7 @@ use crate::util::key_types::{
     build_memtable_key, InternalKey, LookupKey, MemtableKey, UserKey, ValueType,
 };
 use crate::util::skipmap::{SkipMap, SkipMapIter};
-use crate::util::types::{current_key_val, LdbIterator, SequenceNumber};
+use crate::util::types::{LdbIterator, SequenceNumber};
 
 use std::sync::Arc;
 
@@ -71,8 +71,8 @@ impl MemTable {
         let mut iter = self.map.iter();
         iter.seek(key.memtable_key().as_bytes());
 
-        if let Some((foundkey, _)) = current_key_val(&iter) {
-            let foundkey = MemtableKey::from_bytes(&foundkey);
+        if let Some(foundkey) = iter.key() {
+            let foundkey = MemtableKey::from_bytes(foundkey);
             let ikey = foundkey.internal_key();
 
             // Compare user key with the USER comparator -- if equal, proceed. Byte equality is
@@ -135,21 +135,10 @@ impl LdbIterator for MemtableIterator {
         // Delegate to the underlying skipmap iterator.
         self.skipmapiter.seek_to_last();
     }
-    /// current returns the current key (in InternalKey format) and value.
-    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        if !self.valid() {
-            return None;
-        }
-
-        if let Some((key_bytes, _val_bytes)) = self.skipmapiter.current() {
-            let mkey = MemtableKey::from_bytes(&key_bytes);
-            Some((
-                mkey.internal_key().as_bytes().to_vec(),
-                mkey.value().to_vec(),
-            ))
-        } else {
-            None
-        }
+    /// The current entry's key (in InternalKey format) and value.
+    fn current_entry(&self) -> Option<(&[u8], &[u8])> {
+        let mkey = MemtableKey::from_bytes(self.skipmapiter.key()?);
+        Some((mkey.internal_key().as_bytes(), mkey.value()))
     }
     /// seek takes an InternalKey.
     fn seek(&mut self, to: &[u8]) {
@@ -261,7 +250,7 @@ mod tests {
         iter.next();
         assert!(iter.valid());
         assert_eq!(
-            current_key_val(&iter).unwrap().0,
+            iter.current().unwrap().0,
             vec![97, 98, 99, 1, 120, 0, 0, 0, 0, 0, 0].as_slice()
         );
         iter.reset();
@@ -280,7 +269,7 @@ mod tests {
                 .internal_key()
                 .as_bytes(),
         );
-        let (gotkey, gotval) = current_key_val(&iter).unwrap();
+        let (gotkey, gotval) = iter.current().unwrap();
         let gotkey = InternalKeyBuf::from_vec(gotkey).into_user_key().into_vec();
         assert_eq!(
             ("abc".as_bytes(), "123".as_bytes()),
@@ -299,7 +288,7 @@ mod tests {
                 .internal_key()
                 .as_bytes(),
         );
-        let (gotkey, gotval) = current_key_val(&iter).unwrap();
+        let (gotkey, gotval) = iter.current().unwrap();
         let gotkey = InternalKeyBuf::from_vec(gotkey).into_user_key().into_vec();
         assert_eq!(
             ("abd".as_bytes(), "124".as_bytes()),
@@ -335,35 +324,35 @@ mod tests {
         iter.next();
         assert!(iter.valid());
         assert_eq!(
-            current_key_val(&iter).unwrap().0,
+            iter.current().unwrap().0,
             vec![97, 98, 99, 1, 120, 0, 0, 0, 0, 0, 0].as_slice()
         );
 
         iter.next();
         assert!(iter.valid());
         assert_eq!(
-            current_key_val(&iter).unwrap().0,
+            iter.current().unwrap().0,
             vec![97, 98, 99, 1, 115, 0, 0, 0, 0, 0, 0].as_slice()
         );
 
         iter.next();
         assert!(iter.valid());
         assert_eq!(
-            current_key_val(&iter).unwrap().0,
+            iter.current().unwrap().0,
             vec![97, 98, 100, 1, 121, 0, 0, 0, 0, 0, 0].as_slice()
         );
 
         iter.prev();
         assert!(iter.valid());
         assert_eq!(
-            current_key_val(&iter).unwrap().0,
+            iter.current().unwrap().0,
             vec![97, 98, 99, 1, 115, 0, 0, 0, 0, 0, 0].as_slice()
         );
 
         iter.prev();
         assert!(iter.valid());
         assert_eq!(
-            current_key_val(&iter).unwrap().0,
+            iter.current().unwrap().0,
             vec![97, 98, 99, 1, 120, 0, 0, 0, 0, 0, 0].as_slice()
         );
 

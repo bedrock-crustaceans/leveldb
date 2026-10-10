@@ -180,7 +180,7 @@ pub fn share<T>(t: T) -> Arc<RwLock<T>> {
 ///
 /// - *before the first entry*: when it is new or after `reset()`. `advance()` moves to the first
 ///   entry; `prev()` does nothing.
-/// - *on an entry*: `valid()`, and `current()` returns it.
+/// - *on an entry*: `valid()`, and `current_entry()` returns it.
 /// - *exhausted*: after `advance()` ran past the last entry, `prev()` past the first, or a seek
 ///   found nothing. It stays invalid: `advance()` and `prev()` return false until a seek or
 ///   `reset()` repositions it.
@@ -193,13 +193,13 @@ pub trait LdbIterator {
     /// Moves to the next entry, or to the first one if the iterator is before the first entry.
     /// Returns whether the iterator is on an entry afterwards.
     fn advance(&mut self) -> bool;
-    /// Returns the current entry, or `None` if the iterator is not on one.
-    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)>;
+    /// Returns the key and value of the current entry, or `None` if the iterator is not on one.
+    fn current_entry(&self) -> Option<(&[u8], &[u8])>;
     /// Moves to the first entry at or after `key`; the iterator is exhausted if there is none.
     fn seek(&mut self, key: &[u8]);
     /// Moves the iterator before the first entry, unless it is stopped.
     fn reset(&mut self);
-    /// Returns true if the iterator is on an entry, i.e. if `current()` would succeed.
+    /// Returns true if the iterator is on an entry, i.e. if `current_entry()` would succeed.
     fn valid(&self) -> bool;
     /// Moves to the previous entry; from the first entry, the iterator becomes exhausted. Does
     /// nothing unless the iterator is on an entry. Returns whether it is on an entry afterwards.
@@ -214,6 +214,22 @@ pub trait LdbIterator {
     fn seek_to_last(&mut self);
 
     // default implementations.
+
+    /// Returns a copy of the current entry, or `None` if the iterator is not on one.
+    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        self.current_entry()
+            .map(|(key, value)| (key.to_vec(), value.to_vec()))
+    }
+
+    /// Returns the key of the current entry, or `None` if the iterator is not on one.
+    fn key(&self) -> Option<&[u8]> {
+        self.current_entry().map(|(key, _)| key)
+    }
+
+    /// Returns the value of the current entry, or `None` if the iterator is not on one.
+    fn value(&self) -> Option<&[u8]> {
+        self.current_entry().map(|(_, value)| value)
+    }
 
     /// Returns the error that stopped this iterator, if any. An iterator that cannot read its
     /// source (e.g. a corrupt block or an unreadable table) becomes `!valid()` at that point and
@@ -246,18 +262,12 @@ pub trait LdbIterator {
     }
 }
 
-/// current_key_val is a helper allocating two vectors and filling them with the current key/value
-/// of the specified iterator.
-pub fn current_key_val<It: LdbIterator + ?Sized>(it: &It) -> Option<(Vec<u8>, Vec<u8>)> {
-    it.current()
-}
-
 impl LdbIterator for Box<dyn LdbIterator + Send> {
     fn advance(&mut self) -> bool {
         self.as_mut().advance()
     }
-    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        self.as_ref().current()
+    fn current_entry(&self) -> Option<(&[u8], &[u8])> {
+        self.as_ref().current_entry()
     }
     fn seek(&mut self, key: &[u8]) {
         self.as_mut().seek(key)
@@ -273,6 +283,9 @@ impl LdbIterator for Box<dyn LdbIterator + Send> {
     }
     fn seek_to_last(&mut self) {
         self.as_mut().seek_to_last()
+    }
+    fn seek_to_first(&mut self) {
+        self.as_mut().seek_to_first()
     }
     fn status(&self) -> Result<()> {
         self.as_ref().status()

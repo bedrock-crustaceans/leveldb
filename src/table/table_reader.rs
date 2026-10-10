@@ -9,7 +9,7 @@ use crate::table::table_builder::{self, Footer};
 use crate::util::cache::{Cache, CacheId};
 use crate::util::cmp::{DefaultCmp, InternalKeyCmp};
 use crate::util::error::{self, err, Result, Status};
-use crate::util::types::{current_key_val, LdbIterator};
+use crate::util::types::LdbIterator;
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -159,14 +159,16 @@ impl Table {
 
         // A table written with another filter policy has no entry for this one; the seek then
         // lands on some other meta block, which must not be used.
-        let Some((_, val)) = current_key_val(&metaindexiter).filter(|(key, _)| *key == filter_name)
+        let Some((_, val)) = metaindexiter
+            .current_entry()
+            .filter(|(key, _)| *key == filter_name)
         else {
             return match metaindexiter.status() {
                 Ok(()) => FilterLoad::Absent,
                 Err(e) => FilterLoad::Unreadable(e.annotate("metaindex block")),
             };
         };
-        match BlockHandle::decode(&val) {
+        match BlockHandle::decode(val) {
             Some((location, _)) if location.size() == 0 => FilterLoad::Absent,
             Some((location, _)) => match table_block::read_filter_block(
                 compressors,
@@ -234,7 +236,7 @@ impl Table {
 
         iter.seek(key);
 
-        let offset = match current_key_val(&iter).and_then(|(_, val)| BlockHandle::decode(&val)) {
+        let offset = match iter.value().and_then(BlockHandle::decode) {
             Some((location, _)) => location.offset(),
             // On a corrupt index entry, fall back to the metaindex offset instead of panicking.
             None => self.footer.meta_index.offset(),
@@ -305,12 +307,12 @@ impl Table {
         // made strictly shorter (e.g. single-byte/short last keys), the separator ends up EQUAL to
         // the block's actual last key. Requiring strict `<` here would silently drop those
         // legitimately-unshortened last keys as "not found". Reject only `Greater`, meaning the
-        // sought key is past every index entry, which `current_key_val` already reports as `None`
+        // sought key is past every index entry, which `current_entry` already reports as `None`
         // via `index_iter.seek` finding nothing.
         let handle;
-        if let Some((last_in_block, h)) = current_key_val(&index_iter) {
-            if self.opt.cmp.cmp(key, &last_in_block) != Ordering::Greater {
-                handle = match BlockHandle::decode(&h) {
+        if let Some((last_in_block, h)) = index_iter.current_entry() {
+            if self.opt.cmp.cmp(key, last_in_block) != Ordering::Greater {
+                handle = match BlockHandle::decode(h) {
                     Some((h, _)) => h,
                     None => {
                         return err(
@@ -374,23 +376,21 @@ impl TableIterator {
     // Err means corruption or I/O error; Ok(true) means a new block was loaded; Ok(false) means
     // tht there's no more entries.
     fn skip_to_next_entry(&mut self) -> Result<bool> {
-        if let Some((_key, val)) = self.index_block.next() {
-            self.load_block(&val).map(|_| true)
+        if self.index_block.advance() {
+            self.load_indexed_block().map(|_| true)
         } else {
             Ok(false)
         }
     }
 
-    // Load the block at `handle` into `self.current_block`
-    fn load_block(&mut self, handle: &[u8]) -> Result<()> {
-        let (new_block_handle, _) = match BlockHandle::decode(handle) {
-            None => {
-                return err(
-                    error::StatusCode::Corruption,
-                    "Couldn't decode corrupt block handle",
-                )
-            }
-            Some(ok) => ok,
+    // Loads the block the index iterator is at into `self.current_block`.
+    fn load_indexed_block(&mut self) -> Result<()> {
+        let handle = self.index_block.value().and_then(BlockHandle::decode);
+        let Some((new_block_handle, _)) = handle else {
+            return err(
+                error::StatusCode::Corruption,
+                "Couldn't decode corrupt block handle",
+            );
         };
         let block = self
             .table
@@ -458,11 +458,9 @@ impl TableIterator {
 
     // Loads the block the index iterator points at and positions it at its last entry.
     fn load_current_block_at_last(&mut self) {
-        if let Some((_, handle)) = current_key_val(&self.index_block) {
-            match self.load_block(&handle) {
-                Ok(()) => self.current_block.as_mut().unwrap().seek_to_last(),
-                Err(e) => self.save_error(e),
-            }
+        match self.load_indexed_block() {
+            Ok(()) => self.current_block.as_mut().unwrap().seek_to_last(),
+            Err(e) => self.save_error(e),
         }
     }
 }
@@ -492,11 +490,9 @@ impl LdbIterator for TableIterator {
             return;
         }
 
-        if let Some((_, handle)) = current_key_val(&self.index_block) {
-            match self.load_block(&handle) {
-                Ok(()) => self.current_block.as_mut().unwrap().seek(to),
-                Err(e) => self.save_error(e),
-            }
+        match self.load_indexed_block() {
+            Ok(()) => self.current_block.as_mut().unwrap().seek(to),
+            Err(e) => self.save_error(e),
         }
         // `to` may sort after the block's last key but not after its index separator, in which
         // case its successor is the first entry of a following block.
@@ -523,12 +519,8 @@ impl LdbIterator for TableIterator {
         self.current_block.is_some() && (self.current_block.as_ref().unwrap().valid())
     }
 
-    fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        if let Some(ref cb) = self.current_block {
-            cb.current()
-        } else {
-            None
-        }
+    fn current_entry(&self) -> Option<(&[u8], &[u8])> {
+        self.current_block.as_ref()?.current_entry()
     }
 
     fn seek_to_last(&mut self) {
@@ -563,7 +555,7 @@ mod tests {
     use crate::util::compressor::CompressorId;
     use crate::util::key_types::LookupKey;
     use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
-    use crate::util::types::{current_key_val, LdbIterator, SequenceNumber};
+    use crate::util::types::{LdbIterator, SequenceNumber};
     use crate::{compressor, options};
 
     use super::*;
@@ -669,7 +661,7 @@ mod tests {
         for _ in 0..=n {
             assert!(index.advance());
         }
-        let (handle, _) = BlockHandle::decode(&current_key_val(&index).unwrap().1).unwrap();
+        let (handle, _) = BlockHandle::decode(&index.current().unwrap().1).unwrap();
         src[handle.offset() as usize] ^= 0xff;
         (src, size)
     }
@@ -767,7 +759,7 @@ mod tests {
         assert_eq!(table.approx_offset_of(b"abc"), fallback);
     }
 
-    // Like `approx_offset_of` and `TableIterator::load_block`, `Table::get_with` must handle a
+    // Like `approx_offset_of` and `TableIterator::load_indexed_block`, `Table::get_with` must handle a
     // non-decodable index-block BlockHandle gracefully rather than panicking: a corrupt on-disk
     // index block whose entry value isn't a valid varint-encoded BlockHandle should surface as
     // `Result::Err(Corruption)`.
@@ -871,7 +863,7 @@ mod tests {
         let mut j = 0;
 
         while iter.prev() {
-            if let Some((k, v)) = current_key_val(&iter) {
+            if let Some((k, v)) = iter.current() {
                 j += 1;
                 assert_eq!(
                     (
@@ -1009,13 +1001,13 @@ mod tests {
 
         // See comment on valid()
         assert!(!iter.valid());
-        assert!(current_key_val(&iter).is_none());
+        assert!(iter.current().is_none());
         assert!(!iter.prev());
 
         assert!(iter.advance());
-        let first = current_key_val(&iter);
+        let first = iter.current();
         assert!(iter.valid());
-        assert!(current_key_val(&iter).is_some());
+        assert!(iter.current().is_some());
 
         assert!(iter.advance());
         assert!(iter.prev());
@@ -1023,7 +1015,7 @@ mod tests {
 
         iter.reset();
         assert!(!iter.valid());
-        assert!(current_key_val(&iter).is_none());
+        assert!(iter.current().is_none());
         assert_eq!(first, iter.next());
     }
 
@@ -1055,7 +1047,7 @@ mod tests {
         loop {
             iter.prev();
 
-            if let Some((k, v)) = current_key_val(&iter) {
+            if let Some((k, v)) = iter.current() {
                 assert_eq!(
                     (data[i].0.as_bytes(), data[i].1.as_bytes()),
                     (k.as_ref(), v.as_ref())
@@ -1084,16 +1076,10 @@ mod tests {
 
         iter.seek(b"bcd");
         assert!(iter.valid());
-        assert_eq!(
-            current_key_val(&iter),
-            Some((b"bcd".to_vec(), b"asa".to_vec()))
-        );
+        assert_eq!(iter.current(), Some((b"bcd".to_vec(), b"asa".to_vec())));
         iter.seek(b"abc");
         assert!(iter.valid());
-        assert_eq!(
-            current_key_val(&iter),
-            Some((b"abc".to_vec(), b"def".to_vec()))
-        );
+        assert_eq!(iter.current(), Some((b"abc".to_vec(), b"def".to_vec())));
 
         // Seek-past-last invalidates.
         iter.seek("{{{".as_bytes());
@@ -1113,15 +1099,9 @@ mod tests {
 
         // Block 1 ends with "bcd", block 2 with "xzz".
         iter.seek(b"bcde");
-        assert_eq!(
-            current_key_val(&iter).map(|(k, _)| k),
-            Some(b"bsr".to_vec())
-        );
+        assert_eq!(iter.current().map(|(k, _)| k), Some(b"bsr".to_vec()));
         iter.seek(b"xzzz");
-        assert_eq!(
-            current_key_val(&iter).map(|(k, _)| k),
-            Some(b"zzz".to_vec())
-        );
+        assert_eq!(iter.current().map(|(k, _)| k), Some(b"zzz".to_vec()));
     }
 
     fn assert_stopped(iter: &TableIterator) {
@@ -1166,7 +1146,7 @@ mod tests {
         // A seek that never touches it is fine.
         let mut iter = table.iter();
         iter.seek(b"abd");
-        assert_eq!(current_key_val(&iter).unwrap().0, b"abd");
+        assert_eq!(iter.current().unwrap().0, b"abd");
         assert!(iter.status().is_ok());
     }
 
@@ -1178,7 +1158,7 @@ mod tests {
 
         let mut iter = table.iter();
         iter.seek_to_last();
-        assert_eq!(current_key_val(&iter).unwrap().0, b"zzz");
+        assert_eq!(iter.current().unwrap().0, b"zzz");
         assert!(!iter.prev());
         assert_stopped(&iter);
 
@@ -1219,9 +1199,9 @@ mod tests {
 
         let mut iter = table.salvage_iter();
         iter.seek_to_last();
-        let mut keys = vec![current_key_val(&iter).unwrap().0];
+        let mut keys = vec![iter.current().unwrap().0];
         while iter.prev() {
-            keys.push(current_key_val(&iter).unwrap().0);
+            keys.push(iter.current().unwrap().0);
         }
         assert_eq!(keys, vec![&b"zzz"[..], b"bcd", b"abd", b"abc"]);
         assert_corruption(&iter);
@@ -1578,7 +1558,7 @@ mod tests {
         .unwrap();
         let mut it = ix_block.iter();
         it.advance();
-        let (_, val) = current_key_val(&it).unwrap();
+        let (_, val) = it.current().unwrap();
         let (data_handle, _) = BlockHandle::decode(&val).unwrap();
         src[(data_handle.offset() + data_handle.size()) as usize]
     }

@@ -2687,8 +2687,10 @@ impl DBInner {
                 }
                 drop(core);
             }
-            let (key_bytes, val_bytes) = input.current().expect("Iterator should be valid here");
-            let key = InternalKey::from_bytes(&key_bytes);
+            let (key, val) = input
+                .current_entry()
+                .expect("Iterator should be valid here");
+            let key = InternalKey::from_bytes(key);
 
             if cs.output_cursor.should_stop_before(&cs.compaction, key) && cs.open.is_some() {
                 self.finish_compaction_output(cs)?;
@@ -2771,7 +2773,7 @@ impl DBInner {
             }
             let out = cs.open.as_mut().expect("an output table is open");
             out.meta.largest.assign(key);
-            out.builder.add(key.as_bytes(), &val_bytes)?;
+            out.builder.add(key.as_bytes(), val)?;
             // NOTE: Adjust max file size based on level.
             if out.builder.size_estimate() > self.opt.max_file_size {
                 self.finish_compaction_output(cs)?;
@@ -2965,7 +2967,7 @@ pub fn build_table<I: LdbIterator, P: AsRef<Path>>(
     from.reset();
     let filename = table_file_name(dbname.as_ref(), num);
 
-    let (mut kbuf, mut vbuf) = (vec![], vec![]);
+    let mut kbuf = vec![];
     let mut firstkey = None;
     // lastkey is what remains in kbuf.
 
@@ -2977,16 +2979,13 @@ pub fn build_table<I: LdbIterator, P: AsRef<Path>>(
         let f = BufWriter::new(f);
         let mut builder = TableBuilder::new(opt.clone(), f);
         while from.advance() {
-            if let Some((key_bytes, val_bytes)) = from.current() {
-                kbuf = key_bytes;
-                vbuf = val_bytes;
-                if firstkey.is_none() {
-                    firstkey = Some(kbuf.clone());
-                }
-                builder.add(&kbuf, &vbuf)?;
-            } else {
-                panic!("Iterator should be valid here");
+            let (key, val) = from.current_entry().expect("Iterator should be valid here");
+            if firstkey.is_none() {
+                firstkey = Some(key.to_vec());
             }
+            kbuf.clear();
+            kbuf.extend_from_slice(key);
+            builder.add(key, val)?;
         }
         builder.finish_and_sync()?;
         Ok(())
