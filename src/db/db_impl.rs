@@ -19,6 +19,7 @@ use crate::db::write_batch::WriteBatch;
 use crate::env::{Env, FileLock, WritableFile};
 use crate::log::{LogReader, LogWriter};
 use crate::options::{CompactionMode, Options};
+use crate::table::block::Block;
 use crate::table::filter::{BoxedFilterPolicy, InternalFilterPolicy};
 use crate::table::table_builder::TableBuilder;
 use crate::util::cmp::{Cmp, InternalKeyCmp};
@@ -228,6 +229,8 @@ pub struct DBInner {
     /// The WAL, owned by the front writer (see `LogState`).
     log: Mutex<LogState>,
     cache: Shared<TableCache>,
+    /// The table cache's block cache, kept here so reading its usage never waits on a table open.
+    block_cache: Shared<Cache<Block>>,
     vset: Shared<VersionSet>,
 
     /// The serialized mutable core; paired with `write_cv` for the writer queue.
@@ -416,12 +419,13 @@ impl DBInner {
         }
         let path = name.canonicalize().unwrap_or(name.to_owned());
 
+        // The block cache capacity is a BYTE budget; pass it through directly. Blocks are charged
+        // their byte size at insert time (see table_reader::read_block).
+        let block_cache = share(Cache::new(opt.block_cache_capacity_bytes));
         let cache = share(TableCache::new(
             name,
             opt.clone(),
-            // The block cache capacity is a BYTE budget; pass it through directly. Blocks are
-            // charged their byte size at insert time (see table_reader::read_block).
-            share(Cache::new(opt.block_cache_capacity_bytes)),
+            block_cache.clone(),
             opt.max_open_files - NUM_NON_TABLE_CACHE_FILES,
         ));
         let vset = VersionSet::new(name, opt.clone(), cache.clone());
@@ -441,6 +445,7 @@ impl DBInner {
                 log_num: None,
             }),
             cache,
+            block_cache,
             vset: share(vset),
 
             core: Mutex::new(DbCore {
@@ -1353,6 +1358,78 @@ impl DBInner {
             })
             .collect()
     }
+}
+
+impl DBInner {
+    // PROPERTIES //
+
+    /// get_property returns the value of a database property, or `None` if there is no property
+    /// called `name`. The properties are LevelDB's:
+    ///
+    /// * `leveldb.num-files-at-level<N>`: the number of table files at level `N` (`0..=6`).
+    /// * `leveldb.stats`: a table with, for each level that has files or has been compacted into,
+    ///   its file count and size, and the time spent compacting into it and the bytes those
+    ///   compactions (including memtable flushes) read and wrote.
+    /// * `leveldb.sstables`: every table file, level by level, with its size and key range.
+    /// * `leveldb.approximate-memory-usage`: the bytes held by the memtables and the block cache.
+    pub fn get_property(&self, name: &str) -> Option<String> {
+        let name = name.strip_prefix("leveldb.")?;
+        if let Some(level) = name.strip_prefix("num-files-at-level") {
+            let level = parse_level(level)?;
+            return Some(self.current().read().num_level_files(level).to_string());
+        }
+        match name {
+            "stats" => Some(self.stats_property()),
+            "sstables" => Some(self.current().read().debug_string()),
+            "approximate-memory-usage" => {
+                let memtables = {
+                    let core = self.core.lock();
+                    core.mem.approx_mem_usage()
+                        + core.imm.as_ref().map_or(0, MemTable::approx_mem_usage)
+                };
+                let block_cache = self.block_cache.read().usage();
+                Some((memtables + block_cache).to_string())
+            }
+            _ => None,
+        }
+    }
+
+    fn stats_property(&self) -> String {
+        const MB: f64 = 1048576.0;
+        let (cstats, current) = {
+            let core = self.core.lock();
+            (core.cstats, self.current())
+        };
+        let v = current.read();
+        let mut out = String::from(
+            "                               Compactions\n\
+             Level  Files Size(MB) Time(sec) Read(MB) Write(MB)\n\
+             --------------------------------------------------\n",
+        );
+        for (level, stats) in cstats.iter().enumerate() {
+            let files = v.num_level_files(level);
+            if stats.micros > 0 || files > 0 {
+                out.push_str(&format!(
+                    "{:3} {:8} {:8.0} {:9.0} {:8.0} {:9.0}\n",
+                    level,
+                    files,
+                    v.num_level_bytes(level) as f64 / MB,
+                    stats.micros as f64 / 1e6,
+                    stats.read as f64 / MB,
+                    stats.written as f64 / MB,
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// Parses the level of `leveldb.num-files-at-level<N>`: decimal digits only, below `NUM_LEVELS`.
+fn parse_level(digits: &str) -> Option<usize> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|&level| level < NUM_LEVELS)
 }
 
 impl DBInner {
@@ -2829,7 +2906,7 @@ impl CompactionState {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct CompactionStats {
     micros: u64,
     read: usize,

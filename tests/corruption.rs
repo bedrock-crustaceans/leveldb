@@ -8,8 +8,7 @@
 //!     files). RecoverWriteError is ported in `tests/db_test.rs` alongside its
 //!     fault-injecting env; NewFileErrorDuringWrite and
 //!     CompactionInputErrorParanoid are NOT ported -- see the report.
-//!   * `GetProperty("leveldb.num-files-at-level N")` is not exposed by our
-//!     public API, so CompactionInputError's file-count assertion is dropped.
+//!   * `Property("leveldb.num-files-at-level N")` -> `get_property`.
 //!   * Survivor-count bounds: our port lands exactly where C++ does -- the
 //!     table-corruption cases (Check(90,99)->95, Check(95,99)->98) and even the
 //!     WAL-corruption `Recovery` case (Check(36,36)->36) match, since we share
@@ -398,6 +397,26 @@ fn table_file_repair() {
     c.reopen();
     // Matches the C++ Check(95, 99).
     c.check(95, 99);
+}
+
+#[test]
+fn compaction_input_error() {
+    let c = Corrupter::new();
+    c.build(10);
+    c.compact_mem();
+    // The flushed table is pushed down to the deepest level a memtable flush may reach.
+    let db = c.db.as_ref().unwrap();
+    assert_eq!(
+        db.get_property("leveldb.num-files-at-level2").as_deref(),
+        Some("1")
+    );
+
+    c.corrupt(FileType::Table, 100, 1);
+    c.check(5, 9);
+
+    // Force compactions by writing lots of values.
+    c.build(10000);
+    c.check(10000, 10000);
 }
 
 #[test]

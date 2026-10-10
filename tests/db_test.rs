@@ -14,13 +14,14 @@
 //!     `seek_to_first`/`seek`/`prev`/`advance` but not seek-to-last), so it is
 //!     emulated test-side by scanning to the final key and seeking to it -- the
 //!     resulting position and direction state are identical.
-//!   * `GetProperty("leveldb.num-files-at-level N")` / `FilesPerLevel()` /
-//!     `TEST_NewInternalIterator` (AllEntriesFor) are not public, so cases that
-//!     assert per-level file layout or internal version chains (DeletionMarkers,
-//!     ManualCompaction, GetEncountersEmptyLevel, OverlapInLevel0) are not
-//!     ported here -- see the report. HiddenValuesAreRemoved is ported with
-//!     approximate sizes standing in for AllEntriesFor. Total table-file count
-//!     is obtained by listing `.ldb` children through the Env.
+//!   * `GetProperty` / `NumTableFilesAtLevel` -> `get_property`.
+//!   * `TEST_NewInternalIterator` (AllEntriesFor) and single-level
+//!     `TEST_CompactRange` are not public, so DeletionMarkers,
+//!     GetEncountersEmptyLevel and OverlapInLevel0 are not ported here, and
+//!     HiddenValuesAreRemoved is ported with approximate sizes standing in for
+//!     AllEntriesFor. ManualCompaction is ported in
+//!     `src/db/db_impl/compaction_tests.rs`. Total table-file count is obtained
+//!     by listing `.ldb` children through the Env.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -1368,6 +1369,11 @@ fn manifest_write_error() {
         db.put(b"foo", b"bar").unwrap();
         assert_eq!(db.get(b"foo").unwrap(), b"bar");
         db.flush().unwrap();
+        // foo=>bar is now in the deepest level a memtable flush may reach.
+        assert_eq!(
+            db.get_property("leveldb.num-files-at-level2").as_deref(),
+            Some("1")
+        );
         // C++ merges the lone L2 file down with TEST_CompactRange(2), which has no public
         // counterpart: compact_range leaves the deepest overlapping level in place. A second
         // copy, flushed to L1, gives compact_range a merging compaction into L2 instead.

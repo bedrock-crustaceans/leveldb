@@ -270,6 +270,31 @@ pub fn cmp_internal_key(ucmp: &dyn Cmp, a: InternalKey<'_>, b: InternalKey<'_>) 
     }
 }
 
+/// Formats an internal key as `'<user key>' @ <seq> : <type>`, or `(bad)<key>` if it does not
+/// parse (LevelDB's `InternalKey::DebugString`).
+pub fn debug_internal_key(ikey: InternalKey<'_>) -> String {
+    if ikey.len() >= U64_SPACE {
+        let (ukey, tag) = ikey.split_at(ikey.len() - U64_SPACE);
+        if let Some((typ, seq)) = parse_tag(u64::decode_fixed(tag)) {
+            return format!("'{}' @ {} : {}", escape(ukey), seq, typ as u8);
+        }
+    }
+    format!("(bad){}", escape(ikey))
+}
+
+/// Escapes non-printable bytes as `\xNN` (LevelDB's `EscapeString`).
+fn escape(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if (b' '..=b'~').contains(&b) {
+            s.push(b as char);
+        } else {
+            s.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    s
+}
+
 /// truncate_to_userkey performs an in-place conversion from InternalKey to UserKey format.
 pub fn truncate_to_userkey(ikey: &mut Vec<u8>) {
     let len = ikey.len();
@@ -280,6 +305,23 @@ pub fn truncate_to_userkey(ikey: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_debug_internal_key() {
+        let k = LookupKey::new_full(b"a\x00~\x7f", 7, ValueType::TypeDeletion);
+        assert_eq!(
+            debug_internal_key(k.internal_key()),
+            "'a\\x00~\\x7f' @ 7 : 0"
+        );
+        assert_eq!(debug_internal_key(b"ab\n"), "(bad)ab\\x0a");
+        let mut unknown_type = LookupKey::new(b"a", 7).internal_key().to_vec();
+        let tag_type = unknown_type.len() - 8;
+        unknown_type[tag_type] = 2;
+        assert_eq!(
+            debug_internal_key(&unknown_type),
+            "(bad)a\\x02\\x07\\x00\\x00\\x00\\x00\\x00\\x00"
+        );
+    }
 
     #[test]
     fn test_memtable_lookupkey() {

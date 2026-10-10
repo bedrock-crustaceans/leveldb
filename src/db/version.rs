@@ -3,7 +3,9 @@ use crate::options::Options;
 use crate::table::table_reader::TableIterator;
 use crate::util::cmp::{Cmp, InternalKeyCmp};
 use crate::util::error::Result;
-use crate::util::key_types::{parse_internal_key, InternalKey, LookupKey, UserKey, ValueType};
+use crate::util::key_types::{
+    debug_internal_key, parse_internal_key, InternalKey, LookupKey, UserKey, ValueType,
+};
 use crate::util::types::{
     FileMetaData, FileNum, LdbIterator, Shared, MAX_SEQUENCE_NUMBER, NUM_LEVELS,
 };
@@ -186,6 +188,26 @@ impl Version {
                 filedesc
             );
             acc.push_str(&desc);
+        }
+        acc
+    }
+
+    /// debug_string lists every level and its files, one per line, as
+    /// ` <number>:<size>[<smallest> .. <largest>]` (LevelDB's `Version::DebugString`).
+    pub fn debug_string(&self) -> String {
+        let mut acc = String::new();
+        for (level, files) in self.files.iter().enumerate() {
+            acc.push_str(&format!("--- level {level} ---\n"));
+            for f in files {
+                let f = f.read();
+                acc.push_str(&format!(
+                    " {}:{}[{} .. {}]\n",
+                    f.num,
+                    f.size,
+                    debug_internal_key(&f.smallest),
+                    debug_internal_key(&f.largest)
+                ));
+            }
         }
         acc
     }
@@ -893,6 +915,30 @@ mod tests {
                         bytes ([(3, 218), (4, 216), (5, 217)]); level 2: 2 files, 468 bytes ([(6, \
                         218), (7, 250)]); level 3: 2 files, 400 bytes ([(8, 200), (9, 200)]); ";
         assert_eq!(expected, &v.level_summary());
+    }
+
+    #[test]
+    fn test_version_debug_string() {
+        let v = make_version().0;
+        let expected = "\
+--- level 0 ---
+ 1:232['aaa' @ 22 : 1 .. 'aba' @ 25 : 1]
+ 2:251['aac' @ 26 : 1 .. 'bba' @ 30 : 1]
+--- level 1 ---
+ 3:218['aaa' @ 19 : 1 .. 'cba' @ 21 : 1]
+ 4:216['daa' @ 16 : 1 .. 'dba' @ 18 : 1]
+ 5:217['eaa' @ 13 : 1 .. 'fab' @ 15 : 1]
+--- level 2 ---
+ 6:218['cab' @ 10 : 1 .. 'fba' @ 12 : 1]
+ 7:250['gaa' @ 5 : 1 .. 'gda' @ 9 : 1]
+--- level 3 ---
+ 8:200['haa' @ 3 : 1 .. 'hba' @ 4 : 1]
+ 9:200['iaa' @ 1 : 1 .. 'iba' @ 2 : 1]
+--- level 4 ---
+--- level 5 ---
+--- level 6 ---
+";
+        assert_eq!(expected, v.debug_string());
     }
 
     #[test]
