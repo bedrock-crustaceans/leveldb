@@ -1257,10 +1257,150 @@ mod tests {
         assert_eq!(got, vec![b"correct".to_vec()]);
     }
 
-    // The initial-offset seek/skip series (record-boundary seek, mid-record seek, mid-fragment
-    // seek, offset==0, offset-at/past-EOF) is covered by test_reader_with_offset_at_record_boundary,
-    // test_reader_with_offset_mid_record, test_reader_with_offset_mid_fragmented_record,
-    // test_reader_with_offset_zero_matches_new, and test_reader_with_offset_at_end.
+    #[test]
+    fn test_cpp_port_log_skip_into_multi_record() {
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(&big_string(b"foo", 3 * BLOCK_SIZE)).unwrap();
+        lw.add_record(b"correct").unwrap();
+        let mut lr = LogReader::new_with_off(Cursor::new(lw.dst), true, BLOCK_SIZE).unwrap();
+        let mut dst = Vec::new();
+        assert_eq!(lr.read(&mut dst).unwrap(), 7);
+        assert_eq!(dst, b"correct");
+        assert_eq!(lr.read(&mut dst).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_cpp_port_log_random_read() {
+        use rand::{Rng, SeedableRng};
+
+        // Like RandomSkewedString: lengths are skewed towards short records.
+        let mut rng = rand::rngs::StdRng::seed_from_u64(301);
+        let records: Vec<Vec<u8>> = (0..500usize)
+            .map(|i| {
+                let max_len = 1usize << rng.gen_range(0..=(i % 10 + 3).min(17));
+                let len = rng.gen_range(1..=max_len);
+                (0..len).map(|_| rng.gen()).collect()
+            })
+            .collect();
+        let refs: Vec<&[u8]> = records.iter().map(|r| r.as_slice()).collect();
+        let buf = build_log(&refs, BLOCK_SIZE);
+        assert_eq!(read_all(&buf, BLOCK_SIZE, records.len() + 10), records);
+    }
+
+    // Record i of the initial-offset fixture consists of `INITIAL_OFFSET_RECORD_SIZES[i]` copies
+    // of b'a' + i.
+    const INITIAL_OFFSET_RECORD_SIZES: [usize; 6] = [
+        10000, // Two sizable records in first block
+        10000,
+        2 * BLOCK_SIZE - 1000, // Span three blocks
+        1,
+        13716,                    // Consume all but two bytes of block 3.
+        BLOCK_SIZE - HEADER_SIZE, // Consume the entirety of block 4.
+    ];
+
+    fn write_initial_offset_log() -> Vec<u8> {
+        let mut lw = LogWriter::new(Vec::new());
+        for (i, &size) in INITIAL_OFFSET_RECORD_SIZES.iter().enumerate() {
+            lw.add_record(&vec![b'a' + i as u8; size]).unwrap();
+        }
+        lw.dst
+    }
+
+    fn check_initial_offset_record(initial_offset: usize, expected_record: usize) {
+        let buf = write_initial_offset_log();
+        let mut lr = LogReader::new_with_off(Cursor::new(buf), true, initial_offset).unwrap();
+        let mut dst = Vec::new();
+        let expected = INITIAL_OFFSET_RECORD_SIZES.iter().enumerate();
+        for (i, &size) in expected.skip(expected_record) {
+            assert_eq!(
+                lr.read(&mut dst).unwrap(),
+                size,
+                "record {i} read from initial offset {initial_offset}"
+            );
+            assert!(dst.iter().all(|&b| b == b'a' + i as u8));
+        }
+    }
+
+    fn check_offset_past_end_returns_no_records(offset_past_end: usize) {
+        let buf = write_initial_offset_log();
+        let initial_offset = buf.len() + offset_past_end;
+        let mut lr = LogReader::new_with_off(Cursor::new(buf), true, initial_offset).unwrap();
+        let mut dst = Vec::new();
+        assert_eq!(lr.read(&mut dst).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_cpp_port_log_read_start() {
+        check_initial_offset_record(0, 0);
+    }
+
+    #[test]
+    fn test_cpp_port_log_read_second_one_off() {
+        check_initial_offset_record(1, 1);
+    }
+
+    #[test]
+    fn test_cpp_port_log_read_second_ten_thousand() {
+        check_initial_offset_record(10000, 1);
+    }
+
+    #[test]
+    fn test_cpp_port_log_read_second_start() {
+        check_initial_offset_record(10007, 1);
+    }
+
+    #[test]
+    fn test_cpp_port_log_read_third_one_off() {
+        check_initial_offset_record(10008, 2);
+    }
+
+    #[test]
+    fn test_cpp_port_log_read_third_start() {
+        check_initial_offset_record(20014, 2);
+    }
+
+    #[test]
+    fn test_cpp_port_log_read_fourth_one_off() {
+        check_initial_offset_record(20015, 3);
+    }
+
+    #[test]
+    fn test_cpp_port_log_read_fourth_first_block_trailer() {
+        check_initial_offset_record(BLOCK_SIZE - 4, 3);
+    }
+
+    #[test]
+    fn test_cpp_port_log_read_fourth_middle_block() {
+        check_initial_offset_record(BLOCK_SIZE + 1, 3);
+    }
+
+    #[test]
+    fn test_cpp_port_log_read_fourth_last_block() {
+        check_initial_offset_record(2 * BLOCK_SIZE + 1, 3);
+    }
+
+    #[test]
+    fn test_cpp_port_log_read_fourth_start() {
+        check_initial_offset_record(
+            2 * (HEADER_SIZE + 1000) + (2 * BLOCK_SIZE - 1000) + 3 * HEADER_SIZE,
+            3,
+        );
+    }
+
+    #[test]
+    fn test_cpp_port_log_read_initial_offset_into_block_padding() {
+        check_initial_offset_record(3 * BLOCK_SIZE - 3, 5);
+    }
+
+    #[test]
+    fn test_cpp_port_log_read_end() {
+        check_offset_past_end_returns_no_records(0);
+    }
+
+    #[test]
+    fn test_cpp_port_log_read_past_end() {
+        check_offset_past_end_returns_no_records(5);
+    }
 
     // Arbitrary-length, arbitrary-content records are covered by the `log_roundtrip` proptest.
 }
