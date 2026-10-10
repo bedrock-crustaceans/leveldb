@@ -1,6 +1,5 @@
 use std::cmp::Ordering;
 
-use crate::options::Options;
 use crate::util::cmp::Cmp;
 use crate::util::error::{err, Result, StatusCode};
 use crate::util::types::LdbIterator;
@@ -61,58 +60,51 @@ fn decode_varint_usize(buf: &[u8]) -> Option<(usize, usize)> {
 #[derive(Clone)]
 pub struct Block {
     block: BlockContents,
-    opt: Options,
+    cmp: Arc<dyn Cmp + Send + Sync>,
+    /// Offset of the restart array, validated by `new`.
+    restarts_off: usize,
+    /// Number of restart points, validated by `new`; at least 1.
+    num_restarts: usize,
 }
 
 impl Block {
+    /// Returns a block over `contents`, ordered by `cmp`, or Corruption if its restart array is
+    /// corrupt: too short, an impossible restart count, or a first restart point that isn't at
+    /// offset 0 (every builder writes one there, even for an empty block).
+    pub fn new(cmp: Arc<dyn Cmp + Send + Sync>, contents: BlockContents) -> Result<Block> {
+        let Some((restarts_off, num_restarts)) = valid_restarts(&contents) else {
+            return err(StatusCode::Corruption, "bad block contents");
+        };
+        Ok(Block {
+            block: contents,
+            cmp,
+            restarts_off,
+            num_restarts,
+        })
+    }
+
     /// Return an iterator over this block.
     /// Note that the iterator isn't bound to the block's lifetime; the iterator uses the same
     /// refcounted block contents as this block, meaning that if the iterator isn't released,
     /// the memory occupied by the block isn't, either)
     ///
-    /// If the block's restart array is corrupt (see `valid_restarts`), this returns an iterator
-    /// that yields no entries and reports Corruption from `status()`. Together with entry parsing
-    /// being bounded by the data region (see `BlockIter::parse_entry_and_advance`), this
-    /// guarantees that reading a corrupt block can never panic.
+    /// Entry parsing is bounded by the data region (see `BlockIter::parse_entry_and_advance`), so
+    /// reading a corrupt entry stops the iterator with a Corruption status instead of panicking.
     pub fn iter(&self) -> BlockIter {
-        let restarts = self.valid_restarts();
-        let (restart_offset, num_restarts) = restarts.unwrap_or((0, 0));
-
         BlockIter {
             block: self.block.clone(),
-            cmp: self.opt.cmp.clone(),
+            cmp: self.cmp.clone(),
 
             offset: 0,
-            restarts_off: restart_offset,
-            num_restarts,
+            restarts_off: self.restarts_off,
+            num_restarts: self.num_restarts,
             current_entry_offset: 0,
             current_restart_ix: 0,
 
             key: Vec::new(),
             val_offset: None,
-            error: restarts.is_none().then_some("bad block contents"),
+            error: None,
         }
-    }
-
-    /// Returns the (offset of the restarts array, number of restarts) within the block, or None if
-    /// the block is corrupt: too short, an impossible restart count, or a first restart point that
-    /// isn't at offset 0 (every builder writes one there, even for an empty block).
-    fn valid_restarts(&self) -> Option<(usize, usize)> {
-        let len = self.block.len();
-        if len < 4 {
-            return None;
-        }
-        let restarts = u32::decode_fixed(&self.block[len - 4..]) as usize;
-        // The restart array is `restarts` u32s, plus the trailing u32 restart count.
-        let max_restarts = (len - 4) / 4;
-        if restarts == 0 || restarts > max_restarts {
-            return None;
-        }
-        let restarts_off = len - 4 - 4 * restarts;
-        if u32::decode_fixed(&self.block[restarts_off..restarts_off + 4]) != 0 {
-            return None;
-        }
-        Some((restarts_off, restarts))
     }
 
     pub fn contents(&self) -> BlockContents {
@@ -127,13 +119,26 @@ impl Block {
     pub fn is_empty(&self) -> bool {
         self.block.is_empty()
     }
+}
 
-    pub fn new(opt: Options, contents: BlockContents) -> Block {
-        Block {
-            block: contents,
-            opt,
-        }
+/// Returns the (offset of the restarts array, number of restarts) within `block`, or None if they
+/// are corrupt (see `Block::new`).
+fn valid_restarts(block: &[u8]) -> Option<(usize, usize)> {
+    let len = block.len();
+    if len < 4 {
+        return None;
     }
+    let restarts = u32::decode_fixed(&block[len - 4..]) as usize;
+    // The restart array is `restarts` u32s, plus the trailing u32 restart count.
+    let max_restarts = (len - 4) / 4;
+    if restarts == 0 || restarts > max_restarts {
+        return None;
+    }
+    let restarts_off = len - 4 - 4 * restarts;
+    if u32::decode_fixed(&block[restarts_off..restarts_off + 4]) != 0 {
+        return None;
+    }
+    Some((restarts_off, restarts))
 }
 
 /// BlockIter is an iterator over the entries in a block. It doesn't depend on the Block's
@@ -482,7 +487,7 @@ mod tests {
         }
         let block_contents = builder.finish();
 
-        let block = Block::new(o.clone(), block_contents).iter();
+        let block = Block::new(o.cmp.clone(), block_contents).unwrap().iter();
         test_iterator_properties(block);
     }
 
@@ -496,65 +501,47 @@ mod tests {
         assert_eq!(blockc.len(), 8);
         assert_eq!(*blockc, vec![0, 0, 0, 0, 1, 0, 0, 0]);
 
-        let block = Block::new(options::for_test(), blockc);
+        let block = Block::new(test_cmp(), blockc).unwrap();
 
         LdbIteratorIter::wrap(&mut block.iter()).for_each(|_| {
             panic!("expected 0 iterations");
         });
     }
 
+    fn test_cmp() -> Arc<dyn Cmp + Send + Sync> {
+        options::for_test().cmp
+    }
+
+    /// `data`'s restart array is corrupt, so it must be rejected as a block.
+    fn assert_bad_contents(data: Vec<u8>) {
+        let e = Block::new(test_cmp(), Arc::new(data))
+            .err()
+            .expect("a corrupt block must be rejected");
+        assert_eq!(e.code, StatusCode::Corruption);
+        assert!(e.err.contains("bad block contents"), "{e}");
+    }
+
     // A hand-crafted block with a restart *count* of zero (this crate's own `BlockBuilder` never
     // emits such a block -- it always writes at least one restart point -- but other
-    // implementations have been observed to). Must not panic; degrades to an always-invalid,
-    // empty iterator.
+    // implementations have been observed to). Must not panic.
     #[test]
     fn test_cpp_port_block_zero_restart_points() {
-        let data: Vec<u8> = vec![0, 0, 0, 0]; // a single u32 restart count of 0
-        let block = Block::new(options::for_test(), Arc::new(data));
-        let mut it = block.iter();
-
-        it.seek_to_first();
-        assert!(!it.valid());
-        it.seek_to_last();
-        assert!(!it.valid());
-        it.seek(b"foo");
-        assert!(!it.valid());
-        assert_bad_contents(&it);
+        assert_bad_contents(vec![0, 0, 0, 0]); // a single u32 restart count of 0
     }
 
     #[test]
     fn test_block_corrupt_too_short() {
-        // A block buffer shorter than the 4-byte restart count must not panic; it yields an empty
-        // iterator.
+        // A block buffer shorter than the 4-byte restart count must not panic.
         for bad in [vec![], vec![0u8], vec![0u8, 1], vec![0u8, 1, 2]] {
-            let block = Block::new(options::for_test(), Arc::new(bad));
-            let mut it = block.iter();
-            assert!(!it.valid());
-            assert_eq!(it.next(), None);
-            assert_eq!(it.next(), None);
-            it.seek(b"anything");
-            assert!(!it.valid());
-            it.seek_to_last();
-            assert!(!it.valid());
-            assert!(!it.prev());
-            assert_bad_contents(&it);
+            assert_bad_contents(bad);
         }
     }
 
     #[test]
     fn test_block_corrupt_absurd_restart_count() {
         // A block whose trailing restart count is far larger than the block can hold must not
-        // underflow/panic; it yields an empty iterator.
-        let bad: Vec<u8> = vec![0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
-        let block = Block::new(options::for_test(), Arc::new(bad));
-        let mut it = block.iter();
-        assert!(!it.valid());
-        assert_eq!(it.next(), None);
-        it.seek(b"key");
-        assert!(!it.valid());
-        it.seek_to_last();
-        assert!(!it.valid());
-        assert_bad_contents(&it);
+        // underflow/panic.
+        assert_bad_contents(vec![0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
     }
 
     #[test]
@@ -567,15 +554,7 @@ mod tests {
             data.extend_from_slice(&100u32.to_le_bytes());
         }
         data.extend_from_slice(&10u32.to_le_bytes());
-        let block = Block::new(options::for_test(), Arc::new(data));
-        let mut it = block.iter();
-
-        assert!(!it.advance());
-        it.seek_to_last();
-        assert!(!it.valid());
-        assert!(!it.prev());
-        assert!(!it.valid());
-        assert_bad_contents(&it);
+        assert_bad_contents(data);
     }
 
     #[test]
@@ -583,12 +562,7 @@ mod tests {
         // Entries followed by a restart count of zero and no restart array.
         let mut data: Vec<u8> = vec![0, 1, 1, b'a', b'v', 0, 1, 1, b'b', b'v'];
         data.extend_from_slice(&0u32.to_le_bytes());
-        let block = Block::new(options::for_test(), Arc::new(data));
-        let mut it = block.iter();
-
-        assert_eq!(it.next(), None);
-        assert!(!it.prev());
-        assert_bad_contents(&it);
+        assert_bad_contents(data);
     }
 
     fn assert_status(it: &BlockIter, msg: &str) {
@@ -597,10 +571,6 @@ mod tests {
             .expect_err("a corrupt block must report an error");
         assert_eq!(e.code, StatusCode::Corruption);
         assert!(e.err.contains(msg), "{e}");
-    }
-
-    fn assert_bad_contents(it: &BlockIter) {
-        assert_status(it, "bad block contents");
     }
 
     fn assert_bad_entry(it: &BlockIter) {
@@ -615,7 +585,7 @@ mod tests {
         let mut data: Vec<u8> = vec![0, 1, 1, b'a', b'v', 0, 1, 200, b'b'];
         data.extend_from_slice(&0u32.to_le_bytes());
         data.extend_from_slice(&1u32.to_le_bytes());
-        let block = Block::new(options::for_test(), Arc::new(data));
+        let block = Block::new(test_cmp(), Arc::new(data)).unwrap();
         let mut it = block.iter();
 
         assert!(it.advance());
@@ -641,7 +611,7 @@ mod tests {
         data.extend_from_slice(&0u32.to_le_bytes());
         data.extend_from_slice(&5u32.to_le_bytes());
         data.extend_from_slice(&2u32.to_le_bytes());
-        let block = Block::new(options::for_test(), Arc::new(data));
+        let block = Block::new(test_cmp(), Arc::new(data)).unwrap();
         let mut it = block.iter();
 
         it.seek(b"b");
@@ -656,7 +626,7 @@ mod tests {
         for (k, v) in get_data() {
             builder.add(k, v);
         }
-        let block = Block::new(o.clone(), builder.finish());
+        let block = Block::new(o.cmp.clone(), builder.finish()).unwrap();
         let mut it = block.iter();
         while it.advance() {}
         it.seek(b"zzz");
@@ -665,7 +635,7 @@ mod tests {
         assert!(it.status().is_ok());
 
         // An empty block is well-formed.
-        let empty = Block::new(o.clone(), BlockBuilder::new(o).finish());
+        let empty = Block::new(o.cmp.clone(), BlockBuilder::new(o).finish()).unwrap();
         let mut it = empty.iter();
         assert!(!it.advance());
         it.seek_to_last();
@@ -696,7 +666,7 @@ mod tests {
         // the data region. Iterating must not panic and must terminate.
         // Header: shared=0, non_shared=200, valsize=0; no actual key/value bytes follow.
         let blockc = make_block_with_raw_entry(&[0, 200, 0], &[]);
-        let block = Block::new(options::for_test(), Arc::new(blockc));
+        let block = Block::new(test_cmp(), Arc::new(blockc)).unwrap();
 
         let mut it = block.iter();
         assert_eq!(it.next(), None);
@@ -716,7 +686,7 @@ mod tests {
         // shared=0, non_shared=1, valsize=200, with one key byte but no value bytes. The value
         // length overruns the data region.
         let blockc = make_block_with_raw_entry(&[0, 1, 200], b"k");
-        let block = Block::new(options::for_test(), Arc::new(blockc));
+        let block = Block::new(test_cmp(), Arc::new(blockc)).unwrap();
 
         let mut it = block.iter();
         assert_eq!(it.next(), None);
@@ -734,7 +704,7 @@ mod tests {
         // The very first entry must have shared=0 (no previous key). shared=5 here exceeds the
         // (empty) current key, which is corrupt.
         let blockc = make_block_with_raw_entry(&[5, 1, 0], b"k");
-        let block = Block::new(options::for_test(), Arc::new(blockc));
+        let block = Block::new(test_cmp(), Arc::new(blockc)).unwrap();
 
         let mut it = block.iter();
         assert_eq!(it.next(), None);
@@ -752,7 +722,7 @@ mod tests {
         // A varint with the continuation bit set but no following byte before the restart array is
         // truncated. 0x80 means "more bytes follow", but the data region ends right after it.
         let blockc = make_block_with_raw_entry(&[0x80], &[]);
-        let block = Block::new(options::for_test(), Arc::new(blockc));
+        let block = Block::new(test_cmp(), Arc::new(blockc)).unwrap();
 
         let mut it = block.iter();
         assert_eq!(it.next(), None);
@@ -776,7 +746,7 @@ mod tests {
         }
 
         let block_contents = builder.finish();
-        let mut block = Block::new(options::for_test(), block_contents).iter();
+        let mut block = Block::new(test_cmp(), block_contents).unwrap().iter();
         let mut i = 0;
 
         assert!(!block.valid());
@@ -795,7 +765,7 @@ mod tests {
         let mut builder = BlockBuilder::new(o.clone());
         builder.add(b"", b"v0");
         builder.add(b"a", b"v1");
-        let block = Block::new(o, builder.finish());
+        let block = Block::new(o.cmp, builder.finish()).unwrap();
         let mut it = block.iter();
 
         assert_eq!(it.next(), Some((b"".to_vec(), b"v0".to_vec())));
@@ -821,7 +791,7 @@ mod tests {
         }
 
         let block_contents = builder.finish();
-        let mut block = Block::new(o.clone(), block_contents).iter();
+        let mut block = Block::new(o.cmp.clone(), block_contents).unwrap().iter();
 
         assert!(!block.valid());
         assert_eq!(block.next(), Some((b"key1".to_vec(), b"value1".to_vec())));
@@ -852,7 +822,7 @@ mod tests {
         builder.add(b"a", b"1");
         builder.add(b"b", b"2");
         builder.add(b"c", b"3");
-        let block = Block::new(o, builder.finish());
+        let block = Block::new(o.cmp, builder.finish()).unwrap();
         let mut it = block.iter();
 
         while it.advance() {}
@@ -879,7 +849,7 @@ mod tests {
 
         let block_contents = builder.finish();
 
-        let mut block = Block::new(o.clone(), block_contents).iter();
+        let mut block = Block::new(o.cmp.clone(), block_contents).unwrap().iter();
 
         block.seek(b"prefix_key2");
         assert!(block.valid());
@@ -931,7 +901,7 @@ mod tests {
 
             let block_contents = builder.finish();
 
-            let mut block = Block::new(o.clone(), block_contents).iter();
+            let mut block = Block::new(o.cmp.clone(), block_contents).unwrap().iter();
 
             block.seek_to_last();
             assert!(block.valid());
@@ -975,7 +945,7 @@ mod tests {
                     builder.add(k, v);
                 }
                 let block_contents = builder.finish();
-                let block = Block::new(opt, block_contents);
+                let block = Block::new(opt.cmp, block_contents).unwrap();
 
                 test_iterator_matches_model(&model, || block.iter(), &mut rnd);
             }
@@ -1031,7 +1001,7 @@ mod proptests {
                 data[ix.index(restarts_off)] ^= mask;
             }
         }
-        Block::new(opt, Arc::new(data))
+        Block::new(opt.cmp, Arc::new(data)).unwrap()
     }
 
     fn assert_iter_consistent(it: &BlockIter) {
@@ -1052,7 +1022,10 @@ mod proptests {
             data in proptest::collection::vec(any::<u8>(), 0..1024),
             seek_key in proptest::collection::vec(any::<u8>(), 0..64),
         ) {
-            let block = Block::new(options::for_test(), Arc::new(data));
+            // A corrupt restart array is rejected up front; there is nothing to iterate.
+            let Ok(block) = Block::new(options::for_test().cmp, Arc::new(data)) else {
+                return Ok(());
+            };
             let mut it = block.iter();
 
             // Forward iteration with bounded count.
@@ -1137,7 +1110,7 @@ mod proptests {
                 builder.add(k, v);
             }
             let contents = builder.finish();
-            let block = Block::new(opt, contents);
+            let block = Block::new(opt.cmp, contents).unwrap();
             let mut it = block.iter();
 
             let mut recovered = Vec::new();

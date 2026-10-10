@@ -7,7 +7,7 @@ use crate::table::filter_block::FilterBlockReader;
 use crate::table::table_block;
 use crate::table::table_builder::{self, Footer};
 use crate::util::cache::{self, Cache};
-use crate::util::cmp::InternalKeyCmp;
+use crate::util::cmp::{DefaultCmp, InternalKeyCmp};
 use crate::util::error::{self, err, Result, Status};
 use crate::util::key_types::InternalKey;
 use crate::util::types::{current_key_val, LdbIterator, Shared};
@@ -74,22 +74,32 @@ impl Table {
         size: usize,
     ) -> Result<Arc<Table>> {
         let footer = read_footer(&*file, size)?;
-        let verify = opt.verify_checksums;
-        let indexblock =
-            table_block::read_table_block(opt.clone(), verify, &*file, &footer.index, size)?;
+        let (compressors, verify) = (&opt.compressor_list, opt.verify_checksums);
+        let indexblock = table_block::read_table_block(
+            opt.cmp.clone(),
+            compressors,
+            verify,
+            &*file,
+            &footer.index,
+            size,
+        )?;
+        let metaindex = table_block::read_block_contents(
+            compressors,
+            verify,
+            &*file,
+            &footer.meta_index,
+            size,
+        )?;
         // The metaindex block's keys are raw strings ("filter.<name>"), NOT internal keys, and
         // must always be compared bytewise regardless of the table's comparator. Reading it with
         // the table's InternalKeyCmp would strip the last 8 bytes as a fake tag and feed the rest
         // to the user comparator -- harmlessly wrong with DefaultCmp, but corrupting/panicking
         // with a custom comparator.
-        let metaopt = Options {
-            cmp: Arc::new(crate::util::cmp::DefaultCmp),
-            ..opt.clone()
-        };
-        let metaindexblock =
-            table_block::read_table_block(metaopt, verify, &*file, &footer.meta_index, size)?;
-
-        let filter_block_reader = Table::read_filter_block(&metaindexblock, &*file, size, &opt);
+        //
+        // As in LevelDB, a metaindex block that cannot be parsed only costs the filter.
+        let filter_block_reader = Block::new(Arc::new(DefaultCmp), Arc::new(metaindex))
+            .ok()
+            .and_then(|metaindex| Table::read_filter_block(&metaindex, &*file, size, &opt));
         let cache_id = block_cache.write().new_cache_id();
 
         Ok(Arc::new(Table {
@@ -127,9 +137,14 @@ impl Table {
         let (_, val) = current_key_val(&metaindexiter).filter(|(key, _)| *key == filter_name)?;
         let reader = match BlockHandle::decode(&val) {
             Some((location, _)) if location.size() == 0 => return None,
-            Some((location, _)) => {
-                table_block::read_filter_block(options, policy.clone(), file, &location, file_size)
-            }
+            Some((location, _)) => table_block::read_filter_block(
+                &options.compressor_list,
+                options.verify_checksums,
+                policy.clone(),
+                file,
+                &location,
+                file_size,
+            ),
             None => err(
                 error::StatusCode::Corruption,
                 "couldn't decode the filter block handle",
@@ -184,7 +199,8 @@ impl Table {
         }
 
         let b = table_block::read_table_block(
-            self.opt.clone(),
+            self.opt.cmp.clone(),
+            &self.opt.compressor_list,
             verify_checksums,
             &*self.file,
             location,
@@ -734,7 +750,7 @@ mod tests {
 
         let mut bb = BlockBuilder::new(opt.clone());
         bb.add(b"zzz", &[0xff]);
-        let corrupt_index = block::Block::new(opt, bb.finish().into());
+        let corrupt_index = block::Block::new(opt.cmp, bb.finish()).unwrap();
         Arc::get_mut(&mut table).unwrap().indexblock = corrupt_index;
 
         // Must fall back to the metaindex offset rather than panicking on the corrupt handle.
@@ -760,7 +776,7 @@ mod tests {
         // is an unterminated varint, i.e. not a decodable BlockHandle.
         let mut bb = BlockBuilder::new(opt.clone());
         bb.add(b"zzz", &[0xff]);
-        let corrupt_index = block::Block::new(opt, bb.finish().into());
+        let corrupt_index = block::Block::new(opt.cmp, bb.finish()).unwrap();
         Arc::get_mut(&mut table).unwrap().indexblock = corrupt_index;
 
         assert!(next_entry(&table, b"abc").is_err());
@@ -877,9 +893,15 @@ mod tests {
         }
         let size = src.len();
         let footer = read_footer(&src, size).unwrap();
-        let metaindex =
-            table_block::read_table_block(opt.clone(), true, &src, &footer.meta_index, size)
-                .unwrap();
+        let metaindex = table_block::read_table_block(
+            Arc::new(DefaultCmp),
+            &opt.compressor_list,
+            true,
+            &src,
+            &footer.meta_index,
+            size,
+        )
+        .unwrap();
         assert!(metaindex.iter().next().is_none());
 
         let table = Table::new_raw(
@@ -1224,6 +1246,33 @@ mod tests {
         assert!(next_entry(&table, b"abc").is_err());
     }
 
+    /// A data block whose restart array is corrupt fails to read, and never enters the cache.
+    #[test]
+    fn test_table_rejects_block_with_bad_restarts() {
+        let mut opt = options::for_test();
+        opt.block_size = 32;
+        opt.verify_checksums = false;
+        let (mut src, size) = build_table(build_data());
+        let bc = share(Cache::new(1 << 20));
+        let table =
+            Table::new_raw(opt.clone(), bc.clone(), wrap_buffer(src.clone()), size).unwrap();
+        let (handle, _) = BlockHandle::decode(&table.indexblock.iter().next().unwrap().1).unwrap();
+        // The block is stored uncompressed (see `first_data_block_type`); claim more restart
+        // points than it can hold.
+        let count_off = (handle.offset() + handle.size()) as usize - 4;
+        src[count_off..count_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        let table = Table::new_raw(opt, bc.clone(), wrap_buffer(src), size).unwrap();
+        let cached = bc.read().count();
+        let mut iter = table.iter();
+        assert!(!iter.advance());
+        let e = iter.status().unwrap_err();
+        assert_eq!(e.code, error::StatusCode::Corruption);
+        assert!(e.err.contains("bad block contents"), "{e}");
+        assert!(next_entry(&table, b"abc").is_err());
+        assert_eq!(bc.read().count(), cached);
+    }
+
     #[test]
     fn test_table_get() {
         let (src, size) = build_table(build_data());
@@ -1340,7 +1389,8 @@ mod tests {
         assert!(opt_verify.verify_checksums);
         opt_verify.compressor = Some(compressor::SnappyCompressor::ID);
         let res = table_block::read_table_block(
-            opt_verify,
+            opt_verify.cmp,
+            &opt_verify.compressor_list,
             true,
             &src as &dyn RandomAccess,
             &index_handle,
@@ -1356,7 +1406,8 @@ mod tests {
         opt_noverify.verify_checksums = false;
         opt_noverify.compressor = Some(compressor::SnappyCompressor::ID);
         let res = table_block::read_table_block(
-            opt_noverify,
+            opt_noverify.cmp,
+            &opt_noverify.compressor_list,
             false,
             &src as &dyn RandomAccess,
             &index_handle,
@@ -1440,7 +1491,8 @@ mod tests {
         // (NoneCompression-aware) block reader.
         let opt = options::for_test();
         let ix_block = table_block::read_table_block(
-            opt,
+            opt.cmp,
+            &opt.compressor_list,
             true,
             src as &dyn RandomAccess,
             &footer.index,

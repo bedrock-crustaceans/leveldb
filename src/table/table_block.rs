@@ -1,11 +1,12 @@
 use crate::env::RandomAccess;
 use crate::log::unmask_crc;
-use crate::options::Options;
+use crate::options::CompressorList;
 use crate::table::block::Block;
 use crate::table::blockhandle::BlockHandle;
 use crate::table::filter::SharedFilterPolicy;
 use crate::table::filter_block::FilterBlockReader;
 use crate::table::table_builder;
+use crate::util::cmp::Cmp;
 use crate::util::compressor::NO_COMPRESSION;
 use crate::util::crc;
 use crate::util::error::{err, Result, StatusCode};
@@ -16,7 +17,8 @@ use std::sync::Arc;
 /// Reads a serialized filter block from a file and returns a FilterBlockReader using `policy`. The
 /// block is checked and decoded like any other table block.
 pub fn read_filter_block(
-    opt: &Options,
+    compressors: &CompressorList,
+    verify_checksums: bool,
     policy: SharedFilterPolicy,
     src: &dyn RandomAccess,
     location: &BlockHandle,
@@ -28,32 +30,33 @@ pub fn read_filter_block(
             "no filter block in empty location",
         );
     }
-    let contents = read_block_contents(opt, opt.verify_checksums, src, location, source_size)?;
+    let contents = read_block_contents(compressors, verify_checksums, src, location, source_size)?;
     Ok(FilterBlockReader::new_owned(policy, contents))
 }
 
-/// Reads a table block from a random-access source.
-/// A table block consists of [bytes..., compress (1B), checksum (4B)]; the handle only refers to
-/// the location and length of [bytes...].
-///
-/// `source_size` is the total size of the underlying file/buffer; it bounds the handle so a
-/// corrupt (but non-overflowing) size can't trigger an unbounded allocation before the
-/// short-read check below ever runs.
+/// Reads a table block, ordered by `cmp`, from a random-access source. Fails with Corruption if
+/// the block's checksum (when verified) or restart array is bad.
 pub fn read_table_block(
-    opt: Options,
+    cmp: Arc<dyn Cmp + Send + Sync>,
+    compressors: &CompressorList,
     verify_checksums: bool,
     f: &dyn RandomAccess,
     location: &BlockHandle,
     source_size: usize,
 ) -> Result<Block> {
-    let contents = read_block_contents(&opt, verify_checksums, f, location, source_size)?;
-    Ok(Block::new(opt, Arc::new(contents)))
+    let contents = read_block_contents(compressors, verify_checksums, f, location, source_size)?;
+    Block::new(cmp, Arc::new(contents))
 }
 
 /// Reads the block at `location`, verifies its checksum (if `verify_checksums`) and returns its
 /// decompressed contents.
-fn read_block_contents(
-    opt: &Options,
+///
+/// A table block consists of [bytes..., compress (1B), checksum (4B)]; the handle only refers to
+/// the location and length of [bytes...]. `source_size` is the total size of the underlying
+/// file/buffer; it bounds the handle so a corrupt (but non-overflowing) size can't trigger an
+/// unbounded allocation before the short-read check below ever runs.
+pub fn read_block_contents(
+    compressors: &CompressorList,
     verify_checksums: bool,
     f: &dyn RandomAccess,
     location: &BlockHandle,
@@ -121,7 +124,7 @@ fn read_block_contents(
         combined_buf.truncate(data_size);
         return Ok(combined_buf);
     }
-    let Ok(compressor) = opt.compressor_list.get(compress_type) else {
+    let Ok(compressor) = compressors.get(compress_type) else {
         return err(
             StatusCode::Corruption,
             &format!(
@@ -161,7 +164,8 @@ mod tests {
         let handle = BlockHandle::new(0, u64::MAX - 2);
 
         let res = read_table_block(
-            opt,
+            opt.cmp,
+            &opt.compressor_list,
             true,
             &backing as &dyn crate::env::RandomAccess,
             &handle,
@@ -182,8 +186,10 @@ mod tests {
         file.extend_from_slice(&crate::log::mask_crc(digest.finalize()).to_le_bytes());
 
         let handle = BlockHandle::new(0, data.len() as u64);
+        let opt = options::for_test();
         let res = read_table_block(
-            options::for_test(),
+            opt.cmp,
+            &opt.compressor_list,
             true,
             &file as &dyn crate::env::RandomAccess,
             &handle,
@@ -204,7 +210,8 @@ mod tests {
         let handle = BlockHandle::new(0, 10_000_000_000);
 
         let res = read_table_block(
-            opt,
+            opt.cmp,
+            &opt.compressor_list,
             true,
             &backing as &dyn crate::env::RandomAccess,
             &handle,

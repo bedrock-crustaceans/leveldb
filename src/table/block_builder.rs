@@ -196,7 +196,7 @@ mod tests {
         builder.add(b"y", b"2");
 
         // Without restart point 0 the block's restart array is wrong and the block unreadable.
-        let block = Block::new(o, builder.finish());
+        let block = Block::new(o.cmp, builder.finish()).unwrap();
         let mut it = block.iter();
         it.seek(b"y");
         assert_eq!(it.current(), Some((b"y".to_vec(), b"2".to_vec())));
