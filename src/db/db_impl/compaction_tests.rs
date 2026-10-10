@@ -1,8 +1,14 @@
-//! Compaction tests that need `DBInner` internals (per-level file counts).
+//! Compaction tests that need `DBInner` internals (per-level file counts, live files).
 
 use super::*;
 
+use crate::env::mem_env::MemEnv;
+use crate::env::{Logger, RandomAccess};
 use crate::options;
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 
 fn files_per_level(db: &DB) -> Vec<usize> {
     let v = db.current();
@@ -156,4 +162,311 @@ fn test_compact_range_deletes_obsolete_files() {
         db.compact_range(b"a", b"z").unwrap();
     }
     assert_eq!(count_files(), num_files);
+}
+
+/// Randomized model check: puts, deletes and snapshots interleaved with compaction, compared
+/// against a `BTreeMap`. In `Inline`/`Manual` mode zero-budget `compact_step` calls park a
+/// compaction mid-merge between steps.
+fn check_against_model(mode: CompactionMode, seed: u64) {
+    use std::collections::BTreeMap;
+    type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+
+    const STEPS: usize = 3000;
+    const KEYS: usize = 150;
+    let key = |i: usize| format!("k{:03}", i).into_bytes();
+
+    let mut opt = small_file_options(mode);
+    opt.write_buffer_size = 2048;
+    let db = DB::open("model", opt).unwrap();
+    let mut rng = seed;
+    let mut next = || {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (rng >> 33) as usize
+    };
+    let mut model = Model::new();
+    let mut snapshots: Vec<(Snapshot, Model)> = vec![];
+    let check_snapshots = |db: &DB, snapshots: &[(Snapshot, Model)]| {
+        for (snapshot, expected) in snapshots {
+            for i in 0..KEYS {
+                assert_eq!(
+                    db.get_at(snapshot, &key(i)).unwrap(),
+                    expected.get(&key(i)).cloned()
+                );
+            }
+        }
+    };
+
+    for step in 0..STEPS {
+        let k = key(next() % KEYS);
+        match next() % 10 {
+            0..=5 => {
+                let v = format!("v{}-{}", step, "x".repeat(next() % 60)).into_bytes();
+                db.put(&k, &v).unwrap();
+                model.insert(k, v);
+            }
+            6..=7 => {
+                db.delete(&k).unwrap();
+                model.remove(&k);
+            }
+            8 if snapshots.len() < 4 => snapshots.push((db.get_snapshot(), model.clone())),
+            8 => {
+                snapshots.remove(next() % snapshots.len());
+            }
+            _ if mode != CompactionMode::Background => {
+                db.compact_step(Duration::ZERO).unwrap();
+            }
+            _ => {}
+        }
+        if step % 500 == 499 {
+            check_snapshots(&db, &snapshots);
+            for i in 0..KEYS {
+                assert_eq!(
+                    db.get(&key(i)),
+                    model.get(&key(i)).cloned(),
+                    "step {}",
+                    step
+                );
+            }
+        }
+    }
+
+    if mode == CompactionMode::Background {
+        db.maybe_compact().unwrap();
+    } else {
+        while db.compact_step(Duration::from_millis(5)).unwrap() {}
+    }
+    check_snapshots(&db, &snapshots);
+    let mut it = db.new_iter().unwrap();
+    let mut contents = Model::new();
+    while let Some((k, v)) = it.next() {
+        contents.insert(k, v);
+    }
+    assert_eq!(contents, model);
+}
+
+#[test]
+fn test_compaction_model_manual_compact_step() {
+    for seed in 1..4 {
+        check_against_model(CompactionMode::Manual, seed);
+    }
+}
+
+#[test]
+fn test_compaction_model_inline_compact_step() {
+    for seed in 1..4 {
+        check_against_model(CompactionMode::Inline, seed);
+    }
+}
+
+#[test]
+fn test_compaction_model_background() {
+    for seed in 1..3 {
+        check_against_model(CompactionMode::Background, seed);
+    }
+}
+
+/// While armed, writes to table files fail once `budget` bytes have been written.
+struct TableWriteFaultEnv {
+    inner: MemEnv,
+    armed: Arc<AtomicBool>,
+    budget: Arc<AtomicUsize>,
+}
+
+struct TableWriteFaultFile {
+    inner: Box<dyn WritableFile + Send + Sync>,
+    armed: Arc<AtomicBool>,
+    budget: Arc<AtomicUsize>,
+}
+
+impl Write for TableWriteFaultFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.armed.load(AtomicOrdering::SeqCst) {
+            let left = self.budget.load(AtomicOrdering::SeqCst);
+            if buf.len() > left {
+                return Err(io::Error::other("injected table write fault"));
+            }
+            self.budget.store(left - buf.len(), AtomicOrdering::SeqCst);
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl WritableFile for TableWriteFaultFile {
+    fn sync(&mut self) -> Result<()> {
+        self.inner.sync()
+    }
+}
+
+impl Env for TableWriteFaultEnv {
+    fn open_sequential_file(&self, p: &Path) -> Result<Box<dyn Read + Send>> {
+        self.inner.open_sequential_file(p)
+    }
+    fn open_random_access_file(&self, p: &Path) -> Result<Box<dyn RandomAccess + Send + Sync>> {
+        self.inner.open_random_access_file(p)
+    }
+    fn open_writable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
+        let f = self.inner.open_writable_file(p)?;
+        if p.extension().is_some_and(|e| e == "ldb") {
+            Ok(Box::new(TableWriteFaultFile {
+                inner: f,
+                armed: self.armed.clone(),
+                budget: self.budget.clone(),
+            }))
+        } else {
+            Ok(f)
+        }
+    }
+    fn open_appendable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
+        self.inner.open_appendable_file(p)
+    }
+    fn exists(&self, p: &Path) -> Result<bool> {
+        self.inner.exists(p)
+    }
+    fn children(&self, p: &Path) -> Result<Vec<PathBuf>> {
+        self.inner.children(p)
+    }
+    fn size_of(&self, p: &Path) -> Result<usize> {
+        self.inner.size_of(p)
+    }
+    fn delete(&self, p: &Path) -> Result<()> {
+        self.inner.delete(p)
+    }
+    fn mkdir(&self, p: &Path) -> Result<()> {
+        self.inner.mkdir(p)
+    }
+    fn rmdir(&self, p: &Path) -> Result<()> {
+        self.inner.rmdir(p)
+    }
+    fn rename(&self, a: &Path, b: &Path) -> Result<()> {
+        self.inner.rename(a, b)
+    }
+    fn lock(&self, p: &Path) -> Result<FileLock> {
+        self.inner.lock(p)
+    }
+    fn unlock(&self, l: FileLock) -> Result<()> {
+        self.inner.unlock(l)
+    }
+    fn new_logger(&self, p: &Path) -> Result<Logger> {
+        self.inner.new_logger(p)
+    }
+    fn micros(&self) -> u64 {
+        self.inner.micros()
+    }
+    fn sleep_for(&self, micros: u32) {
+        self.inner.sleep_for(micros)
+    }
+}
+
+struct FaultyDb {
+    db: DB,
+    env: Arc<dyn Env + Send + Sync>,
+    armed: Arc<AtomicBool>,
+    budget: Arc<AtomicUsize>,
+}
+
+impl FaultyDb {
+    fn open(mode: CompactionMode) -> FaultyDb {
+        let armed = Arc::new(AtomicBool::new(false));
+        let budget = Arc::new(AtomicUsize::new(0));
+        let mut opt = options::for_test();
+        opt.log = None;
+        opt.compaction_mode = mode;
+        opt.max_file_size = 4096;
+        opt.env = Arc::new(TableWriteFaultEnv {
+            inner: MemEnv::new(),
+            armed: armed.clone(),
+            budget: budget.clone(),
+        });
+        FaultyDb {
+            db: DB::open("fault", opt.clone()).unwrap(),
+            env: opt.env,
+            armed,
+            budget,
+        }
+    }
+
+    /// Runs `f` with table writes failing after `budget` bytes.
+    fn with_fault<T>(&self, budget: usize, f: impl FnOnce(&DB) -> T) -> T {
+        self.budget.store(budget, AtomicOrdering::SeqCst);
+        self.armed.store(true, AtomicOrdering::SeqCst);
+        let r = f(&self.db);
+        self.armed.store(false, AtomicOrdering::SeqCst);
+        r
+    }
+
+    fn table_files(&self) -> usize {
+        self.env
+            .children(Path::new("fault"))
+            .unwrap()
+            .iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "ldb"))
+            .count()
+    }
+
+    /// The partial table is gone, no pending-output marker leaked, the error is latched, and all
+    /// previously written data is still readable.
+    fn assert_failed_cleanly(&self, tables_before: usize, keys: std::ops::Range<usize>) {
+        assert_eq!(self.table_files(), tables_before, "partial table leaked");
+        let live = self.db.vset.write().live_files().len();
+        assert_eq!(
+            live,
+            files_per_level(&self.db).iter().sum::<usize>(),
+            "pending output leaked"
+        );
+        assert!(
+            self.db.put(b"later", b"x").is_err(),
+            "writes must fail after a bg error"
+        );
+        for i in keys {
+            assert_eq!(self.db.get(format!("k{:04}", i).as_bytes()), Some(value(i)));
+        }
+    }
+}
+
+/// C++ deletes the outputs of a failed compaction, latches the error and keeps the inputs.
+#[test]
+fn test_compaction_output_write_failure() {
+    for mode in [CompactionMode::Manual, CompactionMode::Background] {
+        let f = FaultyDb::open(mode);
+        for i in 0..400 {
+            f.db.put(format!("k{:04}", i).as_bytes(), &value(i))
+                .unwrap();
+        }
+        f.db.flush().unwrap();
+        f.db.put(b"k0000", b"new").unwrap();
+        f.db.put(b"k0399", b"new").unwrap();
+        f.db.flush().unwrap();
+        let tables_before = f.table_files();
+
+        // Each ~4 KiB output fits in its 8 KiB BufWriter and reaches the file in one write when
+        // it is finished, so 9000 bytes let about two outputs through before the next one fails.
+        let r = f.with_fault(9000, |db| db.compact_range(b"k0000", b"k9999"));
+
+        assert!(r.is_err(), "{:?}", mode);
+        f.assert_failed_cleanly(tables_before, 1..399);
+    }
+}
+
+/// C++ `BuildTable` deletes the partial file of a failed memtable flush and latches the error.
+#[test]
+fn test_memtable_flush_write_failure() {
+    for mode in [CompactionMode::Manual, CompactionMode::Background] {
+        let f = FaultyDb::open(mode);
+        for i in 0..400 {
+            f.db.put(format!("k{:04}", i).as_bytes(), &value(i))
+                .unwrap();
+        }
+        let tables_before = f.table_files();
+
+        let r = f.with_fault(9000, |db| db.flush());
+
+        assert!(r.is_err(), "{:?}", mode);
+        f.assert_failed_cleanly(tables_before, 0..400);
+    }
 }
