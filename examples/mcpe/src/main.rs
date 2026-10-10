@@ -2,7 +2,7 @@ use miniz_oxide::deflate::{compress_to_vec, compress_to_vec_zlib, CompressionLev
 use miniz_oxide::inflate::{decompress_to_vec, decompress_to_vec_zlib};
 use rusty_leveldb::compressor::NoneCompressor;
 use rusty_leveldb::{Compressor, CompressorList, Options, DB};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// A zlib compressor that with zlib wrapper
 ///
@@ -76,14 +76,15 @@ pub fn mcpe_options(compression_level: u8) -> Options {
     list.set_with_id(0, NoneCompressor {});
     list.set_with_id(2, ZlibCompressor::new(compression_level));
     list.set_with_id(4, RawZlibCompressor::new(compression_level));
-    opt.compressor_list = Rc::new(list);
+    opt.compressor_list = Arc::new(list);
 
     // Set compressor
     // Minecraft bedrock may use other id than 4 however default is 4. [Mojang's implementation](https://github.com/reedacartwright/rbedrock/blob/fb32a899da4e15c1aaa0d6de2b459e914e183516/src/leveldb-mcpe/table/table_builder.cc#L152)
     //
-    // There is a bug in this library that you have to open a database with the same compression type as it was written to.
-    // If raw data is smaller than compression, Mojang will use raw data. [Mojang's implementation](https://github.com/reedacartwright/rbedrock/blob/fb32a899da4e15c1aaa0d6de2b459e914e183516/src/leveldb-mcpe/table/table_builder.cc#L155-L165)
-    // There is a small chance that compression id 0 exists, you should use compression id 0 to write it.
+    // `opt.compressor` only selects how new blocks are written. Each block is read with the
+    // compressor its stored id names, so every id a world may contain must stay registered above.
+    // That includes id 0: unless compression shrinks a block by at least 1/8
+    // (`compressed < raw - raw/8`), both Mojang and this library store it raw. [Mojang's implementation](https://github.com/reedacartwright/rbedrock/blob/fb32a899da4e15c1aaa0d6de2b459e914e183516/src/leveldb-mcpe/table/table_builder.cc#L155-L165)
     opt.compressor = 4;
 
     opt
@@ -97,7 +98,7 @@ const COMPRESSION_LEVEL: u8 = CompressionLevel::DefaultLevel as u8;
 
 fn main() {
     let opt = mcpe_options(COMPRESSION_LEVEL);
-    let mut db = DB::open(PATH, opt).unwrap();
+    let db = DB::open(PATH, opt).unwrap();
     db.put(b"~local_player", b"NBT data goes here").unwrap();
     let value = db.get(b"~local_player").unwrap();
     assert_eq!(value, b"NBT data goes here")
