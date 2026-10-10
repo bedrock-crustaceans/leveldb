@@ -139,7 +139,11 @@ impl WriteBatch {
     /// An entry whose (key, sequence number, type) is already in `mt` can only come from a
     /// replayed log that repeats a record. Re-inserting it would change nothing, so it is
     /// skipped; the number of skipped entries is returned.
-    pub fn insert_into_memtable(&self, mut seq: SequenceNumber, mt: &MemTable) -> Result<u32> {
+    pub(crate) fn insert_into_memtable(
+        &self,
+        mut seq: SequenceNumber,
+        mt: &MemTable,
+    ) -> Result<u32> {
         let mut found: u32 = 0;
         let mut duplicates: u32 = 0;
         for entry in self.iter() {

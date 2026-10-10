@@ -39,7 +39,7 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::io::{self, BufWriter};
 use std::mem;
-use std::ops::{Deref, Drop};
+use std::ops::Drop;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::path::PathBuf;
@@ -281,8 +281,7 @@ impl ManualCompaction {
     }
 }
 
-/// The database handle's method set, reached through [`DB`]'s `Deref`; it is never constructed
-/// directly.
+/// The implementation behind [`DB`], whose public methods forward here.
 ///
 /// DBInner holds all of the database's shared state. It is wrapped in an `Arc` (see [`DB`]) so the
 /// long-lived background compaction thread can hold a clone and call back into the same methods the
@@ -363,14 +362,14 @@ pub struct DBInner {
     this: Weak<DBInner>,
 }
 
-/// DB is the public database handle. It owns the shared [`DBInner`] plus the join handle of the
-/// long-lived background compaction thread. `Deref` exposes all of `DBInner`'s `&self` methods
-/// (`put`, `get`, `write`, `compact_range`, ...) directly on `DB`, so the public surface is
-/// unchanged.
+/// A handle to an open database.
 ///
-/// Writes go through `write()`, which is `&self`: callers serialize internally via the writer queue
-/// (`DbCore::writers`) with group commit, so an `Arc<DB>` supports concurrent readers AND writers,
-/// while compaction runs on the background thread.
+/// Every method takes `&self`: writers are serialized internally (with group commit), so an
+/// `Arc<DB>` supports concurrent readers and writers, while compaction runs as configured by
+/// [`Options::compaction_mode`].
+//
+// DB owns the shared `DBInner`, which holds the database state and implements the operations,
+// plus the join handle of the background compaction thread.
 pub struct DB {
     inner: Arc<DBInner>,
     /// The background compaction thread. `None` for bare `DB::new` handles (used only by unit tests
@@ -379,7 +378,9 @@ pub struct DB {
     bg_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
-impl Deref for DB {
+/// Gives the crate's unit tests direct access to `DBInner`'s internals.
+#[cfg(test)]
+impl std::ops::Deref for DB {
     type Target = DBInner;
     fn deref(&self) -> &DBInner {
         &self.inner
@@ -479,6 +480,147 @@ impl DB {
         }
         let released = self.inner.release_lock();
         flushed.and(released)
+    }
+
+    // WRITE //
+
+    /// Adds a single entry. It's a short, non-synchronous form of [`write`](DB::write): the entry
+    /// reaches the OS before this returns, so it survives a process crash, but not necessarily a
+    /// machine crash. Use `write(batch, true)` or call [`flush`](DB::flush) afterwards to make sure
+    /// it is on disk.
+    ///
+    /// Takes `&self`: writes are serialized internally, so an `Arc<DB>` can be written from several
+    /// threads concurrently.
+    pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.inner.put(key, value)
+    }
+
+    /// Deletes a single entry. It has the same durability as [`put`](DB::put).
+    pub fn delete(&self, key: &[u8]) -> Result<()> {
+        self.inner.delete(key)
+    }
+
+    /// Applies a [`WriteBatch`] atomically. With `sync`, the write-ahead log is synced to disk
+    /// before this returns; without it, the write has the durability of [`put`](DB::put).
+    ///
+    /// Concurrent writers are grouped into a single log write (group commit). A malformed batch
+    /// is rejected with `Corruption` before it is queued, so it never reaches the database.
+    pub fn write(&self, batch: WriteBatch, sync: bool) -> Result<()> {
+        self.inner.write(batch, sync)
+    }
+
+    /// Makes sure that all pending changes (e.g. from [`put`](DB::put)) are stored on disk: it
+    /// flushes the write-ahead log and writes the memtable to a level-0 table, waiting until that
+    /// is done.
+    pub fn flush(&self) -> Result<()> {
+        self.inner.flush()
+    }
+
+    // READ //
+
+    /// Reads the latest value for `key`. It is a lossy convenience over
+    /// [`try_get`](DB::try_get): a read error (e.g. a corrupt block) is reported as `None`, like a
+    /// missing key. Use [`try_get`](DB::try_get), [`get_into`](DB::get_into) or
+    /// [`get_at`](DB::get_at) to tell the two apart.
+    #[must_use]
+    pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.inner.get(key)
+    }
+
+    /// Reads the latest value for `key`. Returns `Ok(None)` if the key is not present, and
+    /// `Err(_)` if the read failed (e.g. on a corrupt block).
+    pub fn try_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.inner.try_get(key)
+    }
+
+    /// Reads the value for `key` as of `snapshot`. Returns `Ok(None)` if the key is not present
+    /// at the snapshot, and `Err(_)` if the read failed. A snapshot taken from another database
+    /// handle (including an earlier handle of the same database) is rejected with
+    /// `InvalidArgument`.
+    pub fn get_at(&self, snapshot: &Snapshot, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.inner.get_at(snapshot, key)
+    }
+
+    /// Reads the latest value for `key` into `buf`, returning `Ok(true)` if found, `Ok(false)` if
+    /// not, and `Err(_)` if the read failed. `buf` is cleared first, whatever the outcome, and its
+    /// capacity is reused.
+    pub fn get_into(&self, key: &[u8], buf: &mut Vec<u8>) -> Result<bool> {
+        self.inner.get_into(key, buf)
+    }
+
+    /// Returns the approximate number of bytes of file system space used by keys in each of the
+    /// given `(start, limit)` ranges, one entry per range.
+    ///
+    /// The sizes measure file system space, so if the data compresses by a factor of ten, they
+    /// are a tenth of the data's size. Keys that are only in the memtable are not counted.
+    pub fn get_approximate_sizes(&self, ranges: &[(&[u8], &[u8])]) -> Vec<u64> {
+        self.inner.get_approximate_sizes(ranges)
+    }
+
+    /// Returns the value of a database property, or `None` if there is no property called
+    /// `name`. The properties are LevelDB's:
+    ///
+    /// * `leveldb.num-files-at-level<N>`: the number of table files at level `N` (`0..=6`).
+    /// * `leveldb.stats`: a table with, for each level that has files or has been compacted into,
+    ///   its file count and size, and the time spent compacting into it and the bytes those
+    ///   compactions (including memtable flushes) read and wrote.
+    /// * `leveldb.sstables`: every table file, level by level, with its size and key range.
+    /// * `leveldb.approximate-memory-usage`: the bytes held by the memtables and the block cache.
+    pub fn get_property(&self, name: &str) -> Option<String> {
+        self.inner.get_property(name)
+    }
+
+    // ITERATORS AND SNAPSHOTS //
+
+    /// Returns an iterator over the current state of the database. It does not see changes made
+    /// after its creation.
+    pub fn new_iter(&self) -> Result<DBIterator> {
+        self.inner.new_iter()
+    }
+
+    /// Returns an iterator over the database as of `snapshot`. A snapshot taken from another
+    /// database handle is rejected with `InvalidArgument`.
+    pub fn new_iter_at(&self, snapshot: Snapshot) -> Result<DBIterator> {
+        self.inner.new_iter_at(snapshot)
+    }
+
+    /// Returns a snapshot of the current state, to read the database as it is now with
+    /// [`get_at`](DB::get_at) and [`new_iter_at`](DB::new_iter_at). Compaction keeps every entry
+    /// the snapshot can see until its last clone is dropped.
+    pub fn get_snapshot(&self) -> Snapshot {
+        self.inner.get_snapshot()
+    }
+
+    // COMPACTION //
+
+    /// Compacts the key range `[from, to]`; a `None` bound leaves that end unbounded, so
+    /// `compact_range(None, None)` compacts the whole database. The memtable is flushed first.
+    /// Returns once the compaction is done, whatever the [`CompactionMode`]: in `Background`
+    /// mode the background thread does the work, otherwise the calling thread does.
+    pub fn compact_range(&self, from: Option<&[u8]>, to: Option<&[u8]>) -> Result<()> {
+        self.inner.compact_range(from, to)
+    }
+
+    /// Runs pending compaction work until none is left: it flushes the immutable memtable if
+    /// there is one, then runs level compactions until none is needed. It is the primary way to
+    /// drive compaction in [`CompactionMode::Manual`], and forces a full catch-up in
+    /// [`CompactionMode::Inline`]. In [`CompactionMode::Background`] it waits for the background
+    /// thread to finish that work instead.
+    pub fn maybe_compact(&self) -> Result<()> {
+        self.inner.maybe_compact()
+    }
+
+    /// Does compaction work for roughly `budget` and returns whether more is pending: the
+    /// incremental counterpart of [`maybe_compact`](DB::maybe_compact), for callers that cannot
+    /// block until it is all done (e.g. a game loop) and call this until it returns `false`.
+    ///
+    /// A level compaction that outlives the budget is paused and resumed by the next call. A
+    /// memtable flush or a piece of a [`compact_range`](DB::compact_range) is not split, so a
+    /// call can overrun the budget by one of those. In [`CompactionMode::Background`] it does no
+    /// work itself; it makes sure the background thread is busy and reports whether work is
+    /// outstanding.
+    pub fn compact_step(&self, budget: Duration) -> Result<bool> {
+        self.inner.compact_step(budget)
     }
 }
 
@@ -922,26 +1064,21 @@ impl DBInner {
 impl DBInner {
     // WRITE //
 
-    /// Adds a single entry. It's a short, non-synchronous, form of `write()`: the entry reaches
-    /// the OS before this returns, so it survives a process crash, but not necessarily a machine
-    /// crash. Use `write(batch, true)` or call `flush()` afterwards to make sure it is on disk.
-    ///
-    /// Takes `&self`: writes are serialized internally by the writer queue, so an `Arc<DB>` can be
-    /// written from several threads concurrently.
-    pub fn put(&self, k: &[u8], v: &[u8]) -> Result<()> {
+    /// See [`DB::put`].
+    pub(crate) fn put(&self, k: &[u8], v: &[u8]) -> Result<()> {
         let mut wb = WriteBatch::new();
         wb.put(k, v);
         self.write(wb, false)
     }
 
-    /// Deletes a single entry. It has the same durability as `put()`.
-    pub fn delete(&self, k: &[u8]) -> Result<()> {
+    /// See [`DB::delete`].
+    pub(crate) fn delete(&self, k: &[u8]) -> Result<()> {
         let mut wb = WriteBatch::new();
         wb.delete(k);
         self.write(wb, false)
     }
 
-    /// Writes an entire WriteBatch. `sync` determines whether the write should be flushed to disk.
+    /// See [`DB::write`].
     ///
     /// This is the group-commit path. Every caller enqueues a `Writer` and waits until it is either
     /// finished by an earlier leader or becomes the front of the queue. The front writer runs
@@ -953,7 +1090,7 @@ impl DBInner {
     ///
     /// A malformed batch (see [`WriteBatch::set_contents`]) is rejected with `Corruption` before it
     /// is queued, so it never reaches the WAL or the memtable.
-    pub fn write(&self, batch: WriteBatch, sync: bool) -> Result<()> {
+    pub(crate) fn write(&self, batch: WriteBatch, sync: bool) -> Result<()> {
         batch.validate()?;
         let w = Writer::new(WriterKind::Write { batch, sync });
 
@@ -1242,11 +1379,8 @@ impl DBInner {
         Ok(())
     }
 
-    /// flush makes sure that all pending changes (e.g. from put()) are stored on disk: it flushes
-    /// the WAL buffer AND pushes the current memtable down to an L0 SSTable via the background
-    /// thread, waiting until that flush completes. After `flush()` returns, the memtable is empty
-    /// and its data lives in an L0 table.
-    pub fn flush(&self) -> Result<()> {
+    /// See [`DB::flush`].
+    pub(crate) fn flush(&self) -> Result<()> {
         self.flush_wal()?;
         // Rotate a non-empty memtable into `imm` and let the background thread write it to L0.
         self.force_memtable_compaction()?;
@@ -1370,11 +1504,8 @@ impl DBInner {
         self.do_get(seq, key, &mem, &imm, &current)
     }
 
-    /// get_at reads the value for a given key at or before snapshot. It returns Ok(None) if the
-    /// entry wasn't found, and Err(_) if an error occurred. A snapshot taken from another database
-    /// handle (including an earlier handle of the same database) is rejected with
-    /// `InvalidArgument`.
-    pub fn get_at(&self, snapshot: &Snapshot, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    /// See [`DB::get_at`]. The ownership check and the capture share one hold of the core lock.
+    pub(crate) fn get_at(&self, snapshot: &Snapshot, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let (mem, imm, current) = {
             let core = self.core.lock();
             core.snaps.check_owned(snapshot)?;
@@ -1383,9 +1514,8 @@ impl DBInner {
         self.do_get(snapshot.sequence(), key, &mem, &imm, &current)
     }
 
-    /// try_get reads the latest value for `key`. It returns Ok(None) if the key is not present,
-    /// and Err(_) if the read failed (e.g. on a corrupt block).
-    pub fn try_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    /// See [`DB::try_get`].
+    pub(crate) fn try_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let (seq, mem, imm, current) = {
             let core = self.core.lock();
             // last_seq is read under the core lock so it is consistent with the captured mem/imm.
@@ -1396,20 +1526,14 @@ impl DBInner {
         self.do_get(seq, key, &mem, &imm, &current)
     }
 
-    /// get reads the latest value for `key`. It is a lossy convenience over `try_get`: a read
-    /// error (e.g. a corrupt block) is reported as `None`, like a missing key. Use `try_get`,
-    /// `get_into` or `get_at` to tell the two apart.
+    /// See [`DB::get`].
     #[must_use]
-    pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         self.try_get(key).unwrap_or_default()
     }
 
-    /// get_into reads the value for a given key into the provided buffer, returning Ok(true) if
-    /// found, Ok(false) if not found, and Err(_) on I/O or corruption errors. It reuses the
-    /// caller's buffer (clearing it and keeping its capacity) instead of returning a freshly
-    /// allocated Vec; the lookup itself still allocates internally for now. The buffer is cleared
-    /// whatever the outcome, so it is empty after a miss or an error.
-    pub fn get_into(&self, key: &[u8], buf: &mut Vec<u8>) -> Result<bool> {
+    /// See [`DB::get_into`]. The lookup itself still allocates internally for now.
+    pub(crate) fn get_into(&self, key: &[u8], buf: &mut Vec<u8>) -> Result<bool> {
         buf.clear();
         let (seq, mem, imm, current) = {
             let core = self.core.lock();
@@ -1430,14 +1554,8 @@ impl DBInner {
 impl DBInner {
     // SIZES //
 
-    /// get_approximate_sizes returns the approximate number of bytes of file system space used
-    /// by keys in each of the given ranges. The result vector has one entry per input range.
-    ///
-    /// Note that the returned sizes measure file system space usage, so if the user data
-    /// compresses by a factor of ten, the returned sizes will be one-tenth the size of the
-    /// corresponding user data size. Also, the sizes only reflect on-disk SSTable data; keys
-    /// that exist solely in the memtable will not contribute to the returned sizes.
-    pub fn get_approximate_sizes(&self, ranges: &[(&[u8], &[u8])]) -> Vec<u64> {
+    /// See [`DB::get_approximate_sizes`].
+    pub(crate) fn get_approximate_sizes(&self, ranges: &[(&[u8], &[u8])]) -> Vec<u64> {
         // Tables are opened without the VersionSet or Version lock; `current` keeps their files
         // alive meanwhile.
         let current = self.current();
@@ -1458,16 +1576,8 @@ impl DBInner {
 impl DBInner {
     // PROPERTIES //
 
-    /// get_property returns the value of a database property, or `None` if there is no property
-    /// called `name`. The properties are LevelDB's:
-    ///
-    /// * `leveldb.num-files-at-level<N>`: the number of table files at level `N` (`0..=6`).
-    /// * `leveldb.stats`: a table with, for each level that has files or has been compacted into,
-    ///   its file count and size, and the time spent compacting into it and the bytes those
-    ///   compactions (including memtable flushes) read and wrote.
-    /// * `leveldb.sstables`: every table file, level by level, with its size and key range.
-    /// * `leveldb.approximate-memory-usage`: the bytes held by the memtables and the block cache.
-    pub fn get_property(&self, name: &str) -> Option<String> {
+    /// See [`DB::get_property`].
+    pub(crate) fn get_property(&self, name: &str) -> Option<String> {
         let name = name.strip_prefix("leveldb.")?;
         if let Some(level) = name.strip_prefix("num-files-at-level") {
             let level = parse_level(level)?;
@@ -1530,19 +1640,16 @@ fn parse_level(digits: &str) -> Option<Level> {
 impl DBInner {
     // ITERATOR //
 
-    /// new_iter returns a DBIterator over the current state of the database. The iterator will not
-    /// return elements added to the database after its creation.
-    pub fn new_iter(&self) -> Result<DBIterator> {
+    /// See [`DB::new_iter`].
+    pub(crate) fn new_iter(&self) -> Result<DBIterator> {
         let snapshot = self.get_snapshot();
         self.new_iter_at(snapshot)
     }
 
-    /// new_iter_at returns a DBIterator at the supplied snapshot. The memtable/immutable-memtable
-    /// iterators and the current version are captured together under one brief core lock, so the
-    /// iterator sees a coherent view even while writers run concurrently (newly-inserted keys may or
-    /// may not appear). A snapshot taken from another database handle is rejected with
-    /// `InvalidArgument`.
-    pub fn new_iter_at(&self, ss: Snapshot) -> Result<DBIterator> {
+    /// See [`DB::new_iter_at`]. The memtable/immutable-memtable iterators and the current version
+    /// are captured together under one brief core lock, so the iterator sees a coherent view even
+    /// while writers run concurrently (newly-inserted keys may or may not appear).
+    pub(crate) fn new_iter_at(&self, ss: Snapshot) -> Result<DBIterator> {
         self.core.lock().snaps.check_owned(&ss)?;
         let (merge, version) = self.merge_iterators()?;
         Ok(DBIterator::new(
@@ -1589,9 +1696,8 @@ impl DBInner {
 impl DBInner {
     // SNAPSHOTS //
 
-    /// Returns a snapshot at the current state. It can be used to retrieve entries from the
-    /// database as they were at an earlier point in time.
-    pub fn get_snapshot(&self) -> Snapshot {
+    /// See [`DB::get_snapshot`].
+    pub(crate) fn get_snapshot(&self) -> Snapshot {
         let mut core = self.core.lock();
         // last_seq under the core lock is consistent with concurrent writers' visibility.
         let seq = self.vset.read().last_seq;
@@ -1608,7 +1714,7 @@ impl DBInner {
     /// record_read_sample charges a read sample for `k` and, if that marks a seek-compaction
     /// candidate, schedules a background compaction. In Inline/Manual mode the candidate is left
     /// marked for the next foreground compaction driver.
-    pub fn record_read_sample(&self, k: InternalKey<'_>) {
+    pub(crate) fn record_read_sample(&self, k: InternalKey<'_>) {
         let current = self.current();
         let candidate = current.read().sample_read(k);
         if let Some((file, level)) = candidate {
@@ -2168,9 +2274,7 @@ impl DBInner {
         }
     }
 
-    /// compact_range triggers an immediate compaction on the key range [from; to]. A `None` bound
-    /// leaves that end of the range unbounded, so `compact_range(None, None)` compacts the whole
-    /// database. Repeatedly calling this without actually adding new keys is not useful.
+    /// See [`DB::compact_range`].
     ///
     /// The memtable is rotated via the writer-queue barrier, then a manual-compaction request is
     /// serviced -- flushing the frozen memtable to L0 first, then compacting the requested range
@@ -2179,7 +2283,7 @@ impl DBInner {
     /// driven INLINE on the calling thread (under the driver lease), reusing the same
     /// `background_compaction` per-round code the thread uses. Either way file numbers are
     /// allocated in the same order.
-    pub fn compact_range(&self, from: Option<&[u8]>, to: Option<&[u8]>) -> Result<()> {
+    pub(crate) fn compact_range(&self, from: Option<&[u8]>, to: Option<&[u8]>) -> Result<()> {
         // The deepest level overlapping the range is the compaction target; it is not itself
         // pushed further down.
         let mut last_level = Level::ZERO;
@@ -2297,19 +2401,8 @@ impl DBInner {
         result
     }
 
-    /// maybe_compact runs pending compaction work to quiescence: it flushes the immutable memtable
-    /// if present, then runs automatic level compactions until none are needed. It is the primary
-    /// way to drive compaction in `Manual` mode (where nothing compacts automatically), and is also
-    /// useful in `Inline` mode to force a full catch-up.
-    ///
-    /// Semantics per mode:
-    ///   * `Inline` / `Manual`: runs the work INLINE on the calling thread (the main use), reusing
-    ///     the same per-round driver the background thread uses, under the single-driver lease.
-    ///   * `Background`: does NOT run inline (that would race the background thread's version
-    ///     installs). Instead it triggers a schedule and WAITS on the existing `bg_cv` machinery
-    ///     until the database is quiescent (nothing scheduled, no `imm`, no manual request pending,
-    ///     and no further compaction needed).
-    pub fn maybe_compact(&self) -> Result<()> {
+    /// See [`DB::maybe_compact`].
+    pub(crate) fn maybe_compact(&self) -> Result<()> {
         if self.opt.compaction_mode != CompactionMode::Background {
             let core = self.core.lock();
             let core = self.drive_compactions_to_quiescence(core);
@@ -2336,20 +2429,10 @@ impl DBInner {
         }
     }
 
-    /// compact_step does compaction work for roughly `budget` and returns whether more is still
-    /// pending. It is the incremental counterpart of `maybe_compact`: callers that cannot afford to
-    /// block until quiescence (e.g. a single-threaded game loop) can call it repeatedly until it
-    /// returns `false`. An automatic level compaction that outlives the budget is paused mid-merge
-    /// and resumed by the next call; every other driver (`maybe_compact`, `compact_range`, the
-    /// write path) finishes a paused compaction before picking new work. A memtable flush or a
-    /// manual range piece is not split, so a single call can overrun the budget by one of those.
-    /// The core lock is released across all file I/O, as on the background thread.
-    ///
-    /// Semantics per mode:
-    ///   * `Inline` / `Manual`: runs the work INLINE on the calling thread under the driver lease.
-    ///   * `Background`: never runs inline; it only makes sure the background thread is scheduled
-    ///     and reports whether work is outstanding.
-    pub fn compact_step(&self, budget: Duration) -> Result<bool> {
+    /// See [`DB::compact_step`]. A paused compaction is finished by every other driver
+    /// (`maybe_compact`, `compact_range`, the write path) before it picks new work. The core lock
+    /// is released across all file I/O, as on the background thread.
+    pub(crate) fn compact_step(&self, budget: Duration) -> Result<bool> {
         let mut core = self.core.lock();
         if self.opt.compaction_mode == CompactionMode::Background {
             core.check_usable()?;

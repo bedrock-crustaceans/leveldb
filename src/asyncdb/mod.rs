@@ -102,7 +102,7 @@ impl AsyncDB {
     /// Reads the latest value for `key`; see [`DB::try_get`]. A read error is returned, not
     /// reported as `None`.
     ///
-    /// [`DB::try_get`]: crate::DBInner::try_get
+    /// [`DB::try_get`]: crate::DB::try_get
     pub async fn get(&self, key: Vec<u8>) -> Result<Option<Vec<u8>>> {
         let db = self.db_handle();
         self.offload(move || db.try_get(&key)).await?

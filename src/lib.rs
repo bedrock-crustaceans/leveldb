@@ -71,15 +71,6 @@
 //! db.compact_range(None, None).unwrap();
 //! println!("{}", db.get_property("leveldb.stats").unwrap());
 //! ```
-//!
-//! [`DB::get`]: DBInner::get
-//! [`DB::try_get`]: DBInner::try_get
-//! [`DB::get_into`]: DBInner::get_into
-//! [`DB::get_at`]: DBInner::get_at
-//! [`DB::maybe_compact`]: DBInner::maybe_compact
-//! [`DB::compact_step`]: DBInner::compact_step
-//! [`DB::compact_range`]: DBInner::compact_range
-//! [`DB::get_property`]: DBInner::get_property
 
 #![allow(dead_code)]
 
@@ -144,7 +135,7 @@ pub use asyncdb::agnostic::AsyncDB;
 pub use asyncdb::async_std::AsyncDB;
 #[cfg(feature = "asyncdb-tokio")]
 pub use asyncdb::tokio::AsyncDB;
-pub use db::db_impl::{destroy_db, repair_db, DBInner, DB};
+pub use db::db_impl::{destroy_db, repair_db, DB};
 pub use db::db_iter::DBIterator;
 pub use db::snapshot::Snapshot;
 pub use db::write_batch::WriteBatch;

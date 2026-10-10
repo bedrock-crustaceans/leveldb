@@ -62,7 +62,7 @@ pub struct DBIterator {
 }
 
 impl DBIterator {
-    pub fn new(
+    pub(crate) fn new(
         cmp: Arc<dyn Cmp + Send + Sync>,
         db: Weak<DBInner>,
         iter: MergingIter,

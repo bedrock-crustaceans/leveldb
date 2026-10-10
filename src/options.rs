@@ -57,10 +57,10 @@ pub enum CompactionMode {
     /// compact periodically to keep L0 in check; [`DB::get_property`] with
     /// `"leveldb.num-files-at-level0"` reports how many files it holds.
     ///
-    /// [`DB::compact_range`]: crate::DBInner::compact_range
-    /// [`DB::maybe_compact`]: crate::DBInner::maybe_compact
-    /// [`DB::compact_step`]: crate::DBInner::compact_step
-    /// [`DB::get_property`]: crate::DBInner::get_property
+    /// [`DB::compact_range`]: crate::DB::compact_range
+    /// [`DB::maybe_compact`]: crate::DB::maybe_compact
+    /// [`DB::compact_step`]: crate::DB::compact_step
+    /// [`DB::get_property`]: crate::DB::get_property
     Manual,
 }
 
