@@ -194,6 +194,15 @@ pub enum FileType {
     InfoLog,
 }
 
+/// Parses a file number consisting solely of ASCII digits. Unlike `from_str_radix`, a leading
+/// sign is rejected, so a foreign file like `+7.log` is not mistaken for a DB file.
+fn parse_file_number(s: &str) -> Option<FileNum> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
 pub fn parse_file_name<P: AsRef<Path>>(ff: P) -> Result<(FileNum, FileType)> {
     let Some(f) = ff.as_ref().to_str() else {
         return err(StatusCode::InvalidArgument, "file name is not valid UTF-8");
@@ -206,7 +215,7 @@ pub fn parse_file_name<P: AsRef<Path>>(ff: P) -> Result<(FileNum, FileType)> {
         return Ok((0, FileType::InfoLog));
     } else if f.starts_with("MANIFEST-") {
         if let Some(ix) = f.find('-') {
-            if let Ok(num) = FileNum::from_str_radix(&f[ix + 1..], 10) {
+            if let Some(num) = parse_file_number(&f[ix + 1..]) {
                 return Ok((num, FileType::Descriptor));
             }
             return err(
@@ -217,7 +226,7 @@ pub fn parse_file_name<P: AsRef<Path>>(ff: P) -> Result<(FileNum, FileType)> {
         return err(StatusCode::InvalidArgument, "manifest file has no dash");
     } else if let Some(ix) = f.find('.') {
         // 00012345.log 00123.sst ...
-        if let Ok(num) = FileNum::from_str_radix(&f[0..ix], 10) {
+        if let Some(num) = parse_file_number(&f[0..ix]) {
             let typ = match &f[ix + 1..] {
                 "log" => FileType::Log,
                 "sst" | "ldb" => FileType::Table,
@@ -296,10 +305,10 @@ mod tests {
         //  - "" (empty) and "100" and "100." are rejected via the generic "unknown file type" /
         //    no-dot-found path.
         //  - "MANIFEST-" (empty number) and "MANIFEST-3x" (trailing garbage) are rejected because
-        //    `FileNum::from_str_radix` fails on empty/non-numeric input.
+        //    file numbers must be non-empty runs of ASCII digits.
         //  - "18446744073709551616.log" (2^64, one past u64::MAX) and
         //    "184467440737095516150.log" (overflows even more) are rejected because
-        //    `from_str_radix` fails to fit them in a u64.
+        //    they do not fit in a u64.
         let errors = [
             "",
             "foo",
@@ -336,5 +345,19 @@ mod tests {
 
         assert!(parse_file_name(OsStr::from_bytes(b"caf\xe9.txt")).is_err());
         assert!(parse_file_name(OsStr::from_bytes(b"00012\xff.log")).is_err());
+    }
+
+    #[test]
+    fn test_types_parse_file_name_rejects_signed_numbers() {
+        for f in [
+            "+7.log",
+            "+5.ldb",
+            "+5.sst",
+            "+1.dbtmp",
+            "MANIFEST-+3",
+            "-1.log",
+        ] {
+            assert!(parse_file_name(f).is_err(), "expected error for {f:?}");
+        }
     }
 }
