@@ -260,7 +260,7 @@ impl VersionSet {
             prev_log_num: None,
 
             current: v,
-            compaction_ptrs: Default::default(),
+            compaction_ptrs: PerLevel::default(),
             live_versions: vec![initial],
             pending_outputs: HashSet::new(),
             manifest: Manifest::Unopened,
@@ -849,17 +849,20 @@ impl VersionSet {
                 }
 
                 assert!(matches!(self.manifest, Manifest::Unopened));
-                let s = self
+                match self
                     .opt
                     .env
-                    .open_appendable_file(Path::new(current_manifest_path));
-                if let Ok(f) = s {
-                    log!(self.opt.log, "reusing manifest {:?}", current_manifest_path);
-                    self.manifest = Manifest::Open(LogWriter::new_with_off(f, size));
-                    self.manifest_num = num;
-                    return true;
-                } else {
-                    log!(self.opt.log, "reuse_manifest: {}", s.err().unwrap());
+                    .open_appendable_file(Path::new(current_manifest_path))
+                {
+                    Ok(f) => {
+                        log!(self.opt.log, "reusing manifest {:?}", current_manifest_path);
+                        self.manifest = Manifest::Open(LogWriter::new_with_off(f, size));
+                        self.manifest_num = num;
+                        return true;
+                    }
+                    Err(e) => {
+                        log!(self.opt.log, "reuse_manifest: {}", e);
+                    }
                 }
             }
         }
@@ -906,7 +909,7 @@ pub fn make_input_iterator(
                     Ok(tbl) => iters.push(Box::new(tbl.iter())),
                     Err(e) => {
                         return Err(
-                            e.annotate(format!("error opening compaction input table {}", f_num))
+                            e.annotate(format!("error opening compaction input table {f_num}"))
                         );
                     }
                 }
@@ -935,8 +938,8 @@ struct Builder {
 impl Builder {
     fn new() -> Builder {
         Builder {
-            deleted: Default::default(),
-            added: Default::default(),
+            deleted: PerLevel::default(),
+            added: PerLevel::default(),
         }
     }
 
@@ -947,17 +950,17 @@ impl Builder {
         edit: &VersionEdit,
         compaction_ptrs: &mut PerLevel<Option<InternalKeyBuf>>,
     ) {
-        for c in edit.compaction_ptrs.iter() {
+        for c in &edit.compaction_ptrs {
             compaction_ptrs[c.level] = Some(c.key.clone());
         }
-        for &(level, num) in edit.deleted.iter() {
+        for &(level, num) in &edit.deleted {
             self.deleted[level].push(num);
         }
-        for (level, f) in edit.new_files.iter() {
+        for (level, f) in &edit.new_files {
             // Remove this file from the list of deleted files.
             self.deleted[*level] = self.deleted[*level]
                 .iter()
-                .filter_map(|d| if *d != f.num { Some(*d) } else { None })
+                .filter_map(|d| if *d == f.num { None } else { Some(*d) })
                 .collect();
             self.added[*level].push(Arc::new(FileMetaData::from(f.clone())));
         }
@@ -1040,7 +1043,7 @@ impl Builder {
 pub const FIRST_MANIFEST: FileNum = FileNum::new(1).unwrap();
 
 fn manifest_name(file_num: FileNum) -> PathBuf {
-    Path::new(&format!("MANIFEST-{:06}", file_num)).to_owned()
+    Path::new(&format!("MANIFEST-{file_num:06}")).to_owned()
 }
 
 pub fn manifest_file_name<P: AsRef<Path>>(dbname: P, file_num: FileNum) -> PathBuf {
@@ -1048,11 +1051,11 @@ pub fn manifest_file_name<P: AsRef<Path>>(dbname: P, file_num: FileNum) -> PathB
 }
 
 fn temp_file_name<P: AsRef<Path>>(dbname: P, file_num: FileNum) -> PathBuf {
-    dbname.as_ref().join(format!("{:06}.dbtmp", file_num))
+    dbname.as_ref().join(format!("{file_num:06}.dbtmp"))
 }
 
 fn current_file_name<P: AsRef<Path>>(dbname: P) -> PathBuf {
-    dbname.as_ref().join("CURRENT").to_owned()
+    dbname.as_ref().join("CURRENT")
 }
 
 pub fn read_current_file(env: &dyn Env, dbname: &Path) -> Result<String> {
@@ -1106,7 +1109,7 @@ pub fn set_current_file<P: AsRef<Path>>(
 
 /// Sorts the list of files by the smallest keys of the files.
 fn sort_files_by_smallest(cmp: &InternalKeyCmp, files: &mut [FileMetaHandle]) {
-    files.sort_by(|a, b| cmp.compare(&a.smallest, &b.smallest))
+    files.sort_by(|a, b| cmp.compare(&a.smallest, &b.smallest));
 }
 
 /// Merges and collects the items from two sorted iterators.
@@ -1184,7 +1187,7 @@ fn find_largest_key(icmp: &InternalKeyCmp, files: &[FileMetaHandle]) -> Option<I
         match largest {
             None => largest = Some(f.largest.clone()),
             Some(ref l) if icmp.compare(&f.largest, l) == Ordering::Greater => {
-                largest = Some(f.largest.clone())
+                largest = Some(f.largest.clone());
             }
             _ => {}
         }
@@ -1230,19 +1233,13 @@ fn add_boundary_inputs(
     level_files: &[FileMetaHandle],
     compaction_files: &mut Vec<FileMetaHandle>,
 ) {
-    let mut largest_key = match find_largest_key(icmp, compaction_files) {
-        None => return,
-        Some(k) => k,
+    let Some(mut largest_key) = find_largest_key(icmp, compaction_files) else {
+        return;
     };
 
-    loop {
-        match find_smallest_boundary_file(icmp, level_files, &largest_key) {
-            Some(boundary) => {
-                largest_key = boundary.largest.clone();
-                compaction_files.push(boundary);
-            }
-            None => break,
-        }
+    while let Some(boundary) = find_smallest_boundary_file(icmp, level_files, &largest_key) {
+        largest_key = boundary.largest.clone();
+        compaction_files.push(boundary);
     }
 }
 
@@ -1330,11 +1327,11 @@ mod tests {
     fn version_set_with(opt: &Options, files: Vec<(usize, FileMetaHandle)>) -> VersionSet {
         let cache = Arc::new(TableCache::new(
             "db",
-            options::sanitized(&opt),
+            options::sanitized(opt),
             Arc::new(Cache::new(128)),
             100,
         ));
-        let mut vs = VersionSet::new("db", options::sanitized(&opt), cache.clone());
+        let mut vs = VersionSet::new("db", options::sanitized(opt), cache.clone());
         let mut v = Version::new(cache, opt);
         for (level, f) in files {
             v.files[Level::of(level)].push(f);
@@ -1448,7 +1445,7 @@ mod tests {
         let v2 = vec![1, 3, 5, 7];
         assert_eq!(
             vec![1, 2, 3, 4, 5, 6, 7, 8, 10],
-            merge_iters(v1.into_iter(), v2.into_iter(), |a, b| a.cmp(b))
+            merge_iters(v1.into_iter(), v2.into_iter(), Ord::cmp)
         );
     }
 
@@ -1494,7 +1491,7 @@ mod tests {
         );
 
         let mut b = Builder::new();
-        let mut ptrs: PerLevel<Option<InternalKeyBuf>> = Default::default();
+        let mut ptrs: PerLevel<Option<InternalKeyBuf>> = PerLevel::default();
         b.apply(&ve, &mut ptrs);
 
         assert_eq!(
@@ -1675,18 +1672,18 @@ mod tests {
             self.inner.micros()
         }
         fn sleep_for(&self, d: std::time::Duration) {
-            self.inner.sleep_for(d)
+            self.inner.sleep_for(d);
         }
     }
 
     fn new_version_set(opt: &Options) -> VersionSet {
         let cache = TableCache::new(
             "db",
-            options::sanitized(&opt),
+            options::sanitized(opt),
             Arc::new(Cache::new(128)),
             100,
         );
-        VersionSet::new("db", options::sanitized(&opt), Arc::new(cache))
+        VersionSet::new("db", options::sanitized(opt), Arc::new(cache))
     }
 
     /// Returns a `VersionSet` whose install of a fresh MANIFEST failed in the directory sync after
@@ -2200,7 +2197,7 @@ mod tests {
 
             // L0 compaction referencing a table number that has no backing file.
             let missing = FileMetaData {
-                num: FileNum::of(424242),
+                num: FileNum::of(424_242),
                 size: 10,
                 smallest: LookupKey::new(b"aaa", SequenceNumber::of(1))
                     .internal_key()

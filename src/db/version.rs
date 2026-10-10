@@ -9,7 +9,7 @@ use crate::util::key_types::{
 use crate::util::types::{FileMetaData, FileNum, LdbIterator, Level, PerLevel, SequenceNumber};
 
 use std::cmp::Ordering;
-use std::default::Default;
+use std::fmt::Write as _;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::Arc;
 
@@ -49,7 +49,7 @@ impl Version {
             table_cache: cache,
             user_cmp: opt.cmp.clone(),
             max_file_size: opt.max_file_size,
-            files: Default::default(),
+            files: PerLevel::default(),
             file_to_compact: None,
             size_compaction: None,
         }
@@ -83,7 +83,7 @@ impl Version {
 
     /// Returns the files overlapping `key` in each level.
     fn get_overlapping(&self, key: &InternalKey) -> PerLevel<Vec<FileMetaHandle>> {
-        let mut levels: PerLevel<Vec<FileMetaHandle>> = Default::default();
+        let mut levels: PerLevel<Vec<FileMetaHandle>> = PerLevel::default();
         let ikey = key;
         let ukey = key.user_key();
         let icmp = InternalKeyCmp(self.user_cmp.clone());
@@ -139,15 +139,18 @@ impl Version {
     pub fn debug_string(&self) -> String {
         let mut acc = String::new();
         for (level, files) in self.files.iter_levels() {
-            acc.push_str(&format!("--- level {level} ---\n"));
+            // Writing to a `String` cannot fail.
+            writeln!(acc, "--- level {level} ---").unwrap();
             for f in files {
-                acc.push_str(&format!(
-                    " {}:{}[{} .. {}]\n",
+                writeln!(
+                    acc,
+                    " {}:{}[{} .. {}]",
                     f.num,
                     f.size,
                     debug_internal_key(&f.smallest),
                     debug_internal_key(&f.largest)
-                ));
+                )
+                .unwrap();
             }
         }
         acc
@@ -158,6 +161,8 @@ impl Version {
         min: &(impl AsRef<UserKey> + ?Sized),
         max: &(impl AsRef<UserKey> + ?Sized),
     ) -> Level {
+        const MAX_MEM_COMPACT_LEVEL: Level = Level::new(2).unwrap();
+
         let (min, max) = (min.as_ref(), max.as_ref());
         let mut level = Level::ZERO;
         if !self.overlap_in_level(level, Some(min), Some(max)) {
@@ -166,7 +171,6 @@ impl Version {
             let start = LookupKey::new(min, SequenceNumber::MAX);
             let limit = LookupKey::new_full(max, SequenceNumber::ZERO, ValueType::TypeDeletion);
 
-            const MAX_MEM_COMPACT_LEVEL: Level = Level::new(2).unwrap();
             while level < MAX_MEM_COMPACT_LEVEL {
                 let Some(next) = level.next() else {
                     break;
@@ -306,6 +310,46 @@ impl Version {
         begin: Option<&InternalKey>,
         end: Option<&InternalKey>,
     ) -> Vec<FileMetaHandle> {
+        // the actual search happens in this inner function. This is done to enhance the control
+        // flow. It takes the smallest and largest user keys and returns a new pair of user keys if
+        // the search range should be expanded, or a list of overlapping files.
+        fn do_search(
+            myself: &Version,
+            level: Level,
+            ubegin: Option<UserKeyBuf>,
+            uend: Option<UserKeyBuf>,
+        ) -> DoSearchResult {
+            let mut inputs = vec![];
+            for f in &myself.files[level] {
+                let (fsmallest, flargest) = (f.smallest.user_key(), f.largest.user_key());
+                // Skip files that are not overlapping.
+                let block_before_current = ubegin.as_ref().is_some_and(|b| {
+                    myself.user_cmp.cmp(flargest.as_bytes(), b.as_bytes()) == Ordering::Less
+                });
+                let block_after_current = uend.as_ref().is_some_and(|e| {
+                    myself.user_cmp.cmp(fsmallest.as_bytes(), e.as_bytes()) == Ordering::Greater
+                });
+                if block_before_current || block_after_current {
+                    continue;
+                }
+                inputs.push(f.clone());
+                // In level 0, files may overlap each other. Check if the new file begins before
+                // ubegin or ends after uend, and expand the range, if so. Then, restart the search.
+                if level == Level::ZERO {
+                    if ubegin.as_ref().is_some_and(|b| {
+                        myself.user_cmp.cmp(fsmallest.as_bytes(), b.as_bytes()) == Ordering::Less
+                    }) {
+                        return DoSearchResult(Some((Some(fsmallest.to_owned()), uend)), inputs);
+                    } else if uend.as_ref().is_some_and(|e| {
+                        myself.user_cmp.cmp(flargest.as_bytes(), e.as_bytes()) == Ordering::Greater
+                    }) {
+                        return DoSearchResult(Some((ubegin, Some(flargest.to_owned()))), inputs);
+                    }
+                }
+            }
+            DoSearchResult(None, inputs)
+        }
+
         let (mut ubegin, mut uend) = (
             begin.map(|k| k.user_key().to_owned()),
             end.map(|k| k.user_key().to_owned()),
@@ -319,57 +363,6 @@ impl Version {
                 }
                 DoSearchResult(None, result) => return result,
             }
-        }
-
-        // the actual search happens in this inner function. This is done to enhance the control
-        // flow. It takes the smallest and largest user keys and returns a new pair of user keys if
-        // the search range should be expanded, or a list of overlapping files.
-        fn do_search(
-            myself: &Version,
-            level: Level,
-            ubegin: Option<UserKeyBuf>,
-            uend: Option<UserKeyBuf>,
-        ) -> DoSearchResult {
-            let mut inputs = vec![];
-            for f in myself.files[level].iter() {
-                let (fsmallest, flargest) = (f.smallest.user_key(), f.largest.user_key());
-                // Skip files that are not overlapping.
-                let block_before_current = ubegin.as_ref().is_some_and(|b| {
-                    myself.user_cmp.cmp(flargest.as_bytes(), b.as_bytes()) == Ordering::Less
-                });
-                let block_after_current = uend.as_ref().is_some_and(|e| {
-                    myself.user_cmp.cmp(fsmallest.as_bytes(), e.as_bytes()) == Ordering::Greater
-                });
-                let is_overlapping = !(block_before_current || block_after_current);
-                if is_overlapping {
-                    inputs.push(f.clone());
-                    // In level 0, files may overlap each other. Check if the new file begins
-                    // before ubegin or ends after uend, and expand the range, if so. Then, restart
-                    // the search.
-                    if level == Level::ZERO {
-                        if ubegin.as_ref().is_some_and(|b| {
-                            myself.user_cmp.cmp(fsmallest.as_bytes(), b.as_bytes())
-                                == Ordering::Less
-                        }) {
-                            return DoSearchResult(
-                                Some((Some(fsmallest.to_owned()), uend)),
-                                inputs,
-                            );
-                        } else if uend.as_ref().is_some_and(|e| {
-                            myself.user_cmp.cmp(flargest.as_bytes(), e.as_bytes())
-                                == Ordering::Greater
-                        }) {
-                            return DoSearchResult(
-                                Some((ubegin, Some(flargest.to_owned()))),
-                                inputs,
-                            );
-                        }
-                    }
-                } else {
-                    continue;
-                }
-            }
-            DoSearchResult(None, inputs)
         }
     }
 
@@ -429,10 +422,8 @@ impl VersionTables {
                     if level > Level::ZERO {
                         break;
                     }
-                } else {
-                    if let Ok(tbl) = self.table_cache.get_table(f.num) {
-                        offset += tbl.approx_offset_of(key.as_bytes());
-                    }
+                } else if let Ok(tbl) = self.table_cache.get_table(f.num) {
+                    offset += tbl.approx_offset_of(key.as_bytes());
                 }
             }
         }
@@ -803,7 +794,7 @@ fn key_is_before_file(cmp: &InternalKeyCmp, key: Option<&UserKey>, f: &FileMetaH
 fn find_file(cmp: &InternalKeyCmp, files: &[FileMetaHandle], key: &InternalKey) -> Option<usize> {
     let (mut left, mut right) = (0, files.len());
     while left < right {
-        let mid = (left + right) / 2;
+        let mid = usize::midpoint(left, right);
         if cmp.compare(&files[mid].largest, key) == Ordering::Less {
             left = mid + 1;
         } else {
@@ -883,7 +874,7 @@ pub mod testutil {
     ) -> FileMetaData {
         FileMetaData {
             allowed_seeks: AtomicUsize::new(10),
-            size: 163840,
+            size: 163_840,
             num: FileNum::of(num),
             smallest: LookupKey::new(smallest, SequenceNumber::of(smallestix))
                 .internal_key()
@@ -918,19 +909,19 @@ pub mod testutil {
             .collect();
 
         let mut tbl = TableBuilder::new(options::for_test(), dst);
-        for i in 0..contents.len() {
-            tbl.add(&keys[i], contents[i].1).unwrap();
-            seq += 1;
+        for (key, &(_, value, _)) in keys.iter().zip(contents) {
+            tbl.add(key, value).unwrap();
         }
 
         Arc::new(FileMetaData {
             size: tbl.finish().unwrap(),
+            // `seq` is now one past the last key's sequence number.
             ..file_meta(
                 num,
                 contents[0].0,
                 startseq,
                 contents[contents.len() - 1].0,
-                startseq + (contents.len() - 1) as u64,
+                seq - 1,
             )
         })
     }
@@ -1179,7 +1170,7 @@ mod tests {
         LdbIteratorIter::wrap(&mut miter).fold(
             init.internal_key().as_bytes().to_vec(),
             |b, (k, _)| {
-                assert!(cmp.cmp(&b, &k) == Ordering::Less);
+                assert_eq!(cmp.cmp(&b, &k), Ordering::Less);
                 k
             },
         );
@@ -1220,8 +1211,11 @@ mod tests {
 
     #[test]
     fn test_version_get_simple() {
+        /// A user key, the sequence number to read it at, and the expected result.
+        type Case<'a> = (&'a [u8], u64, Result<Option<Vec<u8>>>);
+
         let v = make_version().0;
-        let cases: &[(&[u8], u64, Result<Option<Vec<u8>>>)] = &[
+        let cases: &[Case] = &[
             (b"aaa", 1, Ok(None)),
             (b"aaa", 100, Ok(Some("val1".as_bytes().to_vec()))),
             (b"aaa", 21, Ok(Some("val0".as_bytes().to_vec()))),
@@ -1240,13 +1234,13 @@ mod tests {
             (b"gbb", 100, Ok(None)),
         ];
 
-        cases.iter().for_each(|c| {
+        for c in cases {
             match v.get(LookupKey::new(c.0, SequenceNumber::of(c.1)).internal_key()) {
                 Ok((Some(val), _)) => assert_eq!(c.2.as_ref().unwrap().as_ref().unwrap(), &val),
                 Ok((None, _)) => assert!(c.2.as_ref().unwrap().as_ref().is_none()),
                 Err(_) => assert!(c.2.is_err()),
             }
-        });
+        }
     }
 
     /// A table entry whose key does not parse is corruption, as in LevelDB: it used to read as a
@@ -1378,13 +1372,11 @@ mod tests {
     fn test_version_pick_memtable_output_level() {
         let v = make_version().0;
 
-        for c in [
+        for c in &[
             ("000".as_bytes(), "abc".as_bytes(), 0),
             ("gab".as_bytes(), "hhh".as_bytes(), 1),
             ("000".as_bytes(), "111".as_bytes(), 2),
-        ]
-        .iter()
-        {
+        ] {
             assert_eq!(c.2, v.pick_memtable_output_level(c.0, c.1).as_usize());
         }
     }
@@ -1412,7 +1404,7 @@ mod tests {
     #[test]
     fn test_version_empty_user_key_is_not_unbounded() {
         let (mut v, _) = make_version();
-        v.files = Default::default();
+        v.files = PerLevel::default();
         v.files[Level::ZERO] = vec![new_file(10, b"m", 1, b"z", 1)];
         v.files[Level::of(1)] = vec![new_file(11, b"m", 1, b"z", 1)];
         let begin = LookupKey::new(b"", SequenceNumber::MAX);

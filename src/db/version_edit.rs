@@ -40,20 +40,20 @@ fn tag_to_enum(t: u32) -> Option<EditTag> {
 
 /// Reports a malformed `VersionEdit` record, mirroring C++ `Status::Corruption("VersionEdit", ..)`.
 fn corruption<T>(msg: &str) -> Result<T> {
-    err(StatusCode::Corruption, &format!("VersionEdit: {}", msg))
+    err(StatusCode::Corruption, &format!("VersionEdit: {msg}"))
 }
 
 fn read_varint<VI: VarInt>(reader: &mut &[u8], field: &str) -> Result<VI> {
     reader
         .read_varint()
-        .or_else(|_| corruption(&format!("Couldn't read {}", field)))
+        .or_else(|_| corruption(&format!("Couldn't read {field}")))
 }
 
 /// Reads a file number, which may not be 0.
 fn read_file_num(reader: &mut &[u8], field: &str) -> Result<FileNum> {
     match FileNum::new(read_varint(reader, field)?) {
         Some(num) => Ok(num),
-        None => corruption(&format!("{} is 0", field)),
+        None => corruption(&format!("{field} is 0")),
     }
 }
 
@@ -65,7 +65,7 @@ fn read_log_num(reader: &mut &[u8], field: &str) -> Result<Option<FileNum>> {
 fn read_length_prefixed(reader: &mut &[u8], field: &str) -> Result<Vec<u8>> {
     let len: usize = read_varint(reader, field)?;
     if len > reader.len() {
-        return corruption(&format!("Length of {} exceeds input", field));
+        return corruption(&format!("Length of {field} exceeds input"));
     }
     let (data, rest) = reader.split_at(len);
     *reader = rest;
@@ -76,7 +76,7 @@ fn read_length_prefixed(reader: &mut &[u8], field: &str) -> Result<Vec<u8>> {
 fn read_internal_key(reader: &mut &[u8], field: &str) -> Result<InternalKeyBuf> {
     let key = read_length_prefixed(reader, field)?;
     if key.len() < 8 {
-        return corruption(&format!("Internal key {} too short", field));
+        return corruption(&format!("Internal key {field} too short"));
     }
     Ok(InternalKeyBuf::from_vec(key))
 }
@@ -86,7 +86,7 @@ impl Level {
         let level = read_varint(reader, "level")?;
         match Level::new(level) {
             Some(level) => Ok(level),
-            None => corruption(&format!("Level {} out of range", level)),
+            None => corruption(&format!("Level {level} out of range")),
         }
     }
 }
@@ -96,7 +96,11 @@ pub struct VersionEdit {
     comparator: Option<String>,
     // The outer `Option` is whether the edit records the field at all; the WAL numbers it records
     // may be none (0 in the MANIFEST), e.g. in a new database's first edit.
+    // Both levels carry meaning; an enum in their place would only rename `Option`'s variants and
+    // lose `flatten`.
+    #[allow(clippy::option_option)]
     pub log_number: Option<Option<FileNum>>,
+    #[allow(clippy::option_option)] // As for `log_number`.
     pub prev_log_number: Option<Option<FileNum>>,
     pub next_file_number: Option<FileNum>,
     pub last_seq: Option<SequenceNumber>,
@@ -122,7 +126,7 @@ impl VersionEdit {
     }
 
     pub fn add_file(&mut self, level: Level, file: NewFile) {
-        self.new_files.push((level, file))
+        self.new_files.push((level, file));
     }
 
     pub fn delete_file(&mut self, level: Level, file_num: FileNum) {
@@ -130,7 +134,7 @@ impl VersionEdit {
     }
 
     pub fn set_comparator_name(&mut self, name: &str) {
-        self.comparator = Some(name.to_string())
+        self.comparator = Some(name.to_string());
     }
 
     /// Returns the comparator name recorded in this edit, if any. Used by
@@ -141,7 +145,7 @@ impl VersionEdit {
     }
 
     pub fn set_log_num(&mut self, num: Option<FileNum>) {
-        self.log_number = Some(num)
+        self.log_number = Some(num);
     }
 
     pub fn set_prev_log_num(&mut self, num: Option<FileNum>) {
@@ -149,18 +153,18 @@ impl VersionEdit {
     }
 
     pub fn set_last_seq(&mut self, num: SequenceNumber) {
-        self.last_seq = Some(num)
+        self.last_seq = Some(num);
     }
 
     pub fn set_next_file(&mut self, num: FileNum) {
-        self.next_file_number = Some(num)
+        self.next_file_number = Some(num);
     }
 
     pub fn set_compact_pointer(&mut self, level: Level, key: &InternalKey) {
         self.compaction_ptrs.push(CompactionPointer {
             level,
             key: key.to_owned(),
-        })
+        });
     }
 
     /// Encode this `VersionEdit` into a buffer.
@@ -196,20 +200,20 @@ impl VersionEdit {
             buf.write_varint(ls.get()).unwrap();
         }
 
-        for cptr in self.compaction_ptrs.iter() {
+        for cptr in &self.compaction_ptrs {
             buf.write_varint(EditTag::CompactPointer as u32).unwrap();
             buf.write_varint(cptr.level.as_usize()).unwrap();
             buf.write_varint(cptr.key.len()).unwrap();
             buf.write_all(cptr.key.as_bytes()).unwrap();
         }
 
-        for df in self.deleted.iter() {
+        for df in &self.deleted {
             buf.write_varint(EditTag::DeletedFile as u32).unwrap();
             buf.write_varint(df.0.as_usize()).unwrap();
             buf.write_varint(df.1.get()).unwrap();
         }
 
-        for nf in self.new_files.iter() {
+        for nf in &self.new_files {
             buf.write_varint(EditTag::NewFile as u32).unwrap();
             buf.write_varint(nf.0.as_usize()).unwrap();
             buf.write_varint(nf.1.num.get()).unwrap();
@@ -231,7 +235,7 @@ impl VersionEdit {
         while !reader.is_empty() {
             let tag = read_varint(&mut reader, "tag")?;
             let Some(tag) = tag_to_enum(tag) else {
-                return corruption(&format!("Invalid tag number {}", tag));
+                return corruption(&format!("Invalid tag number {tag}"));
             };
             match tag {
                 EditTag::Comparator => {
@@ -253,7 +257,7 @@ impl VersionEdit {
                 EditTag::LastSequence => {
                     let ls = read_varint(&mut reader, "last sequence")?;
                     let Some(ls) = SequenceNumber::new(ls) else {
-                        return corruption(&format!("Last sequence {} out of range", ls));
+                        return corruption(&format!("Last sequence {ls} out of range"));
                     };
                     ve.last_seq = Some(ls);
                 }
@@ -419,20 +423,21 @@ mod tests {
         }
 
         let mut edit = VersionEdit::new();
-        for i in 0..4u64 {
+        for level in 0..4u8 {
+            let i = u64::from(level);
             test_encode_decode(&edit);
             edit.add_file(
                 Level::of(3),
                 NewFile {
                     num: FileNum::of(K_BIG + 300 + i),
-                    size: (K_BIG + 400 + i) as usize,
+                    size: usize::try_from(K_BIG + 400 + i).expect("a 64-bit usize"),
                     smallest: ikey("foo", K_BIG + 500 + i, ValueType::TypeValue),
                     largest: ikey("zoo", K_BIG + 600 + i, ValueType::TypeDeletion),
                 },
             );
             edit.delete_file(Level::of(4), FileNum::of(K_BIG + 700 + i));
             edit.set_compact_pointer(
-                Level::of(i as usize),
+                Level::of(usize::from(level)),
                 &ikey("x", K_BIG + 900 + i, ValueType::TypeValue),
             );
         }
@@ -553,7 +558,7 @@ mod tests {
             let e = VersionEdit::decode_from(record)
                 .err()
                 .expect("decode must fail");
-            assert_eq!(e.code, StatusCode::Corruption, "record {:?}", record);
+            assert_eq!(e.code, StatusCode::Corruption, "record {record:?}");
         }
     }
 
@@ -594,7 +599,7 @@ mod tests {
         let mut encoded = ve.encode();
         // The one-byte tag is followed by the level.
         assert_eq!(0, encoded[1]);
-        encoded[1] = NUM_LEVELS as u8;
+        encoded[1] = u8::try_from(NUM_LEVELS).unwrap();
         encoded
     }
 
