@@ -429,6 +429,64 @@ mod tests {
         test_encode_decode(&edit);
     }
 
+    /// The exact MANIFEST bytes of a fixed edit, so that refactoring the edit types cannot change
+    /// the on-disk encoding unnoticed.
+    #[test]
+    fn test_version_edit_golden_encoding() {
+        use std::sync::atomic::AtomicUsize;
+
+        let mut ve = VersionEdit::new();
+        ve.set_comparator_name("leveldb.BytewiseComparator");
+        ve.set_log_num(11);
+        ve.set_prev_log_num(7);
+        ve.set_next_file(300);
+        ve.set_last_seq(1 << 40);
+        ve.set_compact_pointer(2, LookupKey::new(b"ptr", 99).internal_key());
+        ve.add_file(
+            0,
+            FileMetaData {
+                allowed_seeks: AtomicUsize::new(0),
+                num: 21,
+                size: 4096,
+                smallest: LookupKey::new(b"a", 5).internal_key().to_vec(),
+                largest: LookupKey::new(b"m", 6).internal_key().to_vec(),
+            },
+        );
+        ve.add_file(
+            3,
+            FileMetaData {
+                allowed_seeks: AtomicUsize::new(0),
+                num: 200,
+                size: 70000,
+                smallest: LookupKey::new(b"n", 1).internal_key().to_vec(),
+                largest: LookupKey::new(b"zz", 2).internal_key().to_vec(),
+            },
+        );
+
+        #[rustfmt::skip]
+        let expected: &[u8] = &[
+            // Comparator.
+            1, 26, 108, 101, 118, 101, 108, 100, 98, 46, 66, 121, 116, 101, 119, 105, 115, 101,
+            67, 111, 109, 112, 97, 114, 97, 116, 111, 114,
+            // Log number, prev log number, next file number, last sequence.
+            2, 11,
+            9, 7,
+            3, 172, 2,
+            4, 128, 128, 128, 128, 128, 32,
+            // Compaction pointer at level 2.
+            5, 2, 11, 112, 116, 114, 1, 99, 0, 0, 0, 0, 0, 0,
+            // New file 21 at level 0.
+            7, 0, 21, 128, 32,
+            9, 97, 1, 5, 0, 0, 0, 0, 0, 0,
+            9, 109, 1, 6, 0, 0, 0, 0, 0, 0,
+            // New file 200 at level 3.
+            7, 3, 200, 1, 240, 162, 4,
+            9, 110, 1, 1, 0, 0, 0, 0, 0, 0,
+            10, 122, 122, 1, 2, 0, 0, 0, 0, 0, 0,
+        ];
+        assert_eq!(expected, ve.encode().as_slice());
+    }
+
     #[test]
     fn test_version_edit_decode_rejects_truncated_tag() {
         // 0x80 is a varint continuation byte with nothing following it.
