@@ -14,13 +14,20 @@
 //!   * `CanAppend()` is always true for `MemEnv` (it implements
 //!     `open_appendable_file`), so the C++ "skip if !CanAppend" guards are
 //!     dropped.
+//!
+//! Every recovery_test.cc case is ported. The tests after them cover WAL
+//! replay edge cases and `repair_db`, which has no C++ test suite.
+
+mod support;
 
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use rusty_leveldb::env::{Env, FileLock, Logger, RandomAccess, WritableFile};
-use rusty_leveldb::{CompactionMode, MemEnv, Options, Result, StatusCode, WriteBatch, DB};
+use rusty_leveldb::env::Env;
+use rusty_leveldb::{repair_db, CompactionMode, MemEnv, Options, StatusCode, WriteBatch, DB};
+use support::SpecialEnv;
 
 const DBNAME: &str = "recovery_test";
 
@@ -553,87 +560,6 @@ fn manifest_missing() {
     assert!(res.is_err(), "open must fail when MANIFEST is missing");
 }
 
-/// An Env whose sequential reads of WAL files fail after the first `readable` bytes.
-struct FailingLogReadEnv {
-    inner: Arc<MemEnv>,
-    readable: usize,
-}
-
-struct FailingReader {
-    inner: Box<dyn Read + Send>,
-    readable: usize,
-}
-
-impl Read for FailingReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.readable == 0 {
-            return Err(std::io::Error::other("injected read error"));
-        }
-        let len = buf.len().min(self.readable);
-        let n = self.inner.read(&mut buf[..len])?;
-        self.readable -= n;
-        Ok(n)
-    }
-}
-
-impl Env for FailingLogReadEnv {
-    fn open_sequential_file(&self, p: &Path) -> Result<Box<dyn Read + Send>> {
-        let f = self.inner.open_sequential_file(p)?;
-        if p.extension().is_some_and(|ext| ext == "log") {
-            return Ok(Box::new(FailingReader {
-                inner: f,
-                readable: self.readable,
-            }));
-        }
-        Ok(f)
-    }
-    fn open_random_access_file(&self, p: &Path) -> Result<Box<dyn RandomAccess + Send + Sync>> {
-        self.inner.open_random_access_file(p)
-    }
-    fn open_writable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
-        self.inner.open_writable_file(p)
-    }
-    fn open_appendable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
-        self.inner.open_appendable_file(p)
-    }
-    fn exists(&self, p: &Path) -> Result<bool> {
-        self.inner.exists(p)
-    }
-    fn children(&self, p: &Path) -> Result<Vec<PathBuf>> {
-        self.inner.children(p)
-    }
-    fn size_of(&self, p: &Path) -> Result<usize> {
-        self.inner.size_of(p)
-    }
-    fn delete(&self, p: &Path) -> Result<()> {
-        self.inner.delete(p)
-    }
-    fn mkdir(&self, p: &Path) -> Result<()> {
-        self.inner.mkdir(p)
-    }
-    fn rmdir(&self, p: &Path) -> Result<()> {
-        self.inner.rmdir(p)
-    }
-    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
-        self.inner.rename(from, to)
-    }
-    fn lock(&self, p: &Path) -> Result<FileLock> {
-        self.inner.lock(p)
-    }
-    fn unlock(&self, l: FileLock) -> Result<()> {
-        self.inner.unlock(l)
-    }
-    fn new_logger(&self, p: &Path) -> Result<Logger> {
-        self.inner.new_logger(p)
-    }
-    fn micros(&self) -> u64 {
-        self.inner.micros()
-    }
-    fn sleep_for(&self, micros: u32) {
-        self.inner.sleep_for(micros)
-    }
-}
-
 // A WAL that can't be read must fail the open: replaying only its readable prefix would flush
 // that prefix to a table and then delete the log, losing the rest for good.
 #[test]
@@ -645,15 +571,14 @@ fn wal_read_error_fails_open() {
     }
     h.close();
 
-    let failing = Options {
-        env: Arc::new(FailingLogReadEnv {
-            inner: h.env.clone(),
-            readable: 1000,
-        }),
+    let failing = SpecialEnv::new(h.env.clone());
+    failing.faults.log_read_limit.store(1000, Ordering::SeqCst);
+    let opts = Options {
+        env: Arc::new(failing),
         reuse_logs: false,
         ..base_options(h.env.clone())
     };
-    match DB::open(DBNAME, failing) {
+    match DB::open(DBNAME, opts) {
         Ok(_) => panic!("open must fail when the WAL can't be read"),
         Err(err) => assert_eq!(err.code, StatusCode::IOError, "{err}"),
     }
@@ -666,4 +591,95 @@ fn wal_read_error_fails_open() {
             "key{i:04}"
         );
     }
+}
+
+// --- repair_db (not in recovery_test.cc) --------------------------------------
+
+fn write_file(env: &MemEnv, name: &str, contents: &[u8]) {
+    let mut f = env
+        .open_writable_file(&Path::new(DBNAME).join(name))
+        .unwrap();
+    f.write_all(contents).unwrap();
+    f.flush().unwrap();
+}
+
+/// Logs are converted in log-number order whatever order the directory lists them in, so the
+/// table made from an older log never shadows a newer log's value.
+#[test]
+fn repair_converts_logs_in_number_order() {
+    let mut h = Harness::new();
+    h.close();
+    for n in files_with_ext(&h.env, "log") {
+        h.env
+            .delete(&Path::new(DBNAME).join(format!("{:06}.log", n)))
+            .unwrap();
+    }
+    for i in 0..10u64 {
+        let value = format!("v{i}");
+        write_log_file(
+            &h.env,
+            100 + i,
+            &[put_batch(10 + i, b"k", value.as_bytes())],
+        );
+    }
+
+    let reversed = SpecialEnv::new(h.env.clone());
+    reversed
+        .faults
+        .reverse_children
+        .store(true, Ordering::SeqCst);
+    let opts = Options {
+        env: Arc::new(reversed),
+        ..base_options(h.env.clone())
+    };
+    repair_db(DBNAME, opts).unwrap();
+
+    h.open();
+    assert_eq!(h.get(b"k"), b"v9");
+}
+
+/// Files named like database files but holding garbage are skipped, not fatal.
+#[test]
+fn repair_ignores_garbage_files() {
+    let mut h = Harness::new();
+    for i in 0..50 {
+        h.put(format!("k{i:03}").as_bytes(), b"v");
+    }
+    h.compact_memtable();
+    h.put(b"inlog", b"v");
+    h.close();
+
+    write_file(&h.env, "000500.ldb", b"");
+    write_file(
+        &h.env,
+        "000501.ldb",
+        b"garbage garbage garbage garbage garbage",
+    );
+    write_file(&h.env, "000502.log", b"\x00\x01\x02garbage");
+    write_file(&h.env, "000503.sst", &[0xff; 4096]);
+    write_file(&h.env, "MANIFEST-000999", b"not a manifest");
+    repair_db(DBNAME, base_options(h.env.clone())).unwrap();
+
+    h.open();
+    for i in 0..50 {
+        assert_eq!(h.get(format!("k{i:03}").as_bytes()), b"v", "k{i:03}");
+    }
+    assert_eq!(h.get(b"inlog"), b"v");
+}
+
+/// A deletion still only in the log hides the value the tables hold for its key.
+#[test]
+fn repair_applies_logged_deletions_to_tables() {
+    let mut h = Harness::new();
+    h.put(b"a", b"1");
+    h.put(b"b", b"2");
+    h.compact_memtable();
+    h.db.as_ref().unwrap().delete(b"a").unwrap();
+    h.close();
+
+    repair_db(DBNAME, base_options(h.env.clone())).unwrap();
+
+    h.open();
+    assert_eq!(h.get(b"a"), b"NOT_FOUND");
+    assert_eq!(h.get(b"b"), b"2");
 }

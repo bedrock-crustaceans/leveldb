@@ -3,10 +3,11 @@
 //! Corrupts on-disk files (WAL, table, MANIFEST) through the public `Env` and
 //! verifies the DB's degradation / recovery behavior.
 //!
+//! Every corruption_test.cc case is ported.
+//!
 //! Adaptation notes:
-//!   * The C++ fixture uses `test::ErrorEnv` (fault injection on writable
-//!     files). RecoverWriteError is ported in `tests/db_test.rs` alongside its
-//!     fault-injecting env; NewFileErrorDuringWrite is NOT ported.
+//!   * The C++ fixture's `test::ErrorEnv` is `support::SpecialEnv`, whose
+//!     `writable_file_error` flag fails the creation of writable files.
 //!   * `Property("leveldb.num-files-at-level N")` -> `get_property`.
 //!   * C++ reads skip block checksums by default (`ReadOptions`), compactions
 //!     included unless `paranoid_checks` is set; ours verify them unless
@@ -20,12 +21,16 @@
 //!   * `TEST_CompactMemTable` -> flush()+maybe_compact(); `TEST_CompactRange`
 //!     over a level -> `compact_range` over the full key range.
 
+mod support;
+
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use rusty_leveldb::env::Env;
-use rusty_leveldb::{CompactionMode, LdbIterator, MemEnv, Options, StatusCode, DB};
+use rusty_leveldb::{CompactionMode, LdbIterator, MemEnv, Options, StatusCode, WriteBatch, DB};
+use support::SpecialEnv;
 
 const VALUE_SIZE: usize = 1000;
 const DBNAME: &str = "corruption_test";
@@ -56,7 +61,7 @@ enum FileType {
     Descriptor,
 }
 
-fn base_options(env: Arc<MemEnv>) -> Options {
+fn base_options(env: Arc<SpecialEnv>) -> Options {
     Options {
         env,
         create_if_missing: true,
@@ -68,14 +73,14 @@ fn base_options(env: Arc<MemEnv>) -> Options {
 }
 
 struct Corrupter {
-    env: Arc<MemEnv>,
+    env: Arc<SpecialEnv>,
     db: Option<DB>,
     opts: Options,
 }
 
 impl Corrupter {
     fn new() -> Corrupter {
-        let env = Arc::new(MemEnv::new());
+        let env = Arc::new(SpecialEnv::new(Arc::new(MemEnv::new())));
         let opts = base_options(env.clone());
         let db = DB::open(DBNAME, opts.clone()).unwrap();
         Corrupter {
@@ -265,6 +270,38 @@ fn recovery() {
     // The 64 records in the first two log blocks are lost; exactly 36 survive
     // -- our WAL recovery matches the C++ Check(36, 36) precisely.
     c.check(36, 36);
+}
+
+#[test]
+fn recover_write_error() {
+    let mut c = Corrupter::new();
+    c.env
+        .faults
+        .writable_file_error
+        .store(true, Ordering::SeqCst);
+    assert!(c.try_reopen().is_err());
+}
+
+#[test]
+fn new_file_error_during_write() {
+    let mut c = Corrupter::new();
+    let faults = c.env.faults.clone();
+    // Do enough writing to force minor compaction.
+    faults.writable_file_error.store(true, Ordering::SeqCst);
+    let num = 3 + Options::default().write_buffer_size / VALUE_SIZE;
+    let mut status = Ok(());
+    for _ in 0..num {
+        let mut batch = WriteBatch::default();
+        batch.put(b"a", &value(100));
+        status = c.db.as_ref().unwrap().write(batch, false);
+        if status.is_err() {
+            break;
+        }
+    }
+    assert!(status.is_err());
+    assert!(faults.num_writable_file_errors.load(Ordering::SeqCst) >= 1);
+    faults.writable_file_error.store(false, Ordering::SeqCst);
+    c.reopen();
 }
 
 #[test]
@@ -523,6 +560,17 @@ fn try_next_reports_the_read_error() {
     assert!(0 < n && n < 100, "{n} entries before the error");
     assert_eq!(err.code, StatusCode::Corruption, "{err}");
     assert_eq!(iter.try_next().unwrap_err(), err);
+}
+
+#[test]
+fn table_file_index_data() {
+    let mut c = Corrupter::new();
+    c.build(10000); // Enough to build multiple tables.
+    c.compact_mem();
+
+    c.corrupt(FileType::Table, -2000, 500);
+    c.reopen();
+    c.check(5000, 9999);
 }
 
 #[test]
