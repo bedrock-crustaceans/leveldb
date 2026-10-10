@@ -52,10 +52,7 @@ impl Logger {
         // Convert days since 1970-01-01 to (year, month, day).
         let (year, month, day) = days_to_ymd(days);
 
-        format!(
-            "{:04}/{:02}/{:02}-{:02}:{:02}:{:02}.{:06} ",
-            year, month, day, hour, min, sec, micros
-        )
+        format!("{year:04}/{month:02}/{day:02}-{hour:02}:{min:02}:{sec:02}.{micros:06} ")
     }
 }
 
@@ -65,10 +62,10 @@ impl Logger {
 fn days_to_ymd(days: u64) -> (u64, u64, u64) {
     // Shift epoch from 1970-01-01 to 0000-03-01 so that leap-day falls at the
     // end of the cycle.
-    let z = days + 719468;
-    let era = z / 146097;
-    let doe = z - era * 146097; // day of era [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // year of era [0, 399]
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097; // day of era [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // year of era [0, 399]
     let y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // day of year [0, 365]
     let mp = (5 * doy + 2) / 153; // [0, 11]
@@ -85,6 +82,7 @@ impl fmt::Debug for Logger {
 }
 
 /// Returns a logger that writes to standard error.
+#[must_use]
 pub fn stderr() -> Logger {
     Logger::new(io::stderr())
 }

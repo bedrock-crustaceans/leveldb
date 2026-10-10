@@ -69,6 +69,9 @@ pub enum CompactionMode {
 
 /// Options contains general parameters for a LevelDB instance. Most of the names are
 /// self-explanatory; the defaults are defined in the `Default` implementation.
+// The flags mirror LevelDB's options one to one, and the fields are public: turning them into
+// enums or a bitflags type would break every user that sets them.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone)]
 pub struct Options {
     pub cmp: Arc<dyn Cmp + Send + Sync>,
@@ -162,6 +165,7 @@ impl Options {
     /// Returns options that make a database exist purely in memory instead of being stored on
     /// disk, with every other option at its default. This is useful for testing or ephemeral
     /// databases. Each call returns a separate in-memory file system.
+    #[must_use]
     pub fn in_memory() -> Options {
         Options {
             env: Arc::new(MemEnv::new()),
@@ -177,6 +181,7 @@ impl Options {
     /// let opt = Options::default().with_compressor::<SnappyCompressor>();
     /// assert_eq!(opt.compressor, Some(SnappyCompressor::ID));
     /// ```
+    #[must_use]
     pub fn with_compressor<C>(mut self) -> Options
     where
         C: Compressor + CompressorId + Default + 'static,
@@ -239,7 +244,8 @@ impl fmt::Debug for Options {
 pub struct CompressorList([Option<Arc<dyn Compressor>>; 256]);
 
 impl CompressorList {
-    /// Create a **Empty** compressor list
+    /// Creates an empty list, in which only id 0 (uncompressed) resolves.
+    #[must_use]
     pub fn new() -> Self {
         const INIT: Option<Arc<dyn Compressor>> = None;
         Self([INIT; 256])
@@ -265,6 +271,7 @@ impl CompressorList {
     }
 
     /// Whether a compressor is registered under `id`.
+    #[must_use]
     pub fn contains(&self, id: NonZeroU8) -> bool {
         self.0[id.get() as usize].is_some()
     }
@@ -272,6 +279,10 @@ impl CompressorList {
     /// Returns the compressor for the compression type `id` stored with a block. Id 0 always
     /// resolves to [`compressor::NoneCompressor`]: as in LevelDB, it marks uncompressed blocks,
     /// which every table may contain (its filter block and any block that doesn't compress well).
+    ///
+    /// # Errors
+    ///
+    /// Returns a `NotSupported` error if no compressor is registered under a nonzero `id`.
     pub fn get(&self, id: u8) -> Result<&dyn Compressor> {
         if id == NO_COMPRESSION {
             return Ok(&compressor::NoneCompressor);
@@ -279,7 +290,7 @@ impl CompressorList {
         self.0[id as usize].as_deref().ok_or_else(|| {
             Status::new(
                 StatusCode::NotSupported,
-                &format!("invalid compression id `{}`", id),
+                &format!("invalid compression id `{id}`"),
             )
         })
     }
@@ -310,6 +321,7 @@ impl fmt::Debug for CompressorList {
 }
 
 /// Same as [`Options::in_memory`].
+#[must_use]
 pub fn in_memory() -> Options {
     Options::in_memory()
 }
@@ -349,16 +361,16 @@ impl Deref for SanitizedOptions {
     }
 }
 
-/// Rejects options that cannot work, so the failure surfaces up front instead of on a later
-/// flush, and clips options that would otherwise break the DB, like LevelDB's `SanitizeOptions`.
-/// Unlike LevelDB, the size options (`write_buffer_size`, `max_file_size`, `block_size`) are left
-/// untouched: small values work (tests rely on them), and tuning them is the caller's business.
 /// Unwraps `sanitize_options(opt.clone())`; for tests.
 #[cfg(test)]
 pub(crate) fn sanitized(opt: &Options) -> SanitizedOptions {
     sanitize_options(opt.clone()).unwrap()
 }
 
+/// Rejects options that cannot work, so the failure surfaces up front instead of on a later
+/// flush, and clips options that would otherwise break the DB, like LevelDB's `SanitizeOptions`.
+/// Unlike LevelDB, the size options (`write_buffer_size`, `max_file_size`, `block_size`) are left
+/// untouched: small values work (tests rely on them), and tuning them is the caller's business.
 pub(crate) fn sanitize_options(mut opt: Options) -> Result<SanitizedOptions> {
     if let Some(id) = opt
         .compressor
@@ -366,7 +378,7 @@ pub(crate) fn sanitize_options(mut opt: Options) -> Result<SanitizedOptions> {
     {
         return Err(Status::new(
             StatusCode::InvalidArgument,
-            &format!("compressor id {} is not registered in compressor_list", id),
+            &format!("compressor id {id} is not registered in compressor_list"),
         ));
     }
     opt.max_open_files = opt
@@ -390,7 +402,7 @@ mod tests {
         );
 
         let opt = Options::in_memory();
-        let debug = format!("{:?}", opt);
+        let debug = format!("{opt:?}");
         assert!(
             debug.starts_with("Options { cmp: \"leveldb.BytewiseComparator\""),
             "{debug}"
@@ -402,10 +414,10 @@ mod tests {
         assert!(debug.contains("compaction_mode: Background"), "{debug}");
 
         let db = crate::DB::open("debug", opt).unwrap();
-        assert!(format!("{:?}", db).starts_with("DB { path: \"debug\""));
+        assert!(format!("{db:?}").starts_with("DB { path: \"debug\""));
         let snapshot = db.get_snapshot();
-        assert_eq!(format!("{:?}", snapshot), "Snapshot { sequence: 0 }");
+        assert_eq!(format!("{snapshot:?}"), "Snapshot { sequence: 0 }");
         let iter = db.new_iter().unwrap();
-        assert!(format!("{:?}", iter).starts_with("DBIterator { snapshot: Snapshot"));
+        assert!(format!("{iter:?}").starts_with("DBIterator { snapshot: Snapshot"));
     }
 }

@@ -5,8 +5,8 @@ use crate::util::types::{share, SequenceNumber, Shared};
 
 use std::sync::Arc;
 
-/// An InnerSnapshot is shared by several Snapshots. This enables cloning snapshots, and a snapshot
-/// is released once the last instance is dropped.
+/// An `InnerSnapshot` is shared by several `Snapshot`s. This enables cloning snapshots, and a
+/// snapshot is released once the last instance is dropped.
 #[derive(Clone)]
 struct InnerSnapshot {
     seq: SequenceNumber,
@@ -27,6 +27,8 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// The sequence number of the last write the snapshot sees.
+    #[must_use]
     pub fn sequence(&self) -> SequenceNumber {
         self.inner.seq
     }

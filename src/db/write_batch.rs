@@ -1,11 +1,10 @@
 use crate::db::memtable::MemTable;
-use crate::integer_encoding::{FixedInt, VarInt, VarIntWriter};
+use crate::integer_encoding::{FixedInt, VarInt};
 use crate::util::error::{err, Result, StatusCode};
 use crate::util::key_types::ValueType;
 use crate::util::types::SequenceNumber;
 
 use std::fmt;
-use std::io::Write;
 
 const SEQNUM_OFFSET: usize = 0;
 const COUNT_OFFSET: usize = 8;
@@ -34,6 +33,7 @@ pub enum BatchOp<'a> {
 
 impl WriteBatch {
     /// Returns an empty batch.
+    #[must_use]
     pub fn new() -> WriteBatch {
         let mut v = Vec::with_capacity(128);
         v.resize(HEADER_SIZE, 0);
@@ -42,9 +42,12 @@ impl WriteBatch {
     }
 
     /// Parses a serialized batch, such as one returned by [`as_bytes`](WriteBatch::as_bytes).
-    /// Fails with `Corruption` unless `bytes` holds a header and exactly as many well-formed
-    /// records as the header's count. The header's sequence number is kept, but
-    /// [`DB::write`](crate::DB::write) replaces it.
+    /// The header's sequence number is kept, but [`DB::write`](crate::DB::write) replaces it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `Corruption` error unless `bytes` holds a header and exactly as many
+    /// well-formed records as the header's count.
     pub fn from_bytes(bytes: &[u8]) -> Result<WriteBatch> {
         let mut batch = WriteBatch::new();
         batch.set_contents(bytes)?;
@@ -53,11 +56,12 @@ impl WriteBatch {
     }
 
     /// Returns the batch's serialized form (see [`WriteBatch`]).
+    #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.entries
     }
 
-    /// Initializes a WriteBatch with a serialized WriteBatch.
+    /// Initializes a `WriteBatch` with a serialized `WriteBatch`.
     ///
     /// Contents too short to hold the 12-byte header are rejected with `Corruption` and leave the
     /// batch unchanged. The records themselves are not checked here, so recovery can replay a
@@ -72,43 +76,35 @@ impl WriteBatch {
         Ok(())
     }
 
-    /// Adds an entry to a WriteBatch, to be added to the database.
-    #[allow(unused_assignments)]
+    /// Adds an entry to a `WriteBatch`, to be added to the database.
     pub fn put(&mut self, k: &[u8], v: &[u8]) {
-        self.entries
-            .write_all(&[ValueType::TypeValue as u8])
-            .unwrap();
-        self.entries.write_varint(k.len()).unwrap();
-        self.entries.write_all(k).unwrap();
-        self.entries.write_varint(v.len()).unwrap();
-        self.entries.write_all(v).unwrap();
+        self.entries.push(ValueType::TypeValue as u8);
+        push_length_prefixed(&mut self.entries, k);
+        push_length_prefixed(&mut self.entries, v);
 
         let c = self.count();
         self.set_count(c + 1);
     }
 
     /// Marks an entry to be deleted from the database.
-    #[allow(unused_assignments)]
     pub fn delete(&mut self, k: &[u8]) {
-        self.entries
-            .write_all(&[ValueType::TypeDeletion as u8])
-            .unwrap();
-        self.entries.write_varint(k.len()).unwrap();
-        self.entries.write_all(k).unwrap();
+        self.entries.push(ValueType::TypeDeletion as u8);
+        push_length_prefixed(&mut self.entries, k);
 
         let c = self.count();
         self.set_count(c + 1);
     }
 
-    /// Clear the contents of a WriteBatch, resetting it back to an empty (header-only) batch
+    /// Clear the contents of a `WriteBatch`, resetting it back to an empty (header-only) batch
     /// that can be reused for further `put`/`delete`/`append` calls.
     ///
-    /// NOTE: must resize back to HEADER_SIZE rather than just clearing the buffer. `put`/`delete`/
-    /// `count`/`set_count` all assume the header is always present (indices 0..12 exist); clearing
-    /// without restoring it would make a subsequent `put`/`delete` panic in `set_count` once the
-    /// header-less buffer stayed shorter than HEADER_SIZE, or silently mis-set the count at the
-    /// wrong offset for a large enough put/delete. This matters for callers (such as group commit)
-    /// that reuse a batch via `clear()` followed by further `put`/`delete` calls.
+    /// NOTE: must resize back to `HEADER_SIZE` rather than just clearing the buffer.
+    /// `put`/`delete`/`count`/`set_count` all assume the header is always present (indices 0..12
+    /// exist); clearing without restoring it would make a subsequent `put`/`delete` panic in
+    /// `set_count` once the header-less buffer stayed shorter than `HEADER_SIZE`, or silently
+    /// mis-set the count at the wrong offset for a large enough put/delete. This matters for
+    /// callers (such as group commit) that reuse a batch via `clear()` followed by further
+    /// `put`/`delete` calls.
     pub fn clear(&mut self) {
         self.entries.clear();
         self.entries.resize(HEADER_SIZE, 0);
@@ -155,7 +151,7 @@ impl WriteBatch {
         // Every batch built through the public API (`new`, `put`, `delete`, `append`,
         // `from_bytes`) is well-formed, so decoding cannot fail here.
         self.records()
-            .map_while(|r| r.ok())
+            .map_while(Result::ok)
             .map(|(key, value)| match value {
                 Some(value) => BatchOp::Put { key, value },
                 None => BatchOp::Delete { key },
@@ -243,6 +239,14 @@ impl WriteBatch {
     }
 }
 
+/// Appends `bytes` to `buf`, preceded by their length as a varint.
+fn push_length_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
+    let mut len = [0; 10];
+    let n = bytes.len().encode_var(&mut len);
+    buf.extend_from_slice(&len[..n]);
+    buf.extend_from_slice(bytes);
+}
+
 impl Default for WriteBatch {
     fn default() -> Self {
         Self::new()
@@ -268,9 +272,8 @@ impl<'a> WriteBatchIter<'a> {
     /// varint length or the payload runs past the end of the buffer.
     fn read_length_prefixed(&mut self) -> Result<&'a [u8]> {
         let buf = &self.batch.entries;
-        let (len, l) = match usize::decode_var(&buf[self.ix..]) {
-            Some(x) => x,
-            None => return err(StatusCode::Corruption, "bad WriteBatch length prefix"),
+        let Some((len, l)) = usize::decode_var(&buf[self.ix..]) else {
+            return err(StatusCode::Corruption, "bad WriteBatch length prefix");
         };
         self.ix += l;
         // `len` is decoded from untrusted bytes and can be arbitrarily large
@@ -336,6 +339,7 @@ impl<'a> Iterator for WriteBatchIter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::integer_encoding::VarIntWriter;
     use crate::util::types::SequenceNumber;
     use std::iter::Iterator;
 
@@ -350,11 +354,11 @@ mod tests {
             (b"010", b""),
         ];
 
-        for &(k, v) in entries.iter() {
-            if !v.is_empty() {
-                b.put(k, v);
+        for &(k, v) in &entries {
+            if v.is_empty() {
+                b.delete(k);
             } else {
-                b.delete(k)
+                b.put(k, v);
             }
         }
 
@@ -505,7 +509,7 @@ mod tests {
     }
 
     /// (e) A record whose varint length prefix encodes a huge value (here
-    /// usize::MAX) must report Corruption, not panic via integer overflow.
+    /// `usize::MAX`) must report Corruption, not panic via integer overflow.
     #[test]
     fn test_huge_length_prefix_no_panic() {
         let b = WriteBatch::new();
@@ -578,7 +582,7 @@ mod tests {
         b.delete(b"k");
         assert_eq!(c.count(), 1);
         assert_eq!(
-            format!("{:?}", c),
+            format!("{c:?}"),
             "WriteBatch([Put { key: [107], value: [118] }])"
         );
     }
@@ -656,10 +660,10 @@ mod tests {
     /// Inserts the batch (at its own header sequence number) into a fresh
     /// memtable, then renders each entry as it comes back out of the
     /// (key-sorted, newest-seq-first-for-ties) memtable iterator, in the
-    /// format "Put(key, val)@seq" / "Delete(key)@seq", appending "ParseError()"
-    /// if insertion failed or "CountMismatch()" if fewer entries were inserted
+    /// format `Put(key, val)@seq` / `Delete(key)@seq`, appending `ParseError()`
+    /// if insertion failed or `CountMismatch()` if fewer entries were inserted
     /// than the header count claims (the latter can't actually happen given
-    /// insert_into_memtable's own count check).
+    /// `insert_into_memtable`'s own count check).
     fn print_contents(b: &WriteBatch) -> String {
         use crate::util::key_types::{InternalKey, ParsedInternalKey};
         use crate::util::types::LdbIterator;
@@ -877,7 +881,7 @@ mod proptests {
             let mut b = WriteBatch::new();
             let mut expected: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
 
-            for (is_put, k, v) in ops.iter() {
+            for (is_put, k, v) in &ops {
                 if *is_put {
                     b.put(k, v);
                     expected.push((k.clone(), Some(v.clone())));
@@ -897,7 +901,7 @@ mod proptests {
             let recovered: Vec<(Vec<u8>, Option<Vec<u8>>)> = b2.records()
                 .map(|r| {
                     let (k, v) = r.expect("roundtrip entry must be Ok");
-                    (k.to_vec(), v.map(|v| v.to_vec()))
+                    (k.to_vec(), v.map(<[u8]>::to_vec))
                 })
                 .collect();
             assert_eq!(recovered, expected);

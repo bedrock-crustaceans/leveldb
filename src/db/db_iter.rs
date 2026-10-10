@@ -13,7 +13,9 @@ use std::iter::FusedIterator;
 use std::mem;
 use std::sync::{Arc, Weak};
 
-const READ_BYTES_PERIOD: isize = 1048576;
+use rand::Rng;
+
+const READ_BYTES_PERIOD: isize = 1 << 20;
 
 /// Where a `DBIterator` is.
 enum State {
@@ -123,6 +125,7 @@ impl DBIterator {
     }
 
     /// Returns whether the iterator is on an entry.
+    #[must_use]
     pub fn valid(&self) -> bool {
         LdbIterator::valid(self)
     }
@@ -145,43 +148,55 @@ impl DBIterator {
     /// Moves to the first entry whose key is at or after `key`; the iterator is invalid if there
     /// is none.
     pub fn seek(&mut self, key: &[u8]) {
-        LdbIterator::seek(self, key)
+        LdbIterator::seek(self, key);
     }
 
     /// Moves to the first entry; the iterator is invalid if the database is empty.
     pub fn seek_to_first(&mut self) {
-        LdbIterator::seek_to_first(self)
+        LdbIterator::seek_to_first(self);
     }
 
     /// Moves to the last entry; the iterator is invalid if the database is empty.
     pub fn seek_to_last(&mut self) {
-        LdbIterator::seek_to_last(self)
+        LdbIterator::seek_to_last(self);
     }
 
     /// Returns the key of the entry the iterator is on.
+    #[must_use]
     pub fn key(&self) -> Option<&[u8]> {
         LdbIterator::key(self)
     }
 
     /// Returns the value of the entry the iterator is on.
+    #[must_use]
     pub fn value(&self) -> Option<&[u8]> {
         LdbIterator::value(self)
     }
 
     /// Returns a copy of the entry the iterator is on.
+    #[must_use]
     pub fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
         LdbIterator::current(self)
     }
 
     /// Returns the error that stopped the iteration, if any; see [`DBIterator`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the read error, or the error parsing a stored key, that stopped the iterator. The
+    /// error is sticky: every later call returns it too.
     pub fn status(&self) -> Result<()> {
         LdbIterator::status(self)
     }
 
     /// Moves to the next entry (see [`next`](DBIterator::next)) and returns a copy of it, but
     /// reports a read error instead of ending the iteration: `Ok(None)` means every entry has been
-    /// returned, and once the iterator has stopped at an error (see [`DBIterator`]) every call
-    /// returns that error.
+    /// returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that stopped the iterator (see [`DBIterator`]); once it has stopped,
+    /// every call returns that error.
     pub fn try_next(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         match LdbIterator::next(self) {
             Some(kv) => Ok(Some(kv)),
@@ -204,6 +219,7 @@ impl DBIterator {
     ///     assert_eq!((&key[..], &value[..]), (&b"k"[..], &b"v"[..]));
     /// }
     /// ```
+    #[must_use = "iterators are lazy and do nothing unless consumed"]
     pub fn entries(mut self) -> impl FusedIterator<Item = Result<(Vec<u8>, Vec<u8>)>> {
         if !self.valid() {
             self.seek_to_first();
@@ -226,16 +242,17 @@ impl DBIterator {
     }
 
     /// Counts `len` bytes read at `key` against `byte_count`, recording a read sample once per
-    /// READ_BYTES_PERIOD bytes on average, which may schedule a seek compaction (see
-    /// DBInner::record_read_sample). Takes the fields it needs, so that `key` can be borrowed from
-    /// the merged iterator.
+    /// `READ_BYTES_PERIOD` bytes on average, which may schedule a seek compaction (see
+    /// `DBInner::record_read_sample`). Takes the fields it needs, so that `key` can be borrowed
+    /// from the merged iterator.
     fn record_read_sample(
         byte_count: &mut isize,
         db: &Weak<DBInner>,
         key: &InternalKey,
         len: usize,
     ) {
-        *byte_count -= len as isize;
+        // `len` is the size of one entry, far below `isize::MAX`; saturate rather than wrap.
+        *byte_count = byte_count.saturating_sub(isize::try_from(len).unwrap_or(isize::MAX));
         if *byte_count < 0 {
             if let Some(db) = db.upgrade() {
                 db.record_read_sample(key);
@@ -482,7 +499,7 @@ impl fmt::Debug for DBIterator {
 }
 
 fn random_period() -> isize {
-    (rand::random::<usize>() % (2 * READ_BYTES_PERIOD as usize)) as isize
+    rand::thread_rng().gen_range(0..2 * READ_BYTES_PERIOD)
 }
 
 #[cfg(test)]
@@ -630,7 +647,7 @@ mod tests {
         let must_not_appear = b"gca";
 
         for (k, _) in LdbIteratorIter::wrap(&mut iter) {
-            assert!(k.as_slice() != must_not_appear);
+            assert_ne!(k.as_slice(), must_not_appear);
         }
     }
 
@@ -645,7 +662,7 @@ mod tests {
         let must_not_appear = b"xyz";
 
         for (k, _) in LdbIteratorIter::wrap(&mut iter) {
-            assert!(k.as_slice() != must_not_appear);
+            assert_ne!(k.as_slice(), must_not_appear);
         }
     }
 
@@ -748,7 +765,7 @@ mod tests {
         assert!(entries.next().is_none());
     }
 
-    /// A DBIterator over `entries` (internal keys, in order) at sequence number 10.
+    /// A `DBIterator` over `entries` (internal keys, in order) at sequence number 10.
     fn iter_over(entries: Vec<(Vec<u8>, Vec<u8>)>) -> DBIterator {
         use crate::db::snapshot::SnapshotList;
         use crate::db::version::testutil::make_version;
