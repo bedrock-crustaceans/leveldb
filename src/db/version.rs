@@ -6,19 +6,16 @@ use crate::util::error::{Result, Status};
 use crate::util::key_types::{
     debug_internal_key, parse_internal_key, InternalKey, LookupKey, UserKey, ValueType,
 };
-use crate::util::types::{
-    FileMetaData, FileNum, LdbIterator, Shared, MAX_SEQUENCE_NUMBER, NUM_LEVELS,
-};
+use crate::util::types::{FileMetaData, FileNum, LdbIterator, MAX_SEQUENCE_NUMBER, NUM_LEVELS};
 
 use std::cmp::Ordering;
 use std::default::Default;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::Arc;
 
-/// FileMetaHandle is a reference-counted FileMetaData object with interior mutability. This is
-/// necessary to provide a shared metadata container that can be modified while referenced by e.g.
-/// multiple versions.
-pub type FileMetaHandle = Shared<FileMetaData>;
+/// FileMetaHandle is a reference-counted FileMetaData, shared by every Version that holds the file.
+/// Only its seek budget changes after creation, and that is atomic.
+pub type FileMetaHandle = Arc<FileMetaData>;
 
 /// Contains statistics about seeks occurred in a file.
 pub struct GetStats {
@@ -95,8 +92,7 @@ impl Version {
 
         let files = &self.files[0];
         levels[0].reserve(files.len());
-        for f_ in files {
-            let f = f_.read();
+        for f in files {
             let (fsmallest, flargest) = (
                 parse_internal_key(&f.smallest).2,
                 parse_internal_key(&f.largest).2,
@@ -104,18 +100,17 @@ impl Version {
             if self.user_cmp.cmp(ukey, fsmallest) >= Ordering::Equal
                 && self.user_cmp.cmp(ukey, flargest) <= Ordering::Equal
             {
-                levels[0].push(f_.clone());
+                levels[0].push(f.clone());
             }
         }
-        // Sort by newest first. Extract file numbers to avoid holding two locks during comparison.
-        levels[0].sort_by_cached_key(|f| std::cmp::Reverse(f.read().num));
+        // Sort by newest first.
+        levels[0].sort_by_key(|f| std::cmp::Reverse(f.num));
 
         let icmp = InternalKeyCmp(self.user_cmp.clone());
         (1..NUM_LEVELS).for_each(|level| {
             let files = &self.files[level];
             if let Some(ix) = find_file(&icmp, files, ikey) {
-                let f = files[ix].read();
-                let fsmallest = parse_internal_key(&f.smallest).2;
+                let fsmallest = parse_internal_key(&files[ix].smallest).2;
                 if self.user_cmp.cmp(ukey, fsmallest) >= Ordering::Equal {
                     levels[level].push(files[ix].clone());
                 }
@@ -133,13 +128,7 @@ impl Version {
             if fs.is_empty() {
                 continue;
             }
-            let filedesc: Vec<(FileNum, usize)> = fs
-                .iter()
-                .map(|f| {
-                    let g = f.read();
-                    (g.num, g.size)
-                })
-                .collect();
+            let filedesc: Vec<(FileNum, usize)> = fs.iter().map(|f| (f.num, f.size)).collect();
             let desc = format!(
                 "level {}: {} files, {} bytes ({:?}); ",
                 level,
@@ -159,7 +148,6 @@ impl Version {
         for (level, files) in self.files.iter().enumerate() {
             acc.push_str(&format!("--- level {level} ---\n"));
             for f in files {
-                let f = f.read();
                 acc.push_str(&format!(
                     " {}:{}[{} .. {}]\n",
                     f.num,
@@ -270,7 +258,6 @@ impl Version {
         let mut max = 0;
         for lvl in 1..NUM_LEVELS - 1 {
             for f in &self.files[lvl] {
-                let f = f.read();
                 let ols = self.overlapping_inputs(lvl + 1, Some(&f.smallest), Some(&f.largest));
                 let sum = total_size(ols.iter());
                 if sum > max {
@@ -346,8 +333,7 @@ impl Version {
             uend: Option<Vec<u8>>,
         ) -> DoSearchResult {
             let mut inputs = vec![];
-            for f_ in myself.files[level].iter() {
-                let f = f_.read();
+            for f in myself.files[level].iter() {
                 let (fsmallest, flargest) = (
                     parse_internal_key(&f.smallest).2,
                     parse_internal_key(&f.largest).2,
@@ -361,7 +347,7 @@ impl Version {
                     .is_some_and(|e| myself.user_cmp.cmp(fsmallest, e) == Ordering::Greater);
                 let is_overlapping = !(block_before_current || block_after_current);
                 if is_overlapping {
-                    inputs.push(f_.clone());
+                    inputs.push(f.clone());
                     // In level 0, files may overlap each other. Check if the new file begins
                     // before ubegin or ends after uend, and expand the range, if so. Then, restart
                     // the search.
@@ -432,22 +418,19 @@ impl VersionTables {
         let mut offset = 0;
         for (level, files) in self.files.iter().enumerate() {
             for f in files {
-                let fg = f.read();
-                // fg.largest/smallest and `key` are INTERNAL keys; they must be compared with the
+                // f.largest/smallest and `key` are INTERNAL keys; they must be compared with the
                 // internal-key comparator. Comparing them with the raw user comparator would treat
                 // the 8-byte tag as ordinary key bytes: for a range limit at the file's largest
                 // user key the MAX_SEQUENCE lookup tag compares *greater* bytewise, so the whole
                 // file size would be added instead of the in-table offset of that key's block.
-                if cmp.cmp(&fg.largest, key) <= Ordering::Equal {
-                    offset += fg.size;
-                } else if cmp.cmp(&fg.smallest, key) == Ordering::Greater {
+                if cmp.cmp(&f.largest, key) <= Ordering::Equal {
+                    offset += f.size;
+                } else if cmp.cmp(&f.smallest, key) == Ordering::Greater {
                     if level > 0 {
                         break;
                     }
                 } else {
-                    let f_num = fg.num;
-                    drop(fg);
-                    if let Ok(tbl) = self.table_cache.get_table(f_num) {
+                    if let Ok(tbl) = self.table_cache.get_table(f.num) {
                         offset += tbl.approx_offset_of(key);
                     }
                 }
@@ -463,7 +446,7 @@ impl VersionTables {
         let [level0, rest @ ..] = self.files;
         let mut iters: Vec<Box<dyn LdbIterator + Send>> = vec![];
         for f in &level0 {
-            let f_num = f.read().num;
+            let f_num = f.num;
             iters.push(Box::new(self.table_cache.get_table(f_num)?.iter()));
         }
 
@@ -521,7 +504,7 @@ impl TableLookup {
                 // The table returns both key and value. Since lookups use InternalKey, the found
                 // entry's user key must be checked against the target (get() just returns the
                 // next-bigger key).
-                let f_num = f.read().num;
+                let f_num = f.num;
                 // A read error (corrupt block, checksum mismatch, failed decompression) must
                 // propagate; only a genuine miss (`Ok(None)`) continues the search, otherwise
                 // undecodable data would masquerade as an absent key.
@@ -548,8 +531,8 @@ impl TableLookup {
 
 /// charge_seek atomically charges the seek recorded in `stats` against the file it points at: it
 /// decrements the file's seek budget first, then tests whether the budget has hit zero. The
-/// decrement is done through a shared reference (the FileMetaHandle read lock + the `AtomicUsize`),
-/// so it needs no lock on the Version.
+/// decrement is done through the shared FileMetaHandle (the `AtomicUsize`), so it needs no lock on
+/// the Version.
 ///
 /// NOTE: the decrement is guarded to fire only while the budget is `> 0`, since `allowed_seeks` is
 /// unsigned and must not underflow. `fetch_update` returns Err when the closure yields None
@@ -560,22 +543,19 @@ impl TableLookup {
 /// write lock); `None` otherwise.
 pub(crate) fn charge_seek(stats: GetStats) -> Option<(FileMetaHandle, usize)> {
     let file = stats.file?;
-    {
-        let fg = file.read();
-        // Relaxed: allowed_seeks is a self-contained budget counter; no other memory is
-        // published through it, and the candidate is re-validated under the write lock.
-        let _ =
-            fg.allowed_seeks
-                .fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |s| {
-                    if s > 0 {
-                        Some(s - 1)
-                    } else {
-                        None
-                    }
-                });
-        if fg.allowed_seeks.load(AtomicOrdering::Relaxed) != 0 {
-            return None;
-        }
+    // Relaxed: allowed_seeks is a self-contained budget counter; no other memory is
+    // published through it, and the candidate is re-validated under the write lock.
+    let _ =
+        file.allowed_seeks
+            .fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |s| {
+                if s > 0 {
+                    Some(s - 1)
+                } else {
+                    None
+                }
+            });
+    if file.allowed_seeks.load(AtomicOrdering::Relaxed) != 0 {
+        return None;
     }
     Some((file, stats.level))
 }
@@ -634,7 +614,7 @@ impl VersionIter {
     /// Returns an iterator over the table of file `ix`, or stops this iterator if the table cannot
     /// be opened.
     fn open_table(&mut self, ix: usize) -> Option<TableIterator> {
-        let file_num = self.files[ix].read().num;
+        let file_num = self.files[ix].num;
         let table = self.cache.get_table(file_num);
         match table {
             Ok(tbl) if self.verify_checksums => Some(tbl.verifying_iter()),
@@ -780,13 +760,12 @@ pub fn max_grandparent_overlap_bytes(max_file_size: usize) -> usize {
 
 /// total_size returns the sum of sizes of the given files.
 pub fn total_size<'a, I: Iterator<Item = &'a FileMetaHandle>>(files: I) -> usize {
-    files.fold(0, |a, f| a + f.read().size)
+    files.fold(0, |a, f| a + f.size)
 }
 
 /// key_is_after_file returns true if the given user key is larger than the largest key in f. An
 /// unbounded (`None`) key is never after a file.
 fn key_is_after_file(cmp: &InternalKeyCmp, key: Option<UserKey<'_>>, f: &FileMetaHandle) -> bool {
-    let f = f.read();
     let ulargest = parse_internal_key(&f.largest).2;
     key.is_some_and(|k| cmp.cmp_inner(k, ulargest) == Ordering::Greater)
 }
@@ -794,7 +773,6 @@ fn key_is_after_file(cmp: &InternalKeyCmp, key: Option<UserKey<'_>>, f: &FileMet
 /// key_is_before_file returns true if the given user key is smaller than the smallest key in f. An
 /// unbounded (`None`) key is never before a file.
 fn key_is_before_file(cmp: &InternalKeyCmp, key: Option<UserKey<'_>>, f: &FileMetaHandle) -> bool {
-    let f = f.read();
     let usmallest = parse_internal_key(&f.smallest).2;
     key.is_some_and(|k| cmp.cmp_inner(k, usmallest) == Ordering::Less)
 }
@@ -810,7 +788,7 @@ fn find_file(
     let (mut left, mut right) = (0, files.len());
     while left < right {
         let mid = (left + right) / 2;
-        if cmp.cmp(&files[mid].read().largest, key) == Ordering::Less {
+        if cmp.cmp(&files[mid].largest, key) == Ordering::Less {
             left = mid + 1;
         } else {
             right = mid;
@@ -878,13 +856,23 @@ pub mod testutil {
         largest: &[u8],
         largestix: u64,
     ) -> FileMetaHandle {
-        share(FileMetaData {
+        Arc::new(file_meta(num, smallest, smallestix, largest, largestix))
+    }
+
+    pub fn file_meta(
+        num: u64,
+        smallest: &[u8],
+        smallestix: u64,
+        largest: &[u8],
+        largestix: u64,
+    ) -> FileMetaData {
+        FileMetaData {
             allowed_seeks: AtomicUsize::new(10),
             size: 163840,
             num,
             smallest: LookupKey::new(smallest, smallestix).internal_key().to_vec(),
             largest: LookupKey::new(largest, largestix).internal_key().to_vec(),
-        })
+        }
     }
 
     /// write_table creates a table with the given number and contents (must be sorted!) in the
@@ -913,15 +901,16 @@ pub mod testutil {
             seq += 1;
         }
 
-        let f = new_file(
-            num,
-            contents[0].0,
-            startseq,
-            contents[contents.len() - 1].0,
-            startseq + (contents.len() - 1) as u64,
-        );
-        f.write().size = tbl.finish().unwrap();
-        f
+        Arc::new(FileMetaData {
+            size: tbl.finish().unwrap(),
+            ..file_meta(
+                num,
+                contents[0].0,
+                startseq,
+                contents[contents.len() - 1].0,
+                startseq + (contents.len() - 1) as u64,
+            )
+        })
     }
 
     pub fn make_version() -> (Version, Options) {
@@ -1197,7 +1186,7 @@ mod tests {
         let assert_charges_file_2 = |v: &Version| {
             let (value, stats) = v.get(key.internal_key()).unwrap();
             assert!(value.is_none());
-            assert_eq!(2, stats.file.expect("seek must be charged").read().num);
+            assert_eq!(2, stats.file.expect("seek must be charged").num);
             assert_eq!(0, stats.level);
         };
         assert_charges_file_2(&v);
@@ -1228,13 +1217,13 @@ mod tests {
         // Overlapped by tables 1 and 2.
         let ol = v.get_overlapping(LookupKey::new(b"aay", 50).internal_key());
         // Check that sorting order is newest-first in L0.
-        assert_eq!(2, ol[0][0].read().num);
+        assert_eq!(2, ol[0][0].num);
         // Check that table from L1 matches.
-        assert_eq!(3, ol[1][0].read().num);
+        assert_eq!(3, ol[1][0].num);
 
         let ol = v.get_overlapping(LookupKey::new(b"cb", 50).internal_key());
-        assert_eq!(3, ol[1][0].read().num);
-        assert_eq!(6, ol[2][0].read().num);
+        assert_eq!(3, ol[1][0].num);
+        assert_eq!(6, ol[2][0].num);
 
         let ol = v.get_overlapping(LookupKey::new(b"x", 50).internal_key());
         (0..NUM_LEVELS).for_each(|i| {
@@ -1281,8 +1270,10 @@ mod tests {
     fn test_version_pick_memtable_output_level_honours_max_file_size() {
         let (v, mut opt) = make_version();
         // A 3 MiB L2 file overlapping the memtable's range; L0 and L1 are empty.
-        let grandparent = new_file(10, b"b", 1, b"y", 1);
-        grandparent.write().size = 3 << 20;
+        let grandparent = Arc::new(FileMetaData {
+            size: 3 << 20,
+            ..file_meta(10, b"b", 1, b"y", 1)
+        });
         let mut pick = |max_file_size| {
             opt.max_file_size = max_file_size;
             let mut v = Version::new(v.table_cache.clone(), &opt);
@@ -1325,8 +1316,8 @@ mod tests {
             let to = LookupKey::new("aae".as_bytes(), 0);
             let r = v.overlapping_inputs(0, Some(from.internal_key()), Some(to.internal_key()));
             assert_eq!(r.len(), 2);
-            assert_eq!(r[0].read().num, 1);
-            assert_eq!(r[1].read().num, 2);
+            assert_eq!(r[0].num, 1);
+            assert_eq!(r[1].num, 2);
         }
         {
             let from = LookupKey::new("cab".as_bytes(), MAX_SEQUENCE_NUMBER);
@@ -1334,7 +1325,7 @@ mod tests {
             // expect one file.
             let r = v.overlapping_inputs(1, Some(from.internal_key()), Some(to.internal_key()));
             assert_eq!(r.len(), 1);
-            assert_eq!(r[0].read().num, 3);
+            assert_eq!(r[0].num, 3);
         }
         {
             let from = LookupKey::new("cab".as_bytes(), MAX_SEQUENCE_NUMBER);
@@ -1342,9 +1333,9 @@ mod tests {
             let r = v.overlapping_inputs(1, Some(from.internal_key()), Some(to.internal_key()));
             // Assert that correct number of files and correct files were returned.
             assert_eq!(r.len(), 3);
-            assert_eq!(r[0].read().num, 3);
-            assert_eq!(r[1].read().num, 4);
-            assert_eq!(r[2].read().num, 5);
+            assert_eq!(r[0].num, 3);
+            assert_eq!(r[1].num, 4);
+            assert_eq!(r[2].num, 5);
         }
         {
             let from = LookupKey::new("hhh".as_bytes(), MAX_SEQUENCE_NUMBER);
@@ -1367,7 +1358,7 @@ mod tests {
 
         for fs in v.files.iter() {
             for f in fs {
-                f.read().allowed_seeks.store(0, AtomicOrdering::SeqCst);
+                f.allowed_seeks.store(0, AtomicOrdering::SeqCst);
             }
         }
         assert!(v.record_read_sample(k.internal_key()));
@@ -1379,14 +1370,14 @@ mod tests {
         // when allowed_seeks reaches exactly 0 -- never one seek early.
         let mut v = make_version().0;
         let f = new_file(99, b"aaa", 1, b"zzz", 1);
-        f.read().allowed_seeks.store(3, AtomicOrdering::SeqCst);
+        f.allowed_seeks.store(3, AtomicOrdering::SeqCst);
 
         // First charge: 3 -> 2, no candidate yet.
         assert!(!v.update_stats(GetStats {
             file: Some(f.clone()),
             level: 1
         }));
-        assert_eq!(f.read().allowed_seeks.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(f.allowed_seeks.load(AtomicOrdering::SeqCst), 2);
         assert!(v.file_to_compact.is_none());
 
         // Second charge: 2 -> 1, still no candidate.
@@ -1394,7 +1385,7 @@ mod tests {
             file: Some(f.clone()),
             level: 1
         }));
-        assert_eq!(f.read().allowed_seeks.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(f.allowed_seeks.load(AtomicOrdering::SeqCst), 1);
         assert!(v.file_to_compact.is_none());
 
         // Third charge: 1 -> 0, now the file becomes a compaction candidate.
@@ -1402,9 +1393,9 @@ mod tests {
             file: Some(f.clone()),
             level: 1
         }));
-        assert_eq!(f.read().allowed_seeks.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(f.allowed_seeks.load(AtomicOrdering::SeqCst), 0);
         assert!(v.file_to_compact.is_some());
-        assert_eq!(v.file_to_compact.as_ref().unwrap().read().num, 99);
+        assert_eq!(v.file_to_compact.as_ref().unwrap().num, 99);
         assert_eq!(v.file_to_compact_lvl, 1);
     }
 
@@ -1433,18 +1424,14 @@ mod tests {
         let key = LookupKey::new(b"aab", MAX_SEQUENCE_NUMBER);
 
         let ol = v.get_overlapping(key.internal_key());
-        let charged = ol
-            .iter()
-            .find(|l| !l.is_empty())
-            .map(|l| l[0].read().num)
-            .unwrap();
+        let charged = ol.iter().find(|l| !l.is_empty()).map(|l| l[0].num).unwrap();
         let seeks = {
             // find allowed_seeks of the charged file
             let mut s = 0;
             for fs in v.files.iter() {
                 for f in fs {
-                    if f.read().num == charged {
-                        s = f.read().allowed_seeks.load(AtomicOrdering::SeqCst);
+                    if f.num == charged {
+                        s = f.allowed_seeks.load(AtomicOrdering::SeqCst);
                     }
                 }
             }
@@ -1462,7 +1449,7 @@ mod tests {
             "repeated read samples should eventually warrant a compaction"
         );
         assert!(v.file_to_compact.is_some());
-        assert_eq!(v.file_to_compact.as_ref().unwrap().read().num, charged);
+        assert_eq!(v.file_to_compact.as_ref().unwrap().num, charged);
     }
 
     #[test]

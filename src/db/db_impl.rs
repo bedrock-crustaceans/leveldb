@@ -3386,7 +3386,7 @@ pub mod testutil {
 
         for l in 0..NUM_LEVELS {
             for f in &v.files[l] {
-                ve.add_file(l, f.read().clone());
+                ve.add_file(l, FileMetaData::clone(f));
             }
         }
 
@@ -3408,7 +3408,7 @@ pub mod testutil {
         let mut ftc = None;
         for l in 0..NUM_LEVELS {
             for f in &v.files[l] {
-                if f.read().num == num {
+                if f.num == num {
                     ftc = Some((f.clone(), l));
                 }
             }
@@ -3427,7 +3427,7 @@ mod tests {
     use super::testutil::{build_db, set_file_to_compact};
     use super::*;
 
-    use crate::db::version::testutil::{make_version, new_file};
+    use crate::db::version::testutil::{file_meta, make_version};
     use crate::env::mem_env::MemEnv;
     use crate::options;
     use crate::util::error::Status;
@@ -3619,7 +3619,7 @@ mod tests {
         ve.set_log_num(0);
         ve.set_next_file(11);
         ve.set_last_seq(30);
-        ve.add_file(99, new_file(1, b"a", 1, b"b", 2).read().clone());
+        ve.add_file(99, file_meta(1, b"a", 1, b"b", 2));
 
         let manifest = manifest_file_name(name, 10);
         let manifest_file = opt.env.open_writable_file(Path::new(&manifest)).unwrap();
@@ -4074,11 +4074,8 @@ mod tests {
         let allowed_seeks = |db: &DB| {
             let v = db.current();
             let v = v.read();
-            let f = v.files[0].iter().find(|f| f.read().num == 2).unwrap();
-            let n = f
-                .read()
-                .allowed_seeks
-                .load(std::sync::atomic::Ordering::SeqCst);
+            let f = v.files[0].iter().find(|f| f.num == 2).unwrap();
+            let n = f.allowed_seeks.load(std::sync::atomic::Ordering::SeqCst);
             n
         };
 
@@ -4103,8 +4100,7 @@ mod tests {
             let v = v.read();
             for l in 0..NUM_LEVELS {
                 for f in &v.files[l] {
-                    f.read()
-                        .allowed_seeks
+                    f.allowed_seeks
                         .store(0, std::sync::atomic::Ordering::SeqCst);
                 }
             }

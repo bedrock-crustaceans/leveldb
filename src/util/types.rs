@@ -159,9 +159,8 @@ pub type FileNum = u64;
 /// Describes a file on disk.
 ///
 /// `allowed_seeks` is an `AtomicUsize`: a seek can be charged against a file through a shared
-/// reference (`FileMetaHandle` read lock + the atomic) during a lock-free concurrent read, so a
-/// lookup never needs a Version write lock across its table-cache/disk I/O just to record a read
-/// sample. Clone and PartialEq are hand-written because `AtomicUsize` is neither `Clone` nor
+/// `FileMetaHandle` during a lock-free concurrent read, so a lookup never needs a Version write
+/// lock across its table-cache/disk I/O just to record a read sample. Clone and PartialEq are hand-written because `AtomicUsize` is neither `Clone` nor
 /// `PartialEq`; Debug and Default are still derived (`AtomicUsize` implements both).
 #[derive(Debug, Default)]
 pub struct FileMetaData {

@@ -651,11 +651,10 @@ fn max_next_level_overlapping_bytes(db: &DB) -> usize {
     let mut max = 0;
     for level in 1..NUM_LEVELS - 1 {
         for f in &v.files[level] {
-            let f = f.read();
             let overlap: usize = v
                 .overlapping_inputs(level + 1, Some(&f.smallest), Some(&f.largest))
                 .iter()
-                .map(|o| o.read().size)
+                .map(|o| o.size)
                 .sum();
             max = max.max(overlap);
         }
