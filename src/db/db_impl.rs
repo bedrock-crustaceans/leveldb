@@ -2923,7 +2923,17 @@ fn convert_log_to_table(
     let mut batch = WriteBatch::new();
 
     loop {
-        let len = match logreader.read(&mut scratch) {
+        let read = logreader.read(&mut scratch);
+        for dropped in logreader.take_dropped() {
+            log!(
+                opt.log,
+                "Log #{}: dropping {} bytes; {}",
+                log_num,
+                dropped.bytes,
+                dropped.reason
+            );
+        }
+        let len = match read {
             Ok(0) => break,
             Ok(len) => len,
             Err(e) => {
@@ -4277,6 +4287,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_repair_db_logs_dropped_wal_bytes() {
+        let mut opt = options::for_test();
+        let env = opt.env.clone();
+        let dbname = "repair_drop_test";
+        {
+            let db = DB::open(dbname, opt.clone()).unwrap();
+            db.put(b"key1", b"val1").unwrap();
+            db.put(b"key2", b"val2").unwrap();
+            db.flush_wal().unwrap();
+        }
+        let wal = env
+            .children(Path::new(dbname))
+            .unwrap()
+            .into_iter()
+            .filter(|f| matches!(parse_file_name(f), Ok((_, FileType::Log))))
+            .max()
+            .unwrap();
+        let wal = Path::new(dbname).join(wal);
+        let mut contents = vec![];
+        env.open_sequential_file(&wal)
+            .unwrap()
+            .read_to_end(&mut contents)
+            .unwrap();
+        *contents.last_mut().unwrap() ^= 0x80;
+        let mut file = env.open_writable_file(&wal).unwrap();
+        file.write_all(&contents).unwrap();
+        file.flush().unwrap();
+        drop(file);
+
+        opt.log = Some(share(open_info_log(env.as_ref(), dbname)));
+        repair_db(dbname, opt.clone()).unwrap();
+
+        let mut info_log = String::new();
+        env.open_sequential_file(&Path::new(dbname).join("LOG"))
+            .unwrap()
+            .read_to_string(&mut info_log)
+            .unwrap();
+        assert!(
+            info_log.contains("dropping") && info_log.contains("checksum mismatch"),
+            "repair must log dropped WAL bytes: {info_log}"
+        );
     }
 
     #[test]

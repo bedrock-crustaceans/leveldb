@@ -5,7 +5,7 @@
 
 use crate::env::WritableFile;
 use crate::util::crc;
-use crate::util::error::Result;
+use crate::util::error::{Result, Status, StatusCode};
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
@@ -26,9 +26,8 @@ pub enum RecordType {
 /// Result of reading a single physical record from the underlying block stream.
 ///
 /// In addition to the on-disk record types, `Eof` signals a clean end of input
-/// at a record boundary, and `BadRecord` signals a corrupt/dropped physical
-/// record that the state machine should skip over (after the reader has
-/// resynced to the next block boundary).
+/// at a record boundary, and `BadRecord` signals a physical record that the
+/// state machine should skip over.
 enum PhysicalRecord {
     /// A well-formed physical record of the given on-disk type, whose payload
     /// has been appended to the destination buffer.
@@ -39,9 +38,16 @@ enum PhysicalRecord {
     /// Clean end of input at a record boundary (or a truncated trailing header,
     /// treated as EOF rather than corruption).
     Eof,
-    /// A corrupt physical record (bad length, bad checksum, or unknown type).
-    /// The reader has already resynced to the next block boundary.
+    /// A physical record that was skipped: corrupt (already reported), zero
+    /// padding, or starting before the initial offset.
     BadRecord,
+}
+
+/// A stretch of the log that `LogReader` skipped because it did not hold a valid record.
+#[derive(Debug)]
+pub struct Dropped {
+    pub bytes: usize,
+    pub reason: Status,
 }
 
 pub struct LogWriter<W: Write> {
@@ -161,6 +167,8 @@ pub struct LogReader<R: Read> {
     /// of a fragmented record: MIDDLE and LAST fragments without a preceding
     /// FIRST are skipped until a FIRST or FULL record is found.
     resyncing: bool,
+    /// Drops recorded since the last `take_dropped`.
+    dropped: Vec<Dropped>,
 }
 
 impl<R: Read> LogReader<R> {
@@ -174,6 +182,25 @@ impl<R: Read> LogReader<R> {
             initial_offset: 0,
             offset_in_file: 0,
             resyncing: false,
+            dropped: vec![],
+        }
+    }
+
+    /// take_dropped returns the corrupt stretches of the log that `read` has skipped since the
+    /// previous call. Callers that must not lose data check this after every `read`.
+    pub fn take_dropped(&mut self) -> Vec<Dropped> {
+        std::mem::take(&mut self.dropped)
+    }
+
+    /// report records that `bytes` bytes ending at the current position were dropped. Drops that
+    /// start before `initial_offset` are not reported: they are expected when reading starts in
+    /// the middle of the log.
+    fn report(&mut self, bytes: usize, reason: &str) {
+        if self.offset_in_file.saturating_sub(bytes) >= self.initial_offset {
+            self.dropped.push(Dropped {
+                bytes,
+                reason: Status::new(StatusCode::Corruption, reason),
+            });
         }
     }
 
@@ -190,9 +217,9 @@ impl<R: Read> LogReader<R> {
     ///   caller can distinguish "log ended cleanly" from "the log is broken
     ///   here" instead of silently swallowing it as EOF.
     ///
-    /// Recoverable, in-log corruption (bad length, bad checksum, unknown record
-    /// type) is handled internally by resyncing to the next block boundary and
-    /// continuing; it never spins forever.
+    /// In-log corruption (bad length, bad checksum, unknown record type, orphaned
+    /// fragments) is skipped -- after resyncing to the next block boundary where
+    /// the record framing can't be trusted -- and recorded for `take_dropped`.
     pub fn read(&mut self, dst: &mut Vec<u8>) -> Result<usize> {
         let mut dst_offset: usize = 0;
         let mut record_start: usize = 0;
@@ -222,6 +249,7 @@ impl<R: Read> LogReader<R> {
                     if in_fragmented_record && offset_before > 0 {
                         // A FULL record interrupted an in-progress fragmented record:
                         // discard the abandoned prefix, keep only this FULL record's bytes.
+                        self.report(offset_before, "partial record without end(1)");
                         dst.drain(0..offset_before);
                         dst_offset -= offset_before;
                     }
@@ -238,6 +266,10 @@ impl<R: Read> LogReader<R> {
                     if !in_fragmented_record {
                         // Orphaned LAST (no preceding FIRST/MIDDLE in this logical record):
                         // discard it and keep scanning.
+                        self.report(
+                            dst_offset - offset_before,
+                            "missing start of fragmented record(2)",
+                        );
                         dst.truncate(offset_before);
                         dst_offset = offset_before;
                         continue;
@@ -253,6 +285,7 @@ impl<R: Read> LogReader<R> {
                     if in_fragmented_record && offset_before > 0 {
                         // A FIRST record interrupted an in-progress fragmented record:
                         // discard the abandoned prefix, then start reassembling this new one.
+                        self.report(offset_before, "partial record without end(2)");
                         dst.drain(0..offset_before);
                         dst_offset -= offset_before;
                     }
@@ -268,6 +301,10 @@ impl<R: Read> LogReader<R> {
                     }
                     if !in_fragmented_record {
                         // Orphaned MIDDLE: discard just this fragment's bytes and keep scanning.
+                        self.report(
+                            dst_offset - offset_before,
+                            "missing start of fragmented record(1)",
+                        );
                         dst.truncate(offset_before);
                         dst_offset = offset_before;
                         continue;
@@ -280,9 +317,11 @@ impl<R: Read> LogReader<R> {
                     return Ok(0);
                 }
                 PhysicalRecord::BadRecord => {
-                    // The physical record was dropped and the reader resynced to
-                    // the next block boundary. Drop any partial logical record
-                    // and restart reassembly from a fresh boundary.
+                    // The physical record was skipped. Drop any partial logical
+                    // record and restart reassembly.
+                    if in_fragmented_record {
+                        self.report(dst_offset, "error in middle of record");
+                    }
                     dst.clear();
                     dst_offset = 0;
                     in_fragmented_record = false;
@@ -296,10 +335,10 @@ impl<R: Read> LogReader<R> {
     /// `*dst_offset` for well-formed records and advancing `*dst_offset`.
     ///
     /// It returns `Err` only for genuine I/O errors. A clean EOF, a truncated
-    /// header/payload at the tail, or any recoverable corruption are reported
-    /// via the returned `PhysicalRecord` variant. On a recoverable corruption
-    /// the reader resyncs to the next block boundary before returning so that
-    /// forward progress is guaranteed.
+    /// header/payload at the tail, or a skipped record are returned as a
+    /// `PhysicalRecord` variant; corruption is also recorded for `take_dropped`.
+    /// When the record framing can't be trusted (bad length or checksum, zero
+    /// padding), the reader first resyncs to the next block boundary.
     ///
     /// `record_start_offset` is set to the file offset at which this physical
     /// record's header begins, so the caller can decide whether to skip records
@@ -341,8 +380,21 @@ impl<R: Read> LogReader<R> {
 
         // Length sanity check: a record's header + payload must fit within the
         // current block. If it doesn't, the length field is corrupt; drop it
-        // and resync.
+        // and resync. If the log ends within this block, the writer died in the
+        // middle of the record instead, which is not corruption.
         if length > self.blocksize - self.blk_off {
+            let remaining = self.blocksize - self.blk_off;
+            let drained = self.resync_to_next_block()?;
+            if drained < remaining {
+                return Ok(PhysicalRecord::Eof);
+            }
+            self.report(HEADER_SIZE + drained, "bad record length");
+            return Ok(PhysicalRecord::BadRecord);
+        }
+
+        // Skip zero-filled space without reporting it: file systems may leave
+        // preallocated or crash-extended regions of zeros at the end of a log.
+        if typ == 0 && length == 0 {
             self.resync_to_next_block()?;
             return Ok(PhysicalRecord::BadRecord);
         }
@@ -367,7 +419,8 @@ impl<R: Read> LogReader<R> {
             // Drop the rest of the block: the length itself may be corrupt, so
             // we can't trust the next header within this block.
             dst.resize(*dst_offset, 0);
-            self.resync_to_next_block()?;
+            let drained = self.resync_to_next_block()?;
+            self.report(HEADER_SIZE + length + drained, "checksum mismatch");
             return Ok(PhysicalRecord::BadRecord);
         }
 
@@ -390,10 +443,8 @@ impl<R: Read> LogReader<R> {
             *dst_offset += length;
             Ok(PhysicalRecord::Last)
         } else {
-            // Unknown record type: report corruption and resync instead of
-            // looping forever.
             dst.resize(*dst_offset, 0);
-            self.resync_to_next_block()?;
+            self.report(length, &format!("unknown record type {}", typ));
             Ok(PhysicalRecord::BadRecord)
         }
     }
@@ -493,6 +544,7 @@ impl<R: Read + Seek> LogReader<R> {
             initial_offset,
             offset_in_file: block_start,
             resyncing: initial_offset > 0,
+            dropped: vec![],
         })
     }
 }
@@ -639,15 +691,30 @@ mod tests {
     /// calls so a reader that fails to make forward progress (e.g. a
     /// reintroduced infinite loop) fails the test fast instead of hanging.
     fn read_all(buf: &[u8], block_size: usize, max_iters: usize) -> Vec<Vec<u8>> {
+        read_all_reporting(buf, block_size, max_iters).0
+    }
+
+    /// Like `read_all`, but also returns the reader's dropped-bytes report: the total number of
+    /// bytes dropped and the concatenated reasons, like log_test.cc's ReportCollector.
+    fn read_all_reporting(
+        buf: &[u8],
+        block_size: usize,
+        max_iters: usize,
+    ) -> (Vec<Vec<u8>>, usize, String) {
         let mut lr = LogReader::new(buf, true);
         lr.blocksize = block_size;
         let mut out = vec![];
         let mut dst = Vec::with_capacity(256);
         for _ in 0..max_iters {
             match lr.read(&mut dst) {
-                Ok(0) => return out,
+                Ok(0) => {
+                    let dropped = lr.take_dropped();
+                    let bytes = dropped.iter().map(|d| d.bytes).sum();
+                    let message = dropped.iter().map(|d| d.reason.to_string()).collect();
+                    return (out, bytes, message);
+                }
                 Ok(_) => out.push(dst.clone()),
-                Err(_) => return out,
+                Err(e) => panic!("unexpected read error: {e}"),
             }
         }
         panic!("reader did not terminate within {} iterations", max_iters);
@@ -706,6 +773,9 @@ mod tests {
             assert!(got.len() < 10, "reader did not terminate");
         }
         assert_eq!(got, vec![b"survivor".to_vec()]);
+        // The whole first block, then the orphaned 5-byte LAST fragment in the second.
+        let dropped: usize = lr.take_dropped().iter().map(|d| d.bytes).sum();
+        assert_eq!(dropped, BLOCK_SIZE + 5);
     }
 
     #[test]
@@ -1007,10 +1077,6 @@ mod tests {
     }
 
     // ---- ports of the upstream log reader/writer test suite below ----
-    //
-    // The upstream tests assert exact dropped-byte counts and error message substrings via a
-    // reporter callback; this `LogReader` has no reporter, so these ports instead assert the
-    // semantic outcome (which records survive).
 
     /// Build a string of length `n` by repeating `partial`.
     fn big_string(partial: &[u8], n: usize) -> Vec<u8> {
@@ -1113,8 +1179,10 @@ mod tests {
         lw.add_record(b"bar").unwrap();
         let buf = lw.dst;
 
-        let got = read_all(&buf, BLOCK_SIZE, 10);
+        let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
         assert_eq!(got, vec![first, b"bar".to_vec()]);
+        assert_eq!(dropped_bytes, 0);
+        assert_eq!(message, "");
     }
 
     #[test]
@@ -1186,15 +1254,34 @@ mod tests {
         assert!(lr.read(&mut dst).is_err());
     }
 
-    // Bad record type: already covered by test_reader_unknown_type_no_infinite_loop (unknown
-    // type byte -> dropped, resync, subsequent record survives).
+    #[test]
+    fn test_cpp_port_log_bad_record_type() {
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(b"foo").unwrap();
+        let mut buf = lw.dst;
+        buf[6] += 100;
+        fix_checksum(&mut buf, 0, 3);
 
-    // Truncated trailing record: already covered by test_reader_truncated_tail (truncated tail
-    // treated as clean EOF, earlier record survives).
+        let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
+        assert!(got.is_empty());
+        assert_eq!(dropped_bytes, 3);
+        assert!(message.contains("unknown record type"), "{message}");
+    }
 
-    // Bad length, default block size variant: test_reader_corrupt_length_dropped covers the same
-    // mechanism with a tiny custom block size; this adds coverage of the cross-block-boundary
-    // case at the real BLOCK_SIZE.
+    #[test]
+    fn test_cpp_port_log_truncated_trailing_record_is_ignored() {
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(b"foo").unwrap();
+        let mut buf = lw.dst;
+        // Drop all payload as well as a header byte.
+        buf.truncate(buf.len() - 4);
+
+        let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
+        assert!(got.is_empty());
+        assert_eq!(dropped_bytes, 0);
+        assert_eq!(message, "");
+    }
+
     #[test]
     fn test_cpp_port_log_bad_length() {
         let payload_size = BLOCK_SIZE - HEADER_SIZE;
@@ -1205,15 +1292,67 @@ mod tests {
         // Corrupt the length's least-significant byte (header offset 4) of the first record.
         buf[4] = buf[4].wrapping_add(1);
 
-        let got = read_all(&buf, BLOCK_SIZE, 10);
+        let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
         assert_eq!(got, vec![b"foo".to_vec()]);
+        assert_eq!(dropped_bytes, BLOCK_SIZE);
+        assert!(message.contains("bad record length"), "{message}");
     }
 
-    // Bad length at end: already covered in spirit by test_reader_truncated_tail (shrinking the
-    // tail is treated as clean EOF, not corruption).
+    #[test]
+    fn test_cpp_port_log_bad_length_at_end_is_ignored() {
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(b"foo").unwrap();
+        let mut buf = lw.dst;
+        buf.truncate(buf.len() - 1);
 
-    // Checksum mismatch: already covered by test_reader (corrupting a checksum byte directly
-    // causes the record to be dropped and resynced past).
+        let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
+        assert!(got.is_empty());
+        assert_eq!(dropped_bytes, 0);
+        assert_eq!(message, "");
+    }
+
+    // A length running past the end of the log's last block is a torn write, not corruption.
+    #[test]
+    fn test_log_length_past_end_of_last_block_is_ignored() {
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(b"foo").unwrap();
+        lw.add_record(b"bar").unwrap();
+        let mut buf = lw.dst;
+        let second_header = HEADER_SIZE + 3;
+        buf[second_header + 4] = 0xff;
+        buf[second_header + 5] = 0xff;
+
+        let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
+        assert_eq!(got, vec![b"foo".to_vec()]);
+        assert_eq!(dropped_bytes, 0);
+        assert_eq!(message, "");
+    }
+
+    #[test]
+    fn test_cpp_port_log_checksum_mismatch() {
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(b"foo").unwrap();
+        let mut buf = lw.dst;
+        buf[0] = buf[0].wrapping_add(10);
+
+        let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
+        assert!(got.is_empty());
+        assert_eq!(dropped_bytes, 10);
+        assert!(message.contains("checksum mismatch"), "{message}");
+    }
+
+    #[test]
+    fn test_log_zero_padding_is_skipped_silently() {
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(b"foo").unwrap();
+        let mut buf = lw.dst;
+        buf.resize(2 * BLOCK_SIZE + 100, 0);
+
+        let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
+        assert_eq!(got, vec![b"foo".to_vec()]);
+        assert_eq!(dropped_bytes, 0);
+        assert_eq!(message, "");
+    }
 
     // This test and its First/Last/Full siblings below cover `in_fragmented_record` in
     // `LogReader::read`: an isolated MIDDLE/LAST record with no preceding FIRST (outside the
@@ -1226,11 +1365,13 @@ mod tests {
         buf[6] = RecordType::Middle as u8;
         fix_checksum(&mut buf, 0, 3);
 
-        let got = read_all(&buf, BLOCK_SIZE, 10);
+        let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
         assert!(
             got.is_empty(),
             "orphaned MIDDLE must not surface as a record: {got:?}"
         );
+        assert_eq!(dropped_bytes, 3);
+        assert!(message.contains("missing start"), "{message}");
     }
 
     #[test]
@@ -1241,11 +1382,13 @@ mod tests {
         buf[6] = RecordType::Last as u8;
         fix_checksum(&mut buf, 0, 3);
 
-        let got = read_all(&buf, BLOCK_SIZE, 10);
+        let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
         assert!(
             got.is_empty(),
             "orphaned LAST must not surface as a record: {got:?}"
         );
+        assert_eq!(dropped_bytes, 3);
+        assert!(message.contains("missing start"), "{message}");
     }
 
     #[test]
@@ -1257,10 +1400,12 @@ mod tests {
         buf[6] = RecordType::First as u8;
         fix_checksum(&mut buf, 0, 3);
 
-        let got = read_all(&buf, BLOCK_SIZE, 10);
+        let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
         // The wrongly-tagged "foo" FIRST fragment is abandoned (no LAST ever completes it);
         // the subsequent genuine FULL "bar" record is returned on its own, not concatenated.
         assert_eq!(got, vec![b"bar".to_vec()]);
+        assert_eq!(dropped_bytes, 3);
+        assert!(message.contains("partial record without end"), "{message}");
     }
 
     #[test]
@@ -1272,8 +1417,10 @@ mod tests {
         buf[6] = RecordType::First as u8;
         fix_checksum(&mut buf, 0, 3);
 
-        let got = read_all(&buf, BLOCK_SIZE, 10);
+        let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
         assert_eq!(got, vec![big_string(b"bar", 100000)]);
+        assert_eq!(dropped_bytes, 3);
+        assert!(message.contains("partial record without end"), "{message}");
     }
 
     #[test]
@@ -1284,8 +1431,10 @@ mod tests {
         // Remove the LAST fragment's block, including its header.
         buf.truncate(buf.len() - 14);
 
-        let got = read_all(&buf, BLOCK_SIZE, 10);
+        let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
         assert!(got.is_empty());
+        assert_eq!(dropped_bytes, 0);
+        assert_eq!(message, "");
     }
 
     #[test]
@@ -1295,8 +1444,10 @@ mod tests {
         let mut buf = lw.dst;
         buf.truncate(buf.len() - 1);
 
-        let got = read_all(&buf, BLOCK_SIZE, 10);
+        let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
         assert!(got.is_empty());
+        assert_eq!(dropped_bytes, 0);
+        assert_eq!(message, "");
     }
 
     // Skip into a multi-record: already covered in spirit by
@@ -1318,10 +1469,12 @@ mod tests {
             *b = b'x';
         }
 
-        let got = read_all(&buf, BLOCK_SIZE, 10);
+        let (got, dropped_bytes, _) = read_all_reporting(&buf, BLOCK_SIZE, 10);
         // Must not join the R1 prefix with the R2 suffix into a spurious record; only the
         // untouched "correct" record survives.
         assert_eq!(got, vec![b"correct".to_vec()]);
+        assert!(dropped_bytes >= 2 * BLOCK_SIZE, "{dropped_bytes}");
+        assert!(dropped_bytes <= 2 * BLOCK_SIZE + 100, "{dropped_bytes}");
     }
 
     #[test]
@@ -1333,6 +1486,7 @@ mod tests {
         let mut dst = Vec::new();
         assert_eq!(lr.read(&mut dst).unwrap(), 7);
         assert_eq!(dst, b"correct");
+        assert!(lr.take_dropped().is_empty());
         assert_eq!(lr.read(&mut dst).unwrap(), 0);
     }
 
@@ -1386,6 +1540,7 @@ mod tests {
             );
             assert!(dst.iter().all(|&b| b == b'a' + i as u8));
         }
+        assert!(lr.take_dropped().is_empty());
     }
 
     fn check_offset_past_end_returns_no_records(offset_past_end: usize) {

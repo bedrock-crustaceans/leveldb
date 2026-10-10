@@ -23,7 +23,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rusty_leveldb::env::Env;
-use rusty_leveldb::{CompactionMode, LdbIterator, MemEnv, Options, DB};
+use rusty_leveldb::{CompactionMode, LdbIterator, MemEnv, Options, StatusCode, DB};
 
 const VALUE_SIZE: usize = 1000;
 const DBNAME: &str = "corruption_test";
@@ -323,6 +323,23 @@ fn corrupted_descriptor() {
         c.db.as_ref().unwrap().get(b"foo").as_deref(),
         Some(&b"hello"[..])
     );
+}
+
+// The edit adding the flushed table is the MANIFEST's last record, and the WAL holding "foo" is
+// gone. Skipping the corrupt edit would open a DB that silently lost the table.
+#[test]
+fn corrupted_descriptor_last_record() {
+    let mut c = Corrupter::new();
+    c.db.as_ref().unwrap().put(b"foo", b"hello").unwrap();
+    c.compact_mem();
+    c.db = None;
+
+    c.corrupt(FileType::Descriptor, -1, 1);
+    let err = c
+        .try_reopen()
+        .expect_err("reopen must fail with a corrupt MANIFEST record");
+    assert_eq!(err.code, StatusCode::Corruption, "{err}");
+    assert!(err.err.contains("checksum mismatch"), "{err}");
 }
 
 #[test]

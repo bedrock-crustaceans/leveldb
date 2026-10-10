@@ -711,11 +711,12 @@ impl VersionSet {
 
             let mut buf = Vec::new();
             loop {
-                // The reader drops recoverable in-log corruption internally and
-                // returns Ok(0) at a clean EOF; an Err is a genuine read error.
-                // The MANIFEST is critical for recovery, so surface read errors
-                // rather than treating them as a clean end of input.
+                // Every edit in the MANIFEST is needed to reconstruct the current version, so
+                // both read errors and skipped corrupt records fail recovery.
                 let size = logreader.read(&mut buf)?;
+                if let Some(dropped) = logreader.take_dropped().into_iter().next() {
+                    return Err(dropped.reason.annotate(descfilename.display().to_string()));
+                }
                 if size == 0 {
                     break;
                 }
