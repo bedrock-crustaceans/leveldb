@@ -10,6 +10,17 @@ use std::sync::Arc;
 
 use integer_encoding::FixedInt;
 
+/// The outcome of looking a key up in a [`MemTable`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LookupResult {
+    /// The newest visible entry for the key holds this value.
+    Value(Vec<u8>),
+    /// The newest visible entry for the key is a deletion: older tables must not be consulted.
+    Deleted,
+    /// The memtable has no visible entry for the key.
+    NotFound,
+}
+
 /// Provides Insert/Get/Iterate, based on the SkipMap implementation.
 /// MemTable uses MemtableKeys internally, that is, it stores key and value in the [Skipmap] key.
 ///
@@ -52,10 +63,8 @@ impl MemTable {
             .insert(build_memtable_key(key, value, t, seq), Vec::new())
     }
 
-    /// get returns the value for the given entry and whether the entry is marked as deleted. This
-    /// is to distinguish between not-found and found-deleted.
-    #[allow(unused_variables)]
-    pub fn get(&self, key: &LookupKey) -> (Option<Vec<u8>>, bool) {
+    /// Looks up the newest entry for `key`'s user key at or below its sequence number.
+    pub fn get(&self, key: &LookupKey) -> LookupResult {
         let mut iter = self.map.iter();
         iter.seek(key.memtable_key());
 
@@ -70,13 +79,13 @@ impl MemTable {
                 == std::cmp::Ordering::Equal
             {
                 if tag & 0xff == ValueType::TypeValue as u64 {
-                    return (Some(foundkey[valoff..valoff + vallen].to_vec()), false);
+                    return LookupResult::Value(foundkey[valoff..valoff + vallen].to_vec());
                 } else {
-                    return (None, true);
+                    return LookupResult::Deleted;
                 }
             }
         }
-        (None, false)
+        LookupResult::NotFound
     }
 
     pub fn iter(&self) -> MemtableIterator {
@@ -201,42 +210,36 @@ mod tests {
         let mt = get_memtable();
 
         // Smaller sequence number doesn't find entry
-        if let Some(v) = mt.get(&LookupKey::new("abc".as_bytes(), 110)).0 {
-            eprintln!("{:?}", v);
-            panic!("found");
-        }
-
-        if let Some(v) = mt.get(&LookupKey::new("abf".as_bytes(), 110)).0 {
-            eprintln!("{:?}", v);
-            panic!("found");
-        }
+        assert_eq!(
+            mt.get(&LookupKey::new("abc".as_bytes(), 110)),
+            LookupResult::NotFound
+        );
+        assert_eq!(
+            mt.get(&LookupKey::new("abf".as_bytes(), 110)),
+            LookupResult::NotFound
+        );
 
         // Bigger sequence number falls back to next smaller
-        if let Some(v) = mt.get(&LookupKey::new("abc".as_bytes(), 116)).0 {
-            assert_eq!(v, "122".as_bytes());
-        } else {
-            panic!("not found");
-        }
+        assert_eq!(
+            mt.get(&LookupKey::new("abc".as_bytes(), 116)),
+            LookupResult::Value(b"122".to_vec())
+        );
 
         // Exact match works
-        if let (Some(v), deleted) = mt.get(&LookupKey::new("abc".as_bytes(), 120)) {
-            assert_eq!(v, "123".as_bytes());
-            assert!(!deleted);
-        } else {
-            panic!("not found");
-        }
+        assert_eq!(
+            mt.get(&LookupKey::new("abc".as_bytes(), 120)),
+            LookupResult::Value(b"123".to_vec())
+        );
 
-        if let (None, deleted) = mt.get(&LookupKey::new("abe".as_bytes(), 122)) {
-            assert!(deleted);
-        } else {
-            panic!("found deleted");
-        }
+        assert_eq!(
+            mt.get(&LookupKey::new("abe".as_bytes(), 122)),
+            LookupResult::Deleted
+        );
 
-        if let Some(v) = mt.get(&LookupKey::new("abf".as_bytes(), 129)).0 {
-            assert_eq!(v, "126".as_bytes());
-        } else {
-            panic!("not found");
-        }
+        assert_eq!(
+            mt.get(&LookupKey::new("abf".as_bytes(), 129)),
+            LookupResult::Value(b"126".to_vec())
+        );
     }
 
     #[test]
@@ -382,8 +385,8 @@ mod tests {
         assert!(mt.add(8, ValueType::TypeValue, b"abc", b"third"));
         assert_eq!(mt.len(), 2);
         assert_eq!(
-            mt.get(&LookupKey::new(b"abc", 7)).0,
-            Some(b"first".to_vec())
+            mt.get(&LookupKey::new(b"abc", 7)),
+            LookupResult::Value(b"first".to_vec())
         );
     }
 
@@ -422,9 +425,13 @@ mod tests {
         }
 
         for ((key, Reverse(seq)), value) in &model {
-            let (got, deleted) = mt.get(&LookupKey::new(key, *seq));
-            assert!(!deleted);
-            assert_eq!(got.as_ref(), Some(value), "{:?}@{}", &key[..5], seq);
+            assert_eq!(
+                mt.get(&LookupKey::new(key, *seq)),
+                LookupResult::Value(value.clone()),
+                "{:?}@{}",
+                &key[..5],
+                seq
+            );
         }
 
         let mut iter = mt.iter();
@@ -454,10 +461,10 @@ mod tests {
         assert!(mt.add(7, ValueType::TypeValue, b"a", b"va"));
         assert_eq!(
             mt.get(&LookupKey::new(b"", 5)),
-            (Some(b"v5".to_vec()), false)
+            LookupResult::Value(b"v5".to_vec())
         );
-        assert_eq!(mt.get(&LookupKey::new(b"", 9)), (None, true));
-        assert_eq!(mt.get(&LookupKey::new(b"", 4)), (None, false));
+        assert_eq!(mt.get(&LookupKey::new(b"", 9)), LookupResult::Deleted);
+        assert_eq!(mt.get(&LookupKey::new(b"", 4)), LookupResult::NotFound);
 
         let mut iter = mt.iter();
         iter.seek(LookupKey::new(b"", 100).internal_key());
@@ -469,11 +476,11 @@ mod tests {
     fn test_memtable_get_does_not_match_prefix_keys() {
         let mt = MemTable::new(options::for_test().cmp);
         assert!(mt.add(1, ValueType::TypeValue, b"abc", b"1"));
-        assert_eq!(mt.get(&LookupKey::new(b"ab", 10)), (None, false));
-        assert_eq!(mt.get(&LookupKey::new(b"abcd", 10)), (None, false));
+        assert_eq!(mt.get(&LookupKey::new(b"ab", 10)), LookupResult::NotFound);
+        assert_eq!(mt.get(&LookupKey::new(b"abcd", 10)), LookupResult::NotFound);
         assert_eq!(
             mt.get(&LookupKey::new(b"abc", 10)),
-            (Some(b"1".to_vec()), false)
+            LookupResult::Value(b"1".to_vec())
         );
     }
 
@@ -484,16 +491,12 @@ mod tests {
         assert!(mt.add(MAX_SEQUENCE_NUMBER, ValueType::TypeValue, b"k", b"max"));
         assert!(mt.add(1, ValueType::TypeValue, b"k", b"one"));
         assert_eq!(
-            mt.get(&LookupKey::new(b"k", MAX_SEQUENCE_NUMBER))
-                .0
-                .unwrap(),
-            b"max"
+            mt.get(&LookupKey::new(b"k", MAX_SEQUENCE_NUMBER)),
+            LookupResult::Value(b"max".to_vec())
         );
         assert_eq!(
-            mt.get(&LookupKey::new(b"k", MAX_SEQUENCE_NUMBER - 1))
-                .0
-                .unwrap(),
-            b"one"
+            mt.get(&LookupKey::new(b"k", MAX_SEQUENCE_NUMBER - 1)),
+            LookupResult::Value(b"one".to_vec())
         );
     }
 
@@ -522,12 +525,12 @@ mod tests {
         assert!(mt.add(3, ValueType::TypeValue, b"kEy", b"3"));
         assert_eq!(
             mt.get(&LookupKey::new(b"key", 1)),
-            (Some(b"1".to_vec()), false)
+            LookupResult::Value(b"1".to_vec())
         );
-        assert_eq!(mt.get(&LookupKey::new(b"key", 2)), (None, true));
+        assert_eq!(mt.get(&LookupKey::new(b"key", 2)), LookupResult::Deleted);
         assert_eq!(
             mt.get(&LookupKey::new(b"KEY", 3)),
-            (Some(b"3".to_vec()), false)
+            LookupResult::Value(b"3".to_vec())
         );
     }
 
@@ -554,13 +557,14 @@ mod tests {
                         let seq = published.load(Ordering::Acquire);
                         for k in 0..KEYS {
                             let key = format!("key{}", k);
-                            let (value, deleted) = mt.get(&LookupKey::new(key.as_bytes(), seq));
-                            assert!(!deleted);
                             // Key k is written at every sequence number s with s % KEYS == k.
-                            let expected = (1..=seq).rev().find(|s| s % KEYS == k);
+                            let expected = match (1..=seq).rev().find(|s| s % KEYS == k) {
+                                Some(s) => LookupResult::Value(s.to_string().into_bytes()),
+                                None => LookupResult::NotFound,
+                            };
                             assert_eq!(
-                                value,
-                                expected.map(|s| s.to_string().into_bytes()),
+                                mt.get(&LookupKey::new(key.as_bytes(), seq)),
+                                expected,
                                 "key {} at {}",
                                 k,
                                 seq

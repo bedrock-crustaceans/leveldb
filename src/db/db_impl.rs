@@ -7,7 +7,7 @@ use crate::db::db_iter::DBIterator;
 use crate::util::cache::Cache;
 
 use crate::db::infolog::{log, Logger};
-use crate::db::memtable::MemTable;
+use crate::db::memtable::{LookupResult, MemTable};
 use crate::db::snapshot::{Snapshot, SnapshotList};
 use crate::db::table_cache::{sst_table_file_name, table_file_name, TableCache};
 use crate::db::version::Version;
@@ -1463,21 +1463,11 @@ impl DBInner {
         let lkey = LookupKey::new(key, seq);
 
         // Lock-free memtable / immutable-memtable lookups (SkipMap readers need no lock).
-        match mem.get(&lkey) {
-            (Some(v), _) => return Ok(Some(v)),
-            // deleted entry
-            (None, true) => return Ok(None),
-            // not found entry
-            (None, false) => {}
-        }
-
-        if let Some(imm) = imm.as_ref() {
-            match imm.get(&lkey) {
-                (Some(v), _) => return Ok(Some(v)),
-                // deleted entry
-                (None, true) => return Ok(None),
-                // not found entry
-                (None, false) => {}
+        for table in std::iter::once(mem).chain(imm.as_ref()) {
+            match table.get(&lkey) {
+                LookupResult::Value(v) => return Ok(Some(v)),
+                LookupResult::Deleted => return Ok(None),
+                LookupResult::NotFound => {}
             }
         }
 
@@ -3893,8 +3883,8 @@ mod tests {
             let core = db.core.lock();
             assert_eq!(1, core.mem.len());
             assert_eq!(
-                b"def",
-                &*core.mem.get(&LookupKey::new(b"abe", 3)).0.unwrap()
+                core.mem.get(&LookupKey::new(b"abe", 3)),
+                LookupResult::Value(b"def".to_vec())
             );
         }
     }

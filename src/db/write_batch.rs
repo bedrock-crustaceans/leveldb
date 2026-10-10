@@ -444,10 +444,10 @@ mod tests {
             assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
             // Only valid records before the bad tag may have been added; the bad
             // "deletion" must NOT be present.
-            assert!(mt
-                .get(&crate::util::key_types::LookupKey::new(b"bad", 100))
-                .0
-                .is_none());
+            assert!(!matches!(
+                mt.get(&crate::util::key_types::LookupKey::new(b"bad", 100)),
+                crate::db::memtable::LookupResult::Value(_)
+            ));
         }
     }
 
