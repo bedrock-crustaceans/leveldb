@@ -72,7 +72,7 @@ impl TableCache {
         }
         // Opened without the lock, so a slow open delays only the readers of this table. Threads
         // racing to open the same table all succeed; the first insert wins.
-        let table = Arc::new(self.open_table(file_num)?);
+        let table = self.open_table(file_num)?;
         let mut cache = self.cache.lock();
         if let Some(t) = cache.get(&key) {
             return Ok(t.clone());
@@ -84,7 +84,7 @@ impl TableCache {
     }
 
     /// Open a table on the file system and read it.
-    fn open_table(&self, file_num: FileNum) -> Result<Table> {
+    fn open_table(&self, file_num: FileNum) -> Result<Arc<Table>> {
         let mut name = table_file_name(&self.dbname, file_num);
         // Newer databases name table files `.ldb`; fall back to the legacy `.sst` name (used by
         // very old LevelDB databases) when the `.ldb` file is absent. New files are always written

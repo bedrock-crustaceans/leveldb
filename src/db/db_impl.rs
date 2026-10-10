@@ -3411,7 +3411,7 @@ fn scan_table(
 fn rebuild_table(
     dbname: &Path,
     opt: &Options,
-    tbl: &Table,
+    tbl: &Arc<Table>,
     src: &Path,
     num: FileNum,
     next_file_number: &mut FileNum,

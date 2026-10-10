@@ -176,6 +176,12 @@ impl BlockIter {
         self.reset();
     }
 
+    /// The current entry's key and value, borrowed from the iterator; `current` returns copies.
+    pub fn current_entry(&self) -> Option<(&[u8], &[u8])> {
+        let val_offset = self.val_offset?;
+        Some((&self.key, &self.block[val_offset..self.offset]))
+    }
+
     /// Return the number of restarts in this block. This is validated against the block length
     /// when the iterator is constructed and is 0 for a corrupt/invalid block, so callers that index
     /// the restart array via `get_restart_point()` never read out of bounds.
@@ -403,11 +409,8 @@ impl LdbIterator for BlockIter {
     }
 
     fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        let val_offset = self.val_offset?;
-        Some((
-            self.key.clone(),
-            self.block[val_offset..self.offset].to_vec(),
-        ))
+        self.current_entry()
+            .map(|(key, val)| (key.to_vec(), val.to_vec()))
     }
 
     // Seeks to the last restart point, then linearly advances to the final entry of the block.

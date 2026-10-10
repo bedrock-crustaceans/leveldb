@@ -39,7 +39,19 @@ fn read_footer(f: &dyn RandomAccess, size: usize) -> Result<Footer> {
     }
 }
 
-#[derive(Clone)]
+/// How a [`TableIterator`] reads the table's data blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableReadOptions {
+    /// Verify the checksum of every data block read from the file. Blocks served from the block
+    /// cache are not re-verified.
+    pub verify_checksums: bool,
+    /// Step over data blocks that cannot be read instead of stopping at the first one, as
+    /// LevelDB's TwoLevelIterator does; `status()` still reports the first error. Only meant for
+    /// salvaging what is left of a damaged table.
+    pub skip_unreadable_blocks: bool,
+}
+
+/// A table reader. It is shared (`Arc`) by the table cache and by every iterator over it.
 pub struct Table {
     file: Arc<dyn RandomAccess + Send + Sync>,
     file_size: usize,
@@ -60,9 +72,11 @@ impl Table {
         block_cache: Shared<Cache<Block>>,
         file: Arc<dyn RandomAccess + Send + Sync>,
         size: usize,
-    ) -> Result<Table> {
+    ) -> Result<Arc<Table>> {
         let footer = read_footer(&*file, size)?;
-        let indexblock = table_block::read_table_block(opt.clone(), &*file, &footer.index, size)?;
+        let verify = opt.verify_checksums;
+        let indexblock =
+            table_block::read_table_block(opt.clone(), verify, &*file, &footer.index, size)?;
         // The metaindex block's keys are raw strings ("filter.<name>"), NOT internal keys, and
         // must always be compared bytewise regardless of the table's comparator. Reading it with
         // the table's InternalKeyCmp would strip the last 8 bytes as a fake tag and feed the rest
@@ -73,12 +87,12 @@ impl Table {
             ..opt.clone()
         };
         let metaindexblock =
-            table_block::read_table_block(metaopt, &*file, &footer.meta_index, size)?;
+            table_block::read_table_block(metaopt, verify, &*file, &footer.meta_index, size)?;
 
         let filter_block_reader = Table::read_filter_block(&metaindexblock, &*file, size, &opt);
         let cache_id = block_cache.write().new_cache_id();
 
-        Ok(Table {
+        Ok(Arc::new(Table {
             file,
             file_size: size,
             cache_id,
@@ -87,7 +101,7 @@ impl Table {
             footer,
             filters: filter_block_reader,
             indexblock,
-        })
+        }))
     }
 
     /// Reads the filter block of the configured filter policy, if there is one and the table has a
@@ -138,7 +152,7 @@ impl Table {
         block_cache: Shared<Cache<Block>>,
         file: Arc<dyn RandomAccess + Send + Sync>,
         size: usize,
-    ) -> Result<Table> {
+    ) -> Result<Arc<Table>> {
         opt.cmp = Arc::new(InternalKeyCmp(opt.cmp.clone()));
         opt.filter_policy = opt
             .filter_policy
@@ -162,15 +176,20 @@ impl Table {
     }
 
     /// Read a block from the current table at `location`, and cache it in the options' block
-    /// cache.
-    fn read_block(&self, location: &BlockHandle) -> Result<Block> {
+    /// cache. `verify_checksums` applies only if the block is not cached yet.
+    fn read_block(&self, location: &BlockHandle, verify_checksums: bool) -> Result<Block> {
         let cachekey = self.block_cache_handle(location.offset());
         if let Some(block) = self.block_cache.write().get(&cachekey) {
             return Ok(block.clone());
         }
 
-        let b =
-            table_block::read_table_block(self.opt.clone(), &*self.file, location, self.file_size)?;
+        let b = table_block::read_table_block(
+            self.opt.clone(),
+            verify_checksums,
+            &*self.file,
+            location,
+            self.file_size,
+        )?;
 
         // insert a cheap copy (Rc). Charge the block its byte size.
         let charge = b.len();
@@ -197,48 +216,57 @@ impl Table {
         usize::try_from(offset).unwrap_or(usize::MAX)
     }
 
-    /// Iterators read from the file; thus only one iterator can be borrowed (mutably) per scope
-    pub fn iter(&self) -> TableIterator {
+    /// Returns an iterator over the table that reads its data blocks as `read_opts` says.
+    pub fn iter_with(self: &Arc<Self>, read_opts: TableReadOptions) -> TableIterator {
         TableIterator {
             current_block: None,
             current_block_off: 0,
             index_block: self.indexblock.iter(),
             table: self.clone(),
+            read_opts,
             err: None,
-            skip_unreadable_blocks: false,
         }
+    }
+
+    /// An iterator that verifies checksums as `Options::verify_checksums` says.
+    pub fn iter(self: &Arc<Self>) -> TableIterator {
+        self.iter_with(TableReadOptions {
+            verify_checksums: self.opt.verify_checksums,
+            skip_unreadable_blocks: false,
+        })
     }
 
     /// Like `iter`, but verifies the checksum of every block it reads from the file, whatever
-    /// `Options::verify_checksums` says. Blocks served from the block cache are not re-verified.
-    pub fn verifying_iter(&self) -> TableIterator {
-        let mut iter = self.iter();
-        iter.table.opt.verify_checksums = true;
-        iter
+    /// `Options::verify_checksums` says.
+    pub fn verifying_iter(self: &Arc<Self>) -> TableIterator {
+        self.iter_with(TableReadOptions {
+            verify_checksums: true,
+            skip_unreadable_blocks: false,
+        })
     }
 
-    /// Like `iter`, but steps over data blocks that cannot be read instead of stopping at the
-    /// first one, as LevelDB's TwoLevelIterator does; `status()` still reports the first error.
-    /// Only meant for salvaging what is left of a damaged table.
-    pub fn salvage_iter(&self) -> TableIterator {
-        TableIterator {
+    /// Like `iter`, but steps over data blocks that cannot be read (see
+    /// [`TableReadOptions::skip_unreadable_blocks`]).
+    pub fn salvage_iter(self: &Arc<Self>) -> TableIterator {
+        self.iter_with(TableReadOptions {
+            verify_checksums: self.opt.verify_checksums,
             skip_unreadable_blocks: true,
-            ..self.iter()
-        }
+        })
     }
 
-    /// Retrieve next-biggest entry for key from table. This function uses the attached filters, so
-    /// is better suited if you frequently look for non-existing values (as it will detect the
-    /// non-existence of an entry in a block without having to load the block).
+    /// Looks `key` up, as LevelDB's `Table::InternalGet`: finds the first entry at or after `key`
+    /// in the block that would hold `key`, and returns what `saver` makes of that entry's key and
+    /// value. Returns `None` without calling `saver` if there is no such entry, or if the filter
+    /// rules `key` out.
     ///
-    /// The caller must check if the returned key, which is the raw key (not e.g. the user portion
-    /// of an InternalKey) is acceptable (e.g. correct value type or sequence number), as it may
-    /// not be an exact match for key.
-    ///
-    /// This is done this way because some key types, like internal keys, will not result in an
-    /// exact match; it depends on other comparators than the one that the table reader knows
-    /// whether a match is acceptable.
-    pub fn get(&self, key: InternalKey<'_>) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    /// The entry need not match `key`: with internal keys it is the newest version of `key`'s
+    /// user key at or below its sequence number, if there is one, but may be another user key.
+    /// Only the caller's comparator can tell whether it is acceptable, so `saver` decides.
+    pub fn get_with<R>(
+        &self,
+        key: InternalKey<'_>,
+        saver: impl FnOnce(&[u8], &[u8]) -> Option<R>,
+    ) -> Result<Option<R>> {
         let mut index_iter = self.indexblock.iter();
         index_iter.seek(key);
         index_iter.status()?;
@@ -281,18 +309,15 @@ impl Table {
         }
 
         // Read block (potentially from cache)
-        let tb = self.read_block(&handle)?;
+        let tb = self.read_block(&handle, self.opt.verify_checksums)?;
         let mut iter = tb.iter();
 
-        // Go to entry and check if it's the wanted entry.
         iter.seek(key);
         iter.status()?;
-        if let Some((k, v)) = current_key_val(&iter) {
-            if self.opt.cmp.cmp(&k, key) >= Ordering::Equal {
-                return Ok(Some((k, v)));
-            }
+        match iter.current_entry() {
+            Some((k, v)) if self.opt.cmp.cmp(k, key) >= Ordering::Equal => Ok(saver(k, v)),
+            _ => Ok(None),
         }
-        Ok(None)
     }
 }
 
@@ -303,19 +328,17 @@ pub struct TableIterator {
     // Table's lifetime). This is mainly required by the dynamic iterators used everywhere, where a
     // lifetime makes things like returning an iterator from a function neigh-impossible.
     //
-    // Instead, reference-counted pointers and locks inside the Table ensure that all
-    // TableIterators still share a table.
-    table: Table,
+    // Instead, the iterator holds a reference-counted pointer to its table.
+    table: Arc<Table>,
+    read_opts: TableReadOptions,
     current_block: Option<BlockIter>,
     current_block_off: usize,
     index_block: BlockIter,
     /// The first error hit reading a data block. Unlike LevelDB's TwoLevelIterator, which records
     /// it but carries on with the next block, the iterator stops there for good (unless
-    /// `skip_unreadable_blocks`): the entries after it would otherwise be presented as if nothing
-    /// were missing.
+    /// `read_opts.skip_unreadable_blocks`): the entries after it would otherwise be presented as if
+    /// nothing were missing.
     err: Option<Status>,
-    /// Set for `Table::salvage_iter`: record the first error but move on to the next block.
-    skip_unreadable_blocks: bool,
 }
 
 impl TableIterator {
@@ -342,7 +365,9 @@ impl TableIterator {
             }
             Some(ok) => ok,
         };
-        let block = self.table.read_block(&new_block_handle)?;
+        let block = self
+            .table
+            .read_block(&new_block_handle, self.read_opts.verify_checksums)?;
 
         self.current_block = Some(block.iter());
         // `read_block` checked that the block lies within the file.
@@ -358,7 +383,7 @@ impl TableIterator {
 
     // Whether an error has ended the iteration.
     fn stopped(&self) -> bool {
-        self.err.is_some() && !self.skip_unreadable_blocks
+        self.err.is_some() && !self.read_opts.skip_unreadable_blocks
     }
 
     // Drops the current data block, recording the error it stopped at, if any (LevelDB's
@@ -596,6 +621,11 @@ mod tests {
         (d, size)
     }
 
+    /// The entry `Table::get_with` hands its saver for `key`.
+    fn next_entry(table: &Table, key: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        table.get_with(key, |k, v| Some((k.to_vec(), v.to_vec())))
+    }
+
     fn wrap_buffer(src: Vec<u8>) -> Arc<dyn RandomAccess + Send + Sync> {
         Arc::new(src)
     }
@@ -705,14 +735,14 @@ mod tests {
         let mut bb = BlockBuilder::new(opt.clone());
         bb.add(b"zzz", &[0xff]);
         let corrupt_index = block::Block::new(opt, bb.finish().into());
-        table.indexblock = corrupt_index;
+        Arc::get_mut(&mut table).unwrap().indexblock = corrupt_index;
 
         // Must fall back to the metaindex offset rather than panicking on the corrupt handle.
         let fallback = table.footer.meta_index.offset() as usize;
         assert_eq!(table.approx_offset_of(b"abc"), fallback);
     }
 
-    // Like `approx_offset_of` and `TableIterator::load_block`, `Table::get` must handle a
+    // Like `approx_offset_of` and `TableIterator::load_block`, `Table::get_with` must handle a
     // non-decodable index-block BlockHandle gracefully rather than panicking: a corrupt on-disk
     // index block whose entry value isn't a valid varint-encoded BlockHandle should surface as
     // `Result::Err(Corruption)`.
@@ -731,9 +761,9 @@ mod tests {
         let mut bb = BlockBuilder::new(opt.clone());
         bb.add(b"zzz", &[0xff]);
         let corrupt_index = block::Block::new(opt, bb.finish().into());
-        table.indexblock = corrupt_index;
+        Arc::get_mut(&mut table).unwrap().indexblock = corrupt_index;
 
-        assert!(table.get(b"abc").is_err());
+        assert!(next_entry(&table, b"abc").is_err());
     }
 
     #[test]
@@ -848,7 +878,8 @@ mod tests {
         let size = src.len();
         let footer = read_footer(&src, size).unwrap();
         let metaindex =
-            table_block::read_table_block(opt.clone(), &src, &footer.meta_index, size).unwrap();
+            table_block::read_table_block(opt.clone(), true, &src, &footer.meta_index, size)
+                .unwrap();
         assert!(metaindex.iter().next().is_none());
 
         let table = Table::new_raw(
@@ -860,14 +891,27 @@ mod tests {
         .unwrap();
         assert!(table.filters.is_none());
         for (k, v) in build_data() {
-            let got = table.get(k.as_bytes()).unwrap();
+            let got = next_entry(&table, k.as_bytes()).unwrap();
             assert_eq!(got, Some((k.as_bytes().to_vec(), v.as_bytes().to_vec())));
         }
 
         let (src, size) = build_table(build_data());
         let table = Table::new_raw(opt, share(Cache::new(128)), wrap_buffer(src), size).unwrap();
         assert!(table.filters.is_none());
-        assert!(table.get(b"abc").unwrap().is_some());
+        assert!(next_entry(&table, b"abc").unwrap().is_some());
+    }
+
+    /// Iterators share their table instead of copying it (and its options).
+    #[test]
+    fn test_table_iterators_share_the_table() {
+        let (src, size) = build_table(build_data());
+        let opt = options::for_test();
+        let table =
+            Table::new_raw(opt.clone(), share(Cache::new(128)), wrap_buffer(src), size).unwrap();
+        let envs = Arc::strong_count(&opt.env);
+        let iters = [table.iter(), table.verifying_iter(), table.salvage_iter()];
+        assert_eq!(Arc::strong_count(&table), 1 + iters.len());
+        assert_eq!(Arc::strong_count(&opt.env), envs);
     }
 
     #[test]
@@ -908,7 +952,7 @@ mod tests {
 
         assert!(table.filters.is_none());
         assert_eq!(
-            table.get(b"abc").unwrap(),
+            next_entry(&table, b"abc").unwrap(),
             Some((b"abc".to_vec(), b"def".to_vec()))
         );
     }
@@ -1177,7 +1221,7 @@ mod tests {
         assert!(!iter.advance());
         let e = iter.status().unwrap_err();
         assert!(e.err.contains("bad entry in block"), "{e}");
-        assert!(table.get(b"abc").is_err());
+        assert!(next_entry(&table, b"abc").is_err());
     }
 
     #[test]
@@ -1192,21 +1236,21 @@ mod tests {
         let mut _iter = table.iter();
         // Test that all of the table's entries are reachable via get()
         for (k, v) in LdbIteratorIter::wrap(&mut _iter) {
-            let r = table2.get(&k);
+            let r = next_entry(&table2, &k);
             assert_eq!(Ok(Some((k, v))), r);
         }
 
         assert_eq!(bc.read().count(), 3);
 
         // test that filters work and don't return anything at all.
-        assert!(table.get(b"aaa").unwrap().is_none());
-        assert!(table.get(b"aaaa").unwrap().is_none());
-        assert!(table.get(b"aa").unwrap().is_none());
-        assert!(table.get(b"abcd").unwrap().is_none());
-        assert!(table.get(b"abb").unwrap().is_none());
-        assert!(table.get(b"zzy").unwrap().is_none());
-        assert!(table.get(b"zz1").unwrap().is_none());
-        assert!(table.get("zz{".as_bytes()).unwrap().is_none());
+        assert!(next_entry(&table, b"aaa").unwrap().is_none());
+        assert!(next_entry(&table, b"aaaa").unwrap().is_none());
+        assert!(next_entry(&table, b"aa").unwrap().is_none());
+        assert!(next_entry(&table, b"abcd").unwrap().is_none());
+        assert!(next_entry(&table, b"abb").unwrap().is_none());
+        assert!(next_entry(&table, b"zzy").unwrap().is_none());
+        assert!(next_entry(&table, b"zz1").unwrap().is_none());
+        assert!(next_entry(&table, "zz{".as_bytes()).unwrap().is_none());
     }
 
     // This test verifies that the table and filters work with internal keys. This means:
@@ -1228,17 +1272,18 @@ mod tests {
         let mut _iter = table.iter();
         for (ref k, ref v) in LdbIteratorIter::wrap(&mut _iter) {
             assert_eq!(k.len(), 3 + 8);
-            let (result_k, result_v) = table.get(k).unwrap().unwrap();
+            let (result_k, result_v) = next_entry(&table, k).unwrap().unwrap();
             assert_eq!(
                 (k.to_vec(), v.to_vec()),
                 (result_k.to_vec(), result_v.to_vec())
             );
         }
 
-        assert!(table
-            .get(LookupKey::new(b"abc", 1000).internal_key())
-            .unwrap()
-            .is_some());
+        assert!(
+            next_entry(&table, LookupKey::new(b"abc", 1000).internal_key())
+                .unwrap()
+                .is_some()
+        );
 
         let mut iter = table.iter();
 
@@ -1296,6 +1341,7 @@ mod tests {
         opt_verify.compressor = Some(compressor::SnappyCompressor::ID);
         let res = table_block::read_table_block(
             opt_verify,
+            true,
             &src as &dyn RandomAccess,
             &index_handle,
             size,
@@ -1311,6 +1357,7 @@ mod tests {
         opt_noverify.compressor = Some(compressor::SnappyCompressor::ID);
         let res = table_block::read_table_block(
             opt_noverify,
+            false,
             &src as &dyn RandomAccess,
             &index_handle,
             size,
@@ -1341,12 +1388,12 @@ mod tests {
         assert!(opt.verify_checksums);
         let table = Table::new_raw(opt, bc.clone(), wrap_buffer(src.clone()), size).unwrap();
         assert!(table.filters.is_none());
-        assert!(table.get(b"abc").unwrap().is_some());
+        assert!(next_entry(&table, b"abc").unwrap().is_some());
 
         let mut opt = options::for_test();
         opt.verify_checksums = false;
         let table = Table::new_raw(opt, bc, wrap_buffer(src), size).unwrap();
-        assert!(table.get(b"abc").unwrap().is_some());
+        assert!(next_entry(&table, b"abc").unwrap().is_some());
     }
 
     // Like LevelDB, every index entry is a restart point, whatever the data blocks' restart
@@ -1392,9 +1439,14 @@ mod tests {
         // The index block here is stored uncompressed by these tests, so read it raw via the
         // (NoneCompression-aware) block reader.
         let opt = options::for_test();
-        let ix_block =
-            table_block::read_table_block(opt, src as &dyn RandomAccess, &footer.index, src.len())
-                .unwrap();
+        let ix_block = table_block::read_table_block(
+            opt,
+            true,
+            src as &dyn RandomAccess,
+            &footer.index,
+            src.len(),
+        )
+        .unwrap();
         let mut it = ix_block.iter();
         it.advance();
         let (_, val) = current_key_val(&it).unwrap();
@@ -1449,7 +1501,7 @@ mod tests {
         let bc = share(Cache::new(128));
         let table = Table::new_raw(opt, bc, wrap_buffer(d), size).unwrap();
         for (k, v) in &entries {
-            let got = table.get(k).unwrap();
+            let got = next_entry(&table, k).unwrap();
             assert_eq!(got.map(|(_, val)| val.to_vec()), Some(v.clone()));
         }
     }
@@ -1488,7 +1540,7 @@ mod tests {
         let bc = share(Cache::new(128));
         let table = Table::new_raw(opt, bc, wrap_buffer(d), size).unwrap();
         for (k, v) in &entries {
-            let got = table.get(k).unwrap();
+            let got = next_entry(&table, k).unwrap();
             assert_eq!(got.map(|(_, val)| val.to_vec()), Some(v.clone()));
         }
     }

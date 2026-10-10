@@ -491,27 +491,31 @@ impl TableLookup {
                     }
                 }
 
-                // The table returns both key and value. Since lookups use InternalKey, the found
-                // entry's user key must be checked against the target (get() just returns the
-                // next-bigger key).
+                // The table hands over the next-bigger entry. Since lookups use InternalKey, the
+                // found entry's user key must be checked against the target.
                 let f_num = f.num;
                 // A read error (corrupt block, checksum mismatch, failed decompression) must
                 // propagate; only a genuine miss (`Ok(None)`) continues the search, otherwise
                 // undecodable data would masquerade as an absent key.
-                if let Some((k, v)) = self.table_cache.get_table(f_num)?.get(ikey)? {
-                    // No need to check the sequence number; get() will not return an entry with a
-                    // higher sequence number than the one in the supplied key.
-                    let (typ, _, foundkey) = parse_internal_key(&k);
+                let found = self.table_cache.get_table(f_num)?.get_with(ikey, |k, v| {
+                    // No need to check the sequence number; get_with() will not return an entry
+                    // with a higher sequence number than the one in the supplied key.
+                    let (typ, _, foundkey) = parse_internal_key(k);
                     if typ == ValueType::TypeValue
                         && self.user_cmp.cmp(foundkey, ukey) == Ordering::Equal
                     {
-                        return Ok((Some(v), stats));
+                        Some(Some(v.to_vec()))
                     } else if typ == ValueType::TypeDeletion
                         && self.user_cmp.cmp(foundkey, ukey) == Ordering::Equal
                     {
                         // The key itself has been deleted; stop looking.
-                        return Ok((None, stats));
+                        Some(None)
+                    } else {
+                        None
                     }
+                })?;
+                if let Some(value) = found {
+                    return Ok((value, stats));
                 }
             }
         }

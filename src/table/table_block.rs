@@ -28,7 +28,7 @@ pub fn read_filter_block(
             "no filter block in empty location",
         );
     }
-    let contents = read_block_contents(opt, src, location, source_size)?;
+    let contents = read_block_contents(opt, opt.verify_checksums, src, location, source_size)?;
     Ok(FilterBlockReader::new_owned(policy, contents))
 }
 
@@ -41,18 +41,20 @@ pub fn read_filter_block(
 /// short-read check below ever runs.
 pub fn read_table_block(
     opt: Options,
+    verify_checksums: bool,
     f: &dyn RandomAccess,
     location: &BlockHandle,
     source_size: usize,
 ) -> Result<Block> {
-    let contents = read_block_contents(&opt, f, location, source_size)?;
+    let contents = read_block_contents(&opt, verify_checksums, f, location, source_size)?;
     Ok(Block::new(opt, Arc::new(contents)))
 }
 
-/// Reads the block at `location`, verifies its checksum (if `opt.verify_checksums`) and returns
-/// its decompressed contents.
+/// Reads the block at `location`, verifies its checksum (if `verify_checksums`) and returns its
+/// decompressed contents.
 fn read_block_contents(
     opt: &Options,
+    verify_checksums: bool,
     f: &dyn RandomAccess,
     location: &BlockHandle,
     source_size: usize,
@@ -98,9 +100,9 @@ fn read_block_contents(
     let block_data_slice = &combined_buf[0..data_size];
     let compress_type = combined_buf[data_size];
 
-    // Only verify the block CRC when requested (`options.verify_checksums`). See the docs on
-    // `Options::verify_checksums` for the (deliberately safe) default behavior.
-    if opt.verify_checksums {
+    // Only verify the block CRC when requested. See the docs on `Options::verify_checksums` for the
+    // (deliberately safe) default behavior.
+    if verify_checksums {
         let cksum_slice =
             &combined_buf[data_size + table_builder::TABLE_BLOCK_COMPRESS_LEN..total_read_size];
         let expected_cksum = unmask_crc(u32::decode_fixed(cksum_slice));
@@ -160,6 +162,7 @@ mod tests {
 
         let res = read_table_block(
             opt,
+            true,
             &backing as &dyn crate::env::RandomAccess,
             &handle,
             backing.len(),
@@ -181,6 +184,7 @@ mod tests {
         let handle = BlockHandle::new(0, data.len() as u64);
         let res = read_table_block(
             options::for_test(),
+            true,
             &file as &dyn crate::env::RandomAccess,
             &handle,
             file.len(),
@@ -201,6 +205,7 @@ mod tests {
 
         let res = read_table_block(
             opt,
+            true,
             &backing as &dyn crate::env::RandomAccess,
             &handle,
             backing.len(),
