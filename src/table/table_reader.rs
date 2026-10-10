@@ -301,89 +301,91 @@ impl TableIterator {
 
         Ok(())
     }
+
+    // Moves to the first entry of the next data block that has one (LevelDB's
+    // SkipEmptyDataBlocksForward). Blocks that fail to load are skipped; the iterator is reset once
+    // the index is exhausted.
+    fn skip_empty_blocks_forward(&mut self) {
+        while !self.valid() {
+            match self.skip_to_next_entry() {
+                Ok(true) => {
+                    self.current_block.as_mut().unwrap().advance();
+                }
+                Ok(false) => {
+                    self.reset();
+                    return;
+                }
+                Err(_) => self.current_block = None,
+            }
+        }
+    }
+
+    // Moves to the last entry of the previous data block that has one (LevelDB's
+    // SkipEmptyDataBlocksBackward). Blocks that fail to load are skipped; the iterator is reset
+    // once the start of the index is passed.
+    fn skip_empty_blocks_backward(&mut self) {
+        while !self.valid() {
+            self.current_block = None;
+            if !self.index_block.prev() {
+                self.reset();
+                return;
+            }
+            self.load_current_block_at_last();
+        }
+    }
+
+    // Loads the block the index iterator points at and positions it at its last entry.
+    fn load_current_block_at_last(&mut self) {
+        if let Some((_, handle)) = current_key_val(&self.index_block) {
+            if self.load_block(&handle).is_ok() {
+                self.current_block.as_mut().unwrap().seek_to_last();
+            }
+        }
+    }
 }
 
 impl LdbIterator for TableIterator {
     fn advance(&mut self) -> bool {
-        // Uninitialized case.
-        if self.current_block.is_none() {
-            match self.skip_to_next_entry() {
-                Ok(true) => return self.advance(),
-                Ok(false) => {
-                    self.reset();
-                    return false;
-                }
-                // try next block from index, this might be corruption
-                Err(_) => return self.advance(),
-            }
-        }
-
-        // Initialized case -- does the current block have more entries?
         if let Some(ref mut cb) = self.current_block {
             if cb.advance() {
                 return true;
             }
         }
-
-        // If the current block is exhausted, try loading the next block.
-        self.current_block = None;
-        match self.skip_to_next_entry() {
-            Ok(true) => self.advance(),
-            Ok(false) => {
-                self.reset();
-                false
-            }
-            // try next block, this might be corruption
-            Err(_) => self.advance(),
-        }
+        self.skip_empty_blocks_forward();
+        self.valid()
     }
 
     // A call to valid() after seeking is necessary to ensure that the seek worked (e.g., no error
     // while reading from disk)
     fn seek(&mut self, to: &[u8]) {
-        // first seek in index block, rewind by one entry (so we get the next smaller index entry),
-        // then set current_block and seek there
+        self.current_block = None;
         self.index_block.seek(to);
 
-        // It's possible that this is a seek past-last; reset in that case.
-        if let Some((past_block, handle)) = current_key_val(&self.index_block) {
-            if self.table.opt.cmp.cmp(to, &past_block) <= Ordering::Equal {
-                // ok, found right block: continue
-                if let Ok(()) = self.load_block(&handle) {
-                    // current_block is always set if load_block() returned Ok.
-                    self.current_block.as_mut().unwrap().seek(to);
-                    return;
-                }
+        // Seek past the last key.
+        if !self.index_block.valid() {
+            self.reset();
+            return;
+        }
+
+        if let Some((_, handle)) = current_key_val(&self.index_block) {
+            if self.load_block(&handle).is_ok() {
+                self.current_block.as_mut().unwrap().seek(to);
             }
         }
-        // Reached in case of failure.
-        self.reset();
+        // `to` may sort after the block's last key but not after its index separator, in which
+        // case its successor is the first entry of a following block.
+        self.skip_empty_blocks_forward();
     }
 
     fn prev(&mut self) -> bool {
-        // happy path: current block contains previous entry
-        if let Some(ref mut cb) = self.current_block {
-            if cb.prev() {
-                return true;
-            }
+        let Some(ref mut cb) = self.current_block else {
+            return false;
+        };
+        if cb.prev() {
+            return true;
         }
-
-        // Go back one block and look for the last entry in the previous block
-        if self.index_block.prev() {
-            if let Some((_, handle)) = current_key_val(&self.index_block) {
-                if self.load_block(&handle).is_ok() {
-                    self.current_block.as_mut().unwrap().seek_to_last();
-                    self.current_block.as_ref().unwrap().valid()
-                } else {
-                    self.reset();
-                    false
-                }
-            } else {
-                false
-            }
-        } else {
-            false
-        }
+        self.skip_empty_blocks_backward();
+        self.valid()
     }
 
     fn reset(&mut self) {
@@ -405,17 +407,15 @@ impl LdbIterator for TableIterator {
         }
     }
 
-    // Position the index iterator at its last entry, load that data block, then seek the data
-    // block to its last entry.
     fn seek_to_last(&mut self) {
+        self.current_block = None;
         self.index_block.seek_to_last();
-        if let Some((_, handle)) = current_key_val(&self.index_block) {
-            if self.load_block(&handle).is_ok() {
-                self.current_block.as_mut().unwrap().seek_to_last();
-                return;
-            }
+        if !self.index_block.valid() {
+            self.reset();
+            return;
         }
-        self.reset();
+        self.load_current_block_at_last();
+        self.skip_empty_blocks_backward();
     }
 }
 
@@ -506,6 +506,25 @@ mod tests {
 
     fn wrap_buffer(src: Vec<u8>) -> Arc<dyn RandomAccess + Send + Sync> {
         Arc::new(src)
+    }
+
+    // Returns a table built by `build_table` with a byte flipped in its `n`th data block.
+    fn build_table_with_corrupt_block(n: usize) -> (Vec<u8>, usize) {
+        let (mut src, size) = build_table(build_data());
+        let table = Table::new_raw(
+            options::for_test(),
+            share(Cache::new(128)),
+            wrap_buffer(src.clone()),
+            size,
+        )
+        .unwrap();
+        let mut index = table.indexblock.iter();
+        for _ in 0..=n {
+            assert!(index.advance());
+        }
+        let (handle, _) = BlockHandle::decode(&current_key_val(&index).unwrap().1).unwrap();
+        src[handle.offset()] ^= 0xff;
+        (src, size)
     }
 
     #[test]
@@ -825,6 +844,58 @@ mod tests {
         assert!(!iter.valid());
         iter.seek(b"bbb");
         assert!(iter.valid());
+    }
+
+    // A target after a block's last key but not after its (shortened) index separator selects
+    // that block, yet its successor is the first key of the next block.
+    #[test]
+    fn test_table_iterator_seek_past_block_end() {
+        let (src, size) = build_table(build_data());
+        let bc = share(Cache::new(128));
+        let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
+        let mut iter = table.iter();
+
+        // Block 1 ends with "bcd", block 2 with "xzz".
+        iter.seek(b"bcde");
+        assert_eq!(
+            current_key_val(&iter).map(|(k, _)| k),
+            Some(b"bsr".to_vec())
+        );
+        iter.seek(b"xzzz");
+        assert_eq!(
+            current_key_val(&iter).map(|(k, _)| k),
+            Some(b"zzz".to_vec())
+        );
+    }
+
+    // Reverse iteration and seek_to_last must skip a data block that cannot be read, just like
+    // forward iteration does, instead of ending early.
+    #[test]
+    fn test_table_iterator_backward_skips_unreadable_block() {
+        // build_data() makes three data blocks; the second one holds "bsr".."xzz".
+        let (src, size) = build_table_with_corrupt_block(1);
+        let bc = share(Cache::new(128));
+        let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
+
+        let mut iter = table.iter();
+        iter.seek_to_last();
+        let mut keys = vec![current_key_val(&iter).unwrap().0];
+        while iter.prev() {
+            keys.push(current_key_val(&iter).unwrap().0);
+        }
+        assert_eq!(keys, vec![&b"zzz"[..], b"bcd", b"abd", b"abc"]);
+
+        // The last data block holds only "zzz".
+        let (src, size) = build_table_with_corrupt_block(2);
+        let bc = share(Cache::new(128));
+        let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
+
+        let mut iter = table.iter();
+        iter.seek_to_last();
+        assert_eq!(
+            current_key_val(&iter).map(|(k, _)| k),
+            Some(b"xzz".to_vec())
+        );
     }
 
     #[test]

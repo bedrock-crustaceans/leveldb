@@ -610,6 +610,24 @@ fn iter_multi() {
     assert_eq!(iter_status(&iter), "(invalid)");
 }
 
+/// A seek target that sorts between a data block's last key and the block's index separator
+/// must land on the first key of the next block.
+#[test]
+fn iter_seek_between_blocks() {
+    let h = Harness::with_opts("dbt_iter_seek_between_blocks", |o| Options {
+        block_size: 1, // one entry per data block
+        ..o
+    });
+    h.put(b"abc", b"v1");
+    h.put(b"abz", b"v2");
+    h.put(b"zzz", b"v3");
+    h.compact_mem();
+
+    let mut iter = h.db().new_iter().unwrap();
+    iter.seek(b"abcd");
+    assert_eq!(iter_status(&iter), "abz->v2");
+}
+
 #[test]
 fn iter_small_and_large_mix() {
     let h = Harness::new("dbt_iter_mix");
