@@ -5,7 +5,7 @@
 use crate::options::{Options, SanitizedOptions};
 use crate::table::table_reader::{BlockCache, Table};
 use crate::util::cache::Cache;
-use crate::util::error::{err, Result, StatusCode};
+use crate::util::error::{Result, StatusCode, err};
 use crate::util::types::FileNum;
 
 use std::convert::AsRef;
@@ -186,10 +186,11 @@ mod tests {
         write_table_to(opt.clone(), legacypath);
         assert!(opt.env.exists(legacypath).unwrap());
         // Ensure no `.ldb` file exists, so the fallback path is exercised.
-        assert!(!opt
-            .env
-            .exists(Path::new(&table_file_name(dbname, FileNum::of(321))))
-            .unwrap());
+        assert!(
+            !opt.env
+                .exists(Path::new(&table_file_name(dbname, FileNum::of(321))))
+                .unwrap()
+        );
 
         let cache = TableCache::new(dbname, options::sanitized(&opt), bc, 10);
         assert_eq!(

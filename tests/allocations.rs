@@ -3,7 +3,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use rusty_leveldb::{in_memory, Options, DB};
+use rusty_leveldb::{DB, Options, in_memory};
 
 /// Counts each thread's allocations in its `ALLOCATIONS`, so that tests running in parallel do not
 /// see each other's.

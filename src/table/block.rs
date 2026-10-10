@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use crate::util::cmp::Cmp;
-use crate::util::error::{err, Result, StatusCode};
+use crate::util::error::{Result, StatusCode, err};
 use crate::util::types::LdbIterator;
 
 use integer_encoding::FixedInt;
@@ -470,7 +470,7 @@ mod tests {
     use crate::options;
     use crate::table::block_builder::BlockBuilder;
     use crate::util::error::StatusCode;
-    use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
+    use crate::util::test_util::{LdbIteratorIter, test_iterator_properties};
     use crate::util::types::LdbIterator;
 
     fn get_data() -> Vec<(&'static [u8], &'static [u8])> {

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rusty_leveldb::env::Env;
-use rusty_leveldb::{CompactionMode, DBIterator, MemEnv, Options, DB};
+use rusty_leveldb::{CompactionMode, DB, DBIterator, MemEnv, Options};
 
 const MODES: [CompactionMode; 2] = [CompactionMode::Inline, CompactionMode::Background];
 

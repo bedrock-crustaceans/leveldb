@@ -25,11 +25,11 @@ mod support;
 
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use rusty_leveldb::env::Env;
-use rusty_leveldb::{CompactionMode, MemEnv, Options, StatusCode, WriteBatch, DB};
+use rusty_leveldb::{CompactionMode, DB, MemEnv, Options, StatusCode, WriteBatch};
 use support::SpecialEnv;
 
 const VALUE_SIZE: usize = 1000;

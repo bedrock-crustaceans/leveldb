@@ -505,8 +505,8 @@ fn random_period() -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::db_impl::testutil::*;
     use crate::db::db_impl::DB;
+    use crate::db::db_impl::testutil::*;
     use crate::options;
     use crate::util::error::StatusCode;
     use crate::util::test_util::LdbIteratorIter;

@@ -1,5 +1,5 @@
 use crate::util::cmp::Cmp;
-use crate::util::error::{err, Result, StatusCode};
+use crate::util::error::{Result, StatusCode, err};
 use crate::util::types::SequenceNumber;
 
 use std::borrow::Borrow;

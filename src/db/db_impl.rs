@@ -6,33 +6,33 @@
 use crate::db::db_iter::DBIterator;
 use crate::util::cache::Cache;
 
-use crate::db::infolog::{log, Logger};
+use crate::db::infolog::{Logger, log};
 use crate::db::memtable::{LookupResult, MemTable};
 use crate::db::snapshot::{Snapshot, SnapshotList};
-use crate::db::table_cache::{sst_table_file_name, table_file_name, TableCache};
+use crate::db::table_cache::{TableCache, sst_table_file_name, table_file_name};
 use crate::db::version::Version;
 use crate::db::version_edit::VersionEdit;
 use crate::db::version_set::{
-    make_input_iterator, manifest_file_name, read_current_file, set_current_file, Compaction,
-    OutputCursor, VersionSet, FIRST_MANIFEST,
+    Compaction, FIRST_MANIFEST, OutputCursor, VersionSet, make_input_iterator, manifest_file_name,
+    read_current_file, set_current_file,
 };
 use crate::db::write_batch::WriteBatch;
 use crate::env::{Env, FileLock, WritableFile};
 use crate::log::{LogReader, LogWriter};
 use crate::options::{
-    sanitize_options, CompactionMode, Options, SanitizedOptions, NUM_NON_TABLE_CACHE_FILES,
+    CompactionMode, NUM_NON_TABLE_CACHE_FILES, Options, SanitizedOptions, sanitize_options,
 };
 use crate::table::table_builder::TableBuilder;
 use crate::table::table_reader::{BlockCache, Table};
 use crate::util::cmp::{Cmp, InternalKeyCmp};
-use crate::util::error::{err, Result, Status, StatusCode};
+use crate::util::error::{Result, Status, StatusCode, err};
 use crate::util::key_types::{
     InternalKey, InternalKeyBuf, LookupKey, ParsedInternalKey, UserKey, ValueType,
 };
 use crate::util::merging_iter::MergingIter;
 use crate::util::types::{
-    parse_file_name, share, FileNum, LdbIterator, Level, NewFile, ParsedName, PerLevel,
-    SequenceNumber, Shared, L0_SLOWDOWN_WRITES_TRIGGER, L0_STOP_WRITES_TRIGGER,
+    FileNum, L0_SLOWDOWN_WRITES_TRIGGER, L0_STOP_WRITES_TRIGGER, LdbIterator, Level, NewFile,
+    ParsedName, PerLevel, SequenceNumber, Shared, parse_file_name, share,
 };
 
 use std::any::Any;
@@ -1360,7 +1360,7 @@ impl DBInner {
                 return err(
                     StatusCode::IOError,
                     "the WAL was closed after a write error",
-                )
+                );
             }
             Wal::Unopened => return err(StatusCode::IOError, "the WAL is not open"),
         };
@@ -3522,7 +3522,7 @@ fn scan_table(
             return Err(iter
                 .status()
                 .err()
-                .unwrap_or_else(|| Status::new(StatusCode::Corruption, "table is empty")))
+                .unwrap_or_else(|| Status::new(StatusCode::Corruption, "table is empty")));
         }
     };
     if let Err(e) = iter.status() {
@@ -3908,15 +3908,18 @@ mod tests {
             );
             assert!(env.exists(&Path::new("otherdb").join("CURRENT")).unwrap());
             // Database is initialized and initial manifest reused.
-            assert!(!env
-                .exists(&Path::new("otherdb").join("MANIFEST-000001"))
-                .unwrap());
-            assert!(env
-                .exists(&Path::new("otherdb").join("MANIFEST-000002"))
-                .unwrap());
-            assert!(env
-                .exists(&Path::new("otherdb").join("000003.log"))
-                .unwrap());
+            assert!(
+                !env.exists(&Path::new("otherdb").join("MANIFEST-000001"))
+                    .unwrap()
+            );
+            assert!(
+                env.exists(&Path::new("otherdb").join("MANIFEST-000002"))
+                    .unwrap()
+            );
+            assert!(
+                env.exists(&Path::new("otherdb").join("000003.log"))
+                    .unwrap()
+            );
         }
 
         {
@@ -3930,9 +3933,10 @@ mod tests {
             );
             assert!(env.exists(&Path::new("db").join("CURRENT")).unwrap());
             // Database is initialized and initial manifest reused.
-            assert!(env
-                .exists(&Path::new("db").join("MANIFEST-000001"))
-                .unwrap());
+            assert!(
+                env.exists(&Path::new("db").join("MANIFEST-000001"))
+                    .unwrap()
+            );
             assert!(env.exists(&Path::new("db").join("LOCK")).unwrap());
             assert!(env.exists(&Path::new("db").join("000003.log")).unwrap());
 
@@ -3955,13 +3959,15 @@ mod tests {
                 env.children(&Path::new("db").join("")).unwrap()
             );
             // Obsolete manifest is deleted.
-            assert!(!env
-                .exists(&Path::new("db").join("MANIFEST-000001"))
-                .unwrap());
+            assert!(
+                !env.exists(&Path::new("db").join("MANIFEST-000001"))
+                    .unwrap()
+            );
             // New manifest is created.
-            assert!(env
-                .exists(&Path::new("db").join("MANIFEST-000002"))
-                .unwrap());
+            assert!(
+                env.exists(&Path::new("db").join("MANIFEST-000002"))
+                    .unwrap()
+            );
             // Obsolete log file is deleted.
             assert!(!env.exists(&Path::new("db").join("000003.log")).unwrap());
             // New L0 table has been added.
@@ -3999,15 +4005,18 @@ mod tests {
                 "children after: {:?}",
                 env.children(Path::new("db")).unwrap()
             );
-            assert!(!env
-                .exists(&Path::new("db").join("MANIFEST-000001"))
-                .unwrap());
-            assert!(env
-                .exists(&Path::new("db").join("MANIFEST-000002"))
-                .unwrap());
-            assert!(!env
-                .exists(&Path::new("db").join("MANIFEST-000005"))
-                .unwrap());
+            assert!(
+                !env.exists(&Path::new("db").join("MANIFEST-000001"))
+                    .unwrap()
+            );
+            assert!(
+                env.exists(&Path::new("db").join("MANIFEST-000002"))
+                    .unwrap()
+            );
+            assert!(
+                !env.exists(&Path::new("db").join("MANIFEST-000005"))
+                    .unwrap()
+            );
             assert!(env.exists(&Path::new("db").join("000004.log")).unwrap());
             // 000004 should be reused, no new log file should be created.
             assert!(!env.exists(&Path::new("db").join("000006.log")).unwrap());
@@ -4248,9 +4257,10 @@ mod tests {
         let env = &db.opt.env;
         let name = &db.path;
 
-        assert!(env
-            .exists(Path::new(&log_file_name(name, FileNum::of(12))))
-            .unwrap());
+        assert!(
+            env.exists(Path::new(&log_file_name(name, FileNum::of(12))))
+                .unwrap()
+        );
     }
 
     #[test]
@@ -4290,34 +4300,40 @@ mod tests {
 
         // memtable get
         assert_eq!(b"123", db.get(b"xyz").unwrap().as_slice());
-        assert!(db
-            .get_internal(SequenceNumber::of(31), b"xyy")
-            .unwrap()
-            .is_some());
-        assert!(db
-            .get_internal(SequenceNumber::of(32), b"xyy")
-            .unwrap()
-            .is_some());
+        assert!(
+            db.get_internal(SequenceNumber::of(31), b"xyy")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db.get_internal(SequenceNumber::of(32), b"xyy")
+                .unwrap()
+                .is_some()
+        );
 
-        assert!(db
-            .get_internal(SequenceNumber::of(31), b"xyz")
-            .unwrap()
-            .is_none());
-        assert!(db
-            .get_internal(SequenceNumber::of(32), b"xyz")
-            .unwrap()
-            .is_some());
+        assert!(
+            db.get_internal(SequenceNumber::of(31), b"xyz")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.get_internal(SequenceNumber::of(32), b"xyz")
+                .unwrap()
+                .is_some()
+        );
 
         // table get
         assert_eq!(b"val2", db.get(b"eab").unwrap().as_slice());
-        assert!(db
-            .get_internal(SequenceNumber::of(3), b"eab")
-            .unwrap()
-            .is_none());
-        assert!(db
-            .get_internal(SequenceNumber::of(32), b"eab")
-            .unwrap()
-            .is_some());
+        assert!(
+            db.get_internal(SequenceNumber::of(3), b"eab")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.get_internal(SequenceNumber::of(32), b"eab")
+                .unwrap()
+                .is_some()
+        );
 
         {
             let ss = db.get_snapshot();
@@ -4355,18 +4371,22 @@ mod tests {
 
         let env = &db.opt.env;
         let name = &db.path;
-        assert!(!env
-            .exists(Path::new(&table_file_name(name, FileNum::of(3))))
-            .unwrap());
-        assert!(!env
-            .exists(Path::new(&table_file_name(name, FileNum::of(4))))
-            .unwrap());
-        assert!(!env
-            .exists(Path::new(&table_file_name(name, FileNum::of(5))))
-            .unwrap());
-        assert!(env
-            .exists(Path::new(&table_file_name(name, FileNum::of(13))))
-            .unwrap());
+        assert!(
+            !env.exists(Path::new(&table_file_name(name, FileNum::of(3))))
+                .unwrap()
+        );
+        assert!(
+            !env.exists(Path::new(&table_file_name(name, FileNum::of(4))))
+                .unwrap()
+        );
+        assert!(
+            !env.exists(Path::new(&table_file_name(name, FileNum::of(5))))
+                .unwrap()
+        );
+        assert!(
+            env.exists(Path::new(&table_file_name(name, FileNum::of(13))))
+                .unwrap()
+        );
     }
 
     #[test]
@@ -4448,11 +4468,12 @@ mod tests {
             "children after: {:?}",
             db.opt.env.children(Path::new("db")).unwrap()
         );
-        assert!(db
-            .opt
-            .env
-            .exists(&Path::new("db").join("000004.ldb"))
-            .unwrap());
+        assert!(
+            db.opt
+                .env
+                .exists(&Path::new("db").join("000004.ldb"))
+                .unwrap()
+        );
 
         {
             let v = db.current();
@@ -4523,16 +4544,18 @@ mod tests {
         }
         compact_once(&db).unwrap();
         assert_eq!(0, db.core.lock().mem.len());
-        assert!(db
-            .opt
-            .env
-            .exists(&Path::new("db").join("000002.log"))
-            .unwrap());
-        assert!(db
-            .opt
-            .env
-            .exists(&Path::new("db").join("000003.ldb"))
-            .unwrap());
+        assert!(
+            db.opt
+                .env
+                .exists(&Path::new("db").join("000002.log"))
+                .unwrap()
+        );
+        assert!(
+            db.opt
+                .env
+                .exists(&Path::new("db").join("000003.ldb"))
+                .unwrap()
+        );
         assert_eq!(
             351,
             db.opt
@@ -4559,16 +4582,18 @@ mod tests {
 
         compact_once(&db).unwrap();
 
-        assert!(!db
-            .opt
-            .env
-            .exists(&Path::new("db").join("000003.ldb"))
-            .unwrap());
-        assert!(db
-            .opt
-            .env
-            .exists(&Path::new("db").join("000013.ldb"))
-            .unwrap());
+        assert!(
+            !db.opt
+                .env
+                .exists(&Path::new("db").join("000003.ldb"))
+                .unwrap()
+        );
+        assert!(
+            db.opt
+                .env
+                .exists(&Path::new("db").join("000013.ldb"))
+                .unwrap()
+        );
         assert_eq!(
             345,
             db.opt
@@ -4976,7 +5001,7 @@ mod tests {
                 db.put(k, v).unwrap();
             }
             db.flush_wal().unwrap(); // Flush the WAL writer buffer, but don't compact.
-                                     // DB is dropped here; WAL data persists on disk but is not in any SST.
+            // DB is dropped here; WAL data persists on disk but is not in any SST.
         }
 
         // Verify the DB has files before we break it.
@@ -6259,7 +6284,7 @@ mod tests {
     // manifest/temp/CURRENT are covered in version_set.rs, table/legacy-sst in table_cache.rs.
     #[test]
     fn test_cpp_port_filename_construction_log_lock() {
-        use crate::util::types::{parse_file_name, ParsedName};
+        use crate::util::types::{ParsedName, parse_file_name};
 
         let fname = log_file_name(Path::new("foo"), FileNum::of(192));
         assert_eq!(fname.parent().unwrap(), Path::new("foo"));

@@ -290,7 +290,7 @@ pub trait Env: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{in_memory, MemEnv, DB};
+    use crate::{DB, MemEnv, in_memory};
     use std::sync::Arc;
 
     /// Like `pread(2)`, returns at most 7 bytes per call, and fails the first call with

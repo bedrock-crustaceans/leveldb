@@ -4,14 +4,14 @@ use crate::table::table_reader::TableIterator;
 use crate::util::cmp::{Cmp, InternalKeyCmp};
 use crate::util::error::{Result, Status};
 use crate::util::key_types::{
-    debug_internal_key, InternalKey, LookupKey, UserKey, UserKeyBuf, ValueType,
+    InternalKey, LookupKey, UserKey, UserKeyBuf, ValueType, debug_internal_key,
 };
 use crate::util::types::{FileMetaData, FileNum, LdbIterator, Level, PerLevel, SequenceNumber};
 
 use std::cmp::Ordering;
 use std::fmt::Write as _;
-use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering as AtomicOrdering;
 
 /// A reference-counted `FileMetaData`, shared by every Version that holds the file.
 /// Only its seek budget changes after creation, and that is atomic.
@@ -541,11 +541,7 @@ pub(crate) fn charge_seek(stats: GetStats) -> Option<(FileMetaHandle, Level)> {
     let _ =
         file.allowed_seeks
             .fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |s| {
-                if s > 0 {
-                    Some(s - 1)
-                } else {
-                    None
-                }
+                if s > 0 { Some(s - 1) } else { None }
             });
     if file.allowed_seeks.load(AtomicOrdering::Relaxed) != 0 {
         return None;
@@ -1023,7 +1019,7 @@ mod tests {
     use crate::util::error::{Result, StatusCode};
     use crate::util::key_types::InternalKeyBuf;
     use crate::util::merging_iter::MergingIter;
-    use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
+    use crate::util::test_util::{LdbIteratorIter, test_iterator_properties};
 
     #[test]
     fn test_version_concat_iter() {

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use crate::util::error::{err, Result, StatusCode};
-use crate::util::types::{share, SequenceNumber, Shared};
+use crate::util::error::{Result, StatusCode, err};
+use crate::util::types::{SequenceNumber, Shared, share};
 
 use std::sync::Arc;
 

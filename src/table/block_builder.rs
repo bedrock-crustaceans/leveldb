@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use crate::options::Options;
 use crate::table::block::BlockContents;
-use crate::util::error::{err, Result, StatusCode};
+use crate::util::error::{Result, StatusCode, err};
 
 use integer_encoding::{FixedIntWriter, VarIntWriter};
 use std::sync::Arc;

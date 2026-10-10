@@ -1,6 +1,6 @@
 use crate::util::cmp::{Cmp, MemtableKeyCmp};
 use crate::util::key_types::{
-    build_memtable_key, InternalKey, LookupKey, MemtableKey, UserKey, ValueType,
+    InternalKey, LookupKey, MemtableKey, UserKey, ValueType, build_memtable_key,
 };
 use crate::util::skipmap::{SkipMap, SkipMapIter};
 use crate::util::types::{LdbIterator, SequenceNumber};
@@ -159,8 +159,8 @@ impl LdbIterator for MemtableIterator {
 mod tests {
     use super::*;
     use crate::options;
-    use crate::util::key_types::{parse_memtable_key, InternalKeyBuf, Tag};
-    use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
+    use crate::util::key_types::{InternalKeyBuf, Tag, parse_memtable_key};
+    use crate::util::test_util::{LdbIteratorIter, test_iterator_properties};
 
     fn get_memtable() -> MemTable {
         let mt = MemTable::new(options::for_test().cmp);

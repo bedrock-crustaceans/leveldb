@@ -1,6 +1,6 @@
 extern crate rusty_leveldb;
 
-use rusty_leveldb::{compressor, CompressorId, Options, DB};
+use rusty_leveldb::{CompressorId, DB, Options, compressor};
 
 use std::env::args;
 use std::io::{self, Write};

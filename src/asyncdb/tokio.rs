@@ -1,7 +1,7 @@
 use tokio::task::spawn_blocking;
 
-use crate::asyncdb::async_err;
 use crate::Result;
+use crate::asyncdb::async_err;
 
 /// Offloads blocking database operations to tokio's blocking-thread pool.
 #[derive(Clone)]
@@ -28,7 +28,7 @@ impl Backend {
 
 #[cfg(test)]
 mod tests {
-    use crate::{options, AsyncDB, DB};
+    use crate::{AsyncDB, DB, options};
     use std::future::Future;
     use std::path::Path;
     use std::task::Context;

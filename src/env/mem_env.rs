@@ -2,10 +2,10 @@
 
 use crate::env::{Env, FileLock, RandomAccess, WritableFile};
 use crate::infolog::Logger;
-use crate::util::error::{err, Result, StatusCode};
+use crate::util::error::{Result, StatusCode, err};
 
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

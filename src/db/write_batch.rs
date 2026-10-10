@@ -1,6 +1,6 @@
 use crate::db::memtable::MemTable;
 use crate::integer_encoding::{FixedInt, VarInt};
-use crate::util::error::{err, Result, StatusCode};
+use crate::util::error::{Result, StatusCode, err};
 use crate::util::key_types::ValueType;
 use crate::util::types::SequenceNumber;
 
@@ -610,7 +610,7 @@ mod tests {
 
     #[test]
     fn test_write_rejects_batch_with_wrong_count_without_logging_it() {
-        use crate::{MemEnv, DB};
+        use crate::{DB, MemEnv};
         use std::sync::Arc;
 
         let env = Arc::new(MemEnv::new());
@@ -631,15 +631,16 @@ mod tests {
 
     #[test]
     fn test_write_after_rejected_batch_does_not_reuse_its_entries() {
-        use crate::{MemEnv, DB};
-        use std::sync::{mpsc, Arc};
+        use crate::{DB, MemEnv};
+        use std::sync::{Arc, mpsc};
         use std::time::Duration;
 
         let db = Arc::new(DB::open("rejected_batch", db_options(Arc::new(MemEnv::new()))).unwrap());
 
-        assert!(db
-            .write(batch_with_count(b"dup", b"bad", 2), false)
-            .is_err());
+        assert!(
+            db.write(batch_with_count(b"dup", b"bad", 2), false)
+                .is_err()
+        );
         assert_eq!(db.get(b"dup"), None);
 
         // Run the put on another thread, so a wedged writer queue fails the test instead of
@@ -650,9 +651,10 @@ mod tests {
             let _ = tx.send(db2.put(b"dup", b"good"));
         });
         let r = rx.recv_timeout(Duration::from_secs(5)).ok();
-        assert!(r
-            .expect("put after a rejected batch hung or panicked")
-            .is_ok());
+        assert!(
+            r.expect("put after a rejected batch hung or panicked")
+                .is_ok()
+        );
         assert_eq!(db.get(b"dup"), Some(b"good".to_vec()));
     }
 

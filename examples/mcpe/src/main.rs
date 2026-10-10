@@ -1,6 +1,6 @@
-use miniz_oxide::deflate::{compress_to_vec, compress_to_vec_zlib, CompressionLevel};
+use miniz_oxide::deflate::{CompressionLevel, compress_to_vec, compress_to_vec_zlib};
 use miniz_oxide::inflate::{decompress_to_vec, decompress_to_vec_zlib};
-use rusty_leveldb::{Compressor, CompressorList, Options, DB};
+use rusty_leveldb::{Compressor, CompressorList, DB, Options};
 use std::num::NonZeroU8;
 use std::sync::Arc;
 

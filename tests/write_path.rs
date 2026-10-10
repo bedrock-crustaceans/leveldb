@@ -5,12 +5,12 @@
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use rusty_leveldb::env::{Env, FileLock, RandomAccess, WritableFile};
 use rusty_leveldb::Logger;
-use rusty_leveldb::{CompactionMode, MemEnv, Options, Result, WriteBatch, DB};
+use rusty_leveldb::env::{Env, FileLock, RandomAccess, WritableFile};
+use rusty_leveldb::{CompactionMode, DB, MemEnv, Options, Result, WriteBatch};
 
 fn options(env: Arc<dyn Env + Send + Sync>) -> Options {
     Options {

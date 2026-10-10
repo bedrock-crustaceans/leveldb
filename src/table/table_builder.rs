@@ -8,7 +8,7 @@ use crate::table::filter_block::FilterBlockBuilder;
 use crate::util::cmp::InternalKeyCmp;
 use crate::util::compressor::{self, Compressor, NO_COMPRESSION};
 use crate::util::crc;
-use crate::util::error::{err, Result, Status, StatusCode};
+use crate::util::error::{Result, Status, StatusCode, err};
 
 use std::cmp::Ordering;
 use std::io::Write;

@@ -20,7 +20,7 @@
 
 use std::sync::Arc;
 
-use rusty_leveldb::{CompactionMode, MemEnv, Options, Snapshot, WriteBatch, DB};
+use rusty_leveldb::{CompactionMode, DB, MemEnv, Options, Snapshot, WriteBatch};
 
 fn mem_options() -> (Arc<MemEnv>, Options) {
     let env = Arc::new(MemEnv::new());

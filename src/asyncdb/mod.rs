@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use crate::db::db_iter::DBIterator;
 use crate::db::snapshot::Snapshot;
-use crate::{Options, Result, Status, StatusCode, WriteBatch, DB};
+use crate::{DB, Options, Result, Status, StatusCode, WriteBatch};
 
 /// Build an `AsyncError` status with the given message.
 pub(crate) fn async_err(msg: impl Into<String>) -> Status {

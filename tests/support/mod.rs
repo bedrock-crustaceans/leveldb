@@ -6,11 +6,11 @@
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use rusty_leveldb::env::{Env, FileLock, RandomAccess, WritableFile};
 use rusty_leveldb::Logger;
+use rusty_leveldb::env::{Env, FileLock, RandomAccess, WritableFile};
 use rusty_leveldb::{MemEnv, Result, Status, StatusCode};
 
 /// The faults a [`SpecialEnv`] injects. Flags can be flipped while a DB is open.

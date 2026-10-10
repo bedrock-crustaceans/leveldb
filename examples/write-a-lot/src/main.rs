@@ -2,7 +2,7 @@ extern crate rand;
 extern crate rusty_leveldb;
 
 use rand::distr::{Alphanumeric, SampleString};
-use rusty_leveldb::{compressor, CompressorId, Options, DB};
+use rusty_leveldb::{CompressorId, DB, Options, compressor};
 
 use std::error::Error;
 

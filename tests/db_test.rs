@@ -38,14 +38,14 @@ mod support;
 use std::io::Write;
 use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering as AtomicOrdering;
 
 use rusty_leveldb::compressor::SnappyCompressor;
 use rusty_leveldb::env::Env;
 use rusty_leveldb::{
-    BloomPolicy, Cmp, CompactionMode, CompressorId, CompressorList, DBIterator, FilterPolicy,
-    MemEnv, Options, PosixDiskEnv, StatusCode, WriteBatch, DB,
+    BloomPolicy, Cmp, CompactionMode, CompressorId, CompressorList, DB, DBIterator, FilterPolicy,
+    MemEnv, Options, PosixDiskEnv, StatusCode, WriteBatch,
 };
 use std::cmp::Ordering;
 use support::SpecialEnv;

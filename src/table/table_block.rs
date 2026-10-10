@@ -9,7 +9,7 @@ use crate::table::table_builder;
 use crate::util::cmp::Cmp;
 use crate::util::compressor::NO_COMPRESSION;
 use crate::util::crc;
-use crate::util::error::{err, Result, StatusCode};
+use crate::util::error::{Result, StatusCode, err};
 
 use integer_encoding::FixedInt;
 use std::sync::Arc;

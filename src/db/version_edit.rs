@@ -1,4 +1,4 @@
-use crate::util::error::{err, Result, StatusCode};
+use crate::util::error::{Result, StatusCode, err};
 use crate::util::key_types::{InternalKey, InternalKeyBuf};
 use crate::util::types::{FileNum, Level, NewFile, SequenceNumber};
 
@@ -308,7 +308,7 @@ mod tests {
     use crate::util::cmp::{Cmp, DefaultCmp};
     use crate::util::error::StatusCode;
     use crate::util::key_types::{InternalKey, InternalKeyBuf, LookupKey};
-    use crate::util::types::{FileNum, Level, NewFile, SequenceNumber, NUM_LEVELS};
+    use crate::util::types::{FileNum, Level, NUM_LEVELS, NewFile, SequenceNumber};
 
     use integer_encoding::VarIntWriter;
 

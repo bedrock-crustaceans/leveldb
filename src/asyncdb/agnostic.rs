@@ -1,8 +1,8 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::asyncdb::async_err;
 use crate::Result;
+use crate::asyncdb::async_err;
 
 /// A unit of work for the blocking pool: a boxed closure run on a pool thread. The closure itself
 /// captures the response channel, so the pool needs no knowledge of result types.
@@ -171,7 +171,7 @@ impl Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{options, AsyncDB};
+    use crate::{AsyncDB, options};
     // A minimal, runtime-agnostic executor from the smol/futures-lite family (the same stack that
     // bevy is built on). Using it here proves the agnostic backend's futures run without tokio or
     // async-std, which is the bevy-compatibility guarantee.
@@ -323,7 +323,7 @@ mod tests {
     /// A minimal `join_all` built from `futures_lite::future::zip` (futures-lite has none):
     /// folds the futures into one that polls them all concurrently and collects the outputs.
     async fn join_all<T: Send + 'static>(futs: Vec<futures_lite::future::Boxed<T>>) -> Vec<T> {
-        use futures_lite::future::{zip, Boxed, FutureExt};
+        use futures_lite::future::{Boxed, FutureExt, zip};
         let mut all: Boxed<Vec<T>> = async { Vec::new() }.boxed();
         for f in futs {
             all = async {

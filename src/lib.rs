@@ -133,7 +133,7 @@ pub mod env;
 pub use db::infolog;
 pub use util::compressor;
 
-pub use db::db_impl::{destroy_db, repair_db, DB};
+pub use db::db_impl::{DB, destroy_db, repair_db};
 pub use db::db_iter::DBIterator;
 pub use db::infolog::Logger;
 pub use db::snapshot::Snapshot;
@@ -144,7 +144,7 @@ pub use util::compressor::{Compressor, CompressorId};
 pub use env::disk_env::PosixDiskEnv;
 
 pub use env::mem_env::MemEnv;
-pub use options::{in_memory, CompactionMode, CompressorList, Options};
+pub use options::{CompactionMode, CompressorList, Options, in_memory};
 pub use table::filter::{BloomPolicy, FilterPolicy, SharedFilterPolicy};
 pub use util::cmp::{Cmp, DefaultCmp};
 pub use util::error::{Result, Status, StatusCode};

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rusty_leveldb::compressor::SnappyCompressor;
 use rusty_leveldb::{
-    CompactionMode, CompressorId, CompressorList, MemEnv, Options, StatusCode, DB,
+    CompactionMode, CompressorId, CompressorList, DB, MemEnv, Options, StatusCode,
 };
 
 fn inline_opts() -> Options {

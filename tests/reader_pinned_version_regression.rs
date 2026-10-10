@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use rusty_leveldb::{CompactionMode, Options, DB};
+use rusty_leveldb::{CompactionMode, DB, Options};
 
 fn key_for(k: usize) -> Vec<u8> {
     format!("key{k:012}").into_bytes()

@@ -1,6 +1,6 @@
 use crate::table::block::BlockContents;
 use crate::table::filter::SharedFilterPolicy;
-use crate::util::error::{err, Result, StatusCode};
+use crate::util::error::{Result, StatusCode, err};
 
 use std::sync::Arc;
 
@@ -234,8 +234,8 @@ impl FilterBlockReader {
 
 #[cfg(test)]
 mod tests {
-    use super::get_filter_index;
     use super::FILTER_BASE_LOG2;
+    use super::get_filter_index;
     use super::*;
     use crate::table::filter::BloomPolicy;
 

@@ -1,19 +1,19 @@
 use crate::db::infolog::log;
 use crate::db::table_cache::TableCache;
 use crate::db::version::{
-    max_grandparent_overlap_bytes, new_version_iter, total_size, FileMetaHandle, Version,
+    FileMetaHandle, Version, max_grandparent_overlap_bytes, new_version_iter, total_size,
 };
 use crate::db::version_edit::VersionEdit;
 use crate::env::{Env, WritableFile};
 use crate::log::{LogReader, LogWriter};
 use crate::options::{Options, SanitizedOptions};
 use crate::util::cmp::{Cmp, InternalKeyCmp};
-use crate::util::error::{err, Result, Status, StatusCode};
+use crate::util::error::{Result, Status, StatusCode, err};
 use crate::util::key_types::{InternalKey, InternalKeyBuf, UserKey};
 use crate::util::merging_iter::MergingIter;
 use crate::util::types::{
-    parse_file_name, share, FileMetaData, FileNum, LdbIterator, Level, ParsedName, PerLevel,
-    SequenceNumber, Shared, L0_COMPACTION_TRIGGER,
+    FileMetaData, FileNum, L0_COMPACTION_TRIGGER, LdbIterator, Level, ParsedName, PerLevel,
+    SequenceNumber, Shared, parse_file_name, share,
 };
 
 use std::cmp::Ordering;
@@ -1018,9 +1018,11 @@ impl Builder {
             sort_files_by_smallest(cmp, &mut self.added[level]);
             let basefiles = &base.files[level];
             // Every Version's files come out of an earlier save_to, so they are already sorted.
-            debug_assert!(basefiles
-                .windows(2)
-                .all(|w| { cmp.compare(&w[0].smallest, &w[1].smallest) != Ordering::Greater }));
+            debug_assert!(
+                basefiles
+                    .windows(2)
+                    .all(|w| { cmp.compare(&w[0].smallest, &w[1].smallest) != Ordering::Greater })
+            );
             v.files[level].reserve(basefiles.len() + self.added[level].len());
 
             let iadded = self.added[level].iter().cloned();
@@ -1605,10 +1607,11 @@ mod tests {
             vs.log_and_apply(ve).unwrap();
 
             assert!(opt.env.exists(&Path::new("db").join("CURRENT")).unwrap());
-            assert!(opt
-                .env
-                .exists(&Path::new("db").join("MANIFEST-000019"))
-                .unwrap());
+            assert!(
+                opt.env
+                    .exists(&Path::new("db").join("MANIFEST-000019"))
+                    .unwrap()
+            );
             // next_file_num and last_seq are untouched by log_and_apply
             assert_eq!(21, vs.new_file_number().unwrap().get());
             assert_eq!(22, vs.next_file_num.get());
@@ -2195,7 +2198,7 @@ mod tests {
     // table_cache.rs / db_impl.rs's own tests.
     #[test]
     fn test_cpp_port_filename_construction_manifest_temp_current() {
-        use crate::util::types::{parse_file_name, ParsedName};
+        use crate::util::types::{ParsedName, parse_file_name};
 
         let fname = manifest_file_name("foo", FileNum::of(2));
         assert_eq!(fname.parent().unwrap(), Path::new("foo"));

@@ -1,10 +1,10 @@
+use crate::Result;
 use crate::db::infolog::Logger;
-use crate::env::mem_env::MemEnv;
 use crate::env::Env;
+use crate::env::mem_env::MemEnv;
 use crate::table::filter;
 use crate::util::cmp::{Cmp, DefaultCmp};
 use crate::util::compressor::{self, Compressor, CompressorId, NO_COMPRESSION};
-use crate::Result;
 use crate::{Status, StatusCode};
 
 use std::default::Default;

@@ -1,12 +1,12 @@
 //! A collection of fundamental and/or simple types used by other modules
 
-use crate::util::error::{err, Result, StatusCode};
+use crate::util::error::{Result, StatusCode, err};
 use crate::util::key_types::InternalKeyBuf;
 
 use std::num::NonZeroU64;
 use std::path::Path;
-use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use parking_lot::RwLock;
 

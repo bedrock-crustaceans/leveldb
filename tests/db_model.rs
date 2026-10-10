@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use proptest::prelude::*;
-use rusty_leveldb::{CompactionMode, MemEnv, Options, DB};
+use rusty_leveldb::{CompactionMode, DB, MemEnv, Options};
 
 /// Small, fixed key pool so that overwrites, deletes, and compaction merges
 /// actually exercise the same keys repeatedly -- this is what surfaces

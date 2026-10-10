@@ -25,7 +25,7 @@ impl Backend {
 
 #[cfg(test)]
 mod tests {
-    use crate::{options, AsyncDB};
+    use crate::{AsyncDB, options};
     use async_std::task::block_on;
 
     fn new_db() -> AsyncDB {

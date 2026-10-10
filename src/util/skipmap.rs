@@ -5,8 +5,8 @@ use crate::util::types::LdbIterator;
 
 use std::cmp::Ordering;
 use std::mem::size_of;
-use std::sync::atomic::{self, AtomicPtr, AtomicUsize};
 use std::sync::Arc;
+use std::sync::atomic::{self, AtomicPtr, AtomicUsize};
 
 use parking_lot::Mutex;
 
@@ -481,7 +481,7 @@ pub mod tests {
     use super::*;
     use crate::options;
     use crate::util::cmp::MemtableKeyCmp;
-    use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
+    use crate::util::test_util::{LdbIteratorIter, test_iterator_properties};
 
     pub fn make_skipmap() -> SkipMap {
         let skm = SkipMap::new(options::for_test().cmp);
@@ -1166,8 +1166,8 @@ pub mod tests {
     #[test]
     fn test_cpp_port_skiplist_concurrent_threads() {
         use concurrent_test_harness::ConcurrentTest;
-        use std::sync::atomic::{AtomicBool, Ordering as O};
         use std::sync::Arc as StdArc;
+        use std::sync::atomic::{AtomicBool, Ordering as O};
         use std::thread;
 
         for run in 0..3 {

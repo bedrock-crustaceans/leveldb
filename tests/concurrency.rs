@@ -5,15 +5,15 @@
 use std::io::Read;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rusty_leveldb::env::{Env, FileLock, RandomAccess, WritableFile};
 use rusty_leveldb::Logger;
-use rusty_leveldb::{in_memory, CompactionMode, MemEnv, Options, Result, WriteBatch, DB};
+use rusty_leveldb::env::{Env, FileLock, RandomAccess, WritableFile};
+use rusty_leveldb::{CompactionMode, DB, MemEnv, Options, Result, WriteBatch, in_memory};
 
 /// Runs `f` on its own thread and returns its result, failing the test if it takes longer than
 /// `limit`. A hung `f` is abandoned rather than joined.

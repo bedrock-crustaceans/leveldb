@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use rusty_leveldb::{CompactionMode, MemEnv, Options, DB};
+use rusty_leveldb::{CompactionMode, DB, MemEnv, Options};
 
 const NUM_LEVELS: usize = 7;
 

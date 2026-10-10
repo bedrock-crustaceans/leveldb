@@ -1,5 +1,5 @@
 use rand::distr::{Alphanumeric, SampleString};
-use rusty_leveldb::{compressor, CompressorId, Options, DB};
+use rusty_leveldb::{CompressorId, DB, Options, compressor};
 
 const KEY_LEN: usize = 5;
 const VAL_LEN: usize = 8;

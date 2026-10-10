@@ -27,12 +27,12 @@
 
 use std::hint::black_box;
 
-use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, RngExt, SeedableRng};
 
-use rusty_leveldb::{in_memory, WriteBatch, DB};
+use rusty_leveldb::{DB, WriteBatch, in_memory};
 
 /// Number of keys used for the write benchmarks (fillseq/fillrandom/fillbatch/overwrite/delete*).
 /// Small enough to keep `cargo bench` runtime sane (criterion repeats each benchmark ~100 times by

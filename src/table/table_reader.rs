@@ -8,7 +8,7 @@ use crate::table::table_block;
 use crate::table::table_builder::{self, Footer};
 use crate::util::cache::{Cache, CacheId};
 use crate::util::cmp::{DefaultCmp, InternalKeyCmp};
-use crate::util::error::{self, err, Result, Status};
+use crate::util::error::{self, Result, Status, err};
 use crate::util::types::LdbIterator;
 
 use std::cmp::Ordering;
@@ -548,7 +548,7 @@ mod tests {
     use crate::table::table_builder::TableBuilder;
     use crate::util::compressor::CompressorId;
     use crate::util::key_types::LookupKey;
-    use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
+    use crate::util::test_util::{LdbIteratorIter, test_iterator_properties};
     use crate::util::types::{LdbIterator, SequenceNumber};
     use crate::{compressor, options};
 
@@ -1374,14 +1374,16 @@ mod tests {
             assert_eq!(next_entry(&table, &k).unwrap(), Some((k, v)));
         }
 
-        assert!(next_entry(
-            &table,
-            LookupKey::new(b"abc", SequenceNumber::of(1000))
-                .internal_key()
-                .as_bytes()
-        )
-        .unwrap()
-        .is_some());
+        assert!(
+            next_entry(
+                &table,
+                LookupKey::new(b"abc", SequenceNumber::of(1000))
+                    .internal_key()
+                    .as_bytes()
+            )
+            .unwrap()
+            .is_some()
+        );
 
         let mut iter = table.iter();
 

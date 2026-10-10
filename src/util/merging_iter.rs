@@ -211,7 +211,7 @@ mod tests {
     use crate::util::cmp::DefaultCmp;
     use crate::util::error::StatusCode;
     use crate::util::skipmap::tests;
-    use crate::util::test_util::{test_iterator_properties, LdbIteratorIter, TestLdbIter};
+    use crate::util::test_util::{LdbIteratorIter, TestLdbIter, test_iterator_properties};
     use crate::util::types::LdbIterator;
 
     #[test]

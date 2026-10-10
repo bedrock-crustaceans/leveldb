@@ -18,7 +18,7 @@
 
 use std::path::PathBuf;
 
-use rusty_leveldb::{CompactionMode, Options, WriteBatch, DB};
+use rusty_leveldb::{CompactionMode, DB, Options, WriteBatch};
 
 // Minimal C++-compatible LCG so key selection matches the db_bench overwrite pattern (random keys
 // in [0, num)) that surfaces the race.

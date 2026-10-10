@@ -1,7 +1,7 @@
 use crate::env::{Env, FileLock, RandomAccess, WritableFile};
 use crate::infolog::Logger;
-use crate::util::error::{err, Result, Status, StatusCode};
-use crate::util::types::{share, Shared};
+use crate::util::error::{Result, Status, StatusCode, err};
+use crate::util::types::{Shared, share};
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -327,7 +327,7 @@ impl Env for PosixDiskEnv {
                 return err(
                     StatusCode::LockError,
                     &format!("unlock: not locked by this lock: {}", l.path().display()),
-                )
+                );
             }
         };
         let unlocked = held.file.unlock();
@@ -551,11 +551,12 @@ mod tests {
         let env = PosixDiskEnv::new();
 
         assert!(env.mkdir(dirname).is_ok());
-        assert!(env
-            .open_writable_file(
+        assert!(
+            env.open_writable_file(
                 String::from_iter(vec![d.to_string(), "f1.txt".to_string()].into_iter()).as_ref()
             )
-            .is_ok());
+            .is_ok()
+        );
         assert_eq!(env.children(dirname).unwrap().len(), 1);
         assert!(env.delete(&Path::new(d).join("f1.txt")).is_ok());
         assert!(env.rmdir(dirname).is_ok());
