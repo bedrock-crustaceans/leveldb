@@ -878,12 +878,14 @@ impl VersionSet {
     /// If one of the input tables cannot be opened at all (missing file / unreadable header), the
     /// error is propagated unconditionally so the compaction aborts, regardless of
     /// `paranoid_checks`. Silently dropping an input here would delete the input file on commit
-    /// with zero/partial output -> data loss.
+    /// with zero/partial output -> data loss. Read errors later on stop the iterator, which reports
+    /// them through `status()`.
     ///
-    /// Note: `paranoid_checks` / `verify_checksums` govern whether *checksum mismatches* during
-    /// block reads are surfaced, not whether a hard open failure aborts; the latter is always fatal.
+    /// As in LevelDB, `paranoid_checks` makes the iterator verify block checksums even if
+    /// `verify_checksums` is off.
     pub fn make_input_iterator(&self, c: &Compaction) -> Result<Box<dyn LdbIterator + Send>> {
         let cap = if c.level == 0 { c.num_inputs(0) + 1 } else { 2 };
+        let paranoid = self.opt.paranoid_checks;
         let mut iters: Vec<Box<dyn LdbIterator + Send>> = Vec::with_capacity(cap);
         for i in 0..2 {
             if c.num_inputs(i) == 0 {
@@ -896,6 +898,7 @@ impl VersionSet {
                     let f_num = f.read().num;
                     let s = self.cache.write().get_table(f_num);
                     match s {
+                        Ok(tbl) if paranoid => iters.push(Box::new(tbl.verifying_iter())),
                         Ok(tbl) => iters.push(Box::new(tbl.iter())),
                         Err(e) => {
                             return Err(e.annotate(format!(
@@ -907,11 +910,16 @@ impl VersionSet {
                 }
             } else {
                 // Create concatenating iterator higher levels.
-                iters.push(Box::new(new_version_iter(
+                let iter = new_version_iter(
                     c.inputs[i].clone(),
                     self.cache.clone(),
                     self.opt.cmp.clone(),
-                )));
+                );
+                if paranoid {
+                    iters.push(Box::new(iter.verifying_checksums()));
+                } else {
+                    iters.push(Box::new(iter));
+                }
             }
         }
         assert!(iters.len() <= cap);

@@ -505,6 +505,7 @@ pub fn new_version_iter(
         current: None,
         current_ix: 0,
         err: None,
+        verify_checksums: false,
     }
 }
 
@@ -523,9 +524,18 @@ pub struct VersionIter {
     current_ix: usize,
     /// The error that stopped the iterator: a table that could not be opened or read.
     err: Option<Status>,
+    /// Whether to verify block checksums whatever the tables' options say.
+    verify_checksums: bool,
 }
 
 impl VersionIter {
+    /// Makes the iterator verify block checksums whatever the tables' options say (see
+    /// `Table::verifying_iter`).
+    pub fn verifying_checksums(mut self) -> VersionIter {
+        self.verify_checksums = true;
+        self
+    }
+
     /// Stops the iterator at `e`.
     fn fail(&mut self, e: Status) {
         self.err.get_or_insert(e);
@@ -538,6 +548,7 @@ impl VersionIter {
         let file_num = self.files[ix].read().num;
         let table = self.cache.write().get_table(file_num);
         match table {
+            Ok(tbl) if self.verify_checksums => Some(tbl.verifying_iter()),
             Ok(tbl) => Some(tbl.iter()),
             Err(e) => {
                 self.fail(e);

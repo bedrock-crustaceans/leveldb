@@ -3155,10 +3155,16 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
     }
 
     // -- Phase 3: extract metadata --
-    // For each table file, open it, scan its entries, and build FileMetaData.
+    // For each table file, open it, scan its entries, and build FileMetaData. As in LevelDB,
+    // paranoid_checks makes the scan verify block checksums, so that a corrupt block is left out
+    // of the rebuilt table.
+    let scan_opt = Options {
+        verify_checksums: opt.verify_checksums || opt.paranoid_checks,
+        ..opt.clone()
+    };
     let cache = share(TableCache::new(
         &dbname,
-        opt.clone(),
+        scan_opt,
         share(Cache::new(opt.block_cache_capacity_bytes)),
         10, // Small cache since we open each table once.
     ));
@@ -4869,54 +4875,59 @@ mod tests {
     // fails reads or compactions on it.
     #[test]
     fn test_repair_db_rebuilds_table_with_unreadable_block() {
-        let mut opt = options::for_test();
-        opt.reuse_logs = false;
-        opt.block_size = 256;
-        let env = opt.env.clone();
-        let dbname = Path::new("repair_damaged_table");
-        let key = |i: usize| format!("key{:03}", i).into_bytes();
+        for paranoid in [false, true] {
+            let mut opt = options::for_test();
+            opt.reuse_logs = false;
+            // With paranoid_checks, repair verifies checksums even if reads don't.
+            opt.paranoid_checks = paranoid;
+            opt.verify_checksums = !paranoid;
+            opt.block_size = 256;
+            let env = opt.env.clone();
+            let dbname = Path::new("repair_damaged_table");
+            let key = |i: usize| format!("key{:03}", i).into_bytes();
 
-        {
-            let db = DB::open(dbname, opt.clone()).unwrap();
+            {
+                let db = DB::open(dbname, opt.clone()).unwrap();
+                for i in 0..100 {
+                    db.put(&key(i), &[b'v'; 100]).unwrap();
+                }
+                db.flush().unwrap();
+            }
+            let table = env
+                .children(dbname)
+                .unwrap()
+                .into_iter()
+                .find(|c| matches!(parse_file_name(c), Ok((_, FileType::Table))))
+                .unwrap();
+            let num = parse_file_name(&table).unwrap().0;
+            let path = dbname.join(&table);
+            let mut contents = vec![];
+            env.open_sequential_file(&path)
+                .unwrap()
+                .read_to_end(&mut contents)
+                .unwrap();
+            // Well inside the data blocks, which make up most of the file.
+            let mid = contents.len() / 3;
+            contents[mid] ^= 0x80;
+            let mut file = env.open_writable_file(&path).unwrap();
+            file.write_all(&contents).unwrap();
+            file.flush().unwrap();
+            drop(file);
+
+            repair_db(dbname, opt.clone()).unwrap();
+            assert!(env.exists(&dbname.join("lost").join(&table)).unwrap());
+            assert!(env.exists(&table_file_name(dbname, num)).unwrap());
+
+            let db = DB::open(dbname, opt).unwrap();
+            let snapshot = db.get_snapshot();
+            let mut found = 0;
             for i in 0..100 {
-                db.put(&key(i), &[b'v'; 100]).unwrap();
+                if db.get_at(&snapshot, &key(i)).unwrap().is_some() {
+                    found += 1;
+                }
             }
-            db.flush().unwrap();
+            assert!((90..100).contains(&found), "{found} keys survived");
         }
-        let table = env
-            .children(dbname)
-            .unwrap()
-            .into_iter()
-            .find(|c| matches!(parse_file_name(c), Ok((_, FileType::Table))))
-            .unwrap();
-        let num = parse_file_name(&table).unwrap().0;
-        let path = dbname.join(&table);
-        let mut contents = vec![];
-        env.open_sequential_file(&path)
-            .unwrap()
-            .read_to_end(&mut contents)
-            .unwrap();
-        // Well inside the data blocks, which make up most of the file.
-        let mid = contents.len() / 3;
-        contents[mid] ^= 0x80;
-        let mut file = env.open_writable_file(&path).unwrap();
-        file.write_all(&contents).unwrap();
-        file.flush().unwrap();
-        drop(file);
-
-        repair_db(dbname, opt.clone()).unwrap();
-        assert!(env.exists(&dbname.join("lost").join(&table)).unwrap());
-        assert!(env.exists(&table_file_name(dbname, num)).unwrap());
-
-        let db = DB::open(dbname, opt).unwrap();
-        let snapshot = db.get_snapshot();
-        let mut found = 0;
-        for i in 0..100 {
-            if db.get_at(&snapshot, &key(i)).unwrap().is_some() {
-                found += 1;
-            }
-        }
-        assert!((90..100).contains(&found), "{found} keys survived");
     }
 
     #[test]

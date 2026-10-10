@@ -204,6 +204,14 @@ impl Table {
         }
     }
 
+    /// Like `iter`, but verifies the checksum of every block it reads from the file, whatever
+    /// `Options::verify_checksums` says. Blocks served from the block cache are not re-verified.
+    pub fn verifying_iter(&self) -> TableIterator {
+        let mut iter = self.iter();
+        iter.table.opt.verify_checksums = true;
+        iter
+    }
+
     /// Like `iter`, but steps over data blocks that cannot be read instead of stopping at the
     /// first one, as LevelDB's TwoLevelIterator does; `status()` still reports the first error.
     /// Only meant for salvaging what is left of a damaged table.
@@ -1054,6 +1062,19 @@ mod tests {
         let mut iter = table.iter();
         iter.seek_to_last();
         assert_stopped(&iter);
+    }
+
+    #[test]
+    fn test_table_verifying_iter_checks_checksums() {
+        let (src, size) = build_table_with_corrupt_block(1);
+        let mut opt = options::for_test();
+        opt.verify_checksums = false;
+        let table = Table::new_raw(opt, share(Cache::new(128)), wrap_buffer(src), size).unwrap();
+
+        let mut iter = table.verifying_iter();
+        while iter.advance() {}
+        let e = iter.status().unwrap_err();
+        assert!(e.err.contains("checksum"), "{e}");
     }
 
     // A salvaging iterator steps over an unreadable block in either direction but reports it.

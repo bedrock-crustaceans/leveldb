@@ -609,6 +609,12 @@ fn compaction_input_error_paranoid(verify_checksums: bool) {
 }
 
 #[test]
+fn compaction_input_error_paranoid_verifies_checksums() {
+    // paranoid_checks verifies compaction inputs even when reads skip checksums.
+    compaction_input_error_paranoid(false);
+}
+
+#[test]
 fn compaction_input_error_paranoid_default_checksums() {
     compaction_input_error_paranoid(true);
 }
