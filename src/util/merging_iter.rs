@@ -1,4 +1,5 @@
 use crate::util::cmp::Cmp;
+use crate::util::error::{Result, Status};
 use crate::util::types::{current_key_val, Direction, LdbIterator};
 
 use std::cmp::Ordering;
@@ -21,6 +22,11 @@ pub struct MergingIter {
     current: Option<usize>,
     direction: Direction,
     cmp: Arc<dyn Cmp + Send + Sync>,
+    /// The first error a child stopped at. The merge stops with it: LevelDB's MergingIterator
+    /// reports it as well but merges on, which presents the other children's entries as if
+    /// nothing were missing (including older versions of the keys the failed child would have
+    /// shadowed).
+    err: Option<Status>,
 }
 
 impl MergingIter {
@@ -34,7 +40,24 @@ impl MergingIter {
             current: None,
             direction: Direction::Forward,
             cmp,
+            err: None,
         }
+    }
+
+    /// Stops the merge if a child has stopped at an error. Returns whether the merge is stopped.
+    fn check_children(&mut self) -> bool {
+        if self.err.is_none() {
+            // A child stopped at an error is invalid, so only those need asking.
+            self.err = self
+                .iters
+                .iter()
+                .filter(|it| !it.valid())
+                .find_map(|it| it.status().err());
+        }
+        if self.err.is_some() {
+            self.current = None;
+        }
+        self.err.is_some()
     }
 
     fn init(&mut self) {
@@ -141,6 +164,9 @@ impl MergingIter {
 
 impl LdbIterator for MergingIter {
     fn advance(&mut self) -> bool {
+        if self.err.is_some() {
+            return false;
+        }
         if let Some(current) = self.current {
             self.update_direction(Direction::Forward);
             if !self.iters[current].advance() {
@@ -153,7 +179,7 @@ impl LdbIterator for MergingIter {
         } else {
             self.init();
         }
-        self.valid()
+        !self.check_children() && self.valid()
     }
     fn valid(&self) -> bool {
         if let Some(ix) = self.current {
@@ -163,11 +189,15 @@ impl LdbIterator for MergingIter {
         }
     }
     fn seek(&mut self, key: &[u8]) {
+        if self.err.is_some() {
+            return;
+        }
         for i in 0..self.iters.len() {
             self.iters[i].seek(key);
         }
         self.find_smallest();
         self.direction = Direction::Forward;
+        self.check_children();
     }
     fn reset(&mut self) {
         for i in 0..self.iters.len() {
@@ -188,7 +218,7 @@ impl LdbIterator for MergingIter {
                 self.update_direction(Direction::Reverse);
                 self.iters[current].prev();
                 self.find_largest();
-                self.valid()
+                !self.check_children() && self.valid()
             } else {
                 false
             }
@@ -197,6 +227,9 @@ impl LdbIterator for MergingIter {
         }
     }
     fn seek_to_last(&mut self) {
+        if self.err.is_some() {
+            return;
+        }
         // Position every child at its last entry, pick the largest as the current one, and
         // switch to reverse direction.
         for i in 0..self.iters.len() {
@@ -204,6 +237,14 @@ impl LdbIterator for MergingIter {
         }
         self.find_largest();
         self.direction = Direction::Reverse;
+        self.check_children();
+    }
+
+    fn status(&self) -> Result<()> {
+        match &self.err {
+            Some(e) => Err(e.clone()),
+            None => self.iters.iter().try_for_each(|it| it.status()),
+        }
     }
 }
 
@@ -212,6 +253,7 @@ mod tests {
     use super::*;
 
     use crate::util::cmp::DefaultCmp;
+    use crate::util::error::StatusCode;
     use crate::util::skipmap::tests;
     use crate::util::test_util::{test_iterator_properties, LdbIteratorIter, TestLdbIter};
     use crate::util::types::{current_key_val, LdbIterator};
@@ -437,5 +479,119 @@ mod tests {
         assert!(!iter.valid());
         let keys: Vec<_> = LdbIteratorIter::wrap(&mut iter).map(|(k, _)| k).collect();
         assert_eq!(keys, all_keys());
+    }
+
+    /// Iterates over `entries`, but stops with an error instead of positioning on a key at or past
+    /// `fail_at`, like a table iterator reaching an unreadable block.
+    struct FailingIter {
+        entries: Vec<Vec<u8>>,
+        ix: Option<usize>,
+        fail_at: Vec<u8>,
+        failed: bool,
+    }
+
+    impl FailingIter {
+        fn new(entries: &[&[u8]], fail_at: &[u8]) -> Box<FailingIter> {
+            Box::new(FailingIter {
+                entries: entries.iter().map(|e| e.to_vec()).collect(),
+                ix: None,
+                fail_at: fail_at.to_vec(),
+                failed: false,
+            })
+        }
+
+        fn go_to(&mut self, ix: Option<usize>) -> bool {
+            self.failed |= ix.is_some_and(|i| self.entries[i] >= self.fail_at);
+            self.ix = ix.filter(|_| !self.failed);
+            self.ix.is_some()
+        }
+    }
+
+    impl LdbIterator for FailingIter {
+        fn advance(&mut self) -> bool {
+            let next = self.ix.map_or(0, |i| i + 1);
+            self.go_to(Some(next).filter(|&i| i < self.entries.len()))
+        }
+        fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+            self.ix.map(|i| (self.entries[i].clone(), vec![]))
+        }
+        fn seek(&mut self, key: &[u8]) {
+            let ix = self.entries.iter().position(|e| e.as_slice() >= key);
+            self.go_to(ix);
+        }
+        fn reset(&mut self) {
+            self.ix = None;
+        }
+        fn valid(&self) -> bool {
+            self.ix.is_some()
+        }
+        fn prev(&mut self) -> bool {
+            self.go_to(self.ix.and_then(|i| i.checked_sub(1)))
+        }
+        fn seek_to_last(&mut self) {
+            self.go_to(self.entries.len().checked_sub(1));
+        }
+        fn status(&self) -> crate::util::error::Result<()> {
+            if self.failed {
+                crate::util::error::err(StatusCode::Corruption, "injected")
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    // Once a child stops at an error the merge stops too: merging on without it would present
+    // the other children's entries as if nothing were missing.
+    fn a_c_e_and_failing_b_d_f() -> MergingIter {
+        let val = b"v";
+        let healthy = TestLdbIter::new(vec![(b("a"), val), (b("c"), val), (b("e"), val)]);
+        let failing = FailingIter::new(&[b"b", b"d", b"f"], b"d");
+        MergingIter::new(Arc::new(DefaultCmp), vec![Box::new(healthy), failing])
+    }
+
+    fn assert_stopped(iter: &MergingIter) {
+        assert!(!iter.valid());
+        assert_eq!(iter.status().unwrap_err().code, StatusCode::Corruption);
+    }
+
+    #[test]
+    fn test_merging_stops_at_child_error() {
+        let mut iter = a_c_e_and_failing_b_d_f();
+        let keys: Vec<_> = LdbIteratorIter::wrap(&mut iter).map(|(k, _)| k).collect();
+        assert_eq!(keys, vec![b"a".to_vec(), b"b".to_vec()]);
+        assert_stopped(&iter);
+
+        // The error is sticky.
+        iter.seek_to_first();
+        assert_stopped(&iter);
+        iter.seek(b"a");
+        assert_stopped(&iter);
+        assert!(!iter.advance());
+        assert_stopped(&iter);
+    }
+
+    #[test]
+    fn test_merging_seek_stops_at_child_error() {
+        let mut iter = a_c_e_and_failing_b_d_f();
+        iter.seek(b"c");
+        assert_stopped(&iter);
+
+        let mut iter = a_c_e_and_failing_b_d_f();
+        iter.seek_to_last();
+        assert_stopped(&iter);
+    }
+
+    #[test]
+    fn test_merging_reverse_stops_at_child_error() {
+        let val = b"v";
+        let healthy = TestLdbIter::new(vec![(b("a"), val), (b("c"), val), (b("e"), val)]);
+        let failing = FailingIter::new(&[b"b", b"d"], b"b");
+        let mut iter = MergingIter::new(Arc::new(DefaultCmp), vec![Box::new(healthy), failing]);
+        iter.seek(b"e");
+        assert_eq!(current_key(&iter), Some(b"e".to_vec()));
+        assert!(iter.status().is_ok());
+        // Switching direction steps the failing child back from "d" to "b".
+        assert!(!iter.prev());
+        assert_stopped(&iter);
     }
 }
