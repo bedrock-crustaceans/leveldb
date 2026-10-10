@@ -707,10 +707,15 @@ impl VersionSet {
         let descfilename = self.dbname.join(current);
         let mut builder = Builder::new();
         {
-            let mut descfile = self
-                .opt
-                .env
-                .open_sequential_file(Path::new(&descfilename))?;
+            let mut descfile = match self.opt.env.open_sequential_file(&descfilename) {
+                Err(e) if e.code == StatusCode::NotFound => {
+                    return err(
+                        StatusCode::Corruption,
+                        &format!("CURRENT points to a non-existent file: {}", e),
+                    );
+                }
+                r => r?,
+            };
             let mut logreader = LogReader::new(
                 &mut descfile,
                 // checksum=
@@ -1656,6 +1661,17 @@ mod tests {
 
         // CURRENT may already name the new MANIFEST, so the rollback must have kept it.
         new_vs().recover().unwrap();
+    }
+
+    #[test]
+    fn test_version_set_recover_reports_missing_manifest_as_corruption() {
+        let opt = options::for_test();
+        set_current_file(opt.env.as_ref(), "db", 19).unwrap();
+        let cache = TableCache::new("db", opt.clone(), share(Cache::new(128)), 100);
+        let mut vs = VersionSet::new("db", opt, share(cache));
+
+        let e = vs.recover().expect_err("recover must fail");
+        assert_eq!(StatusCode::Corruption, e.code);
     }
 
     #[test]
