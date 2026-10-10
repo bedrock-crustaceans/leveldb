@@ -10,6 +10,8 @@ keywords = ["LevelDB", "key-value", "database", "SSTable", "Google"]
 license = "MIT"
 publish = true
 edition = "2021"
+# `std::fs::File::try_lock` (used by `PosixDiskEnv`) was stabilised in 1.89.
+rust-version = "1.89"
 include = ["src/**/*", "src/*", "Cargo.toml", "LICENSE", "README.md"]
 
 [lib]
@@ -36,12 +38,8 @@ asyncdb-tokio = ["tokio"]
 asyncdb-async-std = ["async-std"]
 asyncdb-agnostic = ["async-channel"]
 # Enables `PosixDiskEnv` (on-disk storage, locked with std's `File::try_lock`) and makes it the
-# default env; without it `Options::default()` uses `MemEnv`. It once also pulled in the `fs2`
-# crate.
+# default env; without it `Options::default()` uses `MemEnv`.
 fs = []
-# No-op: `fs2` used to be an optional dependency, which made it an implicit feature. Kept so that
-# builds enabling it keep working; it never enabled `PosixDiskEnv` on its own (that is `fs`).
-fs2 = []
 zstd = ["dep:zstd"]
 
 [dev-dependencies]
