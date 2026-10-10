@@ -138,6 +138,20 @@ struct DbCore {
     next_manual_id: u64,
 }
 
+impl DbCore {
+    /// check_usable fails fast once a background error is latched or the database is closing;
+    /// the background error wins when both hold.
+    fn check_usable(&self) -> Result<()> {
+        if let Some(e) = &self.bg_error {
+            return Err(e.clone());
+        }
+        if self.shutting_down {
+            return err(StatusCode::IOError, "database is shutting down");
+        }
+        Ok(())
+    }
+}
+
 /// A manual range-compaction request submitted by `compact_range` and serviced by the background
 /// thread. Levels `0..=last_level` are compacted in turn, each over the whole requested range.
 /// `range_begin`/`begin`/`end` are encoded internal keys; `None` leaves that end unbounded.
@@ -1183,21 +1197,10 @@ impl DBInner {
                 }
                 core
             });
-            if let Some(e) = &core.bg_error {
-                return Err(e.clone());
-            }
-            if core.shutting_down {
-                return err(StatusCode::IOError, "database is shutting down");
-            }
-            return Ok(());
+            return core.check_usable();
         }
         loop {
-            if let Some(e) = &core.bg_error {
-                return Err(e.clone());
-            }
-            if core.shutting_down {
-                return err(StatusCode::IOError, "database is shutting down");
-            }
+            core.check_usable()?;
             if core.imm.is_none() {
                 return Ok(());
             }
@@ -1576,12 +1579,8 @@ impl DBInner {
 
         loop {
             // Fail fast on a latched background error, and never wait through shutdown.
-            if core.bg_error.is_some() {
-                let e = core.bg_error.clone().unwrap();
+            if let Err(e) = core.check_usable() {
                 return (core, Err(e));
-            }
-            if core.shutting_down {
-                return (core, err(StatusCode::IOError, "database is shutting down"));
             }
 
             if throttle && allow_delay && self.num_level_0_files() >= L0_SLOWDOWN_WRITES_TRIGGER {
@@ -2184,11 +2183,8 @@ impl DBInner {
                 core.manual = Some(ManualCompaction::new(id, last_level, ifrom, iend));
                 let mut rounds: u32 = 0;
                 result = loop {
-                    if let Some(e) = &core.bg_error {
-                        break Err(e.clone());
-                    }
-                    if core.shutting_down {
-                        break err(StatusCode::IOError, "database is shutting down");
+                    if let Err(e) = core.check_usable() {
+                        break Err(e);
                     }
                     let done = core.manual.as_ref().map_or(true, |m| m.done);
                     if done && core.imm.is_none() {
@@ -2216,11 +2212,8 @@ impl DBInner {
         core.next_manual_id = core.next_manual_id.wrapping_add(1);
 
         let result = loop {
-            if let Some(e) = &core.bg_error {
-                break Err(e.clone());
-            }
-            if core.shutting_down {
-                break err(StatusCode::IOError, "database is shutting down");
+            if let Err(e) = core.check_usable() {
+                break Err(e);
             }
             match core.manual.as_ref() {
                 // Our request is installed and the background thread reported it done.
@@ -2274,13 +2267,7 @@ impl DBInner {
         if self.opt.compaction_mode != CompactionMode::Background {
             let core = self.core.lock();
             let core = self.drive_compactions_to_quiescence(core);
-            if let Some(e) = &core.bg_error {
-                return Err(e.clone());
-            }
-            if core.shutting_down {
-                return err(StatusCode::IOError, "database is shutting down");
-            }
-            return Ok(());
+            return core.check_usable();
         }
 
         // Background: schedule and wait for the background thread to reach quiescence. We never
@@ -2288,12 +2275,7 @@ impl DBInner {
         // with the background thread.
         let mut core = self.core.lock();
         loop {
-            if let Some(e) = &core.bg_error {
-                return Err(e.clone());
-            }
-            if core.shutting_down {
-                return err(StatusCode::IOError, "database is shutting down");
-            }
+            core.check_usable()?;
             let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
             let busy = core.bg_compaction_scheduled
                 || core.imm.is_some()
@@ -2325,12 +2307,7 @@ impl DBInner {
     pub fn compact_step(&self, budget: Duration) -> Result<bool> {
         let mut core = self.core.lock();
         if self.opt.compaction_mode == CompactionMode::Background {
-            if let Some(e) = &core.bg_error {
-                return Err(e.clone());
-            }
-            if core.shutting_down {
-                return err(StatusCode::IOError, "database is shutting down");
-            }
+            core.check_usable()?;
             self.maybe_schedule_compaction(&mut core);
             return Ok(self.compaction_pending(&core) || core.bg_compaction_scheduled);
         }
@@ -2361,12 +2338,7 @@ impl DBInner {
             core
         });
 
-        if let Some(e) = &core.bg_error {
-            return Err(e.clone());
-        }
-        if core.shutting_down {
-            return err(StatusCode::IOError, "database is shutting down");
-        }
+        core.check_usable()?;
         Ok(more)
     }
 
