@@ -294,7 +294,7 @@ impl InnerSkipMap {
     fn contains(&self, key: &[u8]) -> bool {
         let x = self.find_greater_or_equal(key);
         // SAFETY: `x`, if non-null, is a valid published node.
-        !x.is_null() && unsafe { &*x }.key.as_ref() == key
+        !x.is_null() && self.cmp.cmp(&unsafe { &*x }.key, key) == Ordering::Equal
     }
 
     /// Returns the node with key or the next greater one.
@@ -520,6 +520,31 @@ pub mod tests {
             Some((b"abc".to_vec(), b"def".to_vec()))
         );
         assert!(skm.insert(b"abca".to_vec(), b"def".to_vec()));
+    }
+
+    #[test]
+    fn test_contains_uses_comparator() {
+        // Distinct byte strings can compare equal under a custom comparator.
+        struct CaseInsensitiveCmp;
+        impl Cmp for CaseInsensitiveCmp {
+            fn cmp(&self, a: &[u8], b: &[u8]) -> Ordering {
+                a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
+            }
+            fn id(&self) -> &'static str {
+                "test.CaseInsensitiveCmp"
+            }
+            fn find_shortest_sep(&self, a: &[u8], _: &[u8]) -> Vec<u8> {
+                a.to_vec()
+            }
+            fn find_short_succ(&self, a: &[u8]) -> Vec<u8> {
+                a.to_vec()
+            }
+        }
+
+        let skm = SkipMap::new(Arc::new(CaseInsensitiveCmp));
+        skm.insert(b"abc".to_vec(), b"def".to_vec());
+        assert!(skm.contains(b"ABC"));
+        assert!(!skm.contains(b"ABD"));
     }
 
     #[test]
