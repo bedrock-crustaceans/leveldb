@@ -1,40 +1,53 @@
-//! Port of the high-value subset of upstream C++ LevelDB `db/db_test.cc`.
+//! Port of upstream C++ LevelDB `db/db_test.cc` (public-API cases).
 //!
 //! The C++ fixture runs every case under a matrix of option configs via
 //! `ChangeOptions()` (default / reuse / filter / uncompressed). We do not cycle
 //! configs; each test picks the options relevant to what it exercises and runs
-//! against a shared `MemEnv` (reopen keeps the in-memory files).
+//! against a shared in-memory Env (reopen keeps the files). The harness Env is
+//! `support::SpecialEnv`, the port of the C++ `SpecialEnv`, with no faults set
+//! unless a test sets them.
 //!
 //! Mapping of C++ test internals to our public API:
 //!   * `dbfull()->TEST_CompactMemTable()` -> `flush()` + `maybe_compact()`.
-//!   * `dbfull()->TEST_CompactRange(level, a, b)` / `Compact(a, b)` ->
-//!     `compact_range(a, b)`.
+//!   * `Compact(a, b)` / `CompactRange(nullptr, nullptr)` -> `compact_range`.
+//!   * `NumTableFilesAtLevel` -> `get_property("leveldb.num-files-at-level<N>")`;
+//!     `TotalTableFiles` sums it over the levels.
+//!   * `DelayMilliseconds` waiting for background compactions ->
+//!     `maybe_compact()`, which in `Background` mode waits for quiescence.
 //!   * `NewIterator` snapshots at creation, matching C++.
-//!   * `SeekToLast` has no direct equivalent (our `LdbIterator` exposes
-//!     `seek_to_first`/`seek`/`prev`/`advance` but not seek-to-last), so it is
-//!     emulated test-side by scanning to the final key and seeking to it -- the
-//!     resulting position and direction state are identical.
-//!   * `GetProperty` / `NumTableFilesAtLevel` -> `get_property`.
-//!   * `TEST_NewInternalIterator` (AllEntriesFor) and single-level
-//!     `TEST_CompactRange` are not public, so DeletionMarkers,
-//!     GetEncountersEmptyLevel and OverlapInLevel0 are not ported here, and
-//!     HiddenValuesAreRemoved is ported with approximate sizes standing in for
-//!     AllEntriesFor. ManualCompaction is ported in
-//!     `src/db/db_impl/compaction_tests.rs`. Total table-file count is obtained
-//!     by listing `.ldb` children through the Env.
+//!   * ManifestWriteError compacts with `compact_range` instead of
+//!     `TEST_CompactRange(2)`; see the test.
+//!   * LogCloseError injects a failing `Close()`, which our `Env` lacks; the
+//!     port fails the creation of the next log instead.
+//!
+//! Cases ported in `src/db/db_impl/compaction_tests.rs`, most because they need
+//! a single-level `TEST_CompactRange`, `AllEntriesFor` or
+//! `TEST_MaxNextLevelOverlappingBytes`: GetEncountersEmptyLevel, SparseMerge
+//! (scaled down), ApproximateSizes, HiddenValuesAreRemoved, DeletionMarkers1/2,
+//! OverlapInLevel0, NoSpace, ManualCompaction, FilesDeletedAfterCompaction.
+//!
+//! Cases ported elsewhere: GetMemUsage in `tests/properties.rs`, MultiThreaded
+//! in `tests/concurrency.rs`, Randomized in `tests/db_model.rs` plus the
+//! iterator model in `tests/iterators.rs`.
+//!
+//! Not ported: Fflush_Issue474 guards against `fflush(nullptr)` racing a closed
+//! C stdio `FILE*`; there is no process-wide stdio flush to race here.
 
-use std::io::{Read, Write};
+mod support;
+
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::Arc;
 
 use rusty_leveldb::compressor::{NoneCompressor, SnappyCompressor};
-use rusty_leveldb::env::{Env, FileLock, Logger, RandomAccess, WritableFile};
+use rusty_leveldb::env::Env;
 use rusty_leveldb::{
-    Cmp, CompactionMode, CompressorId, CompressorList, DBIterator, FilterPolicy, LdbIterator,
-    MemEnv, Options, PosixDiskEnv, Result, Status, StatusCode, DB,
+    BloomPolicy, Cmp, CompactionMode, CompressorId, CompressorList, DBIterator, FilterPolicy,
+    LdbIterator, MemEnv, Options, PosixDiskEnv, StatusCode, WriteBatch, DB,
 };
 use std::cmp::Ordering;
+use support::SpecialEnv;
 
 // --- deterministic random bytes (incompressible), like test::RandomString ---
 struct Rnd(u64);
@@ -73,35 +86,21 @@ fn iter_status(iter: &DBIterator) -> String {
     }
 }
 
-/// Emulates SeekToLast: position at the final element. We scan the snapshot
-/// forward to find the last key, then `seek` to it -- leaving the iterator at
-/// the last element in Forward direction, exactly as a real SeekToLast would.
-fn seek_to_last(iter: &mut DBIterator) {
-    iter.seek_to_first();
-    if !iter.valid() {
-        return;
-    }
-    let mut last = iter.current().unwrap().0;
-    loop {
-        iter.advance();
-        match iter.current() {
-            Some((k, _)) => last = k,
-            None => break,
-        }
-    }
-    iter.seek(&last);
-}
-
 // --- harness ----------------------------------------------------------------
 
+/// C++ `config::kNumLevels`.
+const LEVELS: usize = 7;
+/// C++ `config::kL0_StopWritesTrigger`.
+const L0_STOP_WRITES_TRIGGER: usize = 12;
+
 struct Harness {
-    env: Arc<MemEnv>,
+    env: Arc<SpecialEnv>,
     db: Option<DB>,
     opts: Options,
     name: String,
 }
 
-fn default_opts(env: Arc<MemEnv>) -> Options {
+fn default_opts(env: Arc<dyn Env + Send + Sync>) -> Options {
     Options {
         env,
         create_if_missing: true,
@@ -118,7 +117,7 @@ impl Harness {
     }
 
     fn with_opts<F: FnOnce(Options) -> Options>(name: &str, f: F) -> Harness {
-        let env = Arc::new(MemEnv::new());
+        let env = Arc::new(SpecialEnv::new(Arc::new(MemEnv::new())));
         let opts = f(default_opts(env.clone()));
         let db = DB::open(name, opts.clone()).unwrap();
         Harness {
@@ -149,9 +148,23 @@ impl Harness {
         }
     }
 
-    fn reopen(&mut self) {
+    fn close(&mut self) {
         self.db = None;
-        self.db = Some(DB::open(&self.name, self.opts.clone()).unwrap());
+    }
+
+    fn try_reopen(&mut self) -> rusty_leveldb::Result<()> {
+        self.db = None;
+        self.db = Some(DB::open(&self.name, self.opts.clone())?);
+        Ok(())
+    }
+
+    fn reopen(&mut self) {
+        self.try_reopen().unwrap();
+    }
+
+    fn reopen_with(&mut self, f: impl FnOnce(&mut Options)) {
+        f(&mut self.opts);
+        self.reopen();
     }
 
     fn compact_mem(&self) {
@@ -168,27 +181,50 @@ impl Harness {
         self.db().compact_range(None, None).unwrap();
     }
 
-    /// C++ `FillLevels`: one overlapping table per level so later flushes land in level 0.
-    fn fill_levels(&self, smallest: &[u8], largest: &[u8]) {
-        const NUM_LEVELS: usize = 7;
-        for _ in 0..NUM_LEVELS {
-            self.put(smallest, b"begin");
-            self.put(largest, b"end");
-            self.compact_mem();
-        }
+    fn num_files_at_level(&self, level: usize) -> usize {
+        self.db()
+            .get_property(&format!("leveldb.num-files-at-level{}", level))
+            .unwrap()
+            .parse()
+            .unwrap()
     }
 
-    fn total_table_files(&self) -> usize {
+    fn files(&self) -> Vec<String> {
         self.env
+            .base
             .children(Path::new(&self.name))
             .unwrap()
             .into_iter()
-            .filter(|c| c.to_string_lossy().ends_with(".ldb"))
-            .count()
+            .map(|c| c.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn total_table_files(&self) -> usize {
+        (0..LEVELS).map(|l| self.num_files_at_level(l)).sum()
     }
 
     fn size(&self, start: &[u8], limit: &[u8]) -> u64 {
         self.db().get_approximate_sizes(&[(start, limit)])[0]
+    }
+
+    /// C++ `Contents()`: "(k->v)" for every entry, checking that a reverse scan agrees.
+    fn contents(&self) -> String {
+        let mut forward = vec![];
+        let mut iter = self.db().new_iter().unwrap();
+        iter.seek_to_first();
+        while iter.valid() {
+            forward.push(iter_status(&iter));
+            iter.advance();
+        }
+        let mut backward = vec![];
+        iter.seek_to_last();
+        while iter.valid() {
+            backward.push(iter_status(&iter));
+            iter.prev();
+        }
+        backward.reverse();
+        assert_eq!(forward, backward);
+        forward.iter().map(|e| format!("({})", e)).collect()
     }
 }
 
@@ -415,33 +451,6 @@ fn iterate_over_empty_snapshot() {
     assert!(!it2.valid());
 }
 
-/// HiddenValuesAreRemoved, observed through approximate sizes: compaction keeps a value shadowed
-/// by a newer write while a snapshot can still read it, and drops it once the snapshot is released.
-#[test]
-fn hidden_values_are_removed() {
-    let h = Harness::new("dbt_hidden_values");
-    h.fill_levels(b"a", b"z");
-    // A table outside the filled range lands at level 2, so compact_range (which stops above
-    // the deepest populated level) still rewrites the levels holding "foo". C++ compacts
-    // levels 0 and 1 explicitly instead.
-    h.put(b"~", b"v");
-    h.compact_mem();
-    h.put(b"foo", &vec![b'x'; 100_000]);
-    let snapshot = h.db().get_snapshot();
-    h.put(b"foo", b"tiny");
-    h.compact_mem();
-
-    let hidden = h.db().get_at(&snapshot, b"foo").unwrap().unwrap();
-    assert_eq!(hidden.len(), 100_000);
-    let with_snapshot = h.size(b"a", b"z");
-    drop(snapshot);
-    h.compact_all();
-    let without_snapshot = h.size(b"a", b"z");
-
-    assert!(with_snapshot > 50_000, "{with_snapshot}");
-    assert!(without_snapshot < 10_000, "{without_snapshot}");
-}
-
 // --- level / file selection -------------------------------------------------
 
 #[test]
@@ -489,7 +498,7 @@ fn iter_empty() {
     let mut iter = h.db().new_iter().unwrap();
     iter.seek_to_first();
     assert_eq!(iter_status(&iter), "(invalid)");
-    seek_to_last(&mut iter);
+    iter.seek_to_last();
     assert_eq!(iter_status(&iter), "(invalid)");
     iter.seek(b"foo");
     assert_eq!(iter_status(&iter), "(invalid)");
@@ -510,11 +519,11 @@ fn iter_single() {
     iter.prev();
     assert_eq!(iter_status(&iter), "(invalid)");
 
-    seek_to_last(&mut iter);
+    iter.seek_to_last();
     assert_eq!(iter_status(&iter), "a->va");
     iter.advance();
     assert_eq!(iter_status(&iter), "(invalid)");
-    seek_to_last(&mut iter);
+    iter.seek_to_last();
     assert_eq!(iter_status(&iter), "a->va");
     iter.prev();
     assert_eq!(iter_status(&iter), "(invalid)");
@@ -554,7 +563,7 @@ fn iter_multi() {
     iter.prev();
     assert_eq!(iter_status(&iter), "(invalid)");
 
-    seek_to_last(&mut iter);
+    iter.seek_to_last();
     assert_eq!(iter_status(&iter), "c->vc");
     iter.prev();
     assert_eq!(iter_status(&iter), "b->vb");
@@ -562,7 +571,7 @@ fn iter_multi() {
     assert_eq!(iter_status(&iter), "a->va");
     iter.prev();
     assert_eq!(iter_status(&iter), "(invalid)");
-    seek_to_last(&mut iter);
+    iter.seek_to_last();
     assert_eq!(iter_status(&iter), "c->vc");
     iter.advance();
     assert_eq!(iter_status(&iter), "(invalid)");
@@ -579,7 +588,7 @@ fn iter_multi() {
     assert_eq!(iter_status(&iter), "(invalid)");
 
     // Switch from reverse to forward.
-    seek_to_last(&mut iter);
+    iter.seek_to_last();
     iter.prev();
     iter.prev();
     iter.advance();
@@ -606,7 +615,7 @@ fn iter_multi() {
     assert_eq!(iter_status(&iter), "c->vc");
     iter.advance();
     assert_eq!(iter_status(&iter), "(invalid)");
-    seek_to_last(&mut iter);
+    iter.seek_to_last();
     assert_eq!(iter_status(&iter), "c->vc");
     iter.prev();
     assert_eq!(iter_status(&iter), "b->vb");
@@ -745,7 +754,7 @@ fn iter_small_and_large_mix() {
     iter.advance();
     assert_eq!(iter_status(&iter), "(invalid)");
 
-    seek_to_last(&mut iter);
+    iter.seek_to_last();
     assert_eq!(iter_status(&iter), big(b'e'));
     iter.prev();
     assert_eq!(iter_status(&iter), big(b'd'));
@@ -1134,6 +1143,21 @@ fn locking() {
     DB::open(name, default_opts(env)).unwrap();
 }
 
+// Not in C++: dropping a closed handle must not release the lock a later handle holds.
+#[test]
+fn dropping_closed_handle_keeps_new_lock() {
+    let env = Arc::new(MemEnv::new());
+    let name = "dbt_closed_handle_lock";
+    let db = DB::open(name, default_opts(env.clone())).unwrap();
+    db.close().unwrap();
+    let db2 = DB::open(name, default_opts(env.clone())).unwrap();
+    drop(db);
+    let e = DB::open(name, default_opts(env.clone())).err().unwrap();
+    assert_eq!(e.code, StatusCode::LockError, "{e:?}");
+    drop(db2);
+    DB::open(name, default_opts(env)).unwrap();
+}
+
 #[test]
 fn failed_open_releases_lock() {
     let env = Arc::new(MemEnv::new());
@@ -1216,201 +1240,333 @@ fn missing_sst_file() {
     }
 }
 
-// --- fault injection ------------------------------------------------------------
+#[test]
+fn still_read_sst() {
+    let mut h = Harness::new("dbt_still_read_sst");
+    h.put(b"foo", b"bar");
+    assert_eq!(h.get(b"foo"), "bar");
+    h.compact_mem();
+    assert_eq!(h.get(b"foo"), "bar");
+    h.close();
 
-#[derive(Default)]
-struct Faults {
-    /// Fail creating log, table and MANIFEST files.
-    new_file: AtomicBool,
-    manifest_write: AtomicBool,
-    manifest_sync: AtomicBool,
-}
-
-struct FaultFile {
-    inner: Box<dyn WritableFile + Send + Sync>,
-    is_manifest: bool,
-    faults: Arc<Faults>,
-}
-
-impl FaultFile {
-    fn write_fails(&self) -> bool {
-        self.is_manifest && self.faults.manifest_write.load(AtomicOrdering::SeqCst)
-    }
-}
-
-impl Write for FaultFile {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.write_fails() {
-            return Err(std::io::Error::other("injected write error"));
+    let dir = Path::new(&h.name).to_path_buf();
+    let mut renamed = 0;
+    for f in h.files() {
+        if let Some(stem) = f.strip_suffix(".ldb") {
+            h.env
+                .base
+                .rename(&dir.join(&f), &dir.join(format!("{}.sst", stem)))
+                .unwrap();
+            renamed += 1;
         }
-        self.inner.write(buf)
     }
-    fn flush(&mut self) -> std::io::Result<()> {
-        if self.write_fails() {
-            return Err(std::io::Error::other("injected flush error"));
-        }
-        self.inner.flush()
-    }
+    assert!(renamed > 0);
+
+    h.reopen_with(|o| o.paranoid_checks = true);
+    assert_eq!(h.get(b"foo"), "bar");
 }
 
-impl WritableFile for FaultFile {
-    fn sync(&mut self) -> Result<()> {
-        if self.is_manifest && self.faults.manifest_sync.load(AtomicOrdering::SeqCst) {
-            return Err(Status::new(StatusCode::IOError, "injected sync error"));
-        }
-        self.inner.sync()
-    }
+// --- compactions --------------------------------------------------------------
+
+#[test]
+fn recover_with_large_log() {
+    let mut h = Harness::new("dbt_recover_large_log");
+    h.put(b"big1", &[b'1'; 200000]);
+    h.put(b"big2", &[b'2'; 200000]);
+    h.put(b"small3", &[b'3'; 10]);
+    h.put(b"small4", &[b'4'; 10]);
+    assert_eq!(h.num_files_at_level(0), 0);
+
+    // Reopening with a small write buffer must flush tables in the middle of the large log.
+    h.reopen_with(|o| o.write_buffer_size = 100000);
+    assert_eq!(h.num_files_at_level(0), 3);
+    assert_eq!(h.get(b"big1"), "1".repeat(200000));
+    assert_eq!(h.get(b"big2"), "2".repeat(200000));
+    assert_eq!(h.get(b"small3"), "3".repeat(10));
+    assert_eq!(h.get(b"small4"), "4".repeat(10));
+    assert!(h.num_files_at_level(0) > 1);
 }
 
-/// A `MemEnv` wrapper that injects write errors, like the C++ `SpecialEnv`.
-struct FaultEnv {
-    inner: MemEnv,
-    faults: Arc<Faults>,
-}
+#[test]
+fn compactions_generate_multiple_files() {
+    let mut h = Harness::with_opts("dbt_multiple_files", |o| Options {
+        write_buffer_size: 100_000_000,
+        ..o
+    });
+    let mut rnd = Rnd::new(301);
 
-impl FaultEnv {
-    fn wrap(
-        &self,
-        p: &Path,
-        inner: Box<dyn WritableFile + Send + Sync>,
-    ) -> Box<dyn WritableFile + Send + Sync> {
-        let is_manifest = p
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with("MANIFEST"));
-        Box::new(FaultFile {
-            inner,
-            is_manifest,
-            faults: self.faults.clone(),
+    // Write 8MB (80 values, each 100K).
+    assert_eq!(h.num_files_at_level(0), 0);
+    let values: Vec<Vec<u8>> = (0..80)
+        .map(|i| {
+            let v = rnd.string(100000);
+            h.put(&dkey(i), &v);
+            v
         })
+        .collect();
+
+    // Reopening moves updates to level-0. With nothing in deeper levels, compacting the whole
+    // range compacts just level 0, like C++ `TEST_CompactRange(0, nullptr, nullptr)`.
+    h.reopen();
+    h.compact_all();
+
+    assert_eq!(h.num_files_at_level(0), 0);
+    assert!(h.num_files_at_level(1) > 1);
+    for (i, v) in values.iter().enumerate() {
+        assert_eq!(&h.db().get(&dkey(i)).unwrap(), v, "key {}", i);
     }
 }
 
-impl Env for FaultEnv {
-    fn open_sequential_file(&self, p: &Path) -> Result<Box<dyn Read + Send>> {
-        self.inner.open_sequential_file(p)
-    }
-    fn open_random_access_file(&self, p: &Path) -> Result<Box<dyn RandomAccess + Send + Sync>> {
-        self.inner.open_random_access_file(p)
-    }
-    fn open_writable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
-        let name = p.file_name().unwrap().to_string_lossy();
-        let is_db_file =
-            name.ends_with(".log") || name.ends_with(".ldb") || name.starts_with("MANIFEST");
-        if is_db_file && self.faults.new_file.load(AtomicOrdering::SeqCst) {
-            return Err(Status::new(StatusCode::IOError, "injected open error"));
+#[test]
+fn repeated_writes_to_same_key() {
+    for mode in [CompactionMode::Inline, CompactionMode::Background] {
+        let h = Harness::with_opts("dbt_repeated_writes", |o| Options {
+            write_buffer_size: 100000,
+            compaction_mode: mode,
+            ..o
+        });
+        // At most one file per level, except level 0 which may have up to
+        // kL0_StopWritesTrigger files.
+        let max_files = LEVELS + L0_STOP_WRITES_TRIGGER;
+        let value = Rnd::new(301).string(2 * 100000);
+        for i in 0..5 * max_files {
+            h.put(b"key", &value);
+            let files = h.total_table_files();
+            assert!(
+                files <= max_files,
+                "{mode:?}: {files} files after {} writes",
+                i + 1
+            );
         }
-        let f = self.inner.open_writable_file(p)?;
-        Ok(self.wrap(p, f))
-    }
-    fn open_appendable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
-        let f = self.inner.open_appendable_file(p)?;
-        Ok(self.wrap(p, f))
-    }
-    fn exists(&self, p: &Path) -> Result<bool> {
-        self.inner.exists(p)
-    }
-    fn children(&self, p: &Path) -> Result<Vec<PathBuf>> {
-        self.inner.children(p)
-    }
-    fn size_of(&self, p: &Path) -> Result<usize> {
-        self.inner.size_of(p)
-    }
-    fn delete(&self, p: &Path) -> Result<()> {
-        self.inner.delete(p)
-    }
-    fn mkdir(&self, p: &Path) -> Result<()> {
-        self.inner.mkdir(p)
-    }
-    fn rmdir(&self, p: &Path) -> Result<()> {
-        self.inner.rmdir(p)
-    }
-    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
-        self.inner.rename(from, to)
-    }
-    fn lock(&self, p: &Path) -> Result<FileLock> {
-        self.inner.lock(p)
-    }
-    fn unlock(&self, l: FileLock) -> Result<()> {
-        self.inner.unlock(l)
-    }
-    fn new_logger(&self, p: &Path) -> Result<Logger> {
-        self.inner.new_logger(p)
-    }
-    fn micros(&self) -> u64 {
-        self.inner.micros()
-    }
-    fn sleep_for(&self, micros: u32) {
-        self.inner.sleep_for(micros)
     }
 }
 
-fn fault_opts() -> (Arc<Faults>, Options) {
-    let faults = Arc::new(Faults::default());
-    let env = FaultEnv {
-        inner: MemEnv::new(),
-        faults: faults.clone(),
-    };
-    let opts = Options {
-        env: Arc::new(env),
-        create_if_missing: true,
-        compaction_mode: CompactionMode::Inline,
-        ..Options::default()
-    };
-    (faults, opts)
+#[test]
+fn l0_compaction_bug_issue44_a() {
+    let mut h = Harness::with_opts("dbt_issue44_a", |o| Options {
+        compaction_mode: CompactionMode::Background,
+        ..o
+    });
+    h.put(b"b", b"v");
+    h.reopen();
+    h.delete(b"b");
+    h.delete(b"a");
+    h.reopen();
+    h.delete(b"a");
+    h.reopen();
+    h.put(b"a", b"v");
+    h.reopen();
+    h.reopen();
+    assert_eq!(h.contents(), "(a->v)");
+    h.db().maybe_compact().unwrap();
+    assert_eq!(h.contents(), "(a->v)");
 }
+
+#[test]
+fn l0_compaction_bug_issue44_b() {
+    let mut h = Harness::with_opts("dbt_issue44_b", |o| Options {
+        compaction_mode: CompactionMode::Background,
+        ..o
+    });
+    h.put(b"", b"");
+    h.reopen();
+    h.delete(b"e");
+    h.put(b"", b"");
+    h.reopen();
+    h.put(b"c", b"cv");
+    h.reopen();
+    h.put(b"", b"");
+    h.reopen();
+    h.put(b"", b"");
+    h.db().maybe_compact().unwrap();
+    h.reopen();
+    h.put(b"d", b"dv");
+    h.reopen();
+    h.put(b"", b"");
+    h.reopen();
+    h.delete(b"d");
+    h.delete(b"b");
+    h.reopen();
+    assert_eq!(h.contents(), "(->)(c->cv)");
+    h.db().maybe_compact().unwrap();
+    assert_eq!(h.contents(), "(->)(c->cv)");
+}
+
+// --- fault injection ------------------------------------------------------------
 
 #[test]
 fn manifest_write_error() {
     // Iteration 0 fails the MANIFEST sync, iteration 1 the MANIFEST write.
     for iter in 0..2 {
-        let (faults, opts) = fault_opts();
-        let name = "dbt_manifest_write_error";
-        let db = DB::open(name, opts.clone()).unwrap();
-        db.put(b"foo", b"bar").unwrap();
-        assert_eq!(db.get(b"foo").unwrap(), b"bar");
-        db.flush().unwrap();
+        let mut h = Harness::new("dbt_manifest_write_error");
+        let faults = h.env.faults.clone();
+        h.put(b"foo", b"bar");
+        assert_eq!(h.get(b"foo"), "bar");
+        h.db().flush().unwrap();
         // foo=>bar is now in the deepest level a memtable flush may reach.
-        assert_eq!(
-            db.get_property("leveldb.num-files-at-level2").as_deref(),
-            Some("1")
-        );
+        assert_eq!(h.num_files_at_level(2), 1);
         // C++ merges the lone L2 file down with TEST_CompactRange(2), which has no public
         // counterpart: compact_range leaves the deepest overlapping level in place. A second
         // copy, flushed to L1, gives compact_range a merging compaction into L2 instead.
-        db.put(b"foo", b"bar").unwrap();
-        db.flush().unwrap();
-        db.maybe_compact().unwrap();
-        assert_eq!(db.get(b"foo").unwrap(), b"bar");
+        h.put(b"foo", b"bar");
+        h.compact_mem();
+        assert_eq!(h.get(b"foo"), "bar");
 
         let fault = if iter == 0 {
-            &faults.manifest_sync
+            &faults.manifest_sync_error
         } else {
-            &faults.manifest_write
+            &faults.manifest_write_error
         };
         // Recording the compaction in the MANIFEST fails; the data must survive it.
         fault.store(true, AtomicOrdering::SeqCst);
         assert!(
-            db.compact_range(Some(&b"a"[..]), Some(&b"z"[..])).is_err(),
+            h.db()
+                .compact_range(Some(&b"a"[..]), Some(&b"z"[..]))
+                .is_err(),
             "iter {iter}"
         );
-        assert_eq!(db.get(b"foo").unwrap(), b"bar");
-        drop(db);
+        assert_eq!(h.get(b"foo"), "bar");
+        h.close();
 
         fault.store(false, AtomicOrdering::SeqCst);
-        let db = DB::open(name, opts).unwrap();
-        assert_eq!(db.get(b"foo").unwrap(), b"bar", "iter {iter}");
+        h.reopen();
+        assert_eq!(h.get(b"foo"), "bar", "iter {iter}");
     }
 }
 
 #[test]
-fn recover_write_error() {
-    let (faults, opts) = fault_opts();
-    let name = "dbt_recover_write_error";
-    drop(DB::open(name, opts.clone()).unwrap());
-    faults.new_file.store(true, AtomicOrdering::SeqCst);
-    assert!(DB::open(name, opts.clone()).is_err());
-    faults.new_file.store(false, AtomicOrdering::SeqCst);
-    DB::open(name, opts).unwrap();
+fn non_writable_file_system() {
+    for mode in [CompactionMode::Inline, CompactionMode::Background] {
+        let h = Harness::with_opts("dbt_non_writable", |o| Options {
+            write_buffer_size: 1000,
+            compaction_mode: mode,
+            ..o
+        });
+        h.put(b"foo", b"v1");
+        // Force errors for new files.
+        h.env
+            .faults
+            .non_writable
+            .store(true, AtomicOrdering::SeqCst);
+        let big = vec![b'x'; 100000];
+        let errors = (0..20)
+            .filter(|_| h.db().put(b"foo", &big).is_err())
+            .count();
+        assert!(errors > 0, "{mode:?}");
+        h.env
+            .faults
+            .non_writable
+            .store(false, AtomicOrdering::SeqCst);
+    }
+}
+
+#[test]
+fn write_sync_error() {
+    let h = Harness::new("dbt_write_sync_error");
+    let faults = &h.env.faults;
+    let put = |k: &[u8], v: &[u8], sync: bool| {
+        let mut batch = WriteBatch::default();
+        batch.put(k, v);
+        h.db().write(batch, sync)
+    };
+
+    // (a) Cause log sync calls to fail.
+    faults.data_sync_error.store(true, AtomicOrdering::SeqCst);
+
+    // (b) Normal write should succeed.
+    put(b"k1", b"v1", false).unwrap();
+    assert_eq!(h.get(b"k1"), "v1");
+
+    // (c) Do a sync write; should fail.
+    assert!(put(b"k2", b"v2", true).is_err());
+    assert_eq!(h.get(b"k1"), "v1");
+    assert_eq!(h.get(b"k2"), "NOT_FOUND");
+
+    // (d) Make sync behave normally.
+    faults.data_sync_error.store(false, AtomicOrdering::SeqCst);
+
+    // (e) Do a non-sync write; should fail.
+    assert!(put(b"k3", b"v3", false).is_err());
+    assert_eq!(h.get(b"k1"), "v1");
+    assert_eq!(h.get(b"k2"), "NOT_FOUND");
+    assert_eq!(h.get(b"k3"), "NOT_FOUND");
+}
+
+/// Our `Env` has no `Close()` to fail, so the memtable switch fails creating the next log instead.
+#[test]
+fn log_close_error() {
+    const VALUE_SIZE: usize = 20000;
+    const WRITE_COUNT: usize = 10;
+    let h = Harness::with_opts("dbt_log_close_error", |o| Options {
+        write_buffer_size: VALUE_SIZE * WRITE_COUNT / 2,
+        ..o
+    });
+    h.env
+        .faults
+        .writable_file_error
+        .store(true, AtomicOrdering::SeqCst);
+
+    let value = vec![b'x'; VALUE_SIZE];
+    let mut status = Ok(());
+    for i in 0..WRITE_COUNT {
+        if status.is_ok() {
+            status = h.db().put(&dkey(i), &value);
+        }
+    }
+    assert!(
+        status.is_err(),
+        "succeeded even after the log switch failed"
+    );
+    // Future writes should also fail after an earlier error.
+    assert!(
+        h.db().put(b"hello", b"world").is_err(),
+        "write succeeded after the log switch failed"
+    );
+}
+
+#[test]
+fn bloom_filter() {
+    let h = Harness::with_opts("dbt_bloom_filter", |o| Options {
+        block_cache_capacity_bytes: 0, // Prevent cache hits.
+        filter_policy: Arc::new(BloomPolicy::new(10)),
+        ..o
+    });
+    let faults = &h.env.faults;
+    faults
+        .count_random_reads
+        .store(true, AtomicOrdering::SeqCst);
+
+    // Populate multiple layers.
+    const N: usize = 10000;
+    for i in 0..N {
+        h.put(&dkey(i), &dkey(i));
+    }
+    h.compact(b"a", b"z");
+    for i in (0..N).step_by(100) {
+        h.put(&dkey(i), &dkey(i));
+    }
+    h.compact_mem();
+
+    // Lookup present keys. Should rarely read from the small sstable.
+    faults.random_reads.store(0, AtomicOrdering::SeqCst);
+    for i in 0..N {
+        assert_eq!(h.get(&dkey(i)).as_bytes(), dkey(i));
+    }
+    let reads = faults.random_reads.load(AtomicOrdering::SeqCst);
+    assert!(
+        N <= reads && reads <= N + 2 * N / 100,
+        "{N} present => {reads} reads"
+    );
+
+    // Lookup missing keys. Should rarely read from either sstable.
+    faults.random_reads.store(0, AtomicOrdering::SeqCst);
+    for i in 0..N {
+        let mut key = dkey(i);
+        key.extend_from_slice(b".missing");
+        assert_eq!(h.get(&key), "NOT_FOUND");
+    }
+    let reads = faults.random_reads.load(AtomicOrdering::SeqCst);
+    assert!(reads <= 3 * N / 100, "{N} missing => {reads} reads");
 }
 
 // --- comparators ------------------------------------------------------------

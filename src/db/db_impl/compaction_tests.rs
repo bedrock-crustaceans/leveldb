@@ -2,6 +2,7 @@
 
 use super::*;
 
+use crate::compressor::{CompressorId, NoneCompressor};
 use crate::env::mem_env::MemEnv;
 use crate::env::{Logger, RandomAccess};
 use crate::options;
@@ -284,21 +285,27 @@ fn test_compaction_model_background() {
     }
 }
 
-/// While armed, writes to table files fail once `budget` bytes have been written.
+/// While armed, writes to table files fail once `budget` bytes have been written. While
+/// `no_space` is set they are silently dropped instead (C++ `SpecialEnv::no_space_`).
 struct TableWriteFaultEnv {
     inner: MemEnv,
     armed: Arc<AtomicBool>,
     budget: Arc<AtomicUsize>,
+    no_space: Arc<AtomicBool>,
 }
 
 struct TableWriteFaultFile {
     inner: Box<dyn WritableFile + Send + Sync>,
     armed: Arc<AtomicBool>,
     budget: Arc<AtomicUsize>,
+    no_space: Arc<AtomicBool>,
 }
 
 impl Write for TableWriteFaultFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.no_space.load(AtomicOrdering::SeqCst) {
+            return Ok(buf.len());
+        }
         if self.armed.load(AtomicOrdering::SeqCst) {
             let left = self.budget.load(AtomicOrdering::SeqCst);
             if buf.len() > left {
@@ -334,6 +341,7 @@ impl Env for TableWriteFaultEnv {
                 inner: f,
                 armed: self.armed.clone(),
                 budget: self.budget.clone(),
+                no_space: self.no_space.clone(),
             }))
         } else {
             Ok(f)
@@ -399,6 +407,7 @@ impl FaultyDb {
             inner: MemEnv::new(),
             armed: armed.clone(),
             budget: budget.clone(),
+            no_space: Arc::new(AtomicBool::new(false)),
         });
         FaultyDb {
             db: DB::open("fault", opt.clone()).unwrap(),
@@ -561,4 +570,399 @@ fn test_compaction_input_error() {
         assert_eq!(table_files(&db, "corrupt_input"), tables);
         assert_eq!(db.put(b"later", b"x").unwrap_err(), e);
     }
+}
+
+// --- db_test.cc ports that need a single-level TEST_CompactRange or AllEntriesFor -------------
+
+/// The C++ default options, with compactions run inline.
+fn cpp_options() -> Options {
+    let mut opt = options::for_test();
+    opt.log = None;
+    opt.compaction_mode = CompactionMode::Inline;
+    opt
+}
+
+/// C++ `TEST_CompactRange(level, begin, end)`: compacts the files of `level` overlapping the range
+/// into `level + 1`, without flushing the memtable. `Inline`/`Manual` mode only.
+fn compact_level(db: &DB, level: usize, begin: Option<&[u8]>, end: Option<&[u8]>) -> Result<()> {
+    assert!(level + 1 < NUM_LEVELS);
+    assert_ne!(db.opt.compaction_mode, CompactionMode::Background);
+    let begin = begin.map(|k| {
+        LookupKey::new(k, MAX_SEQUENCE_NUMBER)
+            .internal_key()
+            .to_vec()
+    });
+    let end = end.map(|k| {
+        LookupKey::new_full(k, 0, ValueType::TypeDeletion)
+            .internal_key()
+            .to_vec()
+    });
+    let mut result = Ok(());
+    let core = db.core.lock();
+    let _core = db.with_driver_lease(core, |mut core| {
+        let mut manual = ManualCompaction::new(core.next_manual_id, level, begin, end);
+        manual.level = level;
+        core.next_manual_id += 1;
+        core.manual = Some(manual);
+        result = loop {
+            if let Some(e) = &core.bg_error {
+                break Err(e.clone());
+            }
+            if core.manual.as_ref().map_or(true, |m| m.done) {
+                break Ok(());
+            }
+            core = db.background_compaction(core);
+        };
+        core.manual = None;
+        core
+    });
+    result
+}
+
+/// C++ `AllEntriesFor`: every version of `user_key` in the memtable and tables, newest first.
+fn all_entries_for(db: &DB, user_key: &[u8]) -> String {
+    let (mut iter, _version) = db.merge_iterators().unwrap();
+    iter.seek(LookupKey::new(user_key, MAX_SEQUENCE_NUMBER).internal_key());
+    let mut entries = vec![];
+    while let Some((ikey, value)) = iter.current() {
+        let (typ, _, ukey) = parse_internal_key(&ikey);
+        if ukey != user_key {
+            break;
+        }
+        entries.push(match typ {
+            ValueType::TypeValue => String::from_utf8(value).unwrap(),
+            ValueType::TypeDeletion => "DEL".to_string(),
+        });
+        iter.advance();
+    }
+    if entries.is_empty() {
+        "[ ]".to_string()
+    } else {
+        format!("[ {} ]", entries.join(", "))
+    }
+}
+
+/// C++ `TEST_MaxNextLevelOverlappingBytes`.
+fn max_next_level_overlapping_bytes(db: &DB) -> usize {
+    let v = db.current();
+    let v = v.read();
+    let mut max = 0;
+    for level in 1..NUM_LEVELS - 1 {
+        for f in &v.files[level] {
+            let f = f.read();
+            let overlap: usize = v
+                .overlapping_inputs(level + 1, Some(&f.smallest), Some(&f.largest))
+                .iter()
+                .map(|o| o.read().size)
+                .sum();
+            max = max.max(overlap);
+        }
+    }
+    max
+}
+
+/// C++ `test::RandomString`: `len` printable bytes.
+fn random_string(seed: &mut u64, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|_| {
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            b' ' + ((*seed >> 33) % 95) as u8
+        })
+        .collect()
+}
+
+fn cpp_key(i: usize) -> Vec<u8> {
+    format!("key{:06}", i).into_bytes()
+}
+
+fn approximate_size(db: &DB, start: &[u8], limit: &[u8]) -> u64 {
+    db.get_approximate_sizes(&[(start, limit)])[0]
+}
+
+#[test]
+fn test_get_encounters_empty_level() {
+    // Arrange for sstable A in level 0, nothing in level 1 and sstable B in level 2, then do
+    // enough Gets to trigger a seek compaction of A. A bug would mark that compaction as
+    // occurring at level 1 instead of level 0.
+    let db = DB::open("empty_level", cpp_options()).unwrap();
+    let mut compaction_count = 0;
+    while files_per_level(&db)[0] == 0 || files_per_level(&db)[2] == 0 {
+        assert!(compaction_count <= 100, "could not fill levels 0 and 2");
+        compaction_count += 1;
+        db.put(b"a", b"begin").unwrap();
+        db.put(b"z", b"end").unwrap();
+        db.flush().unwrap();
+    }
+
+    // Clear level 1 if necessary.
+    compact_level(&db, 1, None, None).unwrap();
+    assert_eq!(&files_per_level(&db)[..3], &[1, 0, 1]);
+
+    for _ in 0..1000 {
+        assert_eq!(db.get(b"missing"), None);
+    }
+    // C++ waits for the background compaction; here it runs inline.
+    db.maybe_compact().unwrap();
+    assert_eq!(files_per_level(&db)[0], 0);
+}
+
+#[test]
+fn test_hidden_values_are_removed() {
+    let db = DB::open("hidden_values", cpp_options()).unwrap();
+    let mut seed = 301;
+    make_tables(&db, NUM_LEVELS, b"a", b"z");
+
+    let big = random_string(&mut seed, 50000);
+    db.put(b"foo", &big).unwrap();
+    db.put(b"pastfoo", b"v").unwrap();
+    let snapshot = db.get_snapshot();
+    db.put(b"foo", b"tiny").unwrap();
+    db.put(b"pastfoo2", b"v2").unwrap(); // Advance sequence number one more.
+
+    db.flush().unwrap();
+    assert!(files_per_level(&db)[0] > 0);
+
+    assert_eq!(db.get_at(&snapshot, b"foo").unwrap(), Some(big.clone()));
+    let size = approximate_size(&db, b"", b"pastfoo");
+    assert!((50000..=60000).contains(&size), "{size}");
+    drop(snapshot);
+    assert_eq!(
+        all_entries_for(&db, b"foo"),
+        format!("[ tiny, {} ]", String::from_utf8(big).unwrap())
+    );
+    compact_level(&db, 0, None, Some(b"x")).unwrap();
+    assert_eq!(all_entries_for(&db, b"foo"), "[ tiny ]");
+    assert_eq!(files_per_level(&db)[0], 0);
+    assert!(files_per_level(&db)[1] >= 1);
+    compact_level(&db, 1, None, Some(b"x")).unwrap();
+    assert_eq!(all_entries_for(&db, b"foo"), "[ tiny ]");
+
+    let size = approximate_size(&db, b"", b"pastfoo");
+    assert!(size <= 1000, "{size}");
+}
+
+/// The deepest level a memtable flush may be placed in (C++ `config::kMaxMemCompactLevel`).
+const MAX_MEM_COMPACT_LEVEL: usize = 2;
+
+/// Places "foo" => v1 in the last level a flush reaches and a table spanning a..z one level up.
+fn deletion_markers_setup(name: &str) -> DB {
+    let db = DB::open(name, cpp_options()).unwrap();
+    let last = MAX_MEM_COMPACT_LEVEL;
+    db.put(b"foo", b"v1").unwrap();
+    db.flush().unwrap();
+    assert_eq!(files_per_level(&db)[last], 1); // foo => v1 is now in the last level.
+
+    // Place a table at level last-1 to prevent merging with the preceding mutation.
+    db.put(b"a", b"begin").unwrap();
+    db.put(b"z", b"end").unwrap();
+    db.flush().unwrap();
+    assert_eq!(files_per_level(&db)[last], 1);
+    assert_eq!(files_per_level(&db)[last - 1], 1);
+    db
+}
+
+#[test]
+fn test_deletion_markers1() {
+    let db = deletion_markers_setup("deletion_markers1");
+    let last = MAX_MEM_COMPACT_LEVEL;
+
+    db.delete(b"foo").unwrap();
+    db.put(b"foo", b"v2").unwrap();
+    assert_eq!(all_entries_for(&db, b"foo"), "[ v2, DEL, v1 ]");
+    db.flush().unwrap(); // Moves to level last-2.
+    assert_eq!(all_entries_for(&db, b"foo"), "[ v2, DEL, v1 ]");
+    compact_level(&db, last - 2, None, Some(b"z")).unwrap();
+    // DEL eliminated, but v1 remains because we aren't compacting that level (DEL can be
+    // eliminated because v2 hides v1).
+    assert_eq!(all_entries_for(&db, b"foo"), "[ v2, v1 ]");
+    compact_level(&db, last - 1, None, None).unwrap();
+    // Merging last-1 with last, so we are the base level for "foo": DEL is removed (as is v1).
+    assert_eq!(all_entries_for(&db, b"foo"), "[ v2 ]");
+}
+
+#[test]
+fn test_deletion_markers2() {
+    let db = deletion_markers_setup("deletion_markers2");
+    let last = MAX_MEM_COMPACT_LEVEL;
+
+    db.delete(b"foo").unwrap();
+    assert_eq!(all_entries_for(&db, b"foo"), "[ DEL, v1 ]");
+    db.flush().unwrap(); // Moves to level last-2.
+    assert_eq!(all_entries_for(&db, b"foo"), "[ DEL, v1 ]");
+    compact_level(&db, last - 2, None, None).unwrap();
+    // DEL kept: the "last" file overlaps.
+    assert_eq!(all_entries_for(&db, b"foo"), "[ DEL, v1 ]");
+    compact_level(&db, last - 1, None, None).unwrap();
+    // Merging last-1 with last, so we are the base level for "foo": DEL is removed (as is v1).
+    assert_eq!(all_entries_for(&db, b"foo"), "[ ]");
+}
+
+#[test]
+fn test_overlap_in_level0() {
+    let db = DB::open("overlap_l0", cpp_options()).unwrap();
+
+    // Fill levels 1 and 2 to disable the pushing of new memtables to levels > 0.
+    db.put(b"100", b"v100").unwrap();
+    db.put(b"999", b"v999").unwrap();
+    db.flush().unwrap();
+    db.delete(b"100").unwrap();
+    db.delete(b"999").unwrap();
+    db.flush().unwrap();
+    assert_eq!(files_per_level_string(&db), "0,1,1");
+
+    // Make files spanning the following ranges in level-0:
+    //  files[0]  200 .. 900
+    //  files[1]  300 .. 500
+    // Note that files are sorted by smallest key.
+    db.put(b"300", b"v300").unwrap();
+    db.put(b"500", b"v500").unwrap();
+    db.flush().unwrap();
+    db.put(b"200", b"v200").unwrap();
+    db.put(b"600", b"v600").unwrap();
+    db.put(b"900", b"v900").unwrap();
+    db.flush().unwrap();
+    assert_eq!(files_per_level_string(&db), "2,1,1");
+
+    // Compact away the placeholder files we created initially.
+    compact_level(&db, 1, None, None).unwrap();
+    compact_level(&db, 2, None, None).unwrap();
+    assert_eq!(files_per_level_string(&db), "2");
+
+    // Do a memtable compaction. Before the bug-fix, the compaction would not detect the overlap
+    // with level-0 files and would incorrectly place the deletion in a deeper level.
+    db.delete(b"600").unwrap();
+    db.flush().unwrap();
+    assert_eq!(files_per_level_string(&db), "3");
+    assert_eq!(db.get(b"600"), None);
+}
+
+/// Scaled down 50x from C++ (100 MB of "B" values in 2 MB files): 2 MB in 40 KB files keeps the
+/// same 50 files of "B" and the same 10-file grandparent overlap limit.
+#[test]
+fn test_sparse_merge() {
+    const MAX_FILE_SIZE: usize = 40 * 1024;
+    let mut opt = cpp_options();
+    opt.compressor = NoneCompressor::ID;
+    opt.max_file_size = MAX_FILE_SIZE;
+    let db = DB::open("sparse_merge", opt).unwrap();
+
+    make_tables(&db, NUM_LEVELS, b"A", b"Z");
+
+    // Suppose there is a small amount of data with prefix A, a large amount with prefix B and a
+    // small amount with prefix C, and that recent updates have made small changes to all three
+    // prefixes. Check that we do not do a compaction that merges all of B in one shot.
+    let value = vec![b'x'; 1000];
+    db.put(b"A", b"va").unwrap();
+    for i in 0..2000 {
+        db.put(format!("B{:010}", i).as_bytes(), &value).unwrap();
+    }
+    db.put(b"C", b"vc").unwrap();
+    db.flush().unwrap();
+    compact_level(&db, 0, None, None).unwrap();
+
+    // Make sparse update.
+    db.put(b"A", b"va2").unwrap();
+    db.put(b"B100", b"bvalue2").unwrap();
+    db.put(b"C", b"vc2").unwrap();
+    db.flush().unwrap();
+
+    // Compactions should not cause us to create a situation where a file overlaps too much data
+    // at the next level.
+    let limit = 10 * MAX_FILE_SIZE;
+    assert!(max_next_level_overlapping_bytes(&db) <= limit);
+    compact_level(&db, 0, None, None).unwrap();
+    assert!(max_next_level_overlapping_bytes(&db) <= limit);
+    compact_level(&db, 1, None, None).unwrap();
+    assert!(max_next_level_overlapping_bytes(&db) <= limit);
+}
+
+#[test]
+fn test_approximate_sizes() {
+    const N: usize = 80;
+    const S1: u64 = 100000;
+    const S2: u64 = 105000; // Allow some expansion from metadata.
+    let mut opt = cpp_options();
+    opt.write_buffer_size = 100_000_000; // Large write buffer.
+    opt.compressor = NoneCompressor::ID;
+    let between = |db: &DB, start: &[u8], limit: &[u8], lo: u64, hi: u64| {
+        let size = approximate_size(db, start, limit);
+        assert!(
+            (lo..=hi).contains(&size),
+            "size({:?}, {:?}) = {size}, not in [{lo}, {hi}]",
+            String::from_utf8_lossy(start),
+            String::from_utf8_lossy(limit)
+        );
+    };
+    let suffixed = |i: usize| [cpp_key(i), b".suffix".to_vec()].concat();
+
+    let db = DB::open("approximate_sizes", opt.clone()).unwrap();
+    between(&db, b"", b"xyz", 0, 0);
+    drop(db);
+    let db = DB::open("approximate_sizes", opt.clone()).unwrap();
+    between(&db, b"", b"xyz", 0, 0);
+
+    // Write 8MB (80 values, each 100K).
+    assert_eq!(files_per_level(&db)[0], 0);
+    let mut seed = 301;
+    for i in 0..N {
+        db.put(&cpp_key(i), &random_string(&mut seed, S1 as usize))
+            .unwrap();
+    }
+    // 0 because get_approximate_sizes() does not account for memtable space.
+    between(&db, b"", &cpp_key(50), 0, 0);
+    drop(db);
+
+    // Check sizes across recovery by reopening a few times.
+    for _ in 0..3 {
+        let db = DB::open("approximate_sizes", opt.clone()).unwrap();
+        for compact_start in (0..N).step_by(10) {
+            for i in (0..N).step_by(10) {
+                let n = i as u64;
+                between(&db, b"", &cpp_key(i), S1 * n, S2 * n);
+                between(&db, b"", &suffixed(i), S1 * (n + 1), S2 * (n + 1));
+                between(&db, &cpp_key(i), &cpp_key(i + 10), S1 * 10, S2 * 10);
+            }
+            between(&db, b"", &cpp_key(50), S1 * 50, S2 * 50);
+            between(&db, b"", &suffixed(50), S1 * 50, S2 * 50);
+
+            let (start, end) = (cpp_key(compact_start), cpp_key(compact_start + 9));
+            compact_level(&db, 0, Some(&start), Some(&end)).unwrap();
+        }
+        assert_eq!(files_per_level(&db)[0], 0);
+        assert!(files_per_level(&db)[1] > 0);
+    }
+}
+
+#[test]
+fn test_no_space() {
+    let no_space = Arc::new(AtomicBool::new(false));
+    let mut opt = cpp_options();
+    opt.env = Arc::new(TableWriteFaultEnv {
+        inner: MemEnv::new(),
+        armed: Arc::new(AtomicBool::new(false)),
+        budget: Arc::new(AtomicUsize::new(0)),
+        no_space: no_space.clone(),
+    });
+    let env = opt.env.clone();
+    let count_files = || env.children(Path::new("no_space")).unwrap().len();
+    let db = DB::open("no_space", opt).unwrap();
+
+    db.put(b"foo", b"v1").unwrap();
+    assert_eq!(db.get(b"foo").as_deref(), Some(&b"v1"[..]));
+    db.compact_range(Some(&b"a"[..]), Some(&b"z"[..])).unwrap();
+    let num_files = count_files();
+
+    // Force out-of-space errors.
+    no_space.store(true, AtomicOrdering::SeqCst);
+    for _ in 0..10 {
+        for level in 0..NUM_LEVELS - 1 {
+            let _ = compact_level(&db, level, None, None);
+        }
+    }
+    no_space.store(false, AtomicOrdering::SeqCst);
+    assert!(count_files() < num_files + 3);
+    // Not in C++: the dropped writes must not have cost us the data.
+    assert_eq!(db.get(b"foo").as_deref(), Some(&b"v1"[..]));
 }
