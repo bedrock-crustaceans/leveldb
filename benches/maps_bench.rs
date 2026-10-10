@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::hint::black_box;
 use std::sync::Arc;
 
 use criterion::{criterion_group, criterion_main, Criterion};
@@ -39,7 +40,7 @@ fn bench_gen_key_val(c: &mut Criterion) {
     c.bench_function("gen_key_val", |b| {
         b.iter(|| {
             let (k, _v) = gen_key_val(&mut rng, 10, 10);
-            criterion::black_box(k.len());
+            black_box(k.len());
         });
     });
 }
@@ -121,7 +122,7 @@ fn bench_lookup(c: &mut Criterion) {
         let mut i = 0;
         b.iter(|| {
             let k = &keys[i % keys.len()];
-            criterion::black_box(skm.contains(k));
+            black_box(skm.contains(k));
             i += 1;
         });
     });
@@ -129,7 +130,7 @@ fn bench_lookup(c: &mut Criterion) {
         let mut i = 0;
         b.iter(|| {
             let k = &keys[i % keys.len()];
-            criterion::black_box(hm.get(k));
+            black_box(hm.get(k));
             i += 1;
         });
     });
@@ -137,7 +138,7 @@ fn bench_lookup(c: &mut Criterion) {
         let mut i = 0;
         b.iter(|| {
             let k = &keys[i % keys.len()];
-            criterion::black_box(btm.get(k));
+            black_box(btm.get(k));
             i += 1;
         });
     });

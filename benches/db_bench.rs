@@ -25,6 +25,8 @@
 //!    good enough to avoid measuring memcpy of all-zero pages, without pulling in extra
 //!    complexity.
 
+use std::hint::black_box;
+
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -93,7 +95,7 @@ fn fillseq(c: &mut Criterion) {
                     let v = gen_value(&mut rng, VALUE_SIZE);
                     db.put(&key_for(i), &v).expect("put");
                 }
-                criterion::black_box(&db);
+                black_box(&db);
             },
             BatchSize::LargeInput,
         );
@@ -114,7 +116,7 @@ fn fillrandom(c: &mut Criterion) {
                     let v = gen_value(&mut rng, VALUE_SIZE);
                     db.put(&key_for(i), &v).expect("put");
                 }
-                criterion::black_box(&db);
+                black_box(&db);
             },
             BatchSize::LargeInput,
         );
@@ -138,7 +140,7 @@ fn fillbatch(c: &mut Criterion) {
                     db.write(batch, false).expect("write batch");
                     i = end;
                 }
-                criterion::black_box(&db);
+                black_box(&db);
             },
             BatchSize::LargeInput,
         );
@@ -155,7 +157,7 @@ fn fill100k(c: &mut Criterion) {
                     let v = gen_value(&mut rng, 100_000);
                     db.put(&key_for(i), &v).expect("put");
                 }
-                criterion::black_box(&db);
+                black_box(&db);
             },
             BatchSize::LargeInput,
         );
@@ -176,7 +178,7 @@ fn overwrite(c: &mut Criterion) {
                     let v = gen_value(&mut rng, VALUE_SIZE);
                     db.put(&key_for(i), &v).expect("put");
                 }
-                criterion::black_box(&db);
+                black_box(&db);
             },
             BatchSize::LargeInput,
         );
@@ -193,7 +195,7 @@ fn deleteseq(c: &mut Criterion) {
                 for i in 0..N {
                     db.delete(&key_for(i)).expect("delete");
                 }
-                criterion::black_box(&db);
+                black_box(&db);
             },
             BatchSize::LargeInput,
         );
@@ -212,7 +214,7 @@ fn deleterandom(c: &mut Criterion) {
                 for &i in &order {
                     db.delete(&key_for(i)).expect("delete");
                 }
-                criterion::black_box(&db);
+                black_box(&db);
             },
             BatchSize::LargeInput,
         );
@@ -235,7 +237,7 @@ fn readseq(c: &mut Criterion) {
             while it.next() {
                 bytes += it.key().unwrap().len() + it.value().unwrap().len();
             }
-            criterion::black_box(bytes);
+            black_box(bytes);
         });
     });
 }
@@ -251,7 +253,7 @@ fn readreverse(c: &mut Criterion) {
                 bytes += k.len() + v.len();
                 it.prev();
             }
-            criterion::black_box(bytes);
+            black_box(bytes);
         });
     });
 }
@@ -263,7 +265,7 @@ fn readrandom(c: &mut Criterion) {
         b.iter_batched(
             || rng.random_range(0..READ_N),
             |i| {
-                criterion::black_box(db.get(&key_for(i)));
+                black_box(db.get(&key_for(i)));
             },
             BatchSize::SmallInput,
         );
@@ -278,7 +280,7 @@ fn readmissing(c: &mut Criterion) {
             // Keys beyond the filled range are guaranteed absent.
             || rng.random_range(READ_N..READ_N * 2),
             |i| {
-                criterion::black_box(db.get(&key_for(i)));
+                black_box(db.get(&key_for(i)));
             },
             BatchSize::SmallInput,
         );
@@ -294,7 +296,7 @@ fn readhot(c: &mut Criterion) {
         b.iter_batched(
             || rng.random_range(0..hot_range),
             |i| {
-                criterion::black_box(db.get(&key_for(i)));
+                black_box(db.get(&key_for(i)));
             },
             BatchSize::SmallInput,
         );
@@ -311,7 +313,7 @@ fn seekrandom(c: &mut Criterion) {
                 let mut it = db.new_iter().expect("new_iter");
                 it.seek(&key);
                 let found = it.key() == Some(key.as_slice());
-                criterion::black_box(found);
+                black_box(found);
             },
             BatchSize::SmallInput,
         );

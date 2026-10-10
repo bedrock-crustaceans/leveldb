@@ -49,7 +49,7 @@ zstd = ["dep:zstd"]
 time-test = "0.3"
 futures-lite = "2.6"
 proptest = "1.11"
-criterion = "0.5"
+criterion = "0.8"
 
 [[bench]]
 name = "maps_bench"
