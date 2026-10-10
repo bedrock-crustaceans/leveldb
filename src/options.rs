@@ -83,6 +83,7 @@ pub struct Options {
     /// Byte budget of the block cache; 0 disables block caching.
     pub block_cache_capacity_bytes: usize,
     pub block_size: usize,
+    /// 0 is treated as 1.
     pub block_restart_interval: usize,
     /// Compressor id in CompressorList
     pub compressor: u8,

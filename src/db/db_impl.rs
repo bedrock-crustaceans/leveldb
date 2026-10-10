@@ -318,6 +318,8 @@ fn sanitize_options(mut opt: Options) -> Options {
     opt.max_open_files = opt
         .max_open_files
         .clamp(64 + NUM_NON_TABLE_CACHE_FILES, 50_000);
+    // LevelDB requires an interval >= 1; 0 is raised rather than rejected.
+    opt.block_restart_interval = opt.block_restart_interval.max(1);
     opt
 }
 
@@ -2731,6 +2733,7 @@ pub fn destroy_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
 /// After `repair_db`, a subsequent `DB::open` should succeed and see the recovered data.
 /// Some data may be lost if files were irrecoverably corrupted.
 pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
+    let opt = sanitize_options(opt);
     let dbname = name.as_ref().to_owned();
     let env = opt.env.clone();
 
