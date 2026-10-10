@@ -265,6 +265,34 @@ fn recovery() {
 }
 
 #[test]
+fn wal_corruption_fails_open_only_with_paranoid_checks() {
+    let mut c = Corrupter::new();
+    c.build(100);
+    c.db = None;
+    c.corrupt(FileType::Log, -1, 1); // Payload of the last record
+
+    c.opts.paranoid_checks = true;
+    let err = c
+        .try_reopen()
+        .expect_err("paranoid reopen must fail with a corrupt WAL record");
+    assert_eq!(err.code, StatusCode::Corruption, "{err}");
+
+    c.opts.paranoid_checks = false;
+    c.reopen();
+    c.check(99, 99);
+    let mut info_log = String::new();
+    c.env
+        .open_sequential_file(&Path::new(DBNAME).join("LOG"))
+        .unwrap()
+        .read_to_string(&mut info_log)
+        .unwrap();
+    assert!(
+        info_log.contains("(ignoring error)") && info_log.contains("checksum mismatch"),
+        "dropped WAL bytes must be logged: {info_log}"
+    );
+}
+
+#[test]
 fn sequence_number_recovery() {
     let mut c = Corrupter::new();
     {

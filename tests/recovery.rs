@@ -20,7 +20,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rusty_leveldb::env::Env;
-use rusty_leveldb::{CompactionMode, MemEnv, Options, WriteBatch, DB};
+use rusty_leveldb::{CompactionMode, MemEnv, Options, StatusCode, WriteBatch, DB};
 
 const DBNAME: &str = "recovery_test";
 
@@ -311,10 +311,9 @@ fn duplicate_wal_record() {
     assert_eq!(h.get(b"b"), b"3");
 }
 
-/// A log whose replay stopped at a corrupt batch must not be reused: writes appended after the
-/// corruption would never be replayed.
+/// Writes appended to a reused log holding a corrupt batch must survive the next recovery.
 #[test]
-fn log_not_reused_after_corrupt_batch() {
+fn writes_after_corrupt_batch_survive_recovery() {
     let mut h = Harness::new();
     h.close();
     let mut wrong_count = put_batch(2, b"b", b"2");
@@ -331,6 +330,96 @@ fn log_not_reused_after_corrupt_batch() {
     h.open();
     assert_eq!(h.get(b"a"), b"1");
     assert_eq!(h.get(b"c"), b"3");
+}
+
+/// Opens the DB with `paranoid_checks` and expects recovery to fail with a Corruption error.
+fn assert_paranoid_open_fails(env: &Arc<MemEnv>) {
+    let opts = Options {
+        paranoid_checks: true,
+        ..base_options(env.clone())
+    };
+    match DB::open(DBNAME, opts) {
+        Ok(_) => panic!("paranoid open must fail on a corrupt WAL"),
+        Err(e) => assert_eq!(e.code, StatusCode::Corruption, "{e}"),
+    }
+}
+
+/// Returns a batch at `seq` putting each of `keys` (with value b"v"), whose count field claims
+/// one entry more than it holds.
+fn wrong_count_batch(seq: u64, keys: &[&[u8]]) -> Vec<u8> {
+    let mut batch = WriteBatch::default();
+    for key in keys {
+        batch.put(key, b"v");
+    }
+    let mut encoded = batch.encode(seq);
+    encoded[8] += 1; // The fixed32 count follows the 8-byte sequence number.
+    encoded
+}
+
+#[test]
+fn replay_continues_past_corrupt_batch_unless_paranoid() {
+    let mut h = Harness::new();
+    h.close();
+    write_log_file(
+        &h.env,
+        first_log_file(&h.env),
+        &[
+            put_batch(1, b"a", b"1"),
+            wrong_count_batch(2, &[b"b"]),
+            put_batch(4, b"c", b"3"),
+        ],
+    );
+
+    assert_paranoid_open_fails(&h.env);
+
+    h.open();
+    assert_eq!(h.get(b"a"), b"1");
+    assert_eq!(h.get(b"b"), b"v");
+    assert_eq!(h.get(b"c"), b"3");
+}
+
+#[test]
+fn corrupt_batch_sequence_numbers_are_not_reused() {
+    let mut h = Harness::new();
+    h.close();
+    write_log_file(
+        &h.env,
+        first_log_file(&h.env),
+        &[
+            put_batch(1, b"a", b"1"),
+            wrong_count_batch(2, &[b"b", b"c"]),
+        ],
+    );
+
+    h.open();
+    // "c" was replayed at sequence 3. Unless the corrupt batch advanced the last sequence number,
+    // this write would get sequence 2 and be shadowed by it once later writes make sequence 3
+    // visible.
+    h.put(b"c", b"new");
+    h.put(b"d", b"4");
+    h.put(b"e", b"5");
+    assert_eq!(h.get(b"c"), b"new");
+}
+
+#[test]
+fn replay_continues_past_too_small_record_unless_paranoid() {
+    let mut h = Harness::new();
+    h.close();
+    write_log_file(
+        &h.env,
+        first_log_file(&h.env),
+        &[
+            put_batch(1, b"a", b"1"),
+            vec![0; 5],
+            put_batch(2, b"b", b"2"),
+        ],
+    );
+
+    assert_paranoid_open_fails(&h.env);
+
+    h.open();
+    assert_eq!(h.get(b"a"), b"1");
+    assert_eq!(h.get(b"b"), b"2");
 }
 
 #[test]

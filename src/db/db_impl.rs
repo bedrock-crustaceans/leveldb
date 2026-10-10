@@ -535,12 +535,13 @@ impl DBInner {
 
         loop {
             // read() returns Ok(0) for a clean EOF (including a writer that crashed mid-record,
-            // treated as a clean truncation), and Err only for a genuine read error. Recoverable
-            // in-log corruption (bad checksum/length/type) is dropped internally by the reader,
-            // which resyncs and continues. A hard error here is surfaced rather than silently
-            // swallowed as EOF: replay of the (now untrustworthy) tail of the log stops and is
-            // reported, but recovery of the preceding records proceeds.
-            let len = match logreader.read(&mut scratch) {
+            // treated as a clean truncation), and Err only for a genuine read error. In-log
+            // corruption is skipped by the reader and handled by report_log_corruption.
+            let read = logreader.read(&mut scratch);
+            for dropped in logreader.take_dropped() {
+                self.report_log_corruption(&filename, dropped.bytes, dropped.reason)?;
+            }
+            let len = match read {
                 Ok(0) => break,
                 Ok(len) => len,
                 Err(e) => {
@@ -555,18 +556,20 @@ impl DBInner {
                 }
             };
             if len < 12 {
-                log!(
-                    self.opt.log,
-                    "corruption in log file {:06}: record shorter than 12B",
-                    log_num
-                );
+                self.report_log_corruption(
+                    &filename,
+                    len,
+                    Status::new(StatusCode::Corruption, "log record too small"),
+                )?;
                 continue;
             }
 
             batch.set_contents(&scratch);
             // The batch bytes come straight off disk and may be corrupt. A malformed batch
-            // surfaces a Corruption error here; replay of the (now untrustworthy) tail of the log
-            // stops, continuing with what was recovered so far, rather than panicking.
+            // surfaces a Corruption error here, which fails recovery with paranoid_checks.
+            // Otherwise, as in LevelDB, the error is logged and replay continues. The entries
+            // inserted before the error stay in the memtable, so the batch still counts towards
+            // max_seq: their sequence numbers must not be handed out again.
             match batch.insert_into_memtable(batch.sequence(), &mem) {
                 Ok(0) => {}
                 Ok(duplicates) => {
@@ -577,16 +580,14 @@ impl DBInner {
                         duplicates
                     );
                 }
+                Err(e) if self.opt.paranoid_checks => return Err(e),
                 Err(e) => {
                     log!(
                         self.opt.log,
-                        "corruption in log file {:06}, stopping replay: {}",
+                        "log file {:06}: ignoring error: {}",
                         log_num,
                         e
                     );
-                    batch.clear();
-                    stopped_early = true;
-                    break;
                 }
             }
 
@@ -635,6 +636,27 @@ impl DBInner {
         }
 
         Ok((save_manifest, max_seq))
+    }
+
+    /// report_log_corruption handles `bytes` of a WAL that recovery has to skip because of
+    /// `reason`: with paranoid_checks this fails recovery, otherwise the loss is only logged.
+    fn report_log_corruption(&self, filename: &Path, bytes: usize, reason: Status) -> Result<()> {
+        log!(
+            self.opt.log,
+            "{}{}: dropping {} bytes; {}",
+            if self.opt.paranoid_checks {
+                ""
+            } else {
+                "(ignoring error) "
+            },
+            filename.display(),
+            bytes,
+            reason
+        );
+        if self.opt.paranoid_checks {
+            return Err(reason.annotate(filename.display().to_string()));
+        }
+        Ok(())
     }
 
     /// clear_pending_outputs releases the in-flight markers for a set of table file numbers once
