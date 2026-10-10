@@ -117,11 +117,11 @@ impl FilterBlockBuilder {
             let Ok(offset) = u32::try_from(offset) else {
                 return too_large();
             };
-            offset.encode_fixed(&mut result[ix..ix + 4]);
+            result[ix..ix + 4].copy_from_slice(&offset.encode_fixed_light());
             ix += 4;
         }
 
-        offsets_offset.encode_fixed(&mut result[ix..ix + 4]);
+        result[ix..ix + 4].copy_from_slice(&offsets_offset.encode_fixed_light());
         ix += 4;
         result[ix] = FILTER_BASE_LOG2;
 
@@ -164,7 +164,7 @@ impl FilterBlockReader {
         }
 
         let fbase = data[n - 1];
-        let last_word = u32::decode_fixed(&data[n - 5..n - 1]) as usize;
+        let last_word = u32::decode_fixed(&data[n - 5..n - 1]).unwrap() as usize;
 
         // The offset array must start within the data region (before its own footer), and block
         // offsets must be shiftable by the base.
@@ -198,7 +198,7 @@ impl FilterBlockReader {
     /// Returns the offset of the offset with index i.
     fn offset_of(&self, i: usize) -> usize {
         let offset_offset = self.offsets_offset + 4 * i;
-        u32::decode_fixed(&self.block[offset_offset..offset_offset + 4]) as usize
+        u32::decode_fixed(&self.block[offset_offset..offset_offset + 4]).unwrap() as usize
     }
 
     /// `blk_offset` is the offset of the block containing key. Returns whether the key matches the
@@ -333,7 +333,7 @@ mod tests {
         let mut data = produce_filter_block();
         let n = data.len();
         // Overwrite the 4-byte offset-array base with a huge value.
-        (0xffff_ffffu32).encode_fixed(&mut data[n - 5..n - 1]);
+        data[n - 5..n - 1].copy_from_slice(&0xffff_ffff_u32.encode_fixed_light());
 
         let reader = FilterBlockReader::new_owned(Arc::new(BloomPolicy::new(32)), data);
         assert_eq!(reader.num(), 0);

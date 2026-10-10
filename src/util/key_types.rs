@@ -201,7 +201,7 @@ impl InternalKey {
     fn split(&self) -> Option<(&UserKey, Tag)> {
         let ukey_len = self.0.len().checked_sub(U64_SPACE)?;
         let (ukey, tag) = self.0.split_at(ukey_len);
-        Some((UserKey::from_bytes(ukey), Tag(u64::decode_fixed(tag))))
+        Some((UserKey::from_bytes(ukey), Tag(u64::decode_fixed(tag)?)))
     }
 
     /// The user key; empty for a key too short to hold a tag.
@@ -482,7 +482,7 @@ pub fn parse_memtable_key(mkey: &MemtableKey) -> (usize, usize, Tag, usize, usiz
 
     // The tag must be fully present to read a value; otherwise treat as a key-only memtable key.
     if mkey.len() >= i + U64_SPACE {
-        let tag = Tag(FixedInt::decode_fixed(&mkey[i..i + U64_SPACE]));
+        let tag = Tag(u64::decode_fixed(&mkey[i..i + U64_SPACE]).unwrap());
         i += U64_SPACE;
         let (vallen, j): (usize, usize) = match VarInt::decode_var(&mkey[i..]) {
             Some(v) => v,
@@ -537,8 +537,8 @@ pub fn cmp_memtable_key(ucmp: &dyn Cmp, a: &MemtableKey, b: &MemtableKey) -> Ord
         Ordering::Less => Ordering::Less,
         Ordering::Greater => Ordering::Greater,
         Ordering::Equal => {
-            let atag = Tag(FixedInt::decode_fixed(&a[auend..aoff + alen]));
-            let btag = Tag(FixedInt::decode_fixed(&b[buend..boff + blen]));
+            let atag = Tag(u64::decode_fixed(&a[auend..aoff + alen]).unwrap());
+            let btag = Tag(u64::decode_fixed(&b[buend..boff + blen]).unwrap());
             // Only the sequence number matters for tie-breaking, so a corrupt type byte doesn't
             // affect ordering.
             let aseq = atag.seq();

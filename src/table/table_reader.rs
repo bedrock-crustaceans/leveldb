@@ -1518,7 +1518,7 @@ mod tests {
         let table = Table::new_raw(opt, Arc::new(Cache::new(128)), wrap_buffer(d), size).unwrap();
 
         let index = table.indexblock.contents();
-        let num_restarts = u32::decode_fixed(&index[index.len() - 4..]) as usize;
+        let num_restarts = u32::decode_fixed(&index[index.len() - 4..]).unwrap() as usize;
         let mut iter = table.indexblock.iter();
         let mut num_entries = 0;
         while iter.advance() {

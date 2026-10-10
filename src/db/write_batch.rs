@@ -118,25 +118,27 @@ impl WriteBatch {
     }
 
     fn set_count(&mut self, c: u32) {
-        c.encode_fixed(&mut self.entries[COUNT_OFFSET..COUNT_OFFSET + 4]);
+        self.entries[COUNT_OFFSET..COUNT_OFFSET + 4].copy_from_slice(&c.encode_fixed_light());
     }
 
     /// Returns how many operations are in a batch.
     #[must_use]
+    // Cannot panic: `entries` always holds a full header, and a 4-byte slice always decodes.
+    #[allow(clippy::missing_panics_doc)]
     pub fn count(&self) -> u32 {
-        u32::decode_fixed(&self.entries[COUNT_OFFSET..COUNT_OFFSET + 4])
+        u32::decode_fixed(&self.entries[COUNT_OFFSET..COUNT_OFFSET + 4]).unwrap()
     }
 
     #[cfg(test)]
     fn set_sequence(&mut self, s: SequenceNumber) {
-        s.get()
-            .encode_fixed(&mut self.entries[SEQNUM_OFFSET..SEQNUM_OFFSET + 8]);
+        self.entries[SEQNUM_OFFSET..SEQNUM_OFFSET + 8]
+            .copy_from_slice(&s.get().encode_fixed_light());
     }
 
     /// Returns the sequence number stored in the batch header, or `Corruption` if it is out of
     /// range (a batch read back from a damaged log may hold one).
     pub(crate) fn sequence(&self) -> Result<SequenceNumber> {
-        let seq = u64::decode_fixed(&self.entries[SEQNUM_OFFSET..SEQNUM_OFFSET + 8]);
+        let seq = u64::decode_fixed(&self.entries[SEQNUM_OFFSET..SEQNUM_OFFSET + 8]).unwrap();
         match SequenceNumber::new(seq) {
             Some(seq) => Ok(seq),
             None => err(
@@ -226,8 +228,7 @@ impl WriteBatch {
     /// insert the batch into the memtable from a shared `&WriteBatch`.
     pub(crate) fn encode_with_seq(&self, seq: SequenceNumber) -> Vec<u8> {
         let mut bytes = self.entries.clone();
-        seq.get()
-            .encode_fixed(&mut bytes[SEQNUM_OFFSET..SEQNUM_OFFSET + 8]);
+        bytes[SEQNUM_OFFSET..SEQNUM_OFFSET + 8].copy_from_slice(&seq.get().encode_fixed_light());
         bytes
     }
 

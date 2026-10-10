@@ -139,8 +139,8 @@ impl<W: Write> LogWriter<W> {
         let chksum = mask_crc(digest.finalize());
 
         let mut header = [0u8; HEADER_SIZE];
-        chksum.encode_fixed(&mut header[0..4]);
-        encoded_len.encode_fixed(&mut header[4..6]);
+        header[0..4].copy_from_slice(&chksum.encode_fixed_light());
+        header[4..6].copy_from_slice(&encoded_len.encode_fixed_light());
         header[6] = t as u8;
         self.dst.write_all(&header)?;
         self.dst.write_all(&data[0..len])?;
@@ -392,8 +392,8 @@ impl<R: Read> LogReader<R> {
         self.blk_off += HEADER_SIZE;
         self.offset_in_file += HEADER_SIZE;
 
-        let checksum = u32::decode_fixed(&self.head_scratch[0..4]);
-        let length = u16::decode_fixed(&self.head_scratch[4..6]) as usize;
+        let checksum = u32::decode_fixed(&self.head_scratch[0..4]).unwrap();
+        let length = u16::decode_fixed(&self.head_scratch[4..6]).unwrap() as usize;
         let typ = self.head_scratch[6];
 
         // Length sanity check: a record's header + payload must fit within the

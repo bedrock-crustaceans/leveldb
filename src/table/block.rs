@@ -132,14 +132,14 @@ fn valid_restarts(block: &[u8]) -> Option<(usize, usize)> {
     if len < 4 {
         return None;
     }
-    let restarts = u32::decode_fixed(&block[len - 4..]) as usize;
+    let restarts = u32::decode_fixed(&block[len - 4..])? as usize;
     // The restart array is `restarts` u32s, plus the trailing u32 restart count.
     let max_restarts = (len - 4) / 4;
     if restarts == 0 || restarts > max_restarts {
         return None;
     }
     let restarts_off = len - 4 - 4 * restarts;
-    if u32::decode_fixed(&block[restarts_off..restarts_off + 4]) != 0 {
+    if u32::decode_fixed(&block[restarts_off..restarts_off + 4])? != 0 {
         return None;
     }
     Some((restarts_off, restarts))
@@ -223,7 +223,7 @@ impl BlockIter {
     /// Return the offset that restart `ix` points to.
     fn get_restart_point(&self, ix: usize) -> usize {
         let restart = self.restarts_off + 4 * ix;
-        u32::decode_fixed(&self.block[restart..restart + 4]) as usize
+        u32::decode_fixed(&self.block[restart..restart + 4]).unwrap() as usize
     }
 
     /// The layout of an entry is
@@ -991,7 +991,7 @@ mod proptests {
         let mut data = (*builder.finish().unwrap()).clone();
 
         let len = data.len();
-        let num_restarts = u32::decode_fixed(&data[len - 4..]) as usize;
+        let num_restarts = u32::decode_fixed(&data[len - 4..]).unwrap() as usize;
         let restarts_off = len - 4 - 4 * num_restarts;
         let (len32, restarts_off32) = (
             u32::try_from(len).unwrap(),

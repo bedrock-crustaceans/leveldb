@@ -67,7 +67,7 @@ impl BloomPolicy {
         let mut h: u32 = BLOOM_SEED ^ (limit as u32).wrapping_mul(m);
 
         while ix + 4 <= limit {
-            let w = u32::decode_fixed(&data[ix..ix + 4]);
+            let w = u32::decode_fixed(&data[ix..ix + 4]).unwrap();
             ix += 4;
 
             h = h.wrapping_add(w);
