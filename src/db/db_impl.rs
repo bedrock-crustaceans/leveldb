@@ -313,7 +313,7 @@ impl DB {
             inner.vset.write().log_and_apply(ve)?;
         }
 
-        inner.delete_obsolete_files()?;
+        inner.delete_obsolete_files(&inner.core.lock())?;
         // Run any initial compaction SYNCHRONOUSLY before the background thread exists, so that a
         // freshly opened DB is quiescent (background thread idle, nothing scheduled). Unit tests
         // that poke compaction state and call `maybe_do_compaction` directly then never race the
@@ -727,7 +727,12 @@ impl DBInner {
     }
 
     /// delete_obsolete_files removes files that are no longer needed from the file system.
-    fn delete_obsolete_files(&self) -> Result<()> {
+    fn delete_obsolete_files(&self, core: &DbCore) -> Result<()> {
+        // After a background error it is unknown whether a new version was committed, so the
+        // in-memory live set may miss files the MANIFEST references.
+        if core.bg_error.is_some() {
+            return Ok(());
+        }
         let files = self.vset.write().live_files();
         let filenames = self.opt.env.children(Path::new(&self.path))?;
         for name in filenames {
@@ -1814,7 +1819,7 @@ impl DBInner {
                     // Outputs are now referenced by the installed version; clear their in-flight
                     // markers before delete_obsolete_files so live_files reflects the real state.
                     self.clear_pending_outputs(&output_nums);
-                    if let Err(e) = self.delete_obsolete_files() {
+                    if let Err(e) = self.delete_obsolete_files(&core) {
                         log!(self.opt.log, "Error deleting obsolete files: {}", e);
                     }
                 }
@@ -1862,7 +1867,7 @@ impl DBInner {
                 self.clear_pending_outputs(&[num]);
                 // Now that the L0 table is durably installed, drop the imm.
                 core.imm = None;
-                if let Err(e) = self.delete_obsolete_files() {
+                if let Err(e) = self.delete_obsolete_files(&core) {
                     log!(self.opt.log, "Error deleting obsolete files: {}", e);
                 }
             }
@@ -2293,7 +2298,7 @@ impl DBInner {
                         "Compaction finished: {}",
                         self.vset.read().current_summary()
                     );
-                    self.delete_obsolete_files()
+                    self.delete_obsolete_files(core)
                 }
             }
         }
@@ -2327,7 +2332,7 @@ impl DBInner {
             self.clear_pending_outputs(&[num]);
         }
         applied?;
-        if let Err(e) = self.delete_obsolete_files() {
+        if let Err(e) = self.delete_obsolete_files(core) {
             log!(self.opt.log, "Error deleting obsolete files: {}", e);
         }
         Ok(())
@@ -5073,6 +5078,20 @@ mod tests {
         let r = db.put(b"after", b"nope");
         assert!(r.is_err(), "write should fail fast on latched bg_error");
         assert_eq!(r.unwrap_err().code, StatusCode::IOError);
+    }
+
+    #[test]
+    fn test_db_impl_bg_error_skips_obsolete_file_deletion() {
+        let (db, opt) = build_db();
+        // A table the in-memory version doesn't know, as when a failed log_and_apply may still
+        // have made the edit adding it durable.
+        let table = Path::new("db").join("000500.ldb");
+        opt.env.open_writable_file(&table).unwrap();
+
+        let mut core = db.core.lock();
+        core.bg_error = Some(Status::new(StatusCode::IOError, "injected bg failure"));
+        db.delete_obsolete_files(&core).unwrap();
+        assert!(opt.env.exists(&table).unwrap());
     }
 
     // A WAL fsync failure leaves the on-disk log state indeterminate (the just-appended record may
