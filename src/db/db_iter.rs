@@ -43,7 +43,7 @@ enum State {
 /// again by a seek.
 ///
 /// ```
-/// # let db = rusty_leveldb::DB::open("cursor", rusty_leveldb::in_memory()).unwrap();
+/// # let db = leveldb::DB::open("cursor", leveldb::in_memory()).unwrap();
 /// # db.put(b"a", b"1").unwrap();
 /// # db.put(b"b", b"2").unwrap();
 /// let mut iter = db.new_iter().unwrap();
@@ -211,7 +211,7 @@ impl DBIterator {
     /// iteration: it is yielded once as the last item, and `None` follows.
     ///
     /// ```
-    /// # let db = rusty_leveldb::DB::open("entries", rusty_leveldb::in_memory()).unwrap();
+    /// # let db = leveldb::DB::open("entries", leveldb::in_memory()).unwrap();
     /// # db.put(b"k", b"v").unwrap();
     /// for entry in db.new_iter().unwrap().entries() {
     ///     let (key, value) = entry.unwrap();

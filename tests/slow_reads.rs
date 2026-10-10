@@ -10,9 +10,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rusty_leveldb::Logger;
-use rusty_leveldb::env::{Env, FileLock, RandomAccess, WritableFile};
-use rusty_leveldb::{CompactionMode, DB, MemEnv, Options, Result};
+use leveldb::Logger;
+use leveldb::env::{Env, FileLock, RandomAccess, WritableFile};
+use leveldb::{CompactionMode, DB, MemEnv, Options, Result};
 
 /// Name of the thread whose table reads block.
 const SLOW_THREAD: &str = "slow-reader";

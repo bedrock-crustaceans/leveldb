@@ -3,7 +3,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use rusty_leveldb::{DB, Options, in_memory};
+use leveldb::{DB, Options, in_memory};
 
 /// Counts each thread's allocations in its `ALLOCATIONS`, so that tests running in parallel do not
 /// see each other's.
@@ -53,7 +53,7 @@ fn db(flush: bool) -> DB {
     let db = DB::open(
         "allocations",
         Options {
-            compaction_mode: rusty_leveldb::CompactionMode::Manual,
+            compaction_mode: leveldb::CompactionMode::Manual,
             ..in_memory()
         },
     )

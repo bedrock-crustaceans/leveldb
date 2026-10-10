@@ -366,7 +366,7 @@ mod tests {
 
     fn unique_temp_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
-            "rusty-leveldb-{}-{}-{}",
+            "leveldb-{}-{}-{}",
             name,
             std::process::id(),
             std::time::SystemTime::now()
@@ -418,7 +418,7 @@ mod tests {
     fn test_writable_file_sync() {
         // sync() on a disk writable file must issue an fsync and succeed.
         let env = PosixDiskEnv::new();
-        let dir = std::env::temp_dir().join("rusty_leveldb_sync_test");
+        let dir = std::env::temp_dir().join("leveldb_sync_test");
         let _ = env.mkdir(&dir);
         let path = dir.join("synced.txt");
 
@@ -510,7 +510,7 @@ mod tests {
         // Two fresh PosixDiskEnv instances (as Options::default() would build)
         // must NOT both be able to lock the same path from the same process.
         // The process-wide table rejects this even where the OS lock would not.
-        let dir = std::env::temp_dir().join("rusty_leveldb_lock_twoenvs");
+        let dir = std::env::temp_dir().join("leveldb_lock_twoenvs");
         let env1 = PosixDiskEnv::new();
         let _ = env1.mkdir(&dir);
         let path = dir.join("LOCK");

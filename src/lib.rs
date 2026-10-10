@@ -1,9 +1,9 @@
-//! rusty-leveldb is a reimplementation of LevelDB in pure rust. It depends only on a few crates,
-//! and is very close to the original, implementation-wise. The external API is relatively small
-//! and should be easy to use.
+//! A LevelDB implementation in pure Rust, built for Minecraft Bedrock worlds. It reads and writes
+//! the same files as the C++ implementation and follows its design closely; the external API is
+//! small and should be easy to use.
 //!
 //! ```
-//! use rusty_leveldb::{Options, WriteBatch, DB};
+//! use leveldb::{Options, WriteBatch, DB};
 //!
 //! let opt = Options::in_memory();
 //! let db = DB::open("mydatabase", opt).unwrap();
@@ -63,11 +63,11 @@
 //!
 //! ```
 //! use std::time::Duration;
-//! use rusty_leveldb::{CompactionMode, Options, DB};
+//! use leveldb::{CompactionMode, Options, DB};
 //!
 //! let opt = Options {
 //!     compaction_mode: CompactionMode::Manual,
-//!     ..rusty_leveldb::in_memory()
+//!     ..leveldb::in_memory()
 //! };
 //! let db = DB::open("manual", opt).unwrap();
 //! db.put(b"key", b"value").unwrap();

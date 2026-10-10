@@ -86,7 +86,7 @@ pub struct Options {
     ///
     /// NOTE on default semantics: in canonical LevelDB this flag lives on a separate
     /// `ReadOptions` and defaults to `false`, with `paranoid_checks` driving checksum
-    /// verification at open/compaction time instead. rusty-leveldb has a single combined
+    /// verification at open/compaction time instead. This crate has a single combined
     /// `Options` struct with no separate `ReadOptions`, so this field defaults to `true` here:
     /// every block read is verified unless the caller opts out by setting it to `false`.
     pub verify_checksums: bool,
@@ -177,7 +177,7 @@ impl Options {
     /// `compressor_list` already holds a compressor with that id.
     ///
     /// ```
-    /// # use rusty_leveldb::{compressor::SnappyCompressor, CompressorId, Options};
+    /// # use leveldb::{compressor::SnappyCompressor, CompressorId, Options};
     /// let opt = Options::default().with_compressor::<SnappyCompressor>();
     /// assert_eq!(opt.compressor, Some(SnappyCompressor::ID));
     /// ```
@@ -234,7 +234,7 @@ impl fmt::Debug for Options {
 /// `Default` registers [`compressor::SnappyCompressor`] (id 1) and, with the `zstd` feature,
 /// `compressor::ZstdCompressor` (id 2), like the code below
 /// ```
-/// # use rusty_leveldb::{compressor, CompressorList};
+/// # use leveldb::{compressor, CompressorList};
 /// let mut list = CompressorList::new();
 /// list.set(compressor::SnappyCompressor);
 /// # #[cfg(feature = "zstd")]

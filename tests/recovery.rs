@@ -25,8 +25,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use rusty_leveldb::env::Env;
-use rusty_leveldb::{CompactionMode, DB, MemEnv, Options, StatusCode, WriteBatch, repair_db};
+use leveldb::env::Env;
+use leveldb::{CompactionMode, DB, MemEnv, Options, StatusCode, WriteBatch, repair_db};
 use support::SpecialEnv;
 
 const DBNAME: &str = "recovery_test";

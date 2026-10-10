@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use rusty_leveldb::{DB, MemEnv, Options};
+use leveldb::{DB, MemEnv, Options};
 
 fn opts_with_env(env: Arc<MemEnv>) -> Options {
     Options {

@@ -20,7 +20,7 @@
 
 use std::path::PathBuf;
 
-use rusty_leveldb::{CompactionMode, DB, Options, WriteBatch};
+use leveldb::{CompactionMode, DB, Options, WriteBatch};
 
 // Minimal C++-compatible LCG so key selection matches the db_bench overwrite pattern (random keys
 // in [0, num)) that surfaces the race.
@@ -57,7 +57,7 @@ fn key_for(k: usize) -> Vec<u8> {
 #[test]
 fn overwrite_background_compaction_pending_outputs() {
     let dir = std::env::temp_dir().join(format!(
-        "rusty-leveldb-pending-outputs-{}-{}",
+        "leveldb-pending-outputs-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

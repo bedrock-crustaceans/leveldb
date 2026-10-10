@@ -20,7 +20,7 @@
 
 use std::sync::Arc;
 
-use rusty_leveldb::{CompactionMode, DB, MemEnv, Options};
+use leveldb::{CompactionMode, DB, MemEnv, Options};
 
 const VALUE_SIZE: usize = 10 * 1024;
 const TOTAL_SIZE: usize = 10 * 1024 * 1024;

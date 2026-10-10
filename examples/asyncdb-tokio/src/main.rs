@@ -1,11 +1,11 @@
 use tokio::main;
 
-use rusty_leveldb::{AsyncDB, Options};
+use leveldb::{AsyncDB, Options};
 
 #[main(flavor = "current_thread")]
 async fn main() {
     // A demo database: keep it out of the working directory.
-    let path = std::env::temp_dir().join("rusty-leveldb-asyncdb-tokio");
+    let path = std::env::temp_dir().join("leveldb-asyncdb-tokio");
     let adb = AsyncDB::open(path, Options::default())
         .await
         .expect("open()");

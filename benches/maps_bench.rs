@@ -10,8 +10,8 @@ use std::sync::Arc;
 use criterion::{Criterion, criterion_group, criterion_main};
 use rand::{Rng, RngExt};
 
-use rusty_leveldb::__internal::SkipMap;
-use rusty_leveldb::DefaultCmp;
+use leveldb::__internal::SkipMap;
+use leveldb::DefaultCmp;
 
 fn gen_key_val<R: Rng>(rng: &mut R, keylen: usize, vallen: usize) -> (Vec<u8>, Vec<u8>) {
     let mut key = Vec::with_capacity(keylen);

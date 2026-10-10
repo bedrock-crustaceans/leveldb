@@ -10,9 +10,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use rusty_leveldb::Logger;
-use rusty_leveldb::env::{Env, FileLock, RandomAccess, WritableFile};
-use rusty_leveldb::{CompactionMode, DB, MemEnv, Options, Result};
+use leveldb::Logger;
+use leveldb::env::{Env, FileLock, RandomAccess, WritableFile};
+use leveldb::{CompactionMode, DB, MemEnv, Options, Result};
 
 #[derive(Default)]
 struct FileState {

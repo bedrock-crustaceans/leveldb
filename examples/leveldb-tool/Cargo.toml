@@ -5,4 +5,4 @@ authors = ["Lewin Bormann <lewin@lewin-bormann.info>"]
 edition = "2024"
 
 [dependencies]
-rusty-leveldb = { path = "../../" }
+leveldb = { path = "../../" }

@@ -6,7 +6,7 @@
 //!    *iteration* would make the suite take hours. Instead we use much smaller working sets (a few
 //!    thousand keys, `N` below) -- enough to exercise memtable + sstable code paths without a
 //!    multi-hour `cargo bench`. See the `N`/`READ_N` constants for exact sizes and reasoning.
-//!  - All benchmarks use the in-memory `Env` (`rusty_leveldb::in_memory()`) rather than the real
+//!  - All benchmarks use the in-memory `Env` (`leveldb::in_memory()`) rather than the real
 //!    disk `PosixDiskEnv`. We're benchmarking the library's own logic (memtable, skiplist,
 //!    sstable/block encoding, compaction bookkeeping), not disk I/O variance, so keeping the Env
 //!    in-memory makes results far more stable and reproducible across machines/CI.
@@ -32,7 +32,7 @@ use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, RngExt, SeedableRng};
 
-use rusty_leveldb::{DB, WriteBatch, in_memory};
+use leveldb::{DB, WriteBatch, in_memory};
 
 /// Number of keys used for the write benchmarks (fillseq/fillrandom/fillbatch/overwrite/delete*).
 /// Small enough to keep `cargo bench` runtime sane (criterion repeats each benchmark ~100 times by

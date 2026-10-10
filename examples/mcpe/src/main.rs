@@ -1,6 +1,6 @@
+use leveldb::{Compressor, CompressorList, DB, Options};
 use miniz_oxide::deflate::{CompressionLevel, compress_to_vec, compress_to_vec_zlib};
 use miniz_oxide::inflate::{decompress_to_vec, decompress_to_vec_zlib};
-use rusty_leveldb::{Compressor, CompressorList, DB, Options};
 use std::num::NonZeroU8;
 use std::sync::Arc;
 
@@ -18,13 +18,13 @@ impl ZlibCompressor {
 }
 
 impl Compressor for ZlibCompressor {
-    fn encode(&self, block: &[u8]) -> rusty_leveldb::Result<Vec<u8>> {
+    fn encode(&self, block: &[u8]) -> leveldb::Result<Vec<u8>> {
         Ok(compress_to_vec_zlib(block, self.0))
     }
 
-    fn decode(&self, block: &[u8]) -> rusty_leveldb::Result<Vec<u8>> {
+    fn decode(&self, block: &[u8]) -> leveldb::Result<Vec<u8>> {
         decompress_to_vec_zlib(block).map_err(|e| {
-            rusty_leveldb::Status::new(rusty_leveldb::StatusCode::CompressionError, &e.to_string())
+            leveldb::Status::new(leveldb::StatusCode::CompressionError, &e.to_string())
         })
     }
 }
@@ -49,13 +49,13 @@ impl RawZlibCompressor {
 }
 
 impl Compressor for RawZlibCompressor {
-    fn encode(&self, block: &[u8]) -> rusty_leveldb::Result<Vec<u8>> {
+    fn encode(&self, block: &[u8]) -> leveldb::Result<Vec<u8>> {
         Ok(compress_to_vec(block, self.0))
     }
 
-    fn decode(&self, block: &[u8]) -> rusty_leveldb::Result<Vec<u8>> {
+    fn decode(&self, block: &[u8]) -> leveldb::Result<Vec<u8>> {
         decompress_to_vec(block).map_err(|e| {
-            rusty_leveldb::Status::new(rusty_leveldb::StatusCode::CompressionError, &e.to_string())
+            leveldb::Status::new(leveldb::StatusCode::CompressionError, &e.to_string())
         })
     }
 }
@@ -95,7 +95,7 @@ pub fn mcpe_options(compression_level: u8) -> Options {
 }
 
 /// Name of the demo world's db folder, created under the system temp directory.
-const DB_DIR: &str = "rusty-leveldb-mcpe_db";
+const DB_DIR: &str = "leveldb-mcpe_db";
 
 /// Mojang use `DefaultLevel` for world compression
 const COMPRESSION_LEVEL: u8 = CompressionLevel::DefaultLevel as u8;

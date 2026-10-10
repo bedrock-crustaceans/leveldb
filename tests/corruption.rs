@@ -28,8 +28,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use rusty_leveldb::env::Env;
-use rusty_leveldb::{CompactionMode, DB, MemEnv, Options, StatusCode, WriteBatch};
+use leveldb::env::Env;
+use leveldb::{CompactionMode, DB, MemEnv, Options, StatusCode, WriteBatch};
 use support::SpecialEnv;
 
 const VALUE_SIZE: usize = 1000;
@@ -92,7 +92,7 @@ impl Corrupter {
         }
     }
 
-    fn try_reopen(&mut self) -> rusty_leveldb::Result<()> {
+    fn try_reopen(&mut self) -> leveldb::Result<()> {
         self.db = None;
         match DB::open(DBNAME, self.opts.clone()) {
             Ok(db) => {
@@ -109,13 +109,13 @@ impl Corrupter {
 
     fn repair(&mut self) {
         self.db = None;
-        rusty_leveldb::repair_db(DBNAME, self.opts.clone()).expect("repair failed");
+        leveldb::repair_db(DBNAME, self.opts.clone()).expect("repair failed");
     }
 
     fn build(&self, n: u64) {
         let db = self.db.as_ref().unwrap();
         for i in 0..n {
-            let mut batch = rusty_leveldb::WriteBatch::default();
+            let mut batch = leveldb::WriteBatch::default();
             batch.put(&key(i), &value(i));
             db.write(batch, i == n - 1).unwrap();
         }
@@ -424,7 +424,7 @@ fn table_file() {
 }
 
 /// Returns how many entries `iter` yields in the given direction before it becomes invalid.
-fn count_entries(iter: &mut rusty_leveldb::DBIterator, forward: bool) -> u64 {
+fn count_entries(iter: &mut leveldb::DBIterator, forward: bool) -> u64 {
     let mut n = 0;
     if forward {
         iter.seek_to_first();

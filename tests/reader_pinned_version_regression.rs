@@ -25,7 +25,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use rusty_leveldb::{CompactionMode, DB, Options};
+use leveldb::{CompactionMode, DB, Options};
 
 fn key_for(k: usize) -> Vec<u8> {
     format!("key{k:012}").into_bytes()
@@ -34,7 +34,7 @@ fn key_for(k: usize) -> Vec<u8> {
 #[test]
 fn iterator_pinned_version_survives_compaction() {
     let dir: PathBuf = std::env::temp_dir().join(format!(
-        "rusty-leveldb-reader-pinned-{}-{}",
+        "leveldb-reader-pinned-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

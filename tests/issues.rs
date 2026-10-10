@@ -20,7 +20,7 @@
 
 use std::sync::Arc;
 
-use rusty_leveldb::{CompactionMode, DB, MemEnv, Options, Snapshot, WriteBatch};
+use leveldb::{CompactionMode, DB, MemEnv, Options, Snapshot, WriteBatch};
 
 fn mem_options() -> (Arc<MemEnv>, Options) {
     let env = Arc::new(MemEnv::new());
@@ -123,7 +123,7 @@ fn issue200_iterator_direction_switch() {
     // Add an element that must NOT be reflected in the iterator.
     db.put(b"25", b"cd").unwrap();
 
-    let cur_key = |it: &rusty_leveldb::DBIterator| it.current().unwrap().0;
+    let cur_key = |it: &leveldb::DBIterator| it.current().unwrap().0;
 
     iter.seek(b"5");
     assert_eq!(cur_key(&iter), b"5");

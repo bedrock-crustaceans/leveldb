@@ -1,8 +1,5 @@
-extern crate rand;
-extern crate rusty_leveldb;
-
+use leveldb::{CompressorId, DB, Options, compressor};
 use rand::distr::{Alphanumeric, SampleString};
-use rusty_leveldb::{CompressorId, DB, Options, compressor};
 
 use std::error::Error;
 
@@ -30,7 +27,7 @@ fn main() {
         compressor: Some(compressor::SnappyCompressor::ID),
         ..Default::default()
     };
-    let mut db = DB::open(std::env::temp_dir().join("rusty-leveldb-write-a-lot"), opt).unwrap();
+    let mut db = DB::open(std::env::temp_dir().join("leveldb-write-a-lot"), opt).unwrap();
 
     fill_db(&mut db, 32768).unwrap();
 

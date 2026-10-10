@@ -8,5 +8,5 @@ edition = "2024"
 [dependencies]
 rand = "0.10"
 
-rusty-leveldb = { path = "../../" }
+leveldb = { path = "../../" }
 time-test = "0.3"

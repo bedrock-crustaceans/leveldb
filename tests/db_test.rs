@@ -42,10 +42,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
 #[cfg(feature = "fs")]
-use rusty_leveldb::PosixDiskEnv;
-use rusty_leveldb::compressor::SnappyCompressor;
-use rusty_leveldb::env::Env;
-use rusty_leveldb::{
+use leveldb::PosixDiskEnv;
+use leveldb::compressor::SnappyCompressor;
+use leveldb::env::Env;
+use leveldb::{
     BloomPolicy, Cmp, CompactionMode, CompressorId, CompressorList, DB, DBIterator, FilterPolicy,
     MemEnv, Options, StatusCode, WriteBatch,
 };
@@ -155,7 +155,7 @@ impl Harness {
         self.db = None;
     }
 
-    fn try_reopen(&mut self) -> rusty_leveldb::Result<()> {
+    fn try_reopen(&mut self) -> leveldb::Result<()> {
         self.db = None;
         self.db = Some(DB::open(&self.name, self.opts.clone())?);
         Ok(())
@@ -1151,31 +1151,29 @@ fn destroy_open_db() {
     let db = DB::open(name, opts.clone()).unwrap();
 
     // Must fail to destroy an open (locked) DB.
-    assert!(rusty_leveldb::destroy_db(name, opts.clone()).is_err());
+    assert!(leveldb::destroy_db(name, opts.clone()).is_err());
 
     drop(db);
     // Should succeed destroying a closed DB.
-    rusty_leveldb::destroy_db(name, opts).unwrap();
+    leveldb::destroy_db(name, opts).unwrap();
     assert!(!env.exists(Path::new(name)).unwrap_or(false));
 }
 
 #[cfg(feature = "fs")]
 #[test]
 fn destroy_empty_dir() {
-    let dir = std::env::temp_dir().join(format!(
-        "rusty-leveldb-destroy-empty-dir-{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("leveldb-destroy-empty-dir-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let opts = Options {
         env: Arc::new(PosixDiskEnv::new()),
         ..Options::default()
     };
-    rusty_leveldb::destroy_db(&dir, opts.clone()).unwrap();
+    leveldb::destroy_db(&dir, opts.clone()).unwrap();
     assert!(!dir.exists());
     // Destroying a database that does not exist succeeds as well.
-    rusty_leveldb::destroy_db(&dir, opts).unwrap();
+    leveldb::destroy_db(&dir, opts).unwrap();
 }
 
 // --- locking / obsolete files -------------------------------------------------

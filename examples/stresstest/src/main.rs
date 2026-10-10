@@ -1,5 +1,5 @@
+use leveldb::{CompressorId, DB, Options, compressor};
 use rand::distr::{Alphanumeric, SampleString};
-use rusty_leveldb::{CompressorId, DB, Options, compressor};
 
 const KEY_LEN: usize = 5;
 const VAL_LEN: usize = 8;
@@ -44,7 +44,7 @@ fn read(db: &mut DB, n: usize) -> usize {
 fn main() {
     let n = 1_000_000;
     let m = 10;
-    let path = std::env::temp_dir().join("rusty-leveldb-stresstest");
+    let path = std::env::temp_dir().join("leveldb-stresstest");
     let mut entries = 0;
 
     for i in 0..m {

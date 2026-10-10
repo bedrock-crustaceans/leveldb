@@ -11,9 +11,9 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rusty_leveldb::Logger;
-use rusty_leveldb::env::{Env, FileLock, RandomAccess, WritableFile};
-use rusty_leveldb::{CompactionMode, DB, MemEnv, Options, Result, WriteBatch, in_memory};
+use leveldb::Logger;
+use leveldb::env::{Env, FileLock, RandomAccess, WritableFile};
+use leveldb::{CompactionMode, DB, MemEnv, Options, Result, WriteBatch, in_memory};
 
 /// Runs `f` on its own thread and returns its result, failing the test if it takes longer than
 /// `limit`. A hung `f` is abandoned rather than joined.

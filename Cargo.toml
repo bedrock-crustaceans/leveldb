@@ -1,12 +1,12 @@
 [package]
-name = "rusty-leveldb"
+name = "leveldb"
 version = "4.0.1"
 authors = ["bedrock-crustaceans", "Lewin Bormann <lbo@spheniscida.de>"]
 description = "A LevelDB implementation in pure Rust, built for Minecraft Bedrock worlds"
 homepage = "https://github.com/bedrock-crustaceans/leveldb"
 repository = "https://github.com/bedrock-crustaceans/leveldb"
 readme = "README.md"
-keywords = ["LevelDB", "key-value", "database", "SSTable", "Google"]
+keywords = ["LevelDB", "key-value", "database", "minecraft", "bedrock"]
 license = "MIT"
 publish = true
 edition = "2024"

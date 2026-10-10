@@ -81,7 +81,7 @@ impl BlockingPool {
         }
         let recv = self.recv.clone();
         let spawn_result = std::thread::Builder::new()
-            .name("rusty-leveldb-asyncdb".to_string())
+            .name("leveldb-asyncdb".to_string())
             .spawn(move || {
                 while let Ok(job) = recv.recv_blocking() {
                     // Contain a panicking job to itself. A job that panics has, by construction,

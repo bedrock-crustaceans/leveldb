@@ -1,5 +1,3 @@
-use rusty_leveldb as leveldb;
-
 use std::fs::OpenOptions;
 use std::io::{self, BufRead};
 use std::path::Path;

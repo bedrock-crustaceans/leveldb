@@ -466,7 +466,7 @@ impl DB {
         if inner.opt.compaction_mode == CompactionMode::Background {
             let bg_inner = db.inner.clone();
             let handle = std::thread::Builder::new()
-                .name("rusty-leveldb-compaction".to_string())
+                .name("leveldb-compaction".to_string())
                 .spawn(move || bg_inner.background_loop())
                 .expect("failed to spawn compaction thread");
             *db.bg_thread.get_mut() = Some(handle);
@@ -3784,7 +3784,7 @@ mod tests {
         // The Env alone interprets the path. A MemEnv DB named like a host directory, spelled so
         // that resolving it on the host would change it, must open and reopen under that name.
         let base = std::env::temp_dir().join(format!(
-            "rusty-leveldb-path-spelling-{}-{:?}",
+            "leveldb-path-spelling-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -4891,7 +4891,7 @@ mod tests {
     #[test]
     fn test_destroy_db_keeps_foreign_files() {
         let dir = std::env::temp_dir().join(format!(
-            "rusty-leveldb-destroy-foreign-{}-{}",
+            "leveldb-destroy-foreign-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

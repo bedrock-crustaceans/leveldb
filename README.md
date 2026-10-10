@@ -38,7 +38,7 @@ leveldb reads and writes the on-disk format of [Google's LevelDB](https://github
 
 ```toml
 [dependencies]
-rusty-leveldb = { git = "https://github.com/bedrock-crustaceans/leveldb" }
+leveldb = { git = "https://github.com/bedrock-crustaceans/leveldb" }
 ```
 
 ### Usage
@@ -46,7 +46,7 @@ rusty-leveldb = { git = "https://github.com/bedrock-crustaceans/leveldb" }
 - open, write, read:
 
     ```rust
-    use rusty_leveldb::{DB, Options};
+    use leveldb::{DB, Options};
 
     // `Options::default()` stores the database on disk instead.
     let db = DB::open("mydatabase", Options::in_memory()).unwrap();
@@ -63,7 +63,7 @@ rusty-leveldb = { git = "https://github.com/bedrock-crustaceans/leveldb" }
 - atomic batches:
 
     ```rust
-    use rusty_leveldb::{DB, Options, WriteBatch};
+    use leveldb::{DB, Options, WriteBatch};
 
     let db = DB::open("batches", Options::in_memory()).unwrap();
 
@@ -77,7 +77,7 @@ rusty-leveldb = { git = "https://github.com/bedrock-crustaceans/leveldb" }
 - iterating:
 
     ```rust
-    use rusty_leveldb::{DB, Options};
+    use leveldb::{DB, Options};
 
     let db = DB::open("iter", Options::in_memory()).unwrap();
     db.put(b"a", b"1").unwrap();
@@ -101,7 +101,7 @@ rusty-leveldb = { git = "https://github.com/bedrock-crustaceans/leveldb" }
 - snapshots:
 
     ```rust
-    use rusty_leveldb::{DB, Options};
+    use leveldb::{DB, Options};
 
     let db = DB::open("snapshots", Options::in_memory()).unwrap();
     db.put(b"k", b"old").unwrap();
@@ -116,7 +116,7 @@ rusty-leveldb = { git = "https://github.com/bedrock-crustaceans/leveldb" }
 
     ```rust
     use std::time::Duration;
-    use rusty_leveldb::{CompactionMode, DB, Options};
+    use leveldb::{CompactionMode, DB, Options};
 
     let opt = Options { compaction_mode: CompactionMode::Manual, ..Options::in_memory() };
     let db = DB::open("manual", opt).unwrap();
@@ -132,7 +132,7 @@ rusty-leveldb = { git = "https://github.com/bedrock-crustaceans/leveldb" }
 - async (with `asyncdb-tokio`):
 
     ```rust,ignore
-    use rusty_leveldb::{AsyncDB, Options};
+    use leveldb::{AsyncDB, Options};
 
     let db = AsyncDB::open("async", Options::in_memory()).await?;
     db.put(b"Hello".to_vec(), b"World".to_vec()).await?;

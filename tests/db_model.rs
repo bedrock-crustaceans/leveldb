@@ -8,8 +8,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use leveldb::{CompactionMode, DB, MemEnv, Options};
 use proptest::prelude::*;
-use rusty_leveldb::{CompactionMode, DB, MemEnv, Options};
 
 /// Small, fixed key pool so that overwrites, deletes, and compaction merges
 /// actually exercise the same keys repeatedly -- this is what surfaces

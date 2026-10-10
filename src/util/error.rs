@@ -95,7 +95,7 @@ impl Status {
 /// does not break uses of the prelude's two-parameter `Result`:
 ///
 /// ```
-/// use rusty_leveldb::*;
+/// use leveldb::*;
 ///
 /// fn parse(s: &str) -> Result<u32, std::num::ParseIntError> {
 ///     s.parse()

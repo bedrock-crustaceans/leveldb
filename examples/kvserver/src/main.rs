@@ -1,4 +1,4 @@
-//! A tiny HTTP key/value server on rusty-leveldb, using only `std::net`.
+//! A tiny HTTP key/value server on leveldb, using only `std::net`.
 //!
 //! `GET /kvs/get/<key>` returns the value (404 if absent); `PUT` or `POST /kvs/put/<key>` stores
 //! the request body, whose size must be given by `Content-Length`. Keys are taken verbatim from
@@ -7,14 +7,14 @@
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 
-use rusty_leveldb::DB;
+use leveldb::DB;
 
 /// Largest value accepted, so a bogus `Content-Length` cannot make the server allocate without
 /// limit.
 const MAX_BODY: usize = 64 << 20;
 
 fn main() -> io::Result<()> {
-    let db = DB::open("httpdb", rusty_leveldb::Options::default()).expect("open httpdb");
+    let db = DB::open("httpdb", leveldb::Options::default()).expect("open httpdb");
     let listener = TcpListener::bind("0.0.0.0:8080")?;
     for stream in listener.incoming() {
         if let Err(e) = stream.and_then(|s| serve(&db, s)) {

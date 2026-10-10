@@ -8,7 +8,7 @@ pub(crate) const NO_COMPRESSION: u8 = 0;
 ///
 /// ```
 /// # use std::num::NonZeroU8;
-/// # use rusty_leveldb::{Compressor, CompressorId};
+/// # use leveldb::{Compressor, CompressorId};
 ///
 /// #[derive(Debug, Clone, Copy, Default)]
 /// pub struct CustomCompressor;
@@ -19,12 +19,12 @@ pub(crate) const NO_COMPRESSION: u8 = 0;
 /// }
 ///
 /// impl Compressor for CustomCompressor {
-///     fn encode(&self, block: &[u8]) -> rusty_leveldb::Result<Vec<u8>> {
+///     fn encode(&self, block: &[u8]) -> leveldb::Result<Vec<u8>> {
 ///         // Do something
 ///         Ok(block.to_vec())
 ///     }
 ///
-///     fn decode(&self, block: &[u8]) -> rusty_leveldb::Result<Vec<u8>> {
+///     fn decode(&self, block: &[u8]) -> leveldb::Result<Vec<u8>> {
 ///         // Do something
 ///         Ok(block.to_vec())
 ///     }

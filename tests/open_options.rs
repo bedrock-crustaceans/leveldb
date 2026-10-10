@@ -4,10 +4,8 @@
 use std::num::NonZeroU8;
 use std::sync::Arc;
 
-use rusty_leveldb::compressor::SnappyCompressor;
-use rusty_leveldb::{
-    CompactionMode, CompressorId, CompressorList, DB, MemEnv, Options, StatusCode,
-};
+use leveldb::compressor::SnappyCompressor;
+use leveldb::{CompactionMode, CompressorId, CompressorList, DB, MemEnv, Options, StatusCode};
 
 fn inline_opts() -> Options {
     Options {
@@ -71,7 +69,7 @@ fn repair_with_zero_block_restart_interval() {
         block_restart_interval: 0,
         ..opt.clone()
     };
-    rusty_leveldb::repair_db("db", repair_opt).unwrap();
+    leveldb::repair_db("db", repair_opt).unwrap();
 
     let db = DB::open("db", opt).unwrap();
     assert_eq!(db.get(b"a").as_deref(), Some(&b"1"[..]));
@@ -130,7 +128,7 @@ fn repair_rejects_unregistered_compressor_and_keeps_log() {
         compressor: NonZeroU8::new(99),
         ..opt.clone()
     };
-    let e = rusty_leveldb::repair_db("db", bad).unwrap_err();
+    let e = leveldb::repair_db("db", bad).unwrap_err();
     assert_eq!(e.code, StatusCode::InvalidArgument);
 
     let db = DB::open("db", opt).unwrap();
@@ -141,7 +139,7 @@ fn repair_rejects_unregistered_compressor_and_keeps_log() {
 // instead of creating a LOG file.
 #[test]
 fn open_with_custom_info_log() {
-    use rusty_leveldb::infolog::Logger;
+    use leveldb::infolog::Logger;
     use std::io::Write;
     use std::sync::Mutex;
 
