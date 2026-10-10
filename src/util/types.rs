@@ -2,6 +2,7 @@
 
 use crate::util::error::{err, Result, StatusCode};
 
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
@@ -234,8 +235,50 @@ impl LdbIterator for Box<dyn LdbIterator + Send> {
     }
 }
 
-/// The unique (sequential) number of a file.
-pub type FileNum = u64;
+/// The unique (sequential) number of a database file: a table, WAL, MANIFEST or temporary file.
+///
+/// Numbers start at 1. Where there may be no file, e.g. no previous WAL, an `Option<FileNum>`
+/// stands for it, and the MANIFEST records `None` as 0, as LevelDB does.
+#[repr(transparent)]
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileNum(NonZeroU64);
+
+impl FileNum {
+    /// `n` as a file number, unless it is 0.
+    pub const fn new(n: u64) -> Option<FileNum> {
+        match NonZeroU64::new(n) {
+            Some(n) => Some(FileNum(n)),
+            None => None,
+        }
+    }
+
+    /// Unwraps `FileNum::new(n)`; for tests that name files by number.
+    #[cfg(test)]
+    pub fn of(n: u64) -> FileNum {
+        FileNum::new(n).expect("file number 0")
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+
+    /// The number after this one.
+    pub fn next(self) -> FileNum {
+        FileNum(self.0.checked_add(1).expect("file numbers exhausted"))
+    }
+}
+
+impl std::fmt::Display for FileNum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::fmt::Debug for FileNum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 /// A table file as a VersionEdit records it in the MANIFEST, apart from its level.
 #[derive(Clone, Debug, PartialEq)]
@@ -323,12 +366,13 @@ impl ParsedName {
 }
 
 /// Parses a file number consisting solely of ASCII digits. Unlike `from_str_radix`, a leading
-/// sign is rejected, so a foreign file like `+7.log` is not mistaken for a DB file.
+/// sign is rejected, so a foreign file like `+7.log` is not mistaken for a DB file. 0 is not a
+/// file number.
 fn parse_file_number(s: &str) -> Option<FileNum> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    s.parse().ok()
+    FileNum::new(s.parse().ok()?)
 }
 
 pub fn parse_file_name<P: AsRef<Path>>(ff: P) -> Result<ParsedName> {
@@ -401,10 +445,10 @@ mod tests {
             ("LOCK", ParsedName::Lock),
             ("LOG", ParsedName::InfoLog),
             ("LOG.old", ParsedName::InfoLog),
-            ("MANIFEST-01234", ParsedName::Descriptor(1234)),
-            ("001122.sst", ParsedName::Table(1122)),
-            ("001122.ldb", ParsedName::Table(1122)),
-            ("001122.dbtmp", ParsedName::Temp(1122)),
+            ("MANIFEST-01234", ParsedName::Descriptor(FileNum::of(1234))),
+            ("001122.sst", ParsedName::Table(FileNum::of(1122))),
+            ("001122.ldb", ParsedName::Table(FileNum::of(1122))),
+            ("001122.dbtmp", ParsedName::Temp(FileNum::of(1122))),
         ] {
             assert_eq!(parse_file_name(c.0).unwrap(), c.1);
         }
@@ -419,17 +463,17 @@ mod tests {
     fn test_cpp_port_filename_parse() {
         // Successful parses.
         let cases: &[(&str, ParsedName)] = &[
-            ("100.log", ParsedName::Log(100)),
-            ("0.log", ParsedName::Log(0)),
-            ("0.sst", ParsedName::Table(0)),
-            ("0.ldb", ParsedName::Table(0)),
+            ("100.log", ParsedName::Log(FileNum::of(100))),
             ("CURRENT", ParsedName::Current),
             ("LOCK", ParsedName::Lock),
-            ("MANIFEST-2", ParsedName::Descriptor(2)),
-            ("MANIFEST-7", ParsedName::Descriptor(7)),
+            ("MANIFEST-2", ParsedName::Descriptor(FileNum::of(2))),
+            ("MANIFEST-7", ParsedName::Descriptor(FileNum::of(7))),
             ("LOG", ParsedName::InfoLog),
             ("LOG.old", ParsedName::InfoLog),
-            ("18446744073709551615.log", ParsedName::Log(u64::MAX)),
+            (
+                "18446744073709551615.log",
+                ParsedName::Log(FileNum::of(u64::MAX)),
+            ),
         ];
         for (fname, parsed) in cases {
             let p = parse_file_name(fname).unwrap_or_else(|_| panic!("failed to parse {fname}"));
@@ -442,6 +486,7 @@ mod tests {
         //    no-dot-found path.
         //  - "MANIFEST-" (empty number) and "MANIFEST-3x" (trailing garbage) are rejected because
         //    file numbers must be non-empty runs of ASCII digits.
+        //  - "0.log" etc. are rejected because file numbers start at 1.
         //  - "18446744073709551616.log" (2^64, one past u64::MAX) and
         //    "184467440737095516150.log" (overflows even more) are rejected because
         //    they do not fit in a u64.
@@ -467,6 +512,11 @@ mod tests {
             "100",
             "100.",
             "100.lop",
+            // 0 is not a file number.
+            "0.log",
+            "0.sst",
+            "0.ldb",
+            "MANIFEST-0",
         ];
         for f in errors {
             assert!(parse_file_name(f).is_err(), "expected error for {f:?}");

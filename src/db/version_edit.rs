@@ -50,6 +50,19 @@ fn read_varint<VI: VarInt>(reader: &mut &[u8], field: &str) -> Result<VI> {
         .or_else(|_| corruption(&format!("Couldn't read {}", field)))
 }
 
+/// Reads a file number, which may not be 0.
+fn read_file_num(reader: &mut &[u8], field: &str) -> Result<FileNum> {
+    match FileNum::new(read_varint(reader, field)?) {
+        Some(num) => Ok(num),
+        None => corruption(&format!("{} is 0", field)),
+    }
+}
+
+/// Reads a WAL number, where 0 stands for none.
+fn read_log_num(reader: &mut &[u8], field: &str) -> Result<Option<FileNum>> {
+    Ok(FileNum::new(read_varint(reader, field)?))
+}
+
 fn read_length_prefixed(reader: &mut &[u8], field: &str) -> Result<Vec<u8>> {
     let len: usize = read_varint(reader, field)?;
     if len > reader.len() {
@@ -82,8 +95,10 @@ impl Level {
 /// Manages changes to the set of managed SSTables and logfiles.
 pub struct VersionEdit {
     comparator: Option<String>,
-    pub log_number: Option<FileNum>,
-    pub prev_log_number: Option<FileNum>,
+    // The outer `Option` is whether the edit records the field at all; the WAL numbers it records
+    // may be none (0 in the MANIFEST), e.g. in a new database's first edit.
+    pub log_number: Option<Option<FileNum>>,
+    pub prev_log_number: Option<Option<FileNum>>,
     pub next_file_number: Option<FileNum>,
     pub last_seq: Option<SequenceNumber>,
 
@@ -130,11 +145,11 @@ impl VersionEdit {
         self.comparator.as_deref()
     }
 
-    pub fn set_log_num(&mut self, num: u64) {
+    pub fn set_log_num(&mut self, num: Option<FileNum>) {
         self.log_number = Some(num)
     }
 
-    pub fn set_prev_log_num(&mut self, num: u64) {
+    pub fn set_prev_log_num(&mut self, num: Option<FileNum>) {
         self.prev_log_number = Some(num);
     }
 
@@ -167,17 +182,18 @@ impl VersionEdit {
 
         if let Some(lognum) = self.log_number {
             buf.write_varint(EditTag::LogNumber as u32).unwrap();
-            buf.write_varint(lognum).unwrap();
+            buf.write_varint(lognum.map_or(0, FileNum::get)).unwrap();
         }
 
         if let Some(prevlognum) = self.prev_log_number {
             buf.write_varint(EditTag::PrevLogNumber as u32).unwrap();
-            buf.write_varint(prevlognum).unwrap();
+            buf.write_varint(prevlognum.map_or(0, FileNum::get))
+                .unwrap();
         }
 
         if let Some(nfn) = self.next_file_number {
             buf.write_varint(EditTag::NextFileNumber as u32).unwrap();
-            buf.write_varint(nfn).unwrap();
+            buf.write_varint(nfn.get()).unwrap();
         }
 
         if let Some(ls) = self.last_seq {
@@ -195,13 +211,13 @@ impl VersionEdit {
         for df in self.deleted.iter() {
             buf.write_varint(EditTag::DeletedFile as u32).unwrap();
             buf.write_varint(df.0.as_usize()).unwrap();
-            buf.write_varint(df.1).unwrap();
+            buf.write_varint(df.1.get()).unwrap();
         }
 
         for nf in self.new_files.iter() {
             buf.write_varint(EditTag::NewFile as u32).unwrap();
             buf.write_varint(nf.0.as_usize()).unwrap();
-            buf.write_varint(nf.1.num).unwrap();
+            buf.write_varint(nf.1.num.get()).unwrap();
             buf.write_varint(nf.1.size).unwrap();
 
             buf.write_varint(nf.1.smallest.len()).unwrap();
@@ -231,13 +247,13 @@ impl VersionEdit {
                     ve.comparator = Some(c);
                 }
                 EditTag::LogNumber => {
-                    ve.log_number = Some(read_varint(&mut reader, "log number")?);
+                    ve.log_number = Some(read_log_num(&mut reader, "log number")?);
                 }
                 EditTag::PrevLogNumber => {
-                    ve.prev_log_number = Some(read_varint(&mut reader, "prev log number")?);
+                    ve.prev_log_number = Some(read_log_num(&mut reader, "prev log number")?);
                 }
                 EditTag::NextFileNumber => {
-                    ve.next_file_number = Some(read_varint(&mut reader, "next file number")?);
+                    ve.next_file_number = Some(read_file_num(&mut reader, "next file number")?);
                 }
                 EditTag::LastSequence => {
                     ve.last_seq = Some(read_varint(&mut reader, "last sequence")?);
@@ -249,12 +265,12 @@ impl VersionEdit {
                 }
                 EditTag::DeletedFile => {
                     let level = Level::decode(&mut reader)?;
-                    let num = read_varint(&mut reader, "deleted file number")?;
+                    let num = read_file_num(&mut reader, "deleted file number")?;
                     ve.deleted.insert((level, num));
                 }
                 EditTag::NewFile => {
                     let level = Level::decode(&mut reader)?;
-                    let num = read_varint(&mut reader, "new file number")?;
+                    let num = read_file_num(&mut reader, "new file number")?;
                     let size = read_varint(&mut reader, "new file size")?;
                     let smallest = read_internal_key(&mut reader, "smallest")?;
                     let largest = read_internal_key(&mut reader, "largest")?;
@@ -289,7 +305,7 @@ mod tests {
     use crate::util::cmp::{Cmp, DefaultCmp};
     use crate::util::error::StatusCode;
     use crate::util::key_types::LookupKey;
-    use crate::util::types::{Level, NewFile, NUM_LEVELS};
+    use crate::util::types::{FileNum, Level, NewFile, NUM_LEVELS};
 
     use integer_encoding::VarIntWriter;
 
@@ -298,29 +314,29 @@ mod tests {
         let mut ve = VersionEdit::new();
 
         ve.set_comparator_name(DefaultCmp.id());
-        ve.set_log_num(123);
-        ve.set_next_file(456);
+        ve.set_log_num(FileNum::new(123));
+        ve.set_next_file(FileNum::of(456));
         ve.set_compact_pointer(Level::ZERO, &[0, 1, 2, 3, 4, 5, 6, 7]);
         ve.set_compact_pointer(Level::of(1), &[3, 4, 5, 6, 7, 8, 9, 10]);
         ve.set_compact_pointer(Level::of(2), &[6, 7, 8, 9, 10, 11, 12, 13]);
         ve.add_file(
             Level::ZERO,
             NewFile {
-                num: 901,
+                num: FileNum::of(901),
                 size: 234,
                 smallest: vec![5, 6, 7, 8, 9, 10, 11, 12],
                 largest: vec![8, 9, 0, 1, 2, 3, 4, 5],
             },
         );
-        ve.delete_file(Level::of(1), 132);
+        ve.delete_file(Level::of(1), FileNum::of(132));
 
         let encoded = ve.encode();
 
         let decoded = VersionEdit::decode_from(encoded.as_ref()).unwrap();
 
         assert_eq!(decoded.comparator, Some(DefaultCmp.id().to_string()));
-        assert_eq!(decoded.log_number, Some(123));
-        assert_eq!(decoded.next_file_number, Some(456));
+        assert_eq!(decoded.log_number, Some(FileNum::new(123)));
+        assert_eq!(decoded.next_file_number, Some(FileNum::of(456)));
         assert_eq!(decoded.compaction_ptrs.len(), 3);
         assert_eq!(
             decoded.compaction_ptrs[0],
@@ -349,7 +365,7 @@ mod tests {
             (
                 Level::ZERO,
                 NewFile {
-                    num: 901,
+                    num: FileNum::of(901),
                     size: 234,
                     smallest: vec![5, 6, 7, 8, 9, 10, 11, 12],
                     largest: vec![8, 9, 0, 1, 2, 3, 4, 5],
@@ -357,7 +373,7 @@ mod tests {
             )
         );
         assert_eq!(decoded.deleted.len(), 1);
-        assert!(decoded.deleted.contains(&(Level::of(1), 132)));
+        assert!(decoded.deleted.contains(&(Level::of(1), FileNum::of(132))));
     }
 
     // Compares the decoded content field by field, so that a mismatch names the field.
@@ -403,13 +419,13 @@ mod tests {
             edit.add_file(
                 Level::of(3),
                 NewFile {
-                    num: K_BIG + 300 + i,
+                    num: FileNum::of(K_BIG + 300 + i),
                     size: (K_BIG + 400 + i) as usize,
                     smallest: ikey("foo", K_BIG + 500 + i, ValueType::TypeValue),
                     largest: ikey("zoo", K_BIG + 600 + i, ValueType::TypeDeletion),
                 },
             );
-            edit.delete_file(Level::of(4), K_BIG + 700 + i);
+            edit.delete_file(Level::of(4), FileNum::of(K_BIG + 700 + i));
             edit.set_compact_pointer(
                 Level::of(i as usize),
                 &ikey("x", K_BIG + 900 + i, ValueType::TypeValue),
@@ -417,8 +433,8 @@ mod tests {
         }
 
         edit.set_comparator_name("foo");
-        edit.set_log_num(K_BIG + 100);
-        edit.set_next_file(K_BIG + 200);
+        edit.set_log_num(FileNum::new(K_BIG + 100));
+        edit.set_next_file(FileNum::of(K_BIG + 200));
         edit.set_last_seq(K_BIG + 1000);
         test_encode_decode(&edit);
     }
@@ -429,18 +445,18 @@ mod tests {
     fn test_version_edit_golden_encoding() {
         let mut ve = VersionEdit::new();
         ve.set_comparator_name("leveldb.BytewiseComparator");
-        ve.set_log_num(11);
-        ve.set_prev_log_num(7);
-        ve.set_next_file(300);
+        ve.set_log_num(FileNum::new(11));
+        ve.set_prev_log_num(FileNum::new(7));
+        ve.set_next_file(FileNum::of(300));
         ve.set_last_seq(1 << 40);
         ve.set_compact_pointer(Level::of(2), LookupKey::new(b"ptr", 99).internal_key());
-        ve.delete_file(Level::of(3), 150);
-        ve.delete_file(Level::ZERO, 300);
-        ve.delete_file(Level::ZERO, 12);
+        ve.delete_file(Level::of(3), FileNum::of(150));
+        ve.delete_file(Level::ZERO, FileNum::of(300));
+        ve.delete_file(Level::ZERO, FileNum::of(12));
         ve.add_file(
             Level::ZERO,
             NewFile {
-                num: 21,
+                num: FileNum::of(21),
                 size: 4096,
                 smallest: LookupKey::new(b"a", 5).internal_key().to_vec(),
                 largest: LookupKey::new(b"m", 6).internal_key().to_vec(),
@@ -449,7 +465,7 @@ mod tests {
         ve.add_file(
             Level::of(3),
             NewFile {
-                num: 200,
+                num: FileNum::of(200),
                 size: 70000,
                 smallest: LookupKey::new(b"n", 1).internal_key().to_vec(),
                 largest: LookupKey::new(b"zz", 2).internal_key().to_vec(),
@@ -493,7 +509,7 @@ mod tests {
         assert_eq!(e.code, StatusCode::Corruption);
 
         let mut ve = VersionEdit::new();
-        ve.set_log_num(5);
+        ve.set_log_num(FileNum::new(5));
         let mut encoded = ve.encode();
         encoded.push(0x80);
         let e = VersionEdit::decode_from(&encoded)
@@ -539,7 +555,7 @@ mod tests {
 
     fn file_meta(smallest: &[u8], largest: &[u8]) -> NewFile {
         NewFile {
-            num: 1,
+            num: FileNum::of(1),
             size: 1,
             smallest: smallest.to_vec(),
             largest: largest.to_vec(),
@@ -575,7 +591,7 @@ mod tests {
         assert_bytes_decode_corruption(&encode_out_of_range_level(&ve));
 
         let mut ve = VersionEdit::new();
-        ve.delete_file(Level::ZERO, 1);
+        ve.delete_file(Level::ZERO, FileNum::of(1));
         assert_bytes_decode_corruption(&encode_out_of_range_level(&ve));
 
         let mut ve = VersionEdit::new();

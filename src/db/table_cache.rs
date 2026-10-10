@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub fn table_file_name<P: AsRef<Path>>(name: P, num: FileNum) -> PathBuf {
-    assert!(num > 0);
     name.as_ref().join(format!("{:06}.ldb", num))
 }
 
@@ -21,7 +20,6 @@ pub fn table_file_name<P: AsRef<Path>>(name: P, num: FileNum) -> PathBuf {
 /// `table_file_name`), but very old LevelDB databases used `.sst`. This is only consulted on the
 /// read path when the `.ldb` file is absent.
 pub fn sst_table_file_name<P: AsRef<Path>>(name: P, num: FileNum) -> PathBuf {
-    assert!(num > 0);
     name.as_ref().join(format!("{:06}.sst", num))
 }
 
@@ -103,10 +101,13 @@ mod tests {
 
     #[test]
     fn test_table_file_name() {
-        assert_eq!(Path::new("abc/000122.ldb"), table_file_name("abc", 122));
+        assert_eq!(
+            Path::new("abc/000122.ldb"),
+            table_file_name("abc", FileNum::of(122))
+        );
         assert_eq!(
             Path::new("abc/1234567.ldb"),
-            table_file_name("abc", 1234567)
+            table_file_name("abc", FileNum::of(1234567))
         );
     }
 
@@ -135,7 +136,7 @@ mod tests {
         opt.env = Arc::new(MemEnv::new());
         let bc = Arc::new(Cache::new(128));
         let dbname = Path::new("testdb1");
-        let tablename = table_file_name(dbname, 123);
+        let tablename = table_file_name(dbname, FileNum::of(123));
         let tblpath = Path::new(&tablename);
 
         write_table_to(opt.clone(), tblpath);
@@ -143,26 +144,26 @@ mod tests {
         assert!(opt.env.size_of(tblpath).unwrap() > 20);
 
         let cache = TableCache::new(dbname, opt.clone(), bc, 10);
-        assert!(cache.cache.get(&123).is_none());
+        assert!(cache.cache.get(&FileNum::of(123)).is_none());
         assert_eq!(
-            LdbIteratorIter::wrap(&mut cache.get_table(123).unwrap().iter()).count(),
+            LdbIteratorIter::wrap(&mut cache.get_table(FileNum::of(123)).unwrap().iter()).count(),
             4
         );
         // Test cached table.
         assert_eq!(
-            LdbIteratorIter::wrap(&mut cache.get_table(123).unwrap().iter()).count(),
+            LdbIteratorIter::wrap(&mut cache.get_table(FileNum::of(123)).unwrap().iter()).count(),
             4
         );
 
-        assert!(cache.cache.get(&123).is_some());
+        assert!(cache.cache.get(&FileNum::of(123)).is_some());
         // Lookups share the cached table rather than reopening it.
         assert!(Arc::ptr_eq(
-            &cache.get_table(123).unwrap(),
-            &cache.get_table(123).unwrap()
+            &cache.get_table(FileNum::of(123)).unwrap(),
+            &cache.get_table(FileNum::of(123)).unwrap()
         ));
-        assert!(cache.evict(123));
-        assert!(!cache.evict(123));
-        assert!(cache.cache.get(&123).is_none());
+        assert!(cache.evict(FileNum::of(123)));
+        assert!(!cache.evict(FileNum::of(123)));
+        assert!(cache.cache.get(&FileNum::of(123)).is_none());
     }
 
     #[test]
@@ -175,19 +176,19 @@ mod tests {
         let dbname = Path::new("testdb_legacy");
 
         // Write the table only under the legacy `.sst` name.
-        let legacyname = sst_table_file_name(dbname, 321);
+        let legacyname = sst_table_file_name(dbname, FileNum::of(321));
         let legacypath = Path::new(&legacyname);
         write_table_to(opt.clone(), legacypath);
         assert!(opt.env.exists(legacypath).unwrap());
         // Ensure no `.ldb` file exists, so the fallback path is exercised.
         assert!(!opt
             .env
-            .exists(Path::new(&table_file_name(dbname, 321)))
+            .exists(Path::new(&table_file_name(dbname, FileNum::of(321))))
             .unwrap());
 
         let cache = TableCache::new(dbname, opt.clone(), bc, 10);
         assert_eq!(
-            LdbIteratorIter::wrap(&mut cache.get_table(321).unwrap().iter()).count(),
+            LdbIteratorIter::wrap(&mut cache.get_table(FileNum::of(321)).unwrap().iter()).count(),
             4
         );
     }

@@ -14,7 +14,7 @@ use crate::db::version::Version;
 use crate::db::version_edit::VersionEdit;
 use crate::db::version_set::{
     make_input_iterator, manifest_file_name, read_current_file, set_current_file, Compaction,
-    OutputCursor, VersionSet,
+    OutputCursor, VersionSet, FIRST_MANIFEST,
 };
 use crate::db::write_batch::WriteBatch;
 use crate::env::{Env, FileLock, WritableFile};
@@ -63,15 +63,15 @@ const MAX_INLINE_COMPACTION_ROUNDS: u32 = 10_000;
 /// RELEASED, and the log mutex -- which is effectively uncontended, since only one writer is ever
 /// the front writer -- provides the exclusion.
 struct LogState {
-    /// The WAL's file number; 0 until a WAL is opened.
-    num: FileNum,
+    /// The WAL's file number; `None` until a WAL is opened.
+    num: Option<FileNum>,
     wal: Wal,
 }
 
 impl LogState {
     fn active(num: FileNum, writer: WalWriter) -> LogState {
         LogState {
-            num,
+            num: Some(num),
             wal: Wal::Active(writer),
         }
     }
@@ -423,7 +423,7 @@ impl DB {
                 .opt
                 .env
                 .open_writable_file(Path::new(&log_file_name(&inner.path, lognum)))?;
-            ve.set_log_num(lognum);
+            ve.set_log_num(Some(lognum));
             *inner.log.lock() = LogState::active(lognum, LogWriter::new(BufWriter::new(logfile)));
         }
 
@@ -695,7 +695,7 @@ impl DBInner {
             opt,
 
             log: Mutex::new(LogState {
-                num: 0,
+                num: None,
                 wal: Wal::Unopened,
             }),
             cache,
@@ -730,14 +730,15 @@ impl DBInner {
 
     /// initialize_db initializes a new database.
     fn initialize_db(&self) -> Result<()> {
+        let manifest_num = FIRST_MANIFEST;
         let mut ve = VersionEdit::new();
         ve.set_comparator_name(self.opt.cmp.id());
-        ve.set_log_num(0);
-        ve.set_next_file(2);
+        ve.set_log_num(None);
+        ve.set_next_file(manifest_num.next());
         ve.set_last_seq(0);
 
         {
-            let manifest = manifest_file_name(&self.path, 1);
+            let manifest = manifest_file_name(&self.path, manifest_num);
             let manifest_file = self.opt.env.open_writable_file(Path::new(&manifest))?;
             let mut lw = LogWriter::new(manifest_file);
             lw.add_record(&ve.encode())?;
@@ -746,7 +747,7 @@ impl DBInner {
             // mirroring the descriptor sync in log_and_apply.
             lw.sync()?;
         }
-        set_current_file(self.opt.env.as_ref(), &self.path, 1)
+        set_current_file(self.opt.env.as_ref(), &self.path, manifest_num)
     }
 
     /// recover recovers from the existing state on disk. If the wrapped result is `true`, then
@@ -795,7 +796,7 @@ impl DBInner {
             }
             if let ParsedName::Log(num) = parsed {
                 let vs = self.vset.read();
-                if num >= vs.log_num || num == vs.prev_log_num {
+                if Some(num) >= vs.log_num || Some(num) == vs.prev_log_num {
                     log_files.push(num);
                 }
             }
@@ -1008,7 +1009,7 @@ impl DBInner {
                 continue;
             };
             let keep = match parsed {
-                ParsedName::Log(num) => num >= self.vset.read().log_num,
+                ParsedName::Log(num) => Some(num) >= self.vset.read().log_num,
                 ParsedName::Descriptor(num) => num >= self.vset.read().manifest_num,
                 // NOTE: In this non-concurrent implementation, we likely never find temp files.
                 ParsedName::Table(num) | ParsedName::Temp(num) => files.contains(&num),
@@ -2811,7 +2812,6 @@ impl DBInner {
     fn finish_compaction_output(&self, cs: &mut CompactionState) -> Result<()> {
         let OpenOutput { mut meta, builder } = cs.open.take().expect("an output table is open");
         let output_num = meta.num;
-        assert!(output_num > 0);
 
         let entries = builder.entries();
         let bytes = builder.finish_and_sync()?;
@@ -3129,7 +3129,7 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
     let mut log_numbers: Vec<FileNum> = Vec::new();
     let mut table_numbers: Vec<FileNum> = Vec::new();
     let mut manifests: Vec<PathBuf> = Vec::new();
-    let mut next_file_number: FileNum = 1;
+    let mut file_nums = FileNumAllocator::new();
 
     for file in &filenames {
         let Ok(parsed) = parse_file_name(file) else {
@@ -3140,7 +3140,7 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
             continue;
         }
         if let Some(num) = parsed.number() {
-            next_file_number = next_file_number.max(num + 1);
+            file_nums.mark_used(num);
         }
         match parsed {
             ParsedName::Log(num) => log_numbers.push(num),
@@ -3152,7 +3152,7 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
     // -- Phase 2: convert log files to tables --
     for &log_num in &log_numbers {
         let log_path = log_file_name(&dbname, log_num);
-        match convert_log_to_table(&dbname, &opt, log_num, &mut next_file_number) {
+        match convert_log_to_table(&dbname, &opt, log_num, &mut file_nums) {
             Ok(Some(table_num)) => {
                 table_numbers.push(table_num);
             }
@@ -3188,7 +3188,7 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
 
     let mut tables: Vec<RepairTableInfo> = Vec::new();
     for &num in &table_numbers {
-        match scan_table(&dbname, &opt, &cache, num, &mut next_file_number) {
+        match scan_table(&dbname, &opt, &cache, num, &mut file_nums) {
             Ok(info) => {
                 tables.push(info);
             }
@@ -3212,8 +3212,8 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
     // Build a VersionEdit with all recovered tables at level 0.
     let mut edit = VersionEdit::new();
     edit.set_comparator_name(opt.cmp.id());
-    edit.set_log_num(0);
-    edit.set_next_file(next_file_number);
+    edit.set_log_num(None);
+    edit.set_next_file(file_nums.next);
     edit.set_last_seq(max_sequence);
 
     for t in &tables {
@@ -3221,7 +3221,8 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
     }
 
     // Write the edit as a new MANIFEST file (descriptor number 1).
-    let tmp = dbname.join(format!("{:06}.dbtmp", 1));
+    let manifest_num = FIRST_MANIFEST;
+    let tmp = dbname.join(format!("{:06}.dbtmp", manifest_num));
     {
         let manifest_file = env.open_writable_file(Path::new(&tmp))?;
         let mut lw = LogWriter::new(manifest_file);
@@ -3236,13 +3237,36 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
     }
 
     // Install new manifest: rename temp to MANIFEST-000001.
-    let new_manifest = manifest_file_name(&dbname, 1);
+    let new_manifest = manifest_file_name(&dbname, manifest_num);
     env.rename(Path::new(&tmp), Path::new(&new_manifest))?;
 
     // Set CURRENT to point at the new manifest.
-    set_current_file(env.as_ref(), &dbname, 1)?;
+    set_current_file(env.as_ref(), &dbname, manifest_num)?;
 
     Ok(())
+}
+
+/// Hands out the numbers of the files `repair_db` writes, above every number already in use.
+struct FileNumAllocator {
+    next: FileNum,
+}
+
+impl FileNumAllocator {
+    fn new() -> FileNumAllocator {
+        FileNumAllocator {
+            next: FileNum::new(1).unwrap(),
+        }
+    }
+
+    fn mark_used(&mut self, num: FileNum) {
+        self.next = self.next.max(num.next());
+    }
+
+    fn allocate(&mut self) -> FileNum {
+        let num = self.next;
+        self.next = num.next();
+        num
+    }
 }
 
 /// Replays a single WAL log file into a memtable and writes it as a new SSTable.
@@ -3251,7 +3275,7 @@ fn convert_log_to_table(
     dbname: &Path,
     opt: &Options,
     log_num: FileNum,
-    next_file_number: &mut FileNum,
+    file_nums: &mut FileNumAllocator,
 ) -> Result<Option<FileNum>> {
     let filename = log_file_name(dbname, log_num);
     let logfile = opt.env.open_sequential_file(Path::new(&filename))?;
@@ -3302,8 +3326,7 @@ fn convert_log_to_table(
     }
 
     // Write the memtable out as a new table file.
-    let table_num = *next_file_number;
-    *next_file_number += 1;
+    let table_num = file_nums.allocate();
 
     if build_table(dbname, opt, mem.iter(), table_num)?.is_none() {
         return Ok(None);
@@ -3325,7 +3348,7 @@ fn scan_table(
     opt: &Options,
     cache: &Arc<TableCache>,
     num: FileNum,
-    next_file_number: &mut FileNum,
+    file_nums: &mut FileNumAllocator,
 ) -> Result<RepairTableInfo> {
     let (fname, file_size) = match opt.env.size_of(&table_file_name(dbname, num)) {
         Ok(size) => (table_file_name(dbname, num), size),
@@ -3386,7 +3409,7 @@ fn scan_table(
             entries,
             e
         );
-        info.meta.size = rebuild_table(dbname, opt, &tbl, &fname, num, next_file_number)?;
+        info.meta.size = rebuild_table(dbname, opt, &tbl, &fname, num, file_nums)?;
     }
     Ok(info)
 }
@@ -3399,10 +3422,9 @@ fn rebuild_table(
     tbl: &Arc<Table>,
     src: &Path,
     num: FileNum,
-    next_file_number: &mut FileNum,
+    file_nums: &mut FileNumAllocator,
 ) -> Result<usize> {
-    let copy = table_file_name(dbname, *next_file_number);
-    *next_file_number += 1;
+    let copy = table_file_name(dbname, file_nums.allocate());
 
     let built = (|| -> Result<(usize, usize)> {
         let f = opt.env.open_writable_file(&copy)?;
@@ -3472,9 +3494,9 @@ pub mod testutil {
         opt.reuse_manifest = false;
         let mut ve = VersionEdit::new();
         ve.set_comparator_name(opt.cmp.id());
-        ve.set_log_num(0);
+        ve.set_log_num(None);
         // 9 files + 1 manifest we write below.
-        ve.set_next_file(11);
+        ve.set_next_file(FileNum::of(11));
         // 30 entries in these tables.
         ve.set_last_seq(30);
 
@@ -3484,18 +3506,19 @@ pub mod testutil {
             }
         }
 
-        let manifest = manifest_file_name(name, 10);
+        let manifest = manifest_file_name(name, FileNum::of(10));
         let manifest_file = opt.env.open_writable_file(Path::new(&manifest)).unwrap();
         let mut lw = LogWriter::new(manifest_file);
         lw.add_record(&ve.encode()).unwrap();
         lw.flush().unwrap();
-        set_current_file(opt.env.as_ref(), name, 10).unwrap();
+        set_current_file(opt.env.as_ref(), name, FileNum::of(10)).unwrap();
 
         (DB::open(name, opt.clone()).unwrap(), opt)
     }
 
     /// set_file_to_compact ensures that the specified table file will be compacted next.
-    pub fn set_file_to_compact(db: &mut DB, num: FileNum) {
+    pub fn set_file_to_compact(db: &mut DB, num: u64) {
+        let num = FileNum::of(num);
         let v = db.current();
         let mut v = v.write();
 
@@ -3710,8 +3733,8 @@ mod tests {
         let opt = options::for_test();
         let mut ve = VersionEdit::new();
         ve.set_comparator_name(opt.cmp.id());
-        ve.set_log_num(0);
-        ve.set_next_file(11);
+        ve.set_log_num(None);
+        ve.set_next_file(FileNum::of(11));
         ve.set_last_seq(30);
         let mut encoded = ve.encode();
         // A new-file record at level 99: one at level 0, with the level byte after its tag
@@ -3722,12 +3745,12 @@ mod tests {
         new_file[1] = 99;
         encoded.extend_from_slice(&new_file);
 
-        let manifest = manifest_file_name(name, 10);
+        let manifest = manifest_file_name(name, FileNum::of(10));
         let manifest_file = opt.env.open_writable_file(Path::new(&manifest)).unwrap();
         let mut lw = LogWriter::new(manifest_file);
         lw.add_record(&encoded).unwrap();
         lw.flush().unwrap();
-        set_current_file(opt.env.as_ref(), name, 10).unwrap();
+        set_current_file(opt.env.as_ref(), name, FileNum::of(10)).unwrap();
 
         let e = DB::open(name, opt).err().expect("open must fail");
         assert_eq!(e.code, StatusCode::Corruption);
@@ -4025,19 +4048,21 @@ mod tests {
         opt.block_size = 128;
         let mt = build_memtable();
 
-        let f = build_table("db", &opt, mt.iter(), 123).unwrap().unwrap();
+        let f = build_table("db", &opt, mt.iter(), FileNum::of(123))
+            .unwrap()
+            .unwrap();
         let path = &Path::new("db").join("000123.ldb");
 
         assert_eq!(LookupKey::new(b"aabc", 6).internal_key(), &f.smallest);
         assert_eq!(LookupKey::new(b"test123", 7).internal_key(), &f.largest);
         assert_eq!(383, f.size);
-        assert_eq!(123, f.num);
+        assert_eq!(123, f.num.get());
         assert!(opt.env.exists(path).unwrap());
 
         {
             // Read table back in.
             let tc = TableCache::new("db", opt.clone(), Arc::new(Cache::new(128)), 100);
-            let tbl = tc.get_table(123).unwrap();
+            let tbl = tc.get_table(FileNum::of(123)).unwrap();
             assert_eq!(mt.len(), LdbIteratorIter::wrap(&mut tbl.iter()).count());
         }
 
@@ -4057,7 +4082,7 @@ mod tests {
                 .unwrap();
 
             let tc = TableCache::new("db", opt.clone(), Arc::new(Cache::new(128)), 100);
-            let tbl = tc.get_table(123).unwrap();
+            let tbl = tc.get_table(FileNum::of(123)).unwrap();
             // The last two entries are skipped due to the corruption above.
             assert_eq!(
                 5,
@@ -4075,7 +4100,9 @@ mod tests {
         let env = &db.opt.env;
         let name = &db.path;
 
-        assert!(env.exists(Path::new(&log_file_name(name, 12))).unwrap());
+        assert!(env
+            .exists(Path::new(&log_file_name(name, FileNum::of(12))))
+            .unwrap());
     }
 
     #[test]
@@ -4159,10 +4186,18 @@ mod tests {
 
         let env = &db.opt.env;
         let name = &db.path;
-        assert!(!env.exists(Path::new(&table_file_name(name, 3))).unwrap());
-        assert!(!env.exists(Path::new(&table_file_name(name, 4))).unwrap());
-        assert!(!env.exists(Path::new(&table_file_name(name, 5))).unwrap());
-        assert!(env.exists(Path::new(&table_file_name(name, 13))).unwrap());
+        assert!(!env
+            .exists(Path::new(&table_file_name(name, FileNum::of(3))))
+            .unwrap());
+        assert!(!env
+            .exists(Path::new(&table_file_name(name, FileNum::of(4))))
+            .unwrap());
+        assert!(!env
+            .exists(Path::new(&table_file_name(name, FileNum::of(5))))
+            .unwrap());
+        assert!(env
+            .exists(Path::new(&table_file_name(name, FileNum::of(13))))
+            .unwrap());
     }
 
     #[test]
@@ -4173,7 +4208,10 @@ mod tests {
         let allowed_seeks = |db: &DB| {
             let v = db.current();
             let v = v.read();
-            let f = v.files[Level::ZERO].iter().find(|f| f.num == 2).unwrap();
+            let f = v.files[Level::ZERO]
+                .iter()
+                .find(|f| f.num.get() == 2)
+                .unwrap();
             let n = f.allowed_seeks.load(std::sync::atomic::Ordering::SeqCst);
             n
         };
@@ -4338,7 +4376,7 @@ mod tests {
         );
         assert_eq!(
             7,
-            LdbIteratorIter::wrap(&mut db.cache.get_table(3).unwrap().iter()).count()
+            LdbIteratorIter::wrap(&mut db.cache.get_table(FileNum::of(3)).unwrap().iter()).count()
         );
     }
 
@@ -4388,7 +4426,7 @@ mod tests {
 
         let db = DB::new("db", opt.clone());
         db.vset.write().add_version(v);
-        db.vset.write().next_file_num = 10;
+        db.vset.write().next_file_num = FileNum::of(10);
 
         compact_once(&db).unwrap();
 
@@ -4428,7 +4466,7 @@ mod tests {
             false,
         );
         let mut cs = CompactionState::new(compaction, 12);
-        cs.allocated = vec![1];
+        cs.allocated = vec![FileNum::of(1)];
         cs.cleanup(env.as_ref(), name);
 
         assert!(!env.exists(&Path::new("db").join("000001.ldb")).unwrap());
@@ -6089,10 +6127,10 @@ mod tests {
     fn test_cpp_port_filename_construction_log_lock() {
         use crate::util::types::{parse_file_name, ParsedName};
 
-        let fname = log_file_name(Path::new("foo"), 192);
+        let fname = log_file_name(Path::new("foo"), FileNum::of(192));
         assert_eq!(fname.parent().unwrap(), Path::new("foo"));
         let parsed = parse_file_name(fname.file_name().unwrap()).unwrap();
-        assert_eq!(parsed, ParsedName::Log(192));
+        assert_eq!(parsed, ParsedName::Log(FileNum::of(192)));
 
         let fname = lock_file_name(Path::new("foo"));
         assert_eq!(fname.parent().unwrap(), Path::new("foo"));

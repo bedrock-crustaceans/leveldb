@@ -206,11 +206,14 @@ pub struct VersionSet {
     cmp: InternalKeyCmp,
     cache: Arc<TableCache>,
 
-    pub next_file_num: u64,
-    pub manifest_num: u64,
+    pub next_file_num: FileNum,
+    /// The number of the MANIFEST to write to. Until `recover` reserves one, the first MANIFEST
+    /// of a new database.
+    pub manifest_num: FileNum,
     pub last_seq: u64,
-    pub log_num: u64,
-    pub prev_log_num: u64,
+    /// The oldest WAL that is not yet compacted into a table, if any.
+    pub log_num: Option<FileNum>,
+    pub prev_log_num: Option<FileNum>,
 
     current: Shared<Version>,
     /// Per level, the largest key of the last compaction there; the next one starts after it.
@@ -247,11 +250,11 @@ impl VersionSet {
             opt,
             cache,
 
-            next_file_num: 2,
-            manifest_num: 0,
+            next_file_num: FIRST_MANIFEST.next(),
+            manifest_num: FIRST_MANIFEST,
             last_seq: 0,
-            log_num: 0,
-            prev_log_num: 0,
+            log_num: None,
+            prev_log_num: None,
 
             current: v,
             compaction_ptrs: Default::default(),
@@ -324,19 +327,20 @@ impl VersionSet {
     }
 
     pub fn new_file_number(&mut self) -> FileNum {
-        self.next_file_num += 1;
-        self.next_file_num - 1
+        let n = self.next_file_num;
+        self.next_file_num = n.next();
+        n
     }
 
     pub fn reuse_file_number(&mut self, n: FileNum) {
-        if n == self.next_file_num - 1 {
+        if n.next() == self.next_file_num {
             self.next_file_num = n;
         }
     }
 
     pub fn mark_file_number_used(&mut self, n: FileNum) {
         if self.next_file_num <= n {
-            self.next_file_num = n + 1;
+            self.next_file_num = n.next();
         }
     }
 
@@ -541,11 +545,12 @@ impl VersionSet {
             return Err(e.clone());
         }
 
-        if edit.log_number.is_none() {
-            edit.set_log_num(self.log_num);
-        } else {
-            assert!(edit.log_number.unwrap() >= self.log_num);
-            assert!(edit.log_number.unwrap() < self.next_file_num);
+        match edit.log_number {
+            None => edit.set_log_num(self.log_num),
+            Some(log_num) => {
+                assert!(log_num >= self.log_num);
+                assert!(log_num < Some(self.next_file_num));
+            }
         }
         if edit.prev_log_number.is_none() {
             edit.set_prev_log_num(self.prev_log_num);
@@ -741,7 +746,9 @@ impl VersionSet {
 
             if let Some(ln) = log_number {
                 self.log_num = ln;
-                self.mark_file_number_used(ln);
+                if let Some(ln) = ln {
+                    self.mark_file_number_used(ln);
+                }
             } else {
                 return err(
                     StatusCode::Corruption,
@@ -749,7 +756,7 @@ impl VersionSet {
                 );
             }
             if let Some(nfn) = next_file_number {
-                self.next_file_num = nfn + 1;
+                self.next_file_num = nfn.next();
             } else {
                 return err(
                     StatusCode::Corruption,
@@ -764,11 +771,9 @@ impl VersionSet {
                     "no last-sequence entry in descriptor",
                 );
             }
-            if let Some(pln) = prev_log_number {
-                self.prev_log_num = pln;
-                self.mark_file_number_used(prev_log_number.unwrap());
-            } else {
-                self.prev_log_num = 0;
+            self.prev_log_num = prev_log_number.flatten();
+            if let Some(pln) = self.prev_log_num {
+                self.mark_file_number_used(pln);
             }
         }
 
@@ -776,11 +781,12 @@ impl VersionSet {
         builder.save_to(&self.cmp, &self.current.read(), &mut v)?;
         self.finalize(&mut v);
         self.add_version(v);
-        self.manifest_num = self.next_file_num - 1;
+        // next_file_num is at least 2: one past a recorded next file number.
+        self.manifest_num = FileNum::new(self.next_file_num.get() - 1).unwrap();
         log!(
             self.opt.log,
-            "Recovered manifest with next_file={} manifest_num={} log_num={} prev_log_num={} \
-             last_seq={}",
+            "Recovered manifest with next_file={} manifest_num={} log_num={:?} \
+             prev_log_num={:?} last_seq={}",
             self.next_file_num,
             self.manifest_num,
             self.log_num,
@@ -998,6 +1004,9 @@ impl Builder {
         Ok(())
     }
 }
+
+/// The number of a new database's first MANIFEST.
+pub const FIRST_MANIFEST: FileNum = FileNum::new(1).unwrap();
 
 fn manifest_name(file_num: FileNum) -> PathBuf {
     Path::new(&format!("MANIFEST-{:06}", file_num)).to_owned()
@@ -1226,28 +1235,28 @@ mod tests {
 
     fn example_files() -> Vec<FileMetaHandle> {
         let f1 = FileMetaData {
-            num: 1,
+            num: FileNum::of(1),
             size: 10,
             smallest: b"f".to_vec(),
             largest: b"g".to_vec(),
             allowed_seeks: AtomicUsize::new(0),
         };
         let f2 = FileMetaData {
-            num: 2,
+            num: FileNum::of(2),
             size: 20,
             smallest: b"e".to_vec(),
             largest: b"f".to_vec(),
             allowed_seeks: AtomicUsize::new(0),
         };
         let f3 = FileMetaData {
-            num: 3,
+            num: FileNum::of(3),
             size: 30,
             smallest: b"a".to_vec(),
             largest: b"b".to_vec(),
             allowed_seeks: AtomicUsize::new(0),
         };
         let f4 = FileMetaData {
-            num: 4,
+            num: FileNum::of(4),
             size: 40,
             smallest: b"q".to_vec(),
             largest: b"z".to_vec(),
@@ -1260,7 +1269,7 @@ mod tests {
     // keys and sequence numbers.
     fn boundary_file(num: u64, smallest: (&[u8], u64), largest: (&[u8], u64)) -> FileMetaHandle {
         Arc::new(FileMetaData {
-            num,
+            num: FileNum::of(num),
             size: 0,
             smallest: LookupKey::new(smallest.0, smallest.1)
                 .internal_key()
@@ -1277,7 +1286,7 @@ mod tests {
     /// sized_file returns a file of `size` bytes spanning the user keys [smallest, largest].
     fn sized_file(num: u64, size: usize, smallest: &[u8], largest: &[u8]) -> FileMetaHandle {
         Arc::new(FileMetaData {
-            num,
+            num: FileNum::of(num),
             size,
             smallest: LookupKey::new(smallest, 100).internal_key().to_vec(),
             largest: LookupKey::new(largest, 100).internal_key().to_vec(),
@@ -1304,8 +1313,8 @@ mod tests {
         vs
     }
 
-    fn file_nums(files: &[FileMetaHandle]) -> Vec<FileNum> {
-        files.iter().map(|f| f.num).collect()
+    fn file_nums(files: &[FileMetaHandle]) -> Vec<u64> {
+        files.iter().map(|f| f.num.get()).collect()
     }
 
     #[test]
@@ -1324,8 +1333,8 @@ mod tests {
         add_boundary_inputs(&icmp, &level_files, &mut compaction_files);
 
         assert_eq!(2, compaction_files.len());
-        assert_eq!(1, compaction_files[0].num);
-        assert_eq!(2, compaction_files[1].num);
+        assert_eq!(1, compaction_files[0].num.get());
+        assert_eq!(2, compaction_files[1].num.get());
     }
 
     #[test]
@@ -1341,8 +1350,8 @@ mod tests {
 
         // Both boundary files share user key "100" and chain off each other's largest key.
         assert_eq!(3, compaction_files.len());
-        assert_eq!(2, compaction_files[1].num);
-        assert_eq!(3, compaction_files[2].num);
+        assert_eq!(2, compaction_files[1].num.get());
+        assert_eq!(3, compaction_files[2].num.get());
     }
 
     #[test]
@@ -1358,7 +1367,7 @@ mod tests {
         add_boundary_inputs(&icmp, &level_files, &mut compaction_files);
 
         assert_eq!(1, compaction_files.len());
-        assert_eq!(1, compaction_files[0].num);
+        assert_eq!(1, compaction_files[0].num.get());
     }
 
     #[test]
@@ -1429,7 +1438,7 @@ mod tests {
         let (v, opt) = make_version();
 
         let fmd = NewFile {
-            num: 21,
+            num: FileNum::of(21),
             size: 123,
             smallest: LookupKey::new(b"klm", 777).internal_key().to_vec(),
             largest: LookupKey::new(b"kop", 700).internal_key().to_vec(),
@@ -1438,8 +1447,8 @@ mod tests {
         let mut ve = VersionEdit::new();
         ve.add_file(Level::of(1), fmd);
         // This deletion should be undone by apply().
-        ve.delete_file(Level::of(1), 21);
-        ve.delete_file(Level::ZERO, 2);
+        ve.delete_file(Level::of(1), FileNum::of(21));
+        ve.delete_file(Level::ZERO, FileNum::of(2));
         ve.set_compact_pointer(Level::of(2), LookupKey::new(b"xxx", 123).internal_key());
 
         let mut b = Builder::new();
@@ -1450,7 +1459,7 @@ mod tests {
             &[120_u8, 120, 120, 1, 123, 0, 0, 0, 0, 0, 0],
             ptrs[Level::of(2)].as_deref().unwrap()
         );
-        assert_eq!(2, b.deleted[Level::ZERO][0]);
+        assert_eq!(2, b.deleted[Level::ZERO][0].get());
         assert_eq!(1, b.added[Level::of(1)].len());
 
         let mut v2 = Version::new(
@@ -1468,7 +1477,7 @@ mod tests {
         assert_eq!(1, v2.files[Level::ZERO].len());
         // File was added to L1.
         assert_eq!(4, v2.files[Level::of(1)].len());
-        assert_eq!(21, v2.files[Level::of(1)][3].num);
+        assert_eq!(21, v2.files[Level::of(1)][3].num.get());
     }
 
     /// write_snapshot appends a snapshot of `vs` to its open MANIFEST.
@@ -1499,29 +1508,29 @@ mod tests {
             )),
         );
 
-        assert_eq!(2, vs.new_file_number());
+        assert_eq!(2, vs.new_file_number().get());
         // Simulate NewDB
         {
             let mut ve = VersionEdit::new();
             ve.set_comparator_name("leveldb.BytewiseComparator");
-            ve.set_log_num(10);
-            ve.set_next_file(20);
+            ve.set_log_num(FileNum::new(10));
+            ve.set_next_file(FileNum::of(20));
             ve.set_last_seq(30);
 
             // Write first manifest to be recovered from.
-            let manifest = manifest_file_name("db", 19);
+            let manifest = manifest_file_name("db", FileNum::of(19));
             let mffile = opt.env.open_writable_file(Path::new(&manifest)).unwrap();
             let mut lw = LogWriter::new(mffile);
             lw.add_record(&ve.encode()).unwrap();
             lw.flush().unwrap();
-            set_current_file(opt.env.as_ref(), "db", 19).unwrap();
+            set_current_file(opt.env.as_ref(), "db", FileNum::of(19)).unwrap();
         }
 
         // Recover from new state.
         {
             vs.recover().unwrap();
-            assert_eq!(10, vs.log_num);
-            assert_eq!(21, vs.next_file_num);
+            assert_eq!(FileNum::new(10), vs.log_num);
+            assert_eq!(21, vs.next_file_num.get());
             assert_eq!(30, vs.last_seq);
             assert_eq!(0, vs.current.read().files[Level::ZERO].len());
             assert_eq!(0, vs.current.read().files[Level::of(1)].len());
@@ -1531,9 +1540,9 @@ mod tests {
         // Simulate compaction by adding a file.
         {
             let mut ve = VersionEdit::new();
-            ve.set_log_num(11);
+            ve.set_log_num(FileNum::new(11));
             let fmd = NewFile {
-                num: 21,
+                num: FileNum::of(21),
                 size: 123,
                 smallest: LookupKey::new(b"abc", 777).internal_key().to_vec(),
                 largest: LookupKey::new(b"def", 700).internal_key().to_vec(),
@@ -1547,11 +1556,11 @@ mod tests {
                 .exists(&Path::new("db").join("MANIFEST-000019"))
                 .unwrap());
             // next_file_num and last_seq are untouched by log_and_apply
-            assert_eq!(21, vs.new_file_number());
-            assert_eq!(22, vs.next_file_num);
+            assert_eq!(21, vs.new_file_number().get());
+            assert_eq!(22, vs.next_file_num.get());
             assert_eq!(30, vs.last_seq);
             // the following fields are touched by log_and_apply.
-            assert_eq!(11, vs.log_num);
+            assert_eq!(FileNum::new(11), vs.log_num);
 
             // The previous "compaction" should have added one file to the first level in the
             // current version.
@@ -1642,14 +1651,14 @@ mod tests {
 
         let mut ve = VersionEdit::new();
         ve.set_comparator_name(opt.cmp.id());
-        ve.set_log_num(10);
-        ve.set_next_file(20);
+        ve.set_log_num(FileNum::new(10));
+        ve.set_next_file(FileNum::of(20));
         ve.set_last_seq(30);
-        let manifest = manifest_file_name("db", 19);
+        let manifest = manifest_file_name("db", FileNum::of(19));
         let mut lw = LogWriter::new(opt.env.open_writable_file(&manifest).unwrap());
         lw.add_record(&ve.encode()).unwrap();
         lw.flush().unwrap();
-        set_current_file(opt.env.as_ref(), "db", 19).unwrap();
+        set_current_file(opt.env.as_ref(), "db", FileNum::of(19)).unwrap();
 
         let mut vs = new_version_set(&opt);
         vs.recover().unwrap();
@@ -1682,7 +1691,7 @@ mod tests {
     #[test]
     fn test_version_set_recover_reports_missing_manifest_as_corruption() {
         let opt = options::for_test();
-        set_current_file(opt.env.as_ref(), "db", 19).unwrap();
+        set_current_file(opt.env.as_ref(), "db", FileNum::of(19)).unwrap();
         let cache = TableCache::new("db", opt.clone(), Arc::new(Cache::new(128)), 100);
         let mut vs = VersionSet::new("db", opt, Arc::new(cache));
 
@@ -1701,7 +1710,7 @@ mod tests {
         vs.add_version(v);
         // live_files()
         assert_eq!(9, vs.live_files().len());
-        assert!(vs.live_files().contains(&3));
+        assert!(vs.live_files().contains(&FileNum::of(3)));
 
         let v = vs.current();
         let v = v.read();
@@ -1714,8 +1723,8 @@ mod tests {
         assert_eq!(3, v.num_level_files(Level::of(1)));
         assert_eq!(2, v.num_level_files(Level::of(2)));
         // new_file_number()
-        assert_eq!(2, vs.new_file_number());
-        assert_eq!(3, vs.new_file_number());
+        assert_eq!(2, vs.new_file_number().get());
+        assert_eq!(3, vs.new_file_number().get());
     }
 
     #[test]
@@ -2034,7 +2043,7 @@ mod tests {
             for inp in &[(0, 0, 1), (0, 1, 2), (1, 0, 3)] {
                 let side = [&c.inputs.level, &c.inputs.next][inp.0];
                 let f = &side[inp.1];
-                assert_eq!(inp.2, f.num);
+                assert_eq!(inp.2, f.num.get());
             }
             c.add_input_deletions();
             assert_eq!(23, c.edit().encode().len())
@@ -2089,7 +2098,7 @@ mod tests {
 
             // L0 compaction referencing a table number that has no backing file.
             let missing = FileMetaData {
-                num: 424242,
+                num: FileNum::of(424242),
                 size: 10,
                 smallest: LookupKey::new(b"aaa", 1).internal_key().to_vec(),
                 largest: LookupKey::new(b"zzz", 1).internal_key().to_vec(),
@@ -2119,15 +2128,15 @@ mod tests {
     fn test_cpp_port_filename_construction_manifest_temp_current() {
         use crate::util::types::{parse_file_name, ParsedName};
 
-        let fname = manifest_file_name("foo", 2);
+        let fname = manifest_file_name("foo", FileNum::of(2));
         assert_eq!(fname.parent().unwrap(), Path::new("foo"));
         let parsed = parse_file_name(fname.file_name().unwrap()).unwrap();
-        assert_eq!(parsed, ParsedName::Descriptor(2));
+        assert_eq!(parsed, ParsedName::Descriptor(FileNum::of(2)));
 
-        let fname = temp_file_name("tmp", 999);
+        let fname = temp_file_name("tmp", FileNum::of(999));
         assert_eq!(fname.parent().unwrap(), Path::new("tmp"));
         let parsed = parse_file_name(fname.file_name().unwrap()).unwrap();
-        assert_eq!(parsed, ParsedName::Temp(999));
+        assert_eq!(parsed, ParsedName::Temp(FileNum::of(999)));
 
         let fname = current_file_name("foo");
         assert_eq!(fname.parent().unwrap(), Path::new("foo"));
@@ -2176,13 +2185,13 @@ mod tests {
         // Two files at level 1 whose ranges overlap -- not producible by a correct compaction,
         // but perfectly representable (and hence possible after corruption) in a VersionEdit.
         let f_a = NewFile {
-            num: 100,
+            num: FileNum::of(100),
             size: 10,
             smallest: LookupKey::new(b"a", 5).internal_key().to_vec(),
             largest: LookupKey::new(b"m", 5).internal_key().to_vec(),
         };
         let f_b = NewFile {
-            num: 101,
+            num: FileNum::of(101),
             size: 10,
             smallest: LookupKey::new(b"c", 5).internal_key().to_vec(),
             largest: LookupKey::new(b"z", 5).internal_key().to_vec(),

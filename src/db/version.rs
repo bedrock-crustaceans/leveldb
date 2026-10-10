@@ -863,7 +863,7 @@ pub mod testutil {
         FileMetaData {
             allowed_seeks: AtomicUsize::new(10),
             size: 163840,
-            num,
+            num: FileNum::of(num),
             smallest: LookupKey::new(smallest, smallestix).internal_key().to_vec(),
             largest: LookupKey::new(largest, largestix).internal_key().to_vec(),
         }
@@ -875,10 +875,10 @@ pub mod testutil {
         me: &dyn Env,
         contents: &[(&[u8], &[u8], ValueType)],
         startseq: u64,
-        num: FileNum,
+        num: u64,
     ) -> FileMetaHandle {
         let dst = me
-            .open_writable_file(Path::new(&table_file_name("db", num)))
+            .open_writable_file(Path::new(&table_file_name("db", FileNum::of(num))))
             .unwrap();
         let mut seq = startseq;
         let keys: Vec<Vec<u8>> = contents
@@ -1025,7 +1025,7 @@ mod tests {
         let (v, opt) = make_version();
         // The middle one of L1's tables 3, 4 and 5.
         opt.env
-            .delete(std::path::Path::new(&table_file_name("db", 4)))
+            .delete(std::path::Path::new(&table_file_name("db", FileNum::of(4))))
             .unwrap();
 
         let mut iter = v.new_concat_iter(Level::of(1));
@@ -1056,7 +1056,7 @@ mod tests {
         use std::io::{Read, Write};
 
         let (v, opt) = make_version();
-        let path = table_file_name("db", 4);
+        let path = table_file_name("db", FileNum::of(4));
         let mut contents = vec![];
         opt.env
             .open_sequential_file(&path)
@@ -1181,7 +1181,7 @@ mod tests {
             let (value, stats) = v.get(key.internal_key()).unwrap();
             assert!(value.is_none());
             let (file, level) = stats.file.expect("seek must be charged");
-            assert_eq!(2, file.num);
+            assert_eq!(2, file.num.get());
             assert_eq!(0, level.as_usize());
         };
         assert_charges_file_2(&v);
@@ -1212,13 +1212,13 @@ mod tests {
         // Overlapped by tables 1 and 2.
         let ol = v.get_overlapping(LookupKey::new(b"aay", 50).internal_key());
         // Check that sorting order is newest-first in L0.
-        assert_eq!(2, ol[Level::ZERO][0].num);
+        assert_eq!(2, ol[Level::ZERO][0].num.get());
         // Check that table from L1 matches.
-        assert_eq!(3, ol[Level::of(1)][0].num);
+        assert_eq!(3, ol[Level::of(1)][0].num.get());
 
         let ol = v.get_overlapping(LookupKey::new(b"cb", 50).internal_key());
-        assert_eq!(3, ol[Level::of(1)][0].num);
-        assert_eq!(6, ol[Level::of(2)][0].num);
+        assert_eq!(3, ol[Level::of(1)][0].num.get());
+        assert_eq!(6, ol[Level::of(2)][0].num.get());
 
         let ol = v.get_overlapping(LookupKey::new(b"x", 50).internal_key());
         Level::all().for_each(|i| {
@@ -1315,8 +1315,8 @@ mod tests {
                 Some(to.internal_key()),
             );
             assert_eq!(r.len(), 2);
-            assert_eq!(r[0].num, 1);
-            assert_eq!(r[1].num, 2);
+            assert_eq!(r[0].num.get(), 1);
+            assert_eq!(r[1].num.get(), 2);
         }
         {
             let from = LookupKey::new("cab".as_bytes(), MAX_SEQUENCE_NUMBER);
@@ -1328,7 +1328,7 @@ mod tests {
                 Some(to.internal_key()),
             );
             assert_eq!(r.len(), 1);
-            assert_eq!(r[0].num, 3);
+            assert_eq!(r[0].num.get(), 3);
         }
         {
             let from = LookupKey::new("cab".as_bytes(), MAX_SEQUENCE_NUMBER);
@@ -1340,9 +1340,9 @@ mod tests {
             );
             // Assert that correct number of files and correct files were returned.
             assert_eq!(r.len(), 3);
-            assert_eq!(r[0].num, 3);
-            assert_eq!(r[1].num, 4);
-            assert_eq!(r[2].num, 5);
+            assert_eq!(r[0].num.get(), 3);
+            assert_eq!(r[1].num.get(), 4);
+            assert_eq!(r[2].num.get(), 5);
         }
         {
             let from = LookupKey::new("hhh".as_bytes(), MAX_SEQUENCE_NUMBER);
@@ -1407,7 +1407,7 @@ mod tests {
         }));
         assert_eq!(f.allowed_seeks.load(AtomicOrdering::SeqCst), 0);
         assert!(v.file_to_compact.is_some());
-        assert_eq!(v.file_to_compact.as_ref().unwrap().0.num, 99);
+        assert_eq!(v.file_to_compact.as_ref().unwrap().0.num.get(), 99);
         assert_eq!(v.file_to_compact.as_ref().unwrap().1, Level::of(1));
     }
 
