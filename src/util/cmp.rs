@@ -18,7 +18,7 @@ pub trait Cmp {
     /// Return the shortest byte string that compares "Greater" to the argument.
     fn find_short_succ(&self, key: &[u8]) -> Vec<u8>;
 
-    /// A unique identifier for a comparator. A comparator wrapper (like InternalKeyCmp) may
+    /// A unique identifier for a comparator. A comparator wrapper (like MemtableKeyCmp) may
     /// return the id of its inner comparator.
     fn id(&self) -> &'static str;
 }
@@ -121,8 +121,9 @@ impl Cmp for InternalKeyCmp {
         key_types::cmp_internal_key(self.0.as_ref(), a, b)
     }
 
+    /// Not the name recorded in the MANIFEST: that is the user comparator's id (`self.0.id()`).
     fn id(&self) -> &'static str {
-        self.0.id()
+        "leveldb.InternalKeyComparator"
     }
 
     fn find_shortest_sep(&self, a: &[u8], b: &[u8]) -> Vec<u8> {
@@ -325,6 +326,14 @@ mod tests {
                 LookupKey::new("abc".as_bytes(), 2).internal_key()
             ),
             LookupKey::new("abc".as_bytes(), 2).internal_key()
+        );
+    }
+
+    #[test]
+    fn test_cmp_internalkeycmp_id() {
+        assert_eq!(
+            InternalKeyCmp(Arc::new(DefaultCmp)).id(),
+            "leveldb.InternalKeyComparator"
         );
     }
 

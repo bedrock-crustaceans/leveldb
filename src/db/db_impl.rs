@@ -3222,6 +3222,30 @@ mod tests {
     }
 
     #[test]
+    fn test_db_impl_manifest_records_user_comparator_name() {
+        // The MANIFEST must carry the user comparator's name, as C++ LevelDB writes and checks
+        // it; the internal key comparator's name would make the DB unopenable there.
+        for reuse_manifest in [true, false] {
+            let mut opt = options::for_test();
+            opt.reuse_manifest = reuse_manifest;
+            let env = opt.env.clone();
+            let dbname = Path::new("manifest_cmp_name");
+            drop(DB::open(dbname, opt).unwrap());
+
+            let current = read_current_file(env.as_ref(), dbname).unwrap();
+            let manifest = dbname.join(current.trim_end());
+            let mut reader = LogReader::new(env.open_sequential_file(&manifest).unwrap(), true);
+            let mut names = vec![];
+            let mut record = vec![];
+            while reader.read(&mut record).unwrap() > 0 {
+                let edit = VersionEdit::decode_from(&record).unwrap();
+                names.extend(edit.comparator_name().map(str::to_string));
+            }
+            assert_eq!(names, ["leveldb.BytewiseComparator"], "{manifest:?}");
+        }
+    }
+
+    #[test]
     fn test_db_impl_init() {
         // A sanity check for recovery and basic persistence.
         let opt = options::for_test();
