@@ -5,8 +5,8 @@ use std::io;
 use std::result;
 
 /// StatusCode describes various failure modes of database operations.
-#[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum StatusCode {
     OK,
 
@@ -22,8 +22,6 @@ pub enum StatusCode {
     PermissionDenied,
     AsyncError,
     Unknown,
-    #[cfg(feature = "fs")]
-    Errno(errno::Errno),
 }
 
 /// Status encapsulates a `StatusCode` and an error message. It can be displayed, and also
@@ -71,8 +69,24 @@ impl Status {
     }
 }
 
-/// LevelDB's result type
-pub type Result<T> = result::Result<T, Status>;
+/// LevelDB's result type.
+///
+/// The error type defaults to [`Status`] but can be overridden, so a glob import of this crate
+/// does not break uses of the prelude's two-parameter `Result`:
+///
+/// ```
+/// use rusty_leveldb::*;
+///
+/// fn parse(s: &str) -> Result<u32, std::num::ParseIntError> {
+///     s.parse()
+/// }
+/// fn open() -> Result<()> {
+///     Ok(())
+/// }
+/// # parse("1").unwrap();
+/// # open().unwrap();
+/// ```
+pub type Result<T, E = Status> = result::Result<T, E>;
 
 /// err returns a new Status wrapped in a Result.
 pub fn err<T>(code: StatusCode, msg: &str) -> Result<T> {

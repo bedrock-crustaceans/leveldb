@@ -275,11 +275,11 @@ impl Env for PosixDiskEnv {
                         "lock on database is already held by different process",
                     ));
                 }
-                Err(_) => {
+                Err(e) => {
                     LOCKED_FILES.lock().remove(&key);
                     return Err(Status::new(
-                        StatusCode::Errno(errno::errno()),
-                        &format!("unknown lock error on file {:?} (file {})", f, p.display()),
+                        StatusCode::IOError,
+                        &format!("lock: {}: {}", e, p.display()),
                     ));
                 }
                 _ => (),

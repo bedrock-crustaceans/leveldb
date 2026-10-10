@@ -22,7 +22,6 @@ parking_lot = "0.12"
 rand = "0.8.5"
 snap = "1.0"
 
-errno = { optional = true, version = "0.2" }
 fs2 = { optional = true, version = "0.4.3" }
 zstd = { optional = true, version = "0.13" }
 
@@ -37,7 +36,7 @@ async = ["asyncdb-tokio"]
 asyncdb-tokio = ["tokio"]
 asyncdb-async-std = ["async-std"]
 asyncdb-agnostic = ["async-channel"]
-fs = ["errno", "fs2"]
+fs = ["fs2"]
 zstd = ["dep:zstd"]
 
 [dev-dependencies]
