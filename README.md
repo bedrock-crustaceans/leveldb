@@ -28,8 +28,8 @@ assert_eq!(db.get(b"Hello").as_deref(), Some(&b"World"[..]));
 db.close().unwrap();
 ```
 
-* `get` returns `None` for a failed read as well as a missing key; `get_into`
-  and `get_at` (at a snapshot) return the error.
+* `get` returns `None` for a failed read as well as a missing key; `try_get`,
+  `get_into` and `get_at` (at a snapshot) return the error.
 * `close` flushes the memtable and releases the database lock. Dropping the
   handle releases the lock too, leaving unflushed writes in the log for the
   next open.

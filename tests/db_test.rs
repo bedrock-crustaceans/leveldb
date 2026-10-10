@@ -294,6 +294,18 @@ fn get_into_clears_buffer_on_miss() {
     assert!(buf.is_empty());
 }
 
+// Not in C++: `try_get` is `get` with read errors reported (see
+// `reopen_with_different_compressor_reads_existing_tables` for the error case).
+#[test]
+fn try_get_found_and_missing() {
+    let h = Harness::new("dbt_try_get");
+    h.put(b"foo", b"v1");
+    assert_eq!(h.db().try_get(b"foo"), Ok(Some(b"v1".to_vec())));
+    assert_eq!(h.db().try_get(b"missing"), Ok(None));
+    h.delete(b"foo");
+    assert_eq!(h.db().try_get(b"foo"), Ok(None));
+}
+
 #[test]
 fn get_from_immutable_layer() {
     let h = Harness::with_opts("dbt_get_imm", |o| Options {
@@ -1072,6 +1084,8 @@ fn reopen_with_different_compressor_reads_existing_tables() {
     let mut buf = b"stale".to_vec();
     assert!(db.get_into(b"key", &mut buf).is_err());
     assert!(buf.is_empty());
+    assert!(db.try_get(b"key").is_err());
+    assert_eq!(db.get(b"key"), None);
     drop(db);
 
     let db = DB::open(

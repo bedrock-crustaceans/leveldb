@@ -1383,9 +1383,9 @@ impl DBInner {
         self.do_get(snapshot.sequence(), key, &mem, &imm, &current)
     }
 
-    /// get reads the latest value for `key`. A read error (e.g. a corrupt block) is reported as
-    /// `None`, like a missing key; `get_into` and `get_at` return it instead.
-    pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+    /// try_get reads the latest value for `key`. It returns Ok(None) if the key is not present,
+    /// and Err(_) if the read failed (e.g. on a corrupt block).
+    pub fn try_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let (seq, mem, imm, current) = {
             let core = self.core.lock();
             // last_seq is read under the core lock so it is consistent with the captured mem/imm.
@@ -1394,7 +1394,14 @@ impl DBInner {
             (seq, mem, imm, current)
         };
         self.do_get(seq, key, &mem, &imm, &current)
-            .unwrap_or_default()
+    }
+
+    /// get reads the latest value for `key`. It is a lossy convenience over `try_get`: a read
+    /// error (e.g. a corrupt block) is reported as `None`, like a missing key. Use `try_get`,
+    /// `get_into` or `get_at` to tell the two apart.
+    #[must_use]
+    pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.try_get(key).unwrap_or_default()
     }
 
     /// get_into reads the value for a given key into the provided buffer, returning Ok(true) if

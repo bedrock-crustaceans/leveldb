@@ -99,15 +99,13 @@ impl AsyncDB {
         self.offload(move || db.flush()).await?
     }
 
+    /// Reads the latest value for `key`; see [`DB::try_get`]. A read error is returned, not
+    /// reported as `None`.
+    ///
+    /// [`DB::try_get`]: crate::DBInner::try_get
     pub async fn get(&self, key: Vec<u8>) -> Result<Option<Vec<u8>>> {
         let db = self.db_handle();
-        // Read against a current-state snapshot with get_at() so that read errors are surfaced to
-        // the caller instead of being collapsed into `None` (as the infallible `DB::get()` would).
-        self.offload(move || {
-            let ss = db.get_snapshot();
-            db.get_at(&ss, &key)
-        })
-        .await?
+        self.offload(move || db.try_get(&key)).await?
     }
 
     pub async fn get_at(&self, snapshot: SnapshotRef, key: Vec<u8>) -> Result<Option<Vec<u8>>> {

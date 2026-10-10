@@ -31,7 +31,8 @@
 //! # Reads and errors
 //!
 //! [`DB::get`] returns `None` both for a missing key and for a failed read (e.g. a corrupt
-//! block). [`DB::get_into`] and [`DB::get_at`] return a `Result` that tells the two apart.
+//! block). [`DB::try_get`], [`DB::get_into`] and [`DB::get_at`] return a `Result` that tells the
+//! two apart.
 //! Likewise, a [`DBIterator`] that hits a read error stops as if at the end: check
 //! [`LdbIterator::status`], or iterate with [`DBIterator::try_next`].
 //!
@@ -72,6 +73,7 @@
 //! ```
 //!
 //! [`DB::get`]: DBInner::get
+//! [`DB::try_get`]: DBInner::try_get
 //! [`DB::get_into`]: DBInner::get_into
 //! [`DB::get_at`]: DBInner::get_at
 //! [`DB::maybe_compact`]: DBInner::maybe_compact
