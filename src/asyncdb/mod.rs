@@ -1,35 +1,41 @@
 //! Shared, runtime-independent core of the asynchronous database API.
 //!
-//! Since the thread-safety rewrite, `AsyncDB` is no longer an actor: there is no database thread,
-//! no request/response enum, and no server loop. The underlying [`DB`] is fully `Send + Sync` and
-//! exposes `&self` methods (`get`/`put`/`write`/`flush`/`compact_range`/`get_snapshot`/`new_iter`,
-//! ...) that already support concurrent readers AND writers, with compaction on its own background
-//! thread. `AsyncDB` is therefore just a thin `Clone` wrapper that runs each blocking DB operation
-//! on the active runtime's blocking-offload primitive (see the per-backend files).
+//! `AsyncDB` is not an actor: there is no database thread, no request/response enum, and no server
+//! loop. The underlying [`DB`] is fully `Send + Sync` and its `&self` methods already support
+//! concurrent readers AND writers, with compaction on its own background thread. `AsyncDB` is
+//! therefore just a thin `Clone` wrapper that runs each blocking DB operation on the active
+//! runtime's blocking-offload primitive.
 //!
 //! Because `DB: Send + Sync`, offloaded operations run IN PARALLEL across the blocking pool: two
-//! concurrent async `get`s can execute on two different pool threads at the same time, so the
-//! single-thread serialization of the old actor is gone. Only the WAL append phase of writes is
-//! internally serialized by the DB's own writer queue (group commit).
+//! concurrent async `get`s can execute on two different pool threads at the same time. Only the WAL
+//! append phase of writes is internally serialized by the DB's own writer queue (group commit).
 //!
-//! This module holds the parts that do not depend on any particular runtime: the `AsyncDB` method
-//! bodies (expressed in terms of the per-backend `offload`/`db_handle` primitives), the `AsyncIter`
-//! cursor, and the `SnapshotRef` handle. Each per-backend file (`asyncdb_tokio`, `asyncdb_async_std`,
-//! `asyncdb_agnostic`) provides only the `AsyncDB` struct definition, its constructor, its
-//! blocking-offload primitive, and its `Drop`.
+//! This module holds everything that does not depend on any particular runtime: the `AsyncDB`
+//! handle, its methods and the `AsyncIter` cursor. Each per-backend file (`tokio`, `async_std`,
+//! `agnostic`) provides only a `Backend` type with the blocking-offload primitive.
 
 #[cfg(feature = "asyncdb-tokio")]
 pub(crate) mod tokio;
+#[cfg(feature = "asyncdb-tokio")]
+use self::tokio::Backend;
 
 #[cfg(feature = "asyncdb-async-std")]
 pub(crate) mod async_std;
+#[cfg(feature = "asyncdb-async-std")]
+use self::async_std::Backend;
 
 #[cfg(feature = "asyncdb-agnostic")]
 pub(crate) mod agnostic;
+#[cfg(feature = "asyncdb-agnostic")]
+use self::agnostic::Backend;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use crate::db::db_iter::DBIterator;
 use crate::db::snapshot::Snapshot;
-use crate::{AsyncDB, Result, Status, StatusCode, WriteBatch};
+use crate::{Options, Result, Status, StatusCode, WriteBatch, DB};
 
 /// Build an `AsyncError` status with the given message.
 pub(crate) fn async_err(msg: impl Into<String>) -> Status {
@@ -52,17 +58,110 @@ fn assert_send<T: Send>() {}
 fn _static_assertions() {
     assert_send::<DBIterator>();
     assert_send::<Snapshot>();
-    assert_send::<crate::DB>();
-    assert_send::<SnapshotRef>();
+    assert_send::<DB>();
 }
 
-/// A snapshot handle usable with `AsyncDB::get_at`. It owns a real database [`Snapshot`] (an RAII
-/// handle registered in the DB's snapshot list); the snapshot stays pinned until every clone of
-/// this `SnapshotRef` is dropped. Cloning is cheap (it shares the underlying snapshot).
+/// `AsyncDB` makes it easy to use LevelDB from async code.
+///
+/// It is a thin, cheaply-`Clone`able wrapper around a fully thread-safe [`DB`] shared via `Arc`.
+#[cfg_attr(
+    feature = "asyncdb-tokio",
+    doc = "Each method offloads its (blocking) database operation to \
+           `tokio::task::spawn_blocking`, so operations run on tokio's blocking-thread pool."
+)]
+#[cfg_attr(
+    feature = "asyncdb-async-std",
+    doc = "Each method offloads its (blocking) database operation to \
+           `async_std::task::spawn_blocking`, so operations run on async-std's blocking-thread \
+           pool."
+)]
+#[cfg_attr(
+    feature = "asyncdb-agnostic",
+    doc = "It works under ANY async runtime (tokio, async-std, or the smol/async-executor/\
+           futures-lite family that bevy uses): each method offloads its (blocking) database \
+           operation to a small internal pool of plain threads, and every future it returns can \
+           be awaited from any executor."
+)]
+/// Because `DB: Send + Sync`, independent operations — reads especially — execute IN PARALLEL
+/// across that pool; there is no single database thread serializing them (only the DB's internal
+/// writer queue serializes the WAL append phase of writes). The methods follow the [`DB`] API
+/// closely; iteration is available via [`new_iter`](AsyncDB::new_iter), which returns an
+/// [`AsyncIter`] cursor.
 #[derive(Clone)]
-pub struct SnapshotRef(pub(crate) Snapshot);
+pub struct AsyncDB {
+    // `Option` only so `Drop` can move the `Arc` out; always `Some` during normal use.
+    db: Option<Arc<DB>>,
+    backend: Backend,
+}
+
+impl Drop for AsyncDB {
+    // Dropping a non-last clone is just a cheap `Arc` decrement (handled below). Dropping the
+    // LAST handle across all clones hands the blocking teardown (WAL buffer flush, lock release,
+    // background compaction thread join) off to a detached `std::thread` so `Drop` itself never
+    // blocks the async executor. This is best-effort: the lock is released only once that thread
+    // runs, and if the process exits immediately afterwards the teardown may not run to completion.
+    // Await `close()` beforehand to have the data durable and the lock released before the drop.
+    fn drop(&mut self) {
+        if let Some(db) = self.db.take() {
+            // `Arc::try_unwrap` (rather than a `strong_count() == 1` check followed by a separate
+            // drop) is required for correctness: if two clones are dropped concurrently, a
+            // check-then-drop race could let both threads observe `strong_count() == 2` and both
+            // take the "not last" path, in which case whichever of the two ordinary `Arc` drops
+            // actually performs the final decrement would run the blocking `DB::Drop` inline on its
+            // own thread (possibly the async executor). `try_unwrap` atomically combines the
+            // "am I last" check with the extraction, so exactly one of the racing drops succeeds.
+            match Arc::try_unwrap(db) {
+                Ok(db) => {
+                    std::thread::spawn(move || drop(db));
+                }
+                Err(_still_shared) => {
+                    // Other handles remain; dropping the `Arc` here is just a cheap decrement.
+                }
+            }
+        }
+    }
+}
 
 impl AsyncDB {
+    /// Opens or creates a database, like [`DB::open`], blocking the calling thread while it
+    /// recovers. In async code prefer [`open`](AsyncDB::open), which does that on the blocking
+    /// pool.
+    pub fn new<P: AsRef<Path>>(name: P, opts: Options) -> Result<AsyncDB> {
+        let db = DB::open(name, opts)?;
+        Ok(AsyncDB {
+            db: Some(Arc::new(db)),
+            backend: Backend::new(),
+        })
+    }
+
+    /// Opens or creates a database, like [`DB::open`], running the open (which recovers the
+    /// write-ahead log and may compact) on the blocking pool.
+    pub async fn open<P: AsRef<Path>>(name: P, opts: Options) -> Result<AsyncDB> {
+        let backend = Backend::new();
+        let name = name.as_ref().to_path_buf();
+        let db = backend.offload(move || DB::open(name, opts)).await??;
+        Ok(AsyncDB {
+            db: Some(Arc::new(db)),
+            backend,
+        })
+    }
+
+    /// Clone the shared DB handle for use inside an offloaded closure.
+    fn db_handle(&self) -> Arc<DB> {
+        self.db.as_ref().expect("AsyncDB used after drop").clone()
+    }
+
+    /// Runs a blocking database operation on the backend's blocking pool. Returns `Err` only if
+    /// the offload machinery itself fails; the operation's own `Result` is the `T` returned on
+    /// success.
+    pub(crate) async fn offload<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.backend.offload(f).await
+    }
+
     /// Close the database: run [`DB::close`] on the blocking pool and wait for it. Once the returned
     /// future resolves, every write acknowledged before the call is durable and the database lock
     /// is released, so the same path can be opened again right away, even while `AsyncDB` clones
@@ -72,28 +171,30 @@ impl AsyncDB {
     /// Dropping the last handle without calling `close()` also closes the database, but on a
     /// detached thread: the lock may still be held for a moment after the drop, and the teardown
     /// may not finish at all if the process exits first.
-    ///
-    /// [`DB::close`]: crate::DB::close
     pub async fn close(&self) -> Result<()> {
         let db = self.db_handle();
         self.offload(move || db.close()).await?
     }
 
+    /// See [`DB::put`].
     pub async fn put(&self, key: Vec<u8>, val: Vec<u8>) -> Result<()> {
         let db = self.db_handle();
         self.offload(move || db.put(&key, &val)).await?
     }
 
+    /// See [`DB::delete`].
     pub async fn delete(&self, key: Vec<u8>) -> Result<()> {
         let db = self.db_handle();
         self.offload(move || db.delete(&key)).await?
     }
 
+    /// See [`DB::write`].
     pub async fn write(&self, batch: WriteBatch, sync: bool) -> Result<()> {
         let db = self.db_handle();
         self.offload(move || db.write(batch, sync)).await?
     }
 
+    /// See [`DB::flush`].
     pub async fn flush(&self) -> Result<()> {
         let db = self.db_handle();
         self.offload(move || db.flush()).await?
@@ -101,43 +202,37 @@ impl AsyncDB {
 
     /// Reads the latest value for `key`; see [`DB::try_get`]. A read error is returned, not
     /// reported as `None`.
-    ///
-    /// [`DB::try_get`]: crate::DB::try_get
     pub async fn get(&self, key: Vec<u8>) -> Result<Option<Vec<u8>>> {
         let db = self.db_handle();
         self.offload(move || db.try_get(&key)).await?
     }
 
-    pub async fn get_at(&self, snapshot: SnapshotRef, key: Vec<u8>) -> Result<Option<Vec<u8>>> {
+    /// See [`DB::get_at`]. A snapshot taken from another database handle is rejected with
+    /// `InvalidArgument`.
+    pub async fn get_at(&self, snapshot: &Snapshot, key: Vec<u8>) -> Result<Option<Vec<u8>>> {
         let db = self.db_handle();
-        // Move the snapshot into the closure so its lifetime is pinned for the read; it is dropped
-        // back on the pool thread afterwards (or returned to the caller via the SnapshotRef clone).
-        self.offload(move || db.get_at(&snapshot.0, &key)).await?
+        // The clone keeps the snapshot pinned while the read runs on the pool, even if the
+        // caller's future is dropped.
+        let snapshot = snapshot.clone();
+        self.offload(move || db.get_at(&snapshot, &key)).await?
     }
 
-    pub async fn get_snapshot(&self) -> Result<SnapshotRef> {
+    /// See [`DB::get_snapshot`].
+    pub async fn get_snapshot(&self) -> Result<Snapshot> {
         let db = self.db_handle();
-        let ss = self.offload(move || db.get_snapshot()).await?;
-        Ok(SnapshotRef(ss))
+        self.offload(move || db.get_snapshot()).await
     }
 
-    /// Release a snapshot. Snapshots are RAII handles that unregister themselves when the last
-    /// clone is dropped, so this is equivalent to `drop(snapshot)`; it is kept for API
-    /// compatibility. After the last clone is gone the snapshot is no longer usable.
-    pub async fn drop_snapshot(&self, snapshot: SnapshotRef) -> Result<()> {
-        drop(snapshot);
-        Ok(())
-    }
-
-    /// See [`DB::compact_range`]: a `None` bound leaves that end of the range unbounded.
-    pub async fn compact_range(&self, from: Option<Vec<u8>>, to: Option<Vec<u8>>) -> Result<()> {
+    /// See [`DB::get_property`].
+    pub async fn get_property(&self, name: &str) -> Result<Option<String>> {
         let db = self.db_handle();
-        self.offload(move || db.compact_range(from.as_deref(), to.as_deref()))
-            .await?
+        let name = name.to_owned();
+        self.offload(move || db.get_property(&name)).await
     }
 
     /// Returns the approximate number of bytes of file system space used by keys in each of the
-    /// given ranges. Each range is a `(start_key, limit_key)` pair.
+    /// given ranges. Each range is a `(start_key, limit_key)` pair. See
+    /// [`DB::get_approximate_sizes`].
     pub async fn get_approximate_sizes(&self, ranges: Vec<(Vec<u8>, Vec<u8>)>) -> Result<Vec<u64>> {
         let db = self.db_handle();
         self.offload(move || {
@@ -150,19 +245,51 @@ impl AsyncDB {
         .await
     }
 
+    /// See [`DB::compact_range`]: a `None` bound leaves that end of the range unbounded.
+    pub async fn compact_range(&self, from: Option<Vec<u8>>, to: Option<Vec<u8>>) -> Result<()> {
+        let db = self.db_handle();
+        self.offload(move || db.compact_range(from.as_deref(), to.as_deref()))
+            .await?
+    }
+
+    /// See [`DB::maybe_compact`].
+    pub async fn maybe_compact(&self) -> Result<()> {
+        let db = self.db_handle();
+        self.offload(move || db.maybe_compact()).await?
+    }
+
+    /// See [`DB::compact_step`]. The work runs on the blocking pool, so the budget bounds how long
+    /// a pool thread is busy, not how long the returned future takes to resolve.
+    pub async fn compact_step(&self, budget: Duration) -> Result<bool> {
+        let db = self.db_handle();
+        self.offload(move || db.compact_step(budget)).await?
+    }
+
     /// Create a new async iterator over the current state of the database. The returned `AsyncIter`
     /// yields key/value pairs in order via its `next()` method. The iterator is backed by a snapshot
     /// taken at creation time, so it is not affected by writes happening after creation.
     pub async fn new_iter(&self) -> Result<AsyncIter> {
         let db = self.db_handle();
         let iter = self.offload(move || db.new_iter()).await??;
-        Ok(AsyncIter {
+        Ok(self.async_iter(iter))
+    }
+
+    /// Create a new async iterator over the database as of `snapshot`; see [`DB::new_iter_at`].
+    pub async fn new_iter_at(&self, snapshot: &Snapshot) -> Result<AsyncIter> {
+        let db = self.db_handle();
+        let snapshot = snapshot.clone();
+        let iter = self.offload(move || db.new_iter_at(&snapshot)).await??;
+        Ok(self.async_iter(iter))
+    }
+
+    fn async_iter(&self, iter: DBIterator) -> AsyncIter {
+        AsyncIter {
             db: self.clone(),
             iter: Some(iter),
             buf: std::collections::VecDeque::new(),
             exhausted: false,
             end: Ok(()),
-        })
+        }
     }
 }
 

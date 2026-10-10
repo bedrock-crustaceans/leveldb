@@ -2,7 +2,9 @@ use rusty_leveldb::{AsyncDB, Options};
 
 #[async_std::main]
 async fn main() {
-    let adb = AsyncDB::new("testdb", Options::default()).unwrap();
+    let adb = AsyncDB::open("testdb", Options::default())
+        .await
+        .expect("open()");
 
     adb.put("Hello".as_bytes().to_owned(), "World".as_bytes().to_owned())
         .await
@@ -18,13 +20,11 @@ async fn main() {
         .expect("delete()");
 
     // A snapshot allows us to travel back in time before the deletion.
-    let r2 = adb
-        .get_at(snapshot.clone(), "Hello".as_bytes().to_owned())
-        .await;
+    let r2 = adb.get_at(&snapshot, "Hello".as_bytes().to_owned()).await;
     assert_eq!(r2, Ok(Some("World".as_bytes().to_owned())));
 
-    // Snapshots are RAII handles: releasing the last clone unpins the snapshot state.
-    adb.drop_snapshot(snapshot).await.expect("drop_snapshot()");
+    // Snapshots are RAII handles: dropping the last clone releases the snapshot.
+    drop(snapshot);
 
     // Without the snapshot, the deletion is visible.
     let r3 = adb.get("Hello".as_bytes().to_owned()).await;

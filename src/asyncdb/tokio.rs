@@ -1,38 +1,15 @@
-use std::path::Path;
-use std::sync::Arc;
-
 use tokio::task::spawn_blocking;
 
 use crate::asyncdb::async_err;
-use crate::{Options, Result, DB};
+use crate::Result;
 
-/// `AsyncDB` makes it easy to use LevelDB from a tokio runtime.
-///
-/// It is a thin, cheaply-`Clone`able wrapper around a fully thread-safe [`DB`] shared via `Arc`.
-/// Each method offloads its (blocking) database operation to `tokio::task::spawn_blocking`, so
-/// operations run on tokio's blocking-thread pool. Because `DB: Send + Sync`, independent
-/// operations — reads especially — execute IN PARALLEL across that pool; there is no single
-/// database thread serializing them (only the DB's internal writer queue serializes the WAL append
-/// phase of writes). The methods follow the main `DB` API closely; iteration is available via
-/// `new_iter()`, which returns an `AsyncIter` cursor.
+/// Offloads blocking database operations to tokio's blocking-thread pool.
 #[derive(Clone)]
-pub struct AsyncDB {
-    // `Option` only so `Drop` can move the `Arc` out; always `Some` during normal use.
-    db: Option<Arc<DB>>,
-}
+pub(crate) struct Backend;
 
-impl AsyncDB {
-    /// Create a new or open an existing database.
-    pub fn new<P: AsRef<Path>>(name: P, opts: Options) -> Result<AsyncDB> {
-        let db = DB::open(name, opts)?;
-        Ok(AsyncDB {
-            db: Some(Arc::new(db)),
-        })
-    }
-
-    /// Clone the shared DB handle for use inside an offloaded closure.
-    pub(crate) fn db_handle(&self) -> Arc<DB> {
-        self.db.as_ref().expect("AsyncDB used after drop").clone()
+impl Backend {
+    pub(crate) fn new() -> Backend {
+        Backend
     }
 
     /// Run a blocking database operation on tokio's blocking-thread pool. Returns `Err` only if the
@@ -49,39 +26,11 @@ impl AsyncDB {
     }
 }
 
-impl Drop for AsyncDB {
-    // Dropping a non-last clone is just a cheap `Arc` decrement (handled below). Dropping the
-    // LAST handle across all clones hands the blocking teardown (WAL buffer flush, lock release,
-    // background compaction thread join) off to a detached `std::thread` so `Drop` itself never
-    // blocks the async executor. This is best-effort: the lock is released only once that thread
-    // runs, and if the process exits immediately afterwards the teardown may not run to completion.
-    // Await `close()` beforehand to have the data durable and the lock released before the drop.
-    fn drop(&mut self) {
-        if let Some(db) = self.db.take() {
-            // `Arc::try_unwrap` (rather than a `strong_count() == 1` check followed by a separate
-            // drop) is required for correctness: if two clones are dropped concurrently, a
-            // check-then-drop race could let both threads observe `strong_count() == 2` and both
-            // take the "not last" path, in which case whichever of the two ordinary `Arc` drops
-            // actually performs the final decrement would run the blocking `DB::Drop` inline on its
-            // own thread (possibly the async executor). `try_unwrap` atomically combines the
-            // "am I last" check with the extraction, so exactly one of the racing drops succeeds.
-            match Arc::try_unwrap(db) {
-                Ok(db) => {
-                    std::thread::spawn(move || std::mem::drop(db));
-                }
-                Err(_still_shared) => {
-                    // Other handles remain; dropping the `Arc` here is just a cheap decrement.
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::options;
+    use crate::{options, AsyncDB, DB};
     use std::future::Future;
+    use std::path::Path;
 
     fn new_db() -> AsyncDB {
         AsyncDB::new("testdb", options::in_memory()).unwrap()
@@ -113,11 +62,81 @@ mod tests {
             let b = AsyncDB::new("b", options::in_memory()).unwrap();
             a.put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
             let foreign = b.get_snapshot().await.unwrap();
-            let e = a.get_at(foreign.clone(), b"k".to_vec()).await.unwrap_err();
+            let e = a.get_at(&foreign, b"k".to_vec()).await.unwrap_err();
             assert_eq!(e.code, crate::StatusCode::InvalidArgument, "{e}");
-            assert_eq!(b.get_at(foreign, b"k".to_vec()).await, Ok(None));
+            assert_eq!(b.get_at(&foreign, b"k".to_vec()).await, Ok(None));
             a.close().await.unwrap();
             b.close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn test_snapshot_reads() {
+        block_on(async {
+            let db = AsyncDB::open("snapshots", options::in_memory())
+                .await
+                .unwrap();
+            db.put(b"k".to_vec(), b"old".to_vec()).await.unwrap();
+            let snapshot = db.get_snapshot().await.unwrap();
+            db.put(b"k".to_vec(), b"new".to_vec()).await.unwrap();
+            db.put(b"later".to_vec(), b"x".to_vec()).await.unwrap();
+
+            assert_eq!(
+                db.get_at(&snapshot, b"k".to_vec()).await,
+                Ok(Some(b"old".to_vec()))
+            );
+            let mut iter = db.new_iter_at(&snapshot).await.unwrap();
+            assert_eq!(
+                iter.next().await.unwrap(),
+                Some((b"k".to_vec(), b"old".to_vec()))
+            );
+            assert_eq!(iter.next().await.unwrap(), None);
+            assert_eq!(db.get(b"k".to_vec()).await, Ok(Some(b"new".to_vec())));
+            drop(iter);
+            db.close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn test_properties_and_manual_compaction() {
+        block_on(async {
+            let opt = crate::Options {
+                compaction_mode: crate::CompactionMode::Manual,
+                ..options::in_memory()
+            };
+            let db = AsyncDB::open("manual", opt).await.unwrap();
+            for i in 0..3u8 {
+                db.put(vec![i], vec![i]).await.unwrap();
+                db.flush().await.unwrap();
+            }
+            let mut files = 0;
+            for level in 0..7 {
+                let property = format!("leveldb.num-files-at-level{level}");
+                let n = db.get_property(&property).await.unwrap().unwrap();
+                files += n.parse::<usize>().unwrap();
+            }
+            assert_eq!(files, 3);
+            assert_eq!(db.get_property("leveldb.nonexistent").await, Ok(None));
+
+            while db
+                .compact_step(std::time::Duration::from_millis(1))
+                .await
+                .unwrap()
+            {}
+            db.maybe_compact().await.unwrap();
+            assert_eq!(db.get(vec![1]).await, Ok(Some(vec![1])));
+            db.close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn test_open_reports_errors() {
+        block_on(async {
+            let opt = crate::Options {
+                create_if_missing: false,
+                ..options::in_memory()
+            };
+            assert!(AsyncDB::open("missing", opt).await.is_err());
         });
     }
 

@@ -85,9 +85,9 @@ extern crate snap;
 #[macro_use]
 extern crate time_test;
 
-// Exactly one async backend may be active at a time: the shared `asyncdb` module refers to the
-// per-backend `AsyncDB` type (with its `offload`/`db_handle` primitives) by unqualified path, so
-// two backends would produce conflicting definitions. Fail with a clear message rather than a
+// Exactly one async backend may be active at a time: the shared `asyncdb` module imports the
+// per-backend `Backend` type (with its `offload` primitive) by unqualified name, so two backends
+// would produce conflicting definitions. Fail with a clear message rather than a
 // cryptic error. Cargo unifies features across a build, so this also applies to two crates in one
 // dependency graph (or workspace) that each pick a different backend.
 #[cfg(any(
@@ -111,7 +111,7 @@ mod asyncdb;
     feature = "asyncdb-async-std",
     feature = "asyncdb-agnostic"
 ))]
-pub use asyncdb::{AsyncIter, SnapshotRef};
+pub use asyncdb::{AsyncDB, AsyncIter};
 
 /// Compiles and runs the README's examples as doctests.
 #[cfg(doctest)]
@@ -129,12 +129,6 @@ pub mod env;
 pub use db::infolog;
 pub use util::compressor;
 
-#[cfg(feature = "asyncdb-agnostic")]
-pub use asyncdb::agnostic::AsyncDB;
-#[cfg(feature = "asyncdb-async-std")]
-pub use asyncdb::async_std::AsyncDB;
-#[cfg(feature = "asyncdb-tokio")]
-pub use asyncdb::tokio::AsyncDB;
 pub use db::db_impl::{destroy_db, repair_db, DB};
 pub use db::db_iter::DBIterator;
 pub use db::snapshot::Snapshot;

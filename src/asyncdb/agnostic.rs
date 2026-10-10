@@ -1,9 +1,8 @@
-use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::asyncdb::async_err;
-use crate::{Options, Result, DB};
+use crate::Result;
 
 /// A unit of work for the blocking pool: a boxed closure run on a pool thread. The closure itself
 /// captures the response channel, so the pool needs no knowledge of result types.
@@ -130,37 +129,23 @@ impl BlockingPool {
     }
 }
 
-/// `AsyncDB` makes it easy to use LevelDB under ANY async runtime (tokio, async-std, or the
-/// smol/async-executor/futures-lite family that bevy uses).
+/// Offloads blocking database operations to a tiny internal pool of plain `std::thread`s fed
+/// through an `async-channel` work queue. Every future it produces (submission and completion
+/// alike) is executor-agnostic, so it can be awaited from any executor.
 ///
-/// This backend depends on no specific runtime: it is a thin, cheaply-`Clone`able wrapper around a
-/// fully thread-safe [`DB`] shared via `Arc`, plus a tiny internal blocking pool of plain
-/// `std::thread`s fed through an `async-channel` work queue. Every future it produces (submission
-/// and completion alike) is executor-agnostic, so it can be awaited from any executor. Because
-/// `DB: Send + Sync`, independent operations — reads especially — execute IN PARALLEL across the
-/// pool; there is no single database thread serializing them (only the DB's internal writer queue
-/// serializes the WAL append phase of writes). The methods follow the main `DB` API closely;
-/// iteration is available via `new_iter()`, which returns an `AsyncIter` cursor.
+/// Clones share the pool. It shuts down automatically once the last `AsyncDB` handle (and so the
+/// last clone) is dropped: the job channel closes and workers exit on their own (see
+/// `BlockingPool`).
 #[derive(Clone)]
-pub struct AsyncDB {
-    // `Option` only so `Drop` can move the `Arc` out; always `Some` during normal use.
-    db: Option<Arc<DB>>,
+pub(crate) struct Backend {
     pool: Arc<BlockingPool>,
 }
 
-impl AsyncDB {
-    /// Create a new or open an existing database.
-    pub fn new<P: AsRef<Path>>(name: P, opts: Options) -> Result<AsyncDB> {
-        let db = DB::open(name, opts)?;
-        Ok(AsyncDB {
-            db: Some(Arc::new(db)),
+impl Backend {
+    pub(crate) fn new() -> Backend {
+        Backend {
             pool: Arc::new(BlockingPool::new()),
-        })
-    }
-
-    /// Clone the shared DB handle for use inside an offloaded closure.
-    pub(crate) fn db_handle(&self) -> Arc<DB> {
-        self.db.as_ref().expect("AsyncDB used after drop").clone()
+        }
     }
 
     /// Run a blocking database operation on the internal blocking pool. The result is delivered
@@ -184,41 +169,10 @@ impl AsyncDB {
     }
 }
 
-impl Drop for AsyncDB {
-    // Dropping a non-last clone is just a cheap `Arc` decrement (handled below). Dropping the
-    // LAST handle across all clones hands the blocking teardown (WAL buffer flush, lock release,
-    // background compaction thread join) off to a detached `std::thread` so `Drop` itself never
-    // blocks the async executor. This is best-effort: the lock is released only once that thread
-    // runs, and if the process exits immediately afterwards the teardown may not run to completion.
-    // Await `close()` beforehand to have the data durable and the lock released before the drop.
-    // The pool itself shuts down automatically once the last handle drops its
-    // `Arc<BlockingPool>`: the job channel closes and workers exit on their own (see
-    // `BlockingPool`'s doc comment).
-    fn drop(&mut self) {
-        if let Some(db) = self.db.take() {
-            // `Arc::try_unwrap` (rather than a `strong_count() == 1` check followed by a separate
-            // drop) is required for correctness: if two clones are dropped concurrently, a
-            // check-then-drop race could let both threads observe `strong_count() == 2` and both
-            // take the "not last" path, in which case whichever of the two ordinary `Arc` drops
-            // actually performs the final decrement would run the blocking `DB::Drop` inline on its
-            // own thread (possibly the async executor). `try_unwrap` atomically combines the
-            // "am I last" check with the extraction, so exactly one of the racing drops succeeds.
-            match Arc::try_unwrap(db) {
-                Ok(db) => {
-                    std::thread::spawn(move || drop(db));
-                }
-                Err(_still_shared) => {
-                    // Other handles remain; dropping the `Arc` here is just a cheap decrement.
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::options;
+    use crate::{options, AsyncDB};
     // A minimal, runtime-agnostic executor from the smol/futures-lite family (the same stack that
     // bevy is built on). Using it here proves the agnostic backend's futures run without tokio or
     // async-std, which is the bevy-compatibility guarantee.
@@ -226,6 +180,31 @@ mod tests {
 
     fn new_db() -> AsyncDB {
         AsyncDB::new("testdb", options::in_memory()).unwrap()
+    }
+
+    #[test]
+    fn test_iter_at_snapshot_and_maybe_compact() {
+        block_on(async {
+            let opt = crate::Options {
+                compaction_mode: crate::CompactionMode::Manual,
+                ..options::in_memory()
+            };
+            let db = AsyncDB::open("iter_at", opt).await.unwrap();
+            db.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
+            let snapshot = db.get_snapshot().await.unwrap();
+            db.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
+            db.flush().await.unwrap();
+            db.maybe_compact().await.unwrap();
+
+            let mut iter = db.new_iter_at(&snapshot).await.unwrap();
+            assert_eq!(
+                iter.next().await.unwrap(),
+                Some((b"a".to_vec(), b"1".to_vec()))
+            );
+            assert_eq!(iter.next().await.unwrap(), None);
+            drop(iter);
+            db.close().await.unwrap();
+        });
     }
 
     #[test]
