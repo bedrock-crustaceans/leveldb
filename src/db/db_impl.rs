@@ -4332,10 +4332,10 @@ mod tests {
             .unwrap()
             .write_all(stuff)
             .unwrap();
-        let mut cs = CompactionState::new(
-            Compaction::new(&options::for_test(), Level::of(2), None),
-            12,
-        );
+        let opt = options::for_test();
+        let cache = TableCache::new(name, opt.clone(), share(Cache::new(128)), 100);
+        let version = share(Version::new(Arc::new(cache), &opt));
+        let mut cs = CompactionState::new(Compaction::new(&opt, Level::of(2), version), 12);
         cs.allocated = vec![1];
         cs.cleanup(env.as_ref(), name);
 
