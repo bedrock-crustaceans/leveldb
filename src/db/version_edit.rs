@@ -1,6 +1,6 @@
 use crate::util::error::{err, Result, StatusCode};
 use crate::util::key_types::InternalKey;
-use crate::util::types::{FileMetaData, FileNum, SequenceNumber, NUM_LEVELS};
+use crate::util::types::{FileMetaData, FileNum, Level, SequenceNumber};
 
 use integer_encoding::{VarInt, VarIntReader, VarIntWriter};
 
@@ -9,7 +9,7 @@ use std::io::Write;
 
 #[derive(PartialEq, Debug, Clone)]
 pub struct CompactionPointer {
-    pub level: usize,
+    pub level: Level,
     // This key is in InternalKey format.
     pub key: Vec<u8>,
 }
@@ -69,12 +69,14 @@ fn read_internal_key(reader: &mut &[u8], field: &str) -> Result<Vec<u8>> {
     Ok(key)
 }
 
-fn read_level(reader: &mut &[u8]) -> Result<usize> {
-    let level = read_varint(reader, "level")?;
-    if level >= NUM_LEVELS {
-        return corruption(&format!("Level {} out of range", level));
+impl Level {
+    fn decode(reader: &mut &[u8]) -> Result<Level> {
+        let level = read_varint(reader, "level")?;
+        match Level::new(level) {
+            Some(level) => Ok(level),
+            None => corruption(&format!("Level {} out of range", level)),
+        }
     }
-    Ok(level)
 }
 
 /// Manages changes to the set of managed SSTables and logfiles.
@@ -86,8 +88,8 @@ pub struct VersionEdit {
     pub last_seq: Option<SequenceNumber>,
 
     pub compaction_ptrs: Vec<CompactionPointer>,
-    pub deleted: HashSet<(usize, FileNum)>,
-    pub new_files: Vec<(usize, FileMetaData)>,
+    pub deleted: HashSet<(Level, FileNum)>,
+    pub new_files: Vec<(Level, FileMetaData)>,
 }
 
 impl VersionEdit {
@@ -108,11 +110,11 @@ impl VersionEdit {
         *self = VersionEdit::new();
     }
 
-    pub fn add_file(&mut self, level: usize, file: FileMetaData) {
+    pub fn add_file(&mut self, level: Level, file: FileMetaData) {
         self.new_files.push((level, file))
     }
 
-    pub fn delete_file(&mut self, level: usize, file_num: FileNum) {
+    pub fn delete_file(&mut self, level: Level, file_num: FileNum) {
         self.deleted.insert((level, file_num));
     }
 
@@ -143,7 +145,7 @@ impl VersionEdit {
         self.next_file_number = Some(num)
     }
 
-    pub fn set_compact_pointer(&mut self, level: usize, key: InternalKey) {
+    pub fn set_compact_pointer(&mut self, level: Level, key: InternalKey) {
         self.compaction_ptrs.push(CompactionPointer {
             level,
             key: key.to_vec(),
@@ -184,20 +186,20 @@ impl VersionEdit {
 
         for cptr in self.compaction_ptrs.iter() {
             buf.write_varint(EditTag::CompactPointer as u32).unwrap();
-            buf.write_varint(cptr.level).unwrap();
+            buf.write_varint(cptr.level.as_usize()).unwrap();
             buf.write_varint(cptr.key.len()).unwrap();
             buf.write_all(cptr.key.as_ref()).unwrap();
         }
 
         for df in self.deleted.iter() {
             buf.write_varint(EditTag::DeletedFile as u32).unwrap();
-            buf.write_varint(df.0).unwrap();
+            buf.write_varint(df.0.as_usize()).unwrap();
             buf.write_varint(df.1).unwrap();
         }
 
         for nf in self.new_files.iter() {
             buf.write_varint(EditTag::NewFile as u32).unwrap();
-            buf.write_varint(nf.0).unwrap();
+            buf.write_varint(nf.0.as_usize()).unwrap();
             buf.write_varint(nf.1.num).unwrap();
             buf.write_varint(nf.1.size).unwrap();
 
@@ -240,17 +242,17 @@ impl VersionEdit {
                     ve.last_seq = Some(read_varint(&mut reader, "last sequence")?);
                 }
                 EditTag::CompactPointer => {
-                    let level = read_level(&mut reader)?;
+                    let level = Level::decode(&mut reader)?;
                     let key = read_internal_key(&mut reader, "compaction pointer")?;
                     ve.compaction_ptrs.push(CompactionPointer { level, key });
                 }
                 EditTag::DeletedFile => {
-                    let level = read_level(&mut reader)?;
+                    let level = Level::decode(&mut reader)?;
                     let num = read_varint(&mut reader, "deleted file number")?;
                     ve.deleted.insert((level, num));
                 }
                 EditTag::NewFile => {
-                    let level = read_level(&mut reader)?;
+                    let level = Level::decode(&mut reader)?;
                     let num = read_varint(&mut reader, "new file number")?;
                     let size = read_varint(&mut reader, "new file size")?;
                     let smallest = read_internal_key(&mut reader, "smallest")?;
@@ -287,7 +289,7 @@ mod tests {
     use crate::util::cmp::{Cmp, DefaultCmp};
     use crate::util::error::StatusCode;
     use crate::util::key_types::LookupKey;
-    use crate::util::types::{FileMetaData, NUM_LEVELS};
+    use crate::util::types::{FileMetaData, Level, NUM_LEVELS};
 
     use integer_encoding::VarIntWriter;
 
@@ -298,11 +300,11 @@ mod tests {
         ve.set_comparator_name(DefaultCmp.id());
         ve.set_log_num(123);
         ve.set_next_file(456);
-        ve.set_compact_pointer(0, &[0, 1, 2, 3, 4, 5, 6, 7]);
-        ve.set_compact_pointer(1, &[3, 4, 5, 6, 7, 8, 9, 10]);
-        ve.set_compact_pointer(2, &[6, 7, 8, 9, 10, 11, 12, 13]);
+        ve.set_compact_pointer(Level::ZERO, &[0, 1, 2, 3, 4, 5, 6, 7]);
+        ve.set_compact_pointer(Level::of(1), &[3, 4, 5, 6, 7, 8, 9, 10]);
+        ve.set_compact_pointer(Level::of(2), &[6, 7, 8, 9, 10, 11, 12, 13]);
         ve.add_file(
-            0,
+            Level::ZERO,
             FileMetaData {
                 allowed_seeks: std::sync::atomic::AtomicUsize::new(12345),
                 num: 901,
@@ -311,7 +313,7 @@ mod tests {
                 largest: vec![8, 9, 0, 1, 2, 3, 4, 5],
             },
         );
-        ve.delete_file(1, 132);
+        ve.delete_file(Level::of(1), 132);
 
         let encoded = ve.encode();
 
@@ -324,21 +326,21 @@ mod tests {
         assert_eq!(
             decoded.compaction_ptrs[0],
             CompactionPointer {
-                level: 0,
+                level: Level::ZERO,
                 key: vec![0, 1, 2, 3, 4, 5, 6, 7],
             }
         );
         assert_eq!(
             decoded.compaction_ptrs[1],
             CompactionPointer {
-                level: 1,
+                level: Level::of(1),
                 key: vec![3, 4, 5, 6, 7, 8, 9, 10],
             }
         );
         assert_eq!(
             decoded.compaction_ptrs[2],
             CompactionPointer {
-                level: 2,
+                level: Level::of(2),
                 key: vec![6, 7, 8, 9, 10, 11, 12, 13],
             }
         );
@@ -346,7 +348,7 @@ mod tests {
         assert_eq!(
             decoded.new_files[0],
             (
-                0,
+                Level::ZERO,
                 FileMetaData {
                     allowed_seeks: std::sync::atomic::AtomicUsize::new(0),
                     num: 901,
@@ -357,7 +359,7 @@ mod tests {
             )
         );
         assert_eq!(decoded.deleted.len(), 1);
-        assert!(decoded.deleted.contains(&(1, 132)));
+        assert!(decoded.deleted.contains(&(Level::of(1), 132)));
     }
 
     // `deleted` is a `HashSet` with randomized iteration order, so re-encoding a decoded
@@ -406,7 +408,7 @@ mod tests {
         for i in 0..4u64 {
             test_encode_decode(&edit);
             edit.add_file(
-                3,
+                Level::of(3),
                 FileMetaData {
                     allowed_seeks: AtomicUsize::new(0),
                     num: K_BIG + 300 + i,
@@ -415,9 +417,9 @@ mod tests {
                     largest: ikey("zoo", K_BIG + 600 + i, ValueType::TypeDeletion),
                 },
             );
-            edit.delete_file(4, K_BIG + 700 + i);
+            edit.delete_file(Level::of(4), K_BIG + 700 + i);
             edit.set_compact_pointer(
-                i as usize,
+                Level::of(i as usize),
                 &ikey("x", K_BIG + 900 + i, ValueType::TypeValue),
             );
         }
@@ -441,9 +443,9 @@ mod tests {
         ve.set_prev_log_num(7);
         ve.set_next_file(300);
         ve.set_last_seq(1 << 40);
-        ve.set_compact_pointer(2, LookupKey::new(b"ptr", 99).internal_key());
+        ve.set_compact_pointer(Level::of(2), LookupKey::new(b"ptr", 99).internal_key());
         ve.add_file(
-            0,
+            Level::ZERO,
             FileMetaData {
                 allowed_seeks: AtomicUsize::new(0),
                 num: 21,
@@ -453,7 +455,7 @@ mod tests {
             },
         );
         ve.add_file(
-            3,
+            Level::of(3),
             FileMetaData {
                 allowed_seeks: AtomicUsize::new(0),
                 num: 200,
@@ -551,10 +553,23 @@ mod tests {
     }
 
     fn assert_decode_corruption(ve: &VersionEdit) {
-        let e = VersionEdit::decode_from(&ve.encode())
+        assert_bytes_decode_corruption(&ve.encode());
+    }
+
+    fn assert_bytes_decode_corruption(encoded: &[u8]) {
+        let e = VersionEdit::decode_from(encoded)
             .err()
             .expect("decode must fail");
         assert_eq!(e.code, StatusCode::Corruption);
+    }
+
+    /// Encodes `ve`, a single record at level 0, with its level byte replaced by `NUM_LEVELS`.
+    fn encode_out_of_range_level(ve: &VersionEdit) -> Vec<u8> {
+        let mut encoded = ve.encode();
+        // The one-byte tag is followed by the level.
+        assert_eq!(0, encoded[1]);
+        encoded[1] = NUM_LEVELS as u8;
+        encoded
     }
 
     #[test]
@@ -562,16 +577,16 @@ mod tests {
         let key = LookupKey::new(b"k", 1).internal_key().to_vec();
 
         let mut ve = VersionEdit::new();
-        ve.set_compact_pointer(NUM_LEVELS, &key);
-        assert_decode_corruption(&ve);
+        ve.set_compact_pointer(Level::ZERO, &key);
+        assert_bytes_decode_corruption(&encode_out_of_range_level(&ve));
 
         let mut ve = VersionEdit::new();
-        ve.delete_file(NUM_LEVELS, 1);
-        assert_decode_corruption(&ve);
+        ve.delete_file(Level::ZERO, 1);
+        assert_bytes_decode_corruption(&encode_out_of_range_level(&ve));
 
         let mut ve = VersionEdit::new();
-        ve.add_file(NUM_LEVELS, file_meta(&key, &key));
-        assert_decode_corruption(&ve);
+        ve.add_file(Level::ZERO, file_meta(&key, &key));
+        assert_bytes_decode_corruption(&encode_out_of_range_level(&ve));
     }
 
     #[test]
@@ -581,15 +596,15 @@ mod tests {
         let short = b"short";
 
         let mut ve = VersionEdit::new();
-        ve.set_compact_pointer(0, short);
+        ve.set_compact_pointer(Level::ZERO, short);
         assert_decode_corruption(&ve);
 
         let mut ve = VersionEdit::new();
-        ve.add_file(0, file_meta(short, &key));
+        ve.add_file(Level::ZERO, file_meta(short, &key));
         assert_decode_corruption(&ve);
 
         let mut ve = VersionEdit::new();
-        ve.add_file(0, file_meta(&key, short));
+        ve.add_file(Level::ZERO, file_meta(&key, short));
         assert_decode_corruption(&ve);
     }
 }

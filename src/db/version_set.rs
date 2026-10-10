@@ -11,7 +11,7 @@ use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::key_types::{parse_internal_key, InternalKey, UserKey};
 use crate::util::merging_iter::MergingIter;
 use crate::util::types::{
-    parse_file_name, share, FileMetaData, FileNum, FileType, LdbIterator, Shared, NUM_LEVELS,
+    parse_file_name, share, FileMetaData, FileNum, FileType, LdbIterator, Level, PerLevel, Shared,
 };
 
 use std::cmp::Ordering;
@@ -23,10 +23,10 @@ use std::sync::{Arc, Weak};
 use parking_lot::RwLock;
 
 pub struct Compaction {
-    level: usize,
+    level: Level,
     max_file_size: usize,
     input_version: Option<Shared<Version>>,
-    level_ixs: [usize; NUM_LEVELS],
+    level_ixs: PerLevel<usize>,
     cmp: Arc<dyn Cmp + Send + Sync>,
     icmp: InternalKeyCmp,
 
@@ -44,7 +44,7 @@ pub struct Compaction {
 
 impl Compaction {
     // Note: opt.cmp should be the user-supplied or default comparator (not an InternalKeyCmp).
-    pub fn new(opt: &Options, level: usize, input: Option<Shared<Version>>) -> Compaction {
+    pub fn new(opt: &Options, level: Level, input: Option<Shared<Version>>) -> Compaction {
         Compaction {
             level,
             max_file_size: opt.max_file_size,
@@ -68,8 +68,15 @@ impl Compaction {
         self.inputs[parent].push(f)
     }
 
-    pub fn level(&self) -> usize {
+    pub fn level(&self) -> Level {
         self.level
+    }
+
+    /// The level this compaction writes to, the one below `level`.
+    pub fn output_level(&self) -> Level {
+        self.level
+            .next()
+            .expect("a compaction never starts at the last level")
     }
 
     pub fn input(&self, parent: usize, ix: usize) -> FileMetaData {
@@ -93,9 +100,10 @@ impl Compaction {
 
     /// add_input_deletions marks the current input files as deleted in the inner VersionEdit.
     pub fn add_input_deletions(&mut self) {
-        for parent in 0..2 {
-            for f in &self.inputs[parent] {
-                self.edit.delete_file(self.level + parent, f.num);
+        let levels = [self.level, self.output_level()];
+        for (inputs, level) in self.inputs.iter().zip(levels) {
+            for f in inputs {
+                self.edit.delete_file(level, f.num);
             }
         }
     }
@@ -107,7 +115,10 @@ impl Compaction {
         assert!(self.input_version.is_some());
         let inp_version = self.input_version.as_ref().unwrap();
         let v = inp_version.read();
-        for level in self.level + 2..NUM_LEVELS {
+        let Some(grandparent_level) = self.output_level().next() else {
+            return true;
+        };
+        for level in grandparent_level.and_below() {
             let files = &v.files[level];
             while self.level_ixs[level] < files.len() {
                 let f = &files[self.level_ixs[level]];
@@ -179,7 +190,7 @@ pub struct VersionSet {
     pub prev_log_num: u64,
 
     current: Option<Shared<Version>>,
-    compaction_ptrs: [Vec<u8>; NUM_LEVELS],
+    compaction_ptrs: PerLevel<Vec<u8>>,
 
     /// Registry of every version that has ever been installed as `current` and is still alive.
     /// Readers (gets, iterators, snapshots-in-use) hold `Shared<Version>` clones of OLDER
@@ -265,8 +276,8 @@ impl VersionSet {
         self.live_versions.retain(|weak| {
             if let Some(version) = weak.upgrade() {
                 let v = version.read();
-                for level in 0..NUM_LEVELS {
-                    for file in &v.files[level] {
+                for level in v.files.iter() {
+                    for file in level {
                         files.insert(file.num);
                     }
                 }
@@ -323,7 +334,7 @@ impl VersionSet {
     pub fn pick_compaction(&mut self) -> Option<Compaction> {
         assert!(self.current.is_some());
 
-        let mut c = Compaction::new(&self.opt, 0, self.current.clone());
+        let mut c = Compaction::new(&self.opt, Level::ZERO, self.current.clone());
         let level;
 
         {
@@ -333,7 +344,7 @@ impl VersionSet {
             // Size compaction?
             if current.compaction_score.unwrap_or(0.0) >= 1.0 {
                 level = current.compaction_level.unwrap();
-                assert!(level < NUM_LEVELS - 1);
+                assert!(level.next().is_some());
 
                 for f in &current.files[level] {
                     if self.compaction_ptrs[level].is_empty()
@@ -359,9 +370,9 @@ impl VersionSet {
             c.level = level;
             c.input_version.clone_from(&self.current);
 
-            if level == 0 {
+            if level == Level::ZERO {
                 let (smallest, largest) = get_range(&self.cmp, c.inputs[0].iter());
-                c.inputs[0] = current.overlapping_inputs(0, Some(&smallest), Some(&largest));
+                c.inputs[0] = current.overlapping_inputs(level, Some(&smallest), Some(&largest));
                 assert!(!c.inputs[0].is_empty());
             }
         }
@@ -375,7 +386,7 @@ impl VersionSet {
     /// `None` bound leaves that end of the range unbounded.
     pub fn compact_range(
         &mut self,
-        level: usize,
+        level: Level,
         from: Option<InternalKey<'_>>,
         to: Option<InternalKey<'_>>,
     ) -> Option<Compaction> {
@@ -390,7 +401,7 @@ impl VersionSet {
             return None;
         }
 
-        if level > 0 {
+        if level > Level::ZERO {
             let mut total = 0;
             for i in 0..inputs.len() {
                 total += inputs[i].size;
@@ -414,6 +425,7 @@ impl VersionSet {
         let current = current.read();
 
         let level = compaction.level;
+        let output_level = compaction.output_level();
 
         // issue-320 fix: pull in files at `level` that share a user key with the boundary of
         // inputs[0]. Without this, compaction can drop a newer entry of a user key while an older
@@ -423,10 +435,10 @@ impl VersionSet {
 
         // Set up level+1 inputs.
         compaction.inputs[1] =
-            current.overlapping_inputs(level + 1, Some(&smallest), Some(&largest));
+            current.overlapping_inputs(output_level, Some(&smallest), Some(&largest));
         add_boundary_inputs(
             &self.cmp,
-            &current.files[level + 1],
+            &current.files[output_level],
             &mut compaction.inputs[1],
         );
 
@@ -450,8 +462,8 @@ impl VersionSet {
             {
                 let (new_start, new_limit) = get_range(&self.cmp, expanded0.iter());
                 let mut expanded1 =
-                    current.overlapping_inputs(level + 1, Some(&new_start), Some(&new_limit));
-                add_boundary_inputs(&self.cmp, &current.files[level + 1], &mut expanded1);
+                    current.overlapping_inputs(output_level, Some(&new_start), Some(&new_limit));
+                add_boundary_inputs(&self.cmp, &current.files[output_level], &mut expanded1);
                 if expanded1.len() == compaction.num_inputs(1) {
                     log!(
                         self.opt.log,
@@ -485,9 +497,9 @@ impl VersionSet {
 
         // Set the list of grandparent (l+2) inputs to the files overlapped by the current overall
         // range.
-        if level + 2 < NUM_LEVELS {
+        if let Some(grandparent_level) = output_level.next() {
             let grandparents =
-                current.overlapping_inputs(level + 2, Some(&allstart), Some(&alllimit));
+                current.overlapping_inputs(grandparent_level, Some(&allstart), Some(&alllimit));
             compaction.grandparents = Some(grandparents);
         }
 
@@ -511,16 +523,15 @@ impl VersionSet {
         edit.set_comparator_name(self.opt.cmp.id());
 
         // Save compaction pointers.
-        for level in 0..NUM_LEVELS {
-            if !self.compaction_ptrs[level].is_empty() {
-                edit.set_compact_pointer(level, &self.compaction_ptrs[level]);
+        for (level, ptr) in self.compaction_ptrs.iter_levels() {
+            if !ptr.is_empty() {
+                edit.set_compact_pointer(level, ptr);
             }
         }
 
         let current = self.current.as_ref().unwrap().read();
         // Save files.
-        for level in 0..NUM_LEVELS {
-            let fs = &current.files[level];
+        for (level, fs) in current.files.iter_levels() {
             for f in fs {
                 edit.add_file(level, FileMetaData::clone(f));
             }
@@ -639,12 +650,13 @@ impl VersionSet {
         let mut best_lvl = None;
         let mut best_score = None;
 
-        for l in 0..NUM_LEVELS - 1 {
-            let score = if l == 0 {
+        // The last level is never compacted further.
+        for l in Level::all().filter(|l| l.next().is_some()) {
+            let score = if l == Level::ZERO {
                 v.files[l].len() as f64 / 4.0
             } else {
                 let mut max_bytes = 10.0 * f64::from(1 << 20);
-                for _ in 0..l - 1 {
+                for _ in 0..l.as_usize() - 1 {
                     max_bytes *= 10.0;
                 }
                 total_size(v.files[l].iter()) as f64 / max_bytes
@@ -857,14 +869,18 @@ pub fn make_input_iterator(
     cache: &Arc<TableCache>,
     opt: &Options,
 ) -> Result<Box<dyn LdbIterator + Send>> {
-    let cap = if c.level == 0 { c.num_inputs(0) + 1 } else { 2 };
+    let cap = if c.level == Level::ZERO {
+        c.num_inputs(0) + 1
+    } else {
+        2
+    };
     let paranoid = opt.paranoid_checks;
     let mut iters: Vec<Box<dyn LdbIterator + Send>> = Vec::with_capacity(cap);
     for i in 0..2 {
         if c.num_inputs(i) == 0 {
             continue;
         }
-        if c.level + i == 0 {
+        if i == 0 && c.level == Level::ZERO {
             // Add individual iterators for L0 tables.
             for fi in 0..c.num_inputs(i) {
                 let f = &c.inputs[i][fi];
@@ -897,8 +913,8 @@ pub fn make_input_iterator(
 
 struct Builder {
     // (added, deleted) files per level.
-    deleted: [Vec<FileNum>; NUM_LEVELS],
-    added: [Vec<FileMetaHandle>; NUM_LEVELS],
+    deleted: PerLevel<Vec<FileNum>>,
+    added: PerLevel<Vec<FileMetaHandle>>,
 }
 
 impl Builder {
@@ -911,7 +927,7 @@ impl Builder {
 
     /// apply applies the edits recorded in edit to the builder state. compaction pointers are
     /// copied to the supplied compaction_ptrs array.
-    fn apply(&mut self, edit: &VersionEdit, compaction_ptrs: &mut [Vec<u8>; NUM_LEVELS]) {
+    fn apply(&mut self, edit: &VersionEdit, compaction_ptrs: &mut PerLevel<Vec<u8>>) {
         for c in edit.compaction_ptrs.iter() {
             compaction_ptrs[c.level].clone_from(&c.key);
         }
@@ -942,7 +958,7 @@ impl Builder {
         &mut self,
         cmp: &InternalKeyCmp,
         v: &mut Version,
-        level: usize,
+        level: Level,
         f: FileMetaHandle,
     ) -> Result<()> {
         // Only add file if it's not already deleted.
@@ -951,7 +967,7 @@ impl Builder {
         }
         {
             let files = &v.files[level];
-            if level > 0 && !files.is_empty() {
+            if level > Level::ZERO && !files.is_empty() {
                 // File must be after last file in level.
                 if cmp.cmp(&files[files.len() - 1].largest, &f.smallest) != Ordering::Less {
                     return err(
@@ -970,7 +986,7 @@ impl Builder {
     /// `Err(Corruption)` if the resulting files violate the no-overlap invariant for level>0,
     /// since that state can only be reached via a corrupt MANIFEST.
     fn save_to(&mut self, cmp: &InternalKeyCmp, base: &Version, v: &mut Version) -> Result<()> {
-        for level in 0..NUM_LEVELS {
+        for level in Level::all() {
             sort_files_by_smallest(cmp, &mut self.added[level]);
             let basefiles = &base.files[level];
             // Every Version's files come out of an earlier save_to, so they are already sorted.
@@ -987,7 +1003,7 @@ impl Builder {
             }
 
             // Make sure that there is no overlap in higher levels.
-            if level == 0 {
+            if level == Level::ZERO {
                 continue;
             }
             for i in 1..v.files[level].len() {
@@ -1301,7 +1317,7 @@ mod tests {
         let mut vs = VersionSet::new("db", opt.clone(), cache.clone());
         let mut v = Version::new(cache, opt);
         for (level, f) in files {
-            v.files[level].push(f);
+            v.files[Level::of(level)].push(f);
         }
         vs.finalize(&mut v);
         vs.add_version(v);
@@ -1441,22 +1457,22 @@ mod tests {
         };
 
         let mut ve = VersionEdit::new();
-        ve.add_file(1, fmd);
+        ve.add_file(Level::of(1), fmd);
         // This deletion should be undone by apply().
-        ve.delete_file(1, 21);
-        ve.delete_file(0, 2);
-        ve.set_compact_pointer(2, LookupKey::new(b"xxx", 123).internal_key());
+        ve.delete_file(Level::of(1), 21);
+        ve.delete_file(Level::ZERO, 2);
+        ve.set_compact_pointer(Level::of(2), LookupKey::new(b"xxx", 123).internal_key());
 
         let mut b = Builder::new();
-        let mut ptrs: [Vec<u8>; NUM_LEVELS] = Default::default();
+        let mut ptrs: PerLevel<Vec<u8>> = Default::default();
         b.apply(&ve, &mut ptrs);
 
         assert_eq!(
             &[120_u8, 120, 120, 1, 123, 0, 0, 0, 0, 0, 0],
-            ptrs[2].as_slice()
+            ptrs[Level::of(2)].as_slice()
         );
-        assert_eq!(2, b.deleted[0][0]);
-        assert_eq!(1, b.added[1].len());
+        assert_eq!(2, b.deleted[Level::ZERO][0]);
+        assert_eq!(1, b.added[Level::of(1)].len());
 
         let mut v2 = Version::new(
             Arc::new(TableCache::new(
@@ -1470,10 +1486,10 @@ mod tests {
         b.save_to(&InternalKeyCmp(opt.cmp.clone()), &v, &mut v2)
             .unwrap();
         // Second file in L0 was removed.
-        assert_eq!(1, v2.files[0].len());
+        assert_eq!(1, v2.files[Level::ZERO].len());
         // File was added to L1.
-        assert_eq!(4, v2.files[1].len());
-        assert_eq!(21, v2.files[1][3].num);
+        assert_eq!(4, v2.files[Level::of(1)].len());
+        assert_eq!(21, v2.files[Level::of(1)][3].num);
     }
 
     #[test]
@@ -1517,8 +1533,14 @@ mod tests {
             assert_eq!(10, vs.log_num);
             assert_eq!(21, vs.next_file_num);
             assert_eq!(30, vs.last_seq);
-            assert_eq!(0, vs.current.as_ref().unwrap().read().files[0].len());
-            assert_eq!(0, vs.current.as_ref().unwrap().read().files[1].len());
+            assert_eq!(
+                0,
+                vs.current.as_ref().unwrap().read().files[Level::ZERO].len()
+            );
+            assert_eq!(
+                0,
+                vs.current.as_ref().unwrap().read().files[Level::of(1)].len()
+            );
             assert_eq!(35, vs.write_snapshot().unwrap());
         }
 
@@ -1533,7 +1555,7 @@ mod tests {
                 largest: LookupKey::new(b"def", 700).internal_key().to_vec(),
                 ..Default::default()
             };
-            ve.add_file(1, fmd);
+            ve.add_file(Level::of(1), fmd);
             vs.log_and_apply(ve).unwrap();
 
             assert!(opt.env.exists(&Path::new("db").join("CURRENT")).unwrap());
@@ -1550,8 +1572,14 @@ mod tests {
 
             // The previous "compaction" should have added one file to the first level in the
             // current version.
-            assert_eq!(0, vs.current.as_ref().unwrap().read().files[0].len());
-            assert_eq!(1, vs.current.as_ref().unwrap().read().files[1].len());
+            assert_eq!(
+                0,
+                vs.current.as_ref().unwrap().read().files[Level::ZERO].len()
+            );
+            assert_eq!(
+                1,
+                vs.current.as_ref().unwrap().read().files[Level::of(1)].len()
+            );
             assert_eq!(63, vs.write_snapshot().unwrap());
         }
     }
@@ -1701,13 +1729,13 @@ mod tests {
         let v = vs.current();
         let v = v.read();
         // num_level_bytes()
-        assert_eq!(483, v.num_level_bytes(0));
-        assert_eq!(651, v.num_level_bytes(1));
-        assert_eq!(468, v.num_level_bytes(2));
+        assert_eq!(483, v.num_level_bytes(Level::ZERO));
+        assert_eq!(651, v.num_level_bytes(Level::of(1)));
+        assert_eq!(468, v.num_level_bytes(Level::of(2)));
         // num_level_files()
-        assert_eq!(2, v.num_level_files(0));
-        assert_eq!(3, v.num_level_files(1));
-        assert_eq!(2, v.num_level_files(2));
+        assert_eq!(2, v.num_level_files(Level::ZERO));
+        assert_eq!(3, v.num_level_files(Level::of(1)));
+        assert_eq!(2, v.num_level_files(Level::of(2)));
         // new_file_number()
         assert_eq!(2, vs.new_file_number());
         assert_eq!(3, vs.new_file_number());
@@ -1723,7 +1751,7 @@ mod tests {
         );
 
         v.compaction_score = Some(2.0);
-        v.compaction_level = Some(0);
+        v.compaction_level = Some(Level::ZERO);
         vs.add_version(v);
 
         // Size compaction
@@ -1731,7 +1759,7 @@ mod tests {
             let c = vs.pick_compaction().unwrap();
             assert_eq!(2, c.inputs[0].len());
             assert_eq!(1, c.inputs[1].len());
-            assert_eq!(0, c.level);
+            assert_eq!(0, c.level.as_usize());
             assert!(c.input_version.is_some());
         }
         // Seek compaction
@@ -1739,15 +1767,15 @@ mod tests {
             let current = vs.current();
             current.write().compaction_score = None;
             current.write().compaction_level = None;
-            current.write().file_to_compact_lvl = 1;
+            current.write().file_to_compact_lvl = Level::of(1);
 
-            let fmd = current.read().files[1][0].clone();
+            let fmd = current.read().files[Level::of(1)][0].clone();
             current.write().file_to_compact = Some(fmd);
 
             let c = vs.pick_compaction().unwrap();
             assert_eq!(3, c.inputs[0].len()); // inputs on l+0 are expanded.
             assert_eq!(1, c.inputs[1].len());
-            assert_eq!(1, c.level);
+            assert_eq!(1, c.level.as_usize());
             assert!(c.input_version.is_some());
         }
     }
@@ -1762,7 +1790,7 @@ mod tests {
         let vs = version_set_with(opt, files);
         let current = vs.current();
         current.write().compaction_score = Some(2.0);
-        current.write().compaction_level = Some(level);
+        current.write().compaction_level = Some(Level::of(level));
         vs
     }
 
@@ -1788,7 +1816,7 @@ mod tests {
         // The compaction pointer advances to the largest key of the expanded inputs.
         assert_eq!(
             LookupKey::new(b"i", 100).internal_key(),
-            vs.compaction_ptrs[1].as_slice()
+            vs.compaction_ptrs[Level::of(1)].as_slice()
         );
     }
 
@@ -1823,7 +1851,7 @@ mod tests {
                 (1, sized_file(2, 100, b"d", b"f")),
             ],
         );
-        vs.compaction_ptrs[1] = LookupKey::new(b"d", 100).internal_key().to_vec();
+        vs.compaction_ptrs[Level::of(1)] = LookupKey::new(b"d", 100).internal_key().to_vec();
 
         let c = vs.pick_compaction().unwrap();
         assert_eq!(vec![2], file_nums(&c.inputs[0]));
@@ -1836,7 +1864,7 @@ mod tests {
     fn test_compaction_should_stop_before_grandparent_overlap() {
         let mut opt = options::for_test();
         opt.max_file_size = 100;
-        let mut c = Compaction::new(&opt, 0, None);
+        let mut c = Compaction::new(&opt, Level::ZERO, None);
         c.grandparents = Some(vec![
             sized_file(1, 600, b"a", b"b"),
             sized_file(2, 600, b"c", b"d"),
@@ -1918,7 +1946,11 @@ mod tests {
             let from = LookupKey::new(b"000", 1000);
             let to = LookupKey::new(b"ab", 1010);
             let c = vs
-                .compact_range(0, Some(from.internal_key()), Some(to.internal_key()))
+                .compact_range(
+                    Level::ZERO,
+                    Some(from.internal_key()),
+                    Some(to.internal_key()),
+                )
                 .unwrap();
             assert_eq!(2, c.inputs[0].len());
             assert_eq!(1, c.inputs[1].len());
@@ -1928,7 +1960,11 @@ mod tests {
             let from = LookupKey::new(b"000", 1000);
             let to = LookupKey::new(b"zzz", 1010);
             let c = vs
-                .compact_range(0, Some(from.internal_key()), Some(to.internal_key()))
+                .compact_range(
+                    Level::ZERO,
+                    Some(from.internal_key()),
+                    Some(to.internal_key()),
+                )
                 .unwrap();
             assert_eq!(2, c.inputs[0].len());
             assert_eq!(1, c.inputs[1].len());
@@ -1943,7 +1979,11 @@ mod tests {
             let from = LookupKey::new(b"dab", 1000);
             let to = LookupKey::new(b"eab", 1010);
             let c = vs
-                .compact_range(1, Some(from.internal_key()), Some(to.internal_key()))
+                .compact_range(
+                    Level::of(1),
+                    Some(from.internal_key()),
+                    Some(to.internal_key()),
+                )
                 .unwrap();
             assert_eq!(3, c.inputs[0].len());
             assert_eq!(1, c.inputs[1].len());
@@ -1958,7 +1998,11 @@ mod tests {
             let from = LookupKey::new(b"fab", 1000);
             let to = LookupKey::new(b"fba", 1010);
             let mut c = vs
-                .compact_range(2, Some(from.internal_key()), Some(to.internal_key()))
+                .compact_range(
+                    Level::of(2),
+                    Some(from.internal_key()),
+                    Some(to.internal_key()),
+                )
                 .unwrap();
             // A manual compaction must never take the trivial-move fast path, even when
             // the inputs would otherwise qualify (single file, no overlap).
@@ -1973,7 +2017,11 @@ mod tests {
             let to = LookupKey::new(b"zzz", 1010);
             let mid = LookupKey::new(b"abc", 1010);
             let mut c = vs
-                .compact_range(0, Some(from.internal_key()), Some(to.internal_key()))
+                .compact_range(
+                    Level::ZERO,
+                    Some(from.internal_key()),
+                    Some(to.internal_key()),
+                )
                 .unwrap();
             assert!(!c.should_stop_before(from.internal_key()));
             assert!(!c.should_stop_before(mid.internal_key()));
@@ -1983,7 +2031,11 @@ mod tests {
             let from = LookupKey::new(b"000", 1000);
             let to = LookupKey::new(b"zzz", 1010);
             let mut c = vs
-                .compact_range(0, Some(from.internal_key()), Some(to.internal_key()))
+                .compact_range(
+                    Level::ZERO,
+                    Some(from.internal_key()),
+                    Some(to.internal_key()),
+                )
                 .unwrap();
             assert!(c.is_base_level_for(b"aaa"));
             assert!(!c.is_base_level_for(b"hac"));
@@ -1992,7 +2044,11 @@ mod tests {
             let from = LookupKey::new(b"000", 1000);
             let to = LookupKey::new(b"zzz", 1010);
             let mut c = vs
-                .compact_range(0, Some(from.internal_key()), Some(to.internal_key()))
+                .compact_range(
+                    Level::ZERO,
+                    Some(from.internal_key()),
+                    Some(to.internal_key()),
+                )
                 .unwrap();
             for inp in &[(0, 0, 1), (0, 1, 2), (1, 0, 3)] {
                 let f = &c.inputs[inp.0][inp.1];
@@ -2019,7 +2075,11 @@ mod tests {
         let from = LookupKey::new(b"a", MAX_SEQUENCE_NUMBER);
         let to = LookupKey::new(b"z", 0);
         let c = vs
-            .compact_range(1, Some(from.internal_key()), Some(to.internal_key()))
+            .compact_range(
+                Level::of(1),
+                Some(from.internal_key()),
+                Some(to.internal_key()),
+            )
             .unwrap();
         // The first file alone already reaches max_file_size.
         assert_eq!(vec![10], file_nums(&c.inputs[0]));
@@ -2046,7 +2106,7 @@ mod tests {
             let vs = VersionSet::new("db", opt.clone(), cache);
 
             // L0 compaction referencing a table number that has no backing file.
-            let mut c = Compaction::new(&opt, 0, None);
+            let mut c = Compaction::new(&opt, Level::ZERO, None);
             let missing = FileMetaData {
                 num: 424242,
                 size: 10,
@@ -2103,7 +2163,10 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut ve = VersionEdit::new();
-            ve.add_file(1, FileMetaData::clone(&sized_file(5, 100, b"a", b"b")));
+            ve.add_file(
+                Level::of(1),
+                FileMetaData::clone(&sized_file(5, 100, b"a", b"b")),
+            );
             tx.send(vs.log_and_apply(ve)).unwrap();
         });
         let result = rx.recv_timeout(std::time::Duration::from_secs(10));
@@ -2149,8 +2212,8 @@ mod tests {
         };
 
         let mut ve = VersionEdit::new();
-        ve.add_file(1, f_a);
-        ve.add_file(1, f_b);
+        ve.add_file(Level::of(1), f_a);
+        ve.add_file(Level::of(1), f_b);
 
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vs.log_and_apply(ve)));

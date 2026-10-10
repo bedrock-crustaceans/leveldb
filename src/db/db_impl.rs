@@ -29,8 +29,9 @@ use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::key_types::{parse_internal_key, InternalKey, LookupKey, ValueType};
 use crate::util::merging_iter::MergingIter;
 use crate::util::types::{
-    parse_file_name, share, FileMetaData, FileNum, FileType, LdbIterator, SequenceNumber, Shared,
-    L0_SLOWDOWN_WRITES_TRIGGER, L0_STOP_WRITES_TRIGGER, MAX_SEQUENCE_NUMBER, NUM_LEVELS,
+    parse_file_name, share, FileMetaData, FileNum, FileType, LdbIterator, Level, PerLevel,
+    SequenceNumber, Shared, L0_SLOWDOWN_WRITES_TRIGGER, L0_STOP_WRITES_TRIGGER,
+    MAX_SEQUENCE_NUMBER,
 };
 
 use std::any::Any;
@@ -139,7 +140,7 @@ struct DbCore {
     mem: MemTable,
     imm: Option<MemTable>,
     snaps: SnapshotList,
-    cstats: [CompactionStats; NUM_LEVELS],
+    cstats: PerLevel<CompactionStats>,
     /// The database file lock; held for the DB's lifetime, released on close/drop.
     file_lock: Option<FileLock>,
     /// The writer queue with group commit.
@@ -204,7 +205,7 @@ struct ManualCompaction {
     /// Background mode to recognize its own installed request and to clear the slot only when it
     /// still holds that request.
     id: u64,
-    last_level: usize,
+    last_level: Level,
     /// Start of the requested range; every level pass restarts from here.
     range_begin: Option<Vec<u8>>,
     end: Option<Vec<u8>>,
@@ -214,7 +215,7 @@ struct ManualCompaction {
 enum ManualProgress {
     /// Compacting `level`, from `resume` on.
     Level {
-        level: usize,
+        level: Level,
         resume: ManualResume,
     },
     Done,
@@ -230,8 +231,8 @@ enum ManualResume {
 impl ManualCompaction {
     fn new(
         id: u64,
-        first_level: usize,
-        last_level: usize,
+        first_level: Level,
+        last_level: Level,
         range_begin: Option<Vec<u8>>,
         end: Option<Vec<u8>>,
     ) -> ManualCompaction {
@@ -252,7 +253,7 @@ impl ManualCompaction {
     }
 
     /// The level and start key of the next piece, or `None` once every level is done.
-    fn next_piece(&self) -> Option<(usize, Option<&[u8]>)> {
+    fn next_piece(&self) -> Option<(Level, Option<&[u8]>)> {
         match &self.progress {
             ManualProgress::Level { level, resume } => {
                 let begin = match resume {
@@ -269,13 +270,12 @@ impl ManualCompaction {
     /// the last one.
     fn finish_level(&mut self) {
         if let ManualProgress::Level { level, .. } = self.progress {
-            self.progress = if level < self.last_level {
-                ManualProgress::Level {
-                    level: level + 1,
+            self.progress = match level.next().filter(|&next| next <= self.last_level) {
+                Some(next) => ManualProgress::Level {
+                    level: next,
                     resume: ManualResume::FromRangeStart,
-                }
-            } else {
-                ManualProgress::Done
+                },
+                None => ManualProgress::Done,
             };
         }
     }
@@ -1486,7 +1486,7 @@ impl DBInner {
              Level  Files Size(MB) Time(sec) Read(MB) Write(MB)\n\
              --------------------------------------------------\n",
         );
-        for (level, stats) in cstats.iter().enumerate() {
+        for (level, stats) in cstats.iter_levels() {
             let files = v.num_level_files(level);
             if stats.micros > 0 || files > 0 {
                 out.push_str(&format!(
@@ -1505,11 +1505,11 @@ impl DBInner {
 }
 
 /// Parses the level of `leveldb.num-files-at-level<N>`: decimal digits only, below `NUM_LEVELS`.
-fn parse_level(digits: &str) -> Option<usize> {
+fn parse_level(digits: &str) -> Option<Level> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    digits.parse().ok().filter(|&level| level < NUM_LEVELS)
+    digits.parse().ok().and_then(Level::new)
 }
 
 impl DBInner {
@@ -1584,8 +1584,7 @@ impl DBInner {
 
 impl DBInner {
     // STATISTICS //
-    fn add_stats(core: &mut DbCore, level: usize, cs: CompactionStats) {
-        assert!(level < NUM_LEVELS);
+    fn add_stats(core: &mut DbCore, level: Level, cs: CompactionStats) {
         core.cstats[level].add(cs);
     }
 
@@ -1610,7 +1609,7 @@ impl DBInner {
     /// num_level_0_files returns the number of files currently in level 0 of the current version.
     /// Used to drive L0 write throttling (slowdown/stop triggers).
     fn num_level_0_files(&self) -> usize {
-        self.current().read().num_level_files(0)
+        self.current().read().num_level_files(Level::ZERO)
     }
 
     /// make_room_for_write ensures there is room for a new write. It applies L0 backpressure and,
@@ -2012,7 +2011,7 @@ impl DBInner {
         } else {
             core.snaps.oldest()
         };
-        let level = compaction.level();
+        let level = compaction.output_level();
         let mut state = CompactionState::new(compaction, smallest);
 
         // Release the core lock for the heavy compaction I/O. Writers and readers run meanwhile.
@@ -2028,14 +2027,14 @@ impl DBInner {
         &'a self,
         mut core: MutexGuard<'a, DbCore>,
         mut state: CompactionState,
-        level: usize,
+        output_level: Level,
         work: Result<CompactionStats>,
     ) -> MutexGuard<'a, DbCore> {
         let allocated = state.allocated.clone();
         match work {
             Ok(stats) => {
                 // Charged to the level written, as LevelDB does.
-                Self::add_stats(&mut core, level + 1, stats);
+                Self::add_stats(&mut core, output_level, stats);
                 if let Err(e) = self.install_compaction_results(state) {
                     self.clear_pending_outputs(&allocated);
                     self.record_background_error(&mut core, e);
@@ -2119,9 +2118,10 @@ impl DBInner {
         let num = f.num;
         let size = f.size;
         let level = compaction.level();
+        let output_level = compaction.output_level();
 
         compaction.edit().delete_file(level, num);
-        compaction.edit().add_file(level + 1, f);
+        compaction.edit().add_file(output_level, f);
 
         // Bind the result to a local so the vset write guard (a temporary) is released BEFORE the
         // `current_summary()` read below -- otherwise the write lock would still be held across the
@@ -2139,7 +2139,7 @@ impl DBInner {
                     num,
                     size,
                     level,
-                    level + 1
+                    output_level
                 );
                 log!(
                     self.opt.log,
@@ -2165,17 +2165,16 @@ impl DBInner {
     pub fn compact_range(&self, from: Option<&[u8]>, to: Option<&[u8]>) -> Result<()> {
         // The deepest level overlapping the range is the compaction target; it is not itself
         // pushed further down.
-        let mut max_level_with_files = 1;
+        let mut last_level = Level::ZERO;
         {
             let v = self.vset.read().current();
             let v = v.read();
-            for l in 1..NUM_LEVELS {
+            for (above, l) in Level::all().zip(Level::all().skip(1)) {
                 if v.overlap_in_level(l, from, to) {
-                    max_level_with_files = l;
+                    last_level = above;
                 }
             }
         }
-        let last_level = max_level_with_files - 1;
 
         // Rotate the memtable through the writer queue: a group leader inserts into `mem` with the
         // core lock RELEASED, so rotating `mem` out from under it here would lose acknowledged
@@ -2204,7 +2203,13 @@ impl DBInner {
             let _core = self.with_driver_lease(core, |mut core| {
                 let id = core.next_manual_id;
                 core.next_manual_id = core.next_manual_id.wrapping_add(1);
-                core.manual = Some(ManualCompaction::new(id, 0, last_level, ifrom, iend));
+                core.manual = Some(ManualCompaction::new(
+                    id,
+                    Level::ZERO,
+                    last_level,
+                    ifrom,
+                    iend,
+                ));
                 let mut rounds: u32 = 0;
                 result = loop {
                     if let Err(e) = core.check_usable() {
@@ -2251,7 +2256,7 @@ impl DBInner {
                 None => {
                     core.manual = Some(ManualCompaction::new(
                         my_id,
-                        0,
+                        Level::ZERO,
                         last_level,
                         ifrom.clone(),
                         iend.clone(),
@@ -2391,7 +2396,7 @@ impl DBInner {
         } else {
             core.snaps.oldest()
         };
-        let level = compaction.level();
+        let level = compaction.output_level();
         let state = CompactionState::new(compaction, smallest);
 
         drop(core);
@@ -2415,7 +2420,7 @@ impl DBInner {
         mut stepped: Box<SteppedCompaction>,
         deadline: Option<Instant>,
     ) -> MutexGuard<'a, DbCore> {
-        let level = stepped.state.compaction.level();
+        let level = stepped.state.compaction.output_level();
         drop(core);
         let work = match self.continue_compaction_work(
             &mut stepped.state,
@@ -2447,7 +2452,7 @@ impl DBInner {
         memt: &MemTable,
         ve: &mut VersionEdit,
         base: Option<&Shared<Version>>,
-    ) -> Result<Option<(usize, CompactionStats, FileNum)>> {
+    ) -> Result<Option<(Level, CompactionStats, FileNum)>> {
         let start_ts = self.opt.env.micros();
         let num = {
             let mut vset = self.vset.write();
@@ -2496,7 +2501,7 @@ impl DBInner {
             ..Default::default()
         };
 
-        let level = base.map_or(0, |b| {
+        let level = base.map_or(Level::ZERO, |b| {
             b.read().pick_memtable_output_level(
                 parse_internal_key(&fmd.smallest).2,
                 parse_internal_key(&fmd.largest).2,
@@ -2535,7 +2540,7 @@ impl DBInner {
             cs.compaction.num_inputs(0),
             cs.compaction.level(),
             cs.compaction.num_inputs(1),
-            cs.compaction.level() + 1
+            cs.compaction.output_level()
         );
 
         let mut input = make_input_iterator(&cs.compaction, &self.cache, &self.opt)?;
@@ -2743,14 +2748,14 @@ impl DBInner {
             cs.compaction.num_inputs(0),
             cs.compaction.level(),
             cs.compaction.num_inputs(1),
-            cs.compaction.level() + 1,
+            cs.compaction.output_level(),
             cs.output_bytes()
         );
         debug_assert!(cs.open.is_none());
         cs.compaction.add_input_deletions();
-        let level = cs.compaction.level();
+        let level = cs.compaction.output_level();
         for output in cs.finished.drain(..) {
-            cs.compaction.edit().add_file(level + 1, output);
+            cs.compaction.edit().add_file(level, output);
         }
         self.vset.write().log_and_apply(cs.compaction.into_edit())
     }
@@ -3116,7 +3121,7 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
     edit.set_last_seq(max_sequence);
 
     for t in &tables {
-        edit.add_file(0, t.meta.clone());
+        edit.add_file(Level::ZERO, t.meta.clone());
     }
 
     // Write the edit as a new MANIFEST file (descriptor number 1).
@@ -3384,8 +3389,8 @@ pub mod testutil {
         // 30 entries in these tables.
         ve.set_last_seq(30);
 
-        for l in 0..NUM_LEVELS {
-            for f in &v.files[l] {
+        for (l, files) in v.files.iter_levels() {
+            for f in files {
                 ve.add_file(l, FileMetaData::clone(f));
             }
         }
@@ -3406,8 +3411,8 @@ pub mod testutil {
         let mut v = v.write();
 
         let mut ftc = None;
-        for l in 0..NUM_LEVELS {
-            for f in &v.files[l] {
+        for (l, files) in v.files.iter_levels() {
+            for f in files {
                 if f.num == num {
                     ftc = Some((f.clone(), l));
                 }
@@ -3619,12 +3624,19 @@ mod tests {
         ve.set_log_num(0);
         ve.set_next_file(11);
         ve.set_last_seq(30);
-        ve.add_file(99, file_meta(1, b"a", 1, b"b", 2));
+        let mut encoded = ve.encode();
+        // A new-file record at level 99: one at level 0, with the level byte after its tag
+        // replaced.
+        let mut new_file = VersionEdit::new();
+        new_file.add_file(Level::ZERO, file_meta(1, b"a", 1, b"b", 2));
+        let mut new_file = new_file.encode();
+        new_file[1] = 99;
+        encoded.extend_from_slice(&new_file);
 
         let manifest = manifest_file_name(name, 10);
         let manifest_file = opt.env.open_writable_file(Path::new(&manifest)).unwrap();
         let mut lw = LogWriter::new(manifest_file);
-        lw.add_record(&ve.encode()).unwrap();
+        lw.add_record(&encoded).unwrap();
         lw.flush().unwrap();
         set_current_file(opt.env.as_ref(), name, 10).unwrap();
 
@@ -3807,8 +3819,8 @@ mod tests {
         );
         // L2 is the deepest level overlapping the range: L0 and L1 are compacted into it, but it is
         // not pushed down itself.
-        assert_eq!(2, db.current().read().num_level_files(2));
-        assert_eq!(2, db.current().read().num_level_files(3));
+        assert_eq!(2, db.current().read().num_level_files(Level::of(2)));
+        assert_eq!(2, db.current().read().num_level_files(Level::of(3)));
 
         assert!(!opt.env.exists(&Path::new("db").join("000001.ldb")).unwrap());
         assert!(!opt.env.exists(&Path::new("db").join("000002.ldb")).unwrap());
@@ -3826,12 +3838,10 @@ mod tests {
     #[test]
     fn test_db_impl_compact_range_unbounded_compacts_everything() {
         let (db, _) = build_db();
-        let populated_levels = |db: &DB| -> Vec<usize> {
+        let populated_levels = |db: &DB| -> Vec<Level> {
             let v = db.current();
             let v = v.read();
-            (0..NUM_LEVELS)
-                .filter(|&l| v.num_level_files(l) > 0)
-                .collect()
+            Level::all().filter(|&l| v.num_level_files(l) > 0).collect()
         };
         let deepest = *populated_levels(&db).last().unwrap();
 
@@ -3890,8 +3900,8 @@ mod tests {
                 .size_of(&Path::new("db").join("000016.ldb"))
                 .unwrap()
         );
-        assert_eq!(3, db.current().read().num_level_files(2));
-        assert_eq!(2, db.current().read().num_level_files(3));
+        assert_eq!(3, db.current().read().num_level_files(Level::of(2)));
+        assert_eq!(2, db.current().read().num_level_files(Level::of(3)));
 
         assert!(!opt.env.exists(&Path::new("db").join("000001.ldb")).unwrap());
         assert!(!opt.env.exists(&Path::new("db").join("000002.ldb")).unwrap());
@@ -4074,7 +4084,7 @@ mod tests {
         let allowed_seeks = |db: &DB| {
             let v = db.current();
             let v = v.read();
-            let f = v.files[0].iter().find(|f| f.num == 2).unwrap();
+            let f = v.files[Level::ZERO].iter().find(|f| f.num == 2).unwrap();
             let n = f.allowed_seeks.load(std::sync::atomic::Ordering::SeqCst);
             n
         };
@@ -4098,8 +4108,8 @@ mod tests {
         {
             let v = db.current();
             let v = v.read();
-            for l in 0..NUM_LEVELS {
-                for f in &v.files[l] {
+            for files in v.files.iter() {
+                for f in files {
                     f.allowed_seeks
                         .store(0, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -4152,8 +4162,8 @@ mod tests {
         {
             let v = db.current();
             let mut v = v.write();
-            v.file_to_compact = Some(v.files[2][0].clone());
-            v.file_to_compact_lvl = 2;
+            v.file_to_compact = Some(v.files[Level::of(2)][0].clone());
+            v.file_to_compact_lvl = Level::of(2);
         }
 
         compact_once(&db).unwrap();
@@ -4161,7 +4171,7 @@ mod tests {
         {
             let v = db.current();
             let v = v.write();
-            assert_eq!(1, v.files[3].len());
+            assert_eq!(1, v.files[Level::of(3)].len());
         }
     }
 
@@ -4182,7 +4192,7 @@ mod tests {
             db.put(k.as_bytes(), b"value").unwrap();
             // L0 must never blow past the stop trigger by more than a small slack (a single write
             // can add one file before backpressure runs on the next write).
-            let l0 = db.current().read().num_level_files(0);
+            let l0 = db.current().read().num_level_files(Level::ZERO);
             assert!(
                 l0 <= super::L0_STOP_WRITES_TRIGGER + 1,
                 "L0 grew unbounded: {} files",
@@ -4250,7 +4260,7 @@ mod tests {
         {
             let v = db.current();
             v.write().compaction_score = Some(2.0);
-            v.write().compaction_level = Some(1);
+            v.write().compaction_level = Some(Level::of(1));
         }
         // `v` must be dropped before compacting: holding a Shared<Version> legitimately keeps that
         // version's files alive, so 000003.ldb would not be deleted while a strong reference to the
@@ -4278,17 +4288,17 @@ mod tests {
 
         // New current version.
         let v = db.current();
-        assert_eq!(0, v.read().files[1].len());
-        assert_eq!(2, v.read().files[2].len());
+        assert_eq!(0, v.read().files[Level::of(1)].len());
+        assert_eq!(2, v.read().files[Level::of(2)].len());
     }
 
     #[test]
     fn test_db_impl_compaction_trivial() {
         let (mut v, opt) = make_version();
 
-        let to_compact = v.files[2][0].clone();
+        let to_compact = v.files[Level::of(2)][0].clone();
         v.file_to_compact = Some(to_compact);
-        v.file_to_compact_lvl = 2;
+        v.file_to_compact_lvl = Level::of(2);
 
         let db = DB::new("db", opt.clone());
         db.vset.write().add_version(v);
@@ -4306,8 +4316,8 @@ mod tests {
         );
 
         let v = db.current();
-        assert_eq!(1, v.read().files[2].len());
-        assert_eq!(3, v.read().files[3].len());
+        assert_eq!(1, v.read().files[Level::of(2)].len());
+        assert_eq!(3, v.read().files[Level::of(3)].len());
     }
 
     #[test]
@@ -4320,7 +4330,10 @@ mod tests {
             .unwrap()
             .write_all(stuff)
             .unwrap();
-        let mut cs = CompactionState::new(Compaction::new(&options::for_test(), 2, None), 12);
+        let mut cs = CompactionState::new(
+            Compaction::new(&options::for_test(), Level::of(2), None),
+            12,
+        );
         cs.allocated = vec![1];
         cs.cleanup(env.as_ref(), name);
 
@@ -5624,7 +5637,7 @@ mod tests {
         for i in 0..n {
             let k = format!("key{:04}", i);
             db.put(k.as_bytes(), b"value").unwrap();
-            let l0 = db.current().read().num_level_files(0);
+            let l0 = db.current().read().num_level_files(Level::ZERO);
             assert!(
                 l0 <= L0_STOP_WRITES_TRIGGER + 1,
                 "L0 grew unbounded in Inline mode: {} files",
@@ -5728,7 +5741,7 @@ mod tests {
             db.put(k, v.as_bytes()).unwrap();
         }
         // L0 was allowed to grow past the stop trigger (no throttling in Manual mode).
-        let l0_before = db.current().read().num_level_files(0);
+        let l0_before = db.current().read().num_level_files(Level::ZERO);
         assert!(
             l0_before > L0_STOP_WRITES_TRIGGER,
             "expected L0 to exceed the stop trigger in Manual mode, got {}",
@@ -5749,7 +5762,7 @@ mod tests {
         // The user drives compaction to quiescence.
         db.maybe_compact().unwrap();
         assert!(!db.vset.read().needs_compaction());
-        let l0_after = db.current().read().num_level_files(0);
+        let l0_after = db.current().read().num_level_files(Level::ZERO);
         assert!(
             l0_after < l0_before,
             "maybe_compact should have reduced L0: {} -> {}",
@@ -5777,7 +5790,7 @@ mod tests {
             }
             db.flush().unwrap();
         }
-        assert!(db.current().read().num_level_files(0) > L0_STOP_WRITES_TRIGGER);
+        assert!(db.current().read().num_level_files(Level::ZERO) > L0_STOP_WRITES_TRIGGER);
         expected
     }
 
@@ -5788,7 +5801,7 @@ mod tests {
     fn test_db_impl_manual_compact_step_drains_incrementally() {
         let db = DB::open("manual_step", manual_opts()).unwrap();
         let expected = manual_step_backlog(&db);
-        let l0_before = db.current().read().num_level_files(0);
+        let l0_before = db.current().read().num_level_files(Level::ZERO);
 
         let mut steps = 0;
         while db.compact_step(Duration::ZERO).unwrap() {
@@ -5806,7 +5819,7 @@ mod tests {
         );
         assert!(db.core.lock().parked.is_none());
         assert!(!db.vset.read().needs_compaction());
-        assert!(db.current().read().num_level_files(0) < l0_before);
+        assert!(db.current().read().num_level_files(Level::ZERO) < l0_before);
         assert!(!db.compact_step(Duration::ZERO).unwrap());
 
         for (key, value) in &expected {
@@ -5952,7 +5965,7 @@ mod tests {
         );
         assert_eq!(
             2,
-            db.vset.read().current().read().num_level_files(0),
+            db.vset.read().current().read().num_level_files(Level::ZERO),
             "fixture should start with exactly the 2 known L0 files"
         );
 
@@ -5974,7 +5987,7 @@ mod tests {
 
         assert_eq!(
             0,
-            db.vset.read().current().read().num_level_files(0),
+            db.vset.read().current().read().num_level_files(Level::ZERO),
             "both compact_range calls reported success, but the L0-overlapping range's files \
              were never compacted away -- core.manual was clobbered by the concurrent caller"
         );

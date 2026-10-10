@@ -6,6 +6,7 @@ use crate::compressor::{CompressorId, NoneCompressor};
 use crate::env::mem_env::MemEnv;
 use crate::env::{Logger, RandomAccess};
 use crate::options;
+use crate::util::types::NUM_LEVELS;
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -14,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 fn files_per_level(db: &DB) -> Vec<usize> {
     let v = db.current();
     let v = v.read();
-    (0..NUM_LEVELS).map(|l| v.num_level_files(l)).collect()
+    Level::all().map(|l| v.num_level_files(l)).collect()
 }
 
 /// `FilesPerLevel` from db_test.cc: comma-separated counts, trailing empty levels omitted.
@@ -159,8 +160,8 @@ fn test_compaction_stats_charged_to_output_level() {
     db.compact_range(None, None).unwrap();
     assert_eq!(files_per_level_string(&db), "0,0,1");
     let core = db.core.lock();
-    assert_eq!(core.cstats[1].read, 0, "{:?}", core.cstats);
-    assert!(core.cstats[2].read > 0, "{:?}", core.cstats);
+    assert_eq!(core.cstats[Level::of(1)].read, 0, "{:?}", core.cstats);
+    assert!(core.cstats[Level::of(2)].read > 0, "{:?}", core.cstats);
 }
 
 /// Port of db_test.cc `FilesDeletedAfterCompaction`.
@@ -603,6 +604,7 @@ fn compact_level(db: &DB, level: usize, begin: Option<&[u8]>, end: Option<&[u8]>
     let mut result = Ok(());
     let core = db.core.lock();
     let _core = db.with_driver_lease(core, |mut core| {
+        let level = Level::of(level);
         let manual = ManualCompaction::new(core.next_manual_id, level, level, begin, end);
         core.next_manual_id += 1;
         core.manual = Some(manual);
@@ -649,10 +651,13 @@ fn max_next_level_overlapping_bytes(db: &DB) -> usize {
     let v = db.current();
     let v = v.read();
     let mut max = 0;
-    for level in 1..NUM_LEVELS - 1 {
+    for level in Level::all().skip(1) {
+        let Some(next) = level.next() else {
+            break;
+        };
         for f in &v.files[level] {
             let overlap: usize = v
-                .overlapping_inputs(level + 1, Some(&f.smallest), Some(&f.largest))
+                .overlapping_inputs(next, Some(&f.smallest), Some(&f.largest))
                 .iter()
                 .map(|o| o.size)
                 .sum();
