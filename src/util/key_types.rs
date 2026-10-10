@@ -1,5 +1,5 @@
 use crate::util::cmp::Cmp;
-use crate::util::types::{SequenceNumber, MAX_SEQUENCE_NUMBER};
+use crate::util::types::SequenceNumber;
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
@@ -18,10 +18,56 @@ use integer_encoding::{FixedInt, FixedIntWriter, VarInt, VarIntWriter};
 // The borrowed forms are unsized wrappers around `[u8]`, so they cost nothing at runtime; the owned
 // `*Buf` forms dereference to them.
 
-#[derive(Debug, Clone, Copy, PartialOrd, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValueType {
     TypeDeletion = 0,
     TypeValue = 1,
+}
+
+impl TryFrom<u8> for ValueType {
+    /// The unknown type byte.
+    type Error = u8;
+
+    fn try_from(b: u8) -> std::result::Result<ValueType, u8> {
+        match b {
+            0 => Ok(ValueType::TypeDeletion),
+            1 => Ok(ValueType::TypeValue),
+            _ => Err(b),
+        }
+    }
+}
+
+/// The 8 bytes that end an internal key: the sequence number in the upper 56 bits and the value
+/// type in the lowest byte.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Tag(u64);
+
+impl Tag {
+    pub const fn pack(seq: SequenceNumber, t: ValueType) -> Tag {
+        Tag((seq.get() << 8) | t as u64)
+    }
+
+    /// Takes a tag as read from an encoded key; its type byte may be unknown.
+    #[cfg(test)]
+    pub const fn from_u64(tag: u64) -> Tag {
+        Tag(tag)
+    }
+
+    pub const fn to_u64(self) -> u64 {
+        self.0
+    }
+
+    pub const fn seq(self) -> SequenceNumber {
+        match SequenceNumber::new(self.0 >> 8) {
+            Some(seq) => seq,
+            None => unreachable!(),
+        }
+    }
+
+    /// The value type, or `None` if the type byte is unknown (a corrupt entry).
+    pub fn value_type(self) -> Option<ValueType> {
+        ValueType::try_from(self.0 as u8).ok()
+    }
 }
 
 /// Length of the tag that ends an internal key.
@@ -126,10 +172,10 @@ impl fmt::Debug for MemtableKey {
 
 impl InternalKey {
     /// Splits the key into user key and tag, or `None` if it is too short to hold a tag.
-    fn split(&self) -> Option<(&UserKey, u64)> {
+    fn split(&self) -> Option<(&UserKey, Tag)> {
         let ukey_len = self.0.len().checked_sub(U64_SPACE)?;
         let (ukey, tag) = self.0.split_at(ukey_len);
-        Some((UserKey::from_bytes(ukey), u64::decode_fixed(tag)))
+        Some((UserKey::from_bytes(ukey), Tag(u64::decode_fixed(tag))))
     }
 
     /// The user key; empty for a key too short to hold a tag.
@@ -139,8 +185,13 @@ impl InternalKey {
     }
 
     /// The tag, or `None` for a key too short to hold one.
-    pub fn tag(&self) -> Option<u64> {
+    pub fn tag(&self) -> Option<Tag> {
         self.split().map(|(_, tag)| tag)
+    }
+
+    /// The value type, or `None` for a key too short to hold a tag or with an unknown type byte.
+    pub fn value_type(&self) -> Option<ValueType> {
+        self.tag().and_then(Tag::value_type)
     }
 }
 
@@ -287,12 +338,6 @@ impl LookupKey {
         t: ValueType,
     ) -> LookupKey {
         let k = k.as_ref().as_bytes();
-        // The sequence number is packed into the upper 56 bits of the tag (see
-        // build_memtable_key); a value larger than MAX_SEQUENCE_NUMBER would overflow into
-        // the type byte and corrupt both fields. This is an internal invariant (sequence
-        // numbers are assigned by the DB, never by external data), so a debug_assert catches it
-        // without a release-mode panic.
-        debug_assert!(s <= MAX_SEQUENCE_NUMBER);
         let mut key = Vec::new();
         let internal_keylen = k.len() + U64_SPACE;
         key.resize(k.len() + internal_keylen.required_space() + U64_SPACE, 0);
@@ -304,7 +349,7 @@ impl LookupKey {
                 .expect("write to slice failed");
             writer.write_all(k).expect("write to slice failed");
             writer
-                .write_fixedint((s << 8) | t as u64)
+                .write_fixedint(Tag::pack(s, t).to_u64())
                 .expect("write to slice failed");
         }
 
@@ -330,22 +375,6 @@ impl LookupKey {
     }
 }
 
-/// Parses a tag into (type, sequence number). Returns `None` if the type byte does not
-/// correspond to a known `ValueType`, rejecting any byte greater than the highest known type,
-/// matching canonical LevelDB behavior. The sequence number is always recoverable from the upper
-/// 56 bits, so callers that only need the sequence (e.g. comparators) can fall back to `tag >> 8`.
-pub fn parse_tag(tag: u64) -> Option<(ValueType, u64)> {
-    let seq = tag >> 8;
-    let typ = tag & 0xff;
-
-    match typ {
-        0 => Some((ValueType::TypeDeletion, seq)),
-        1 => Some((ValueType::TypeValue, seq)),
-        // Any other type byte indicates corruption; do not silently treat it as a value.
-        _ => None,
-    }
-}
-
 /// A memtable key is a bytestring containing (keylen, key, tag, vallen, val). This function
 /// builds such a key. It's called key because the underlying Map implementation will only be
 /// concerned with keys; the value field is not used (instead, the value is encoded in the key,
@@ -360,11 +389,6 @@ pub fn build_memtable_key(
     // Encodes key and value into the key that is used for insertion into the SkipMap.
     // The format is: [key_size: varint32, key_data: [u8], flags: u64, value_size: varint32,
     // value_data: [u8]]
-
-    // See LookupKey::new_full: seq is packed into the upper 56 bits of the tag, so a value
-    // exceeding MAX_SEQUENCE_NUMBER would overflow into the type byte. Sequence numbers are an
-    // internal, DB-assigned invariant, so a debug_assert catches it here too.
-    debug_assert!(seq <= MAX_SEQUENCE_NUMBER);
     let key = key.as_ref().as_bytes();
     let keysize = key.len() + U64_SPACE;
     let valsize = value.len();
@@ -376,7 +400,7 @@ pub fn build_memtable_key(
         writer.write_varint(keysize).expect("write to slice failed");
         writer.write_all(key).expect("write to slice failed");
         writer
-            .write_fixedint((t as u64) | (seq << 8))
+            .write_fixedint(Tag::pack(seq, t).to_u64())
             .expect("write to slice failed");
         writer.write_varint(valsize).expect("write to slice failed");
         writer.write_all(value).expect("write to slice failed");
@@ -404,7 +428,7 @@ impl MemtableKey {
 /// Parses a memtable key and returns  (keylen, key offset, tag, vallen, val offset).
 /// If the key only contains (keylen, key, tag), the vallen and val offset return values will be
 /// meaningless.
-pub fn parse_memtable_key(mkey: &MemtableKey) -> (usize, usize, u64, usize, usize) {
+pub fn parse_memtable_key(mkey: &MemtableKey) -> (usize, usize, Tag, usize, usize) {
     let mkey = mkey.as_bytes();
     // A well-formed memtable key always carries an internal key of at least U64_SPACE (the tag),
     // so keylen >= 8. Truncated or corrupt input could violate this; guard against varint failure
@@ -413,11 +437,11 @@ pub fn parse_memtable_key(mkey: &MemtableKey) -> (usize, usize, u64, usize, usiz
     // resulting empty user key simply won't match a lookup), rather than aborting.
     let (keylen, i): (usize, usize) = match VarInt::decode_var(mkey) {
         Some(v) => v,
-        None => return (0, 0, 0, 0, 0),
+        None => return (0, 0, Tag(0), 0, 0),
     };
     // keylen counts the user key plus the 8-byte tag.
     if keylen < U64_SPACE {
-        return (0, 0, 0, 0, 0);
+        return (0, 0, Tag(0), 0, 0);
     }
     let userkeylen = keylen - U64_SPACE;
     let keyoff = i;
@@ -425,7 +449,7 @@ pub fn parse_memtable_key(mkey: &MemtableKey) -> (usize, usize, u64, usize, usiz
 
     // The tag must be fully present to read a value; otherwise treat as a key-only memtable key.
     if mkey.len() >= i + U64_SPACE {
-        let tag = FixedInt::decode_fixed(&mkey[i..i + U64_SPACE]);
+        let tag = Tag(FixedInt::decode_fixed(&mkey[i..i + U64_SPACE]));
         i += U64_SPACE;
         let (vallen, j): (usize, usize) = match VarInt::decode_var(&mkey[i..]) {
             Some(v) => v,
@@ -435,7 +459,7 @@ pub fn parse_memtable_key(mkey: &MemtableKey) -> (usize, usize, u64, usize, usiz
         let valoff = i;
         (userkeylen, keyoff, tag, vallen, valoff)
     } else {
-        (userkeylen, keyoff, 0, 0, 0)
+        (userkeylen, keyoff, Tag(0), 0, 0)
     }
 }
 
@@ -479,12 +503,12 @@ pub fn cmp_memtable_key(ucmp: &dyn Cmp, a: &MemtableKey, b: &MemtableKey) -> Ord
         Ordering::Less => Ordering::Less,
         Ordering::Greater => Ordering::Greater,
         Ordering::Equal => {
-            let atag: u64 = FixedInt::decode_fixed(&a[auend..aoff + alen]);
-            let btag: u64 = FixedInt::decode_fixed(&b[buend..boff + blen]);
-            // Only the sequence number matters for tie-breaking; recover it directly so a corrupt
-            // type byte doesn't affect ordering.
-            let aseq = atag >> 8;
-            let bseq = btag >> 8;
+            let atag = Tag(FixedInt::decode_fixed(&a[auend..aoff + alen]));
+            let btag = Tag(FixedInt::decode_fixed(&b[buend..boff + blen]));
+            // Only the sequence number matters for tie-breaking, so a corrupt type byte doesn't
+            // affect ordering.
+            let aseq = atag.seq();
+            let bseq = btag.seq();
 
             // reverse!
             bseq.cmp(&aseq)
@@ -499,12 +523,16 @@ pub fn parse_internal_key(ikey: &InternalKey) -> (ValueType, SequenceNumber, &Us
     // the safe behavior is to treat unparseable data as a tombstone (hidden) rather than serving
     // it as a value.
     let Some((ukey, tag)) = ikey.split() else {
-        return (ValueType::TypeDeletion, 0, UserKey::from_bytes(&[]));
+        return (
+            ValueType::TypeDeletion,
+            SequenceNumber::ZERO,
+            UserKey::from_bytes(&[]),
+        );
     };
     // An unknown type byte is corruption; recover the sequence number but report the entry as a
     // deletion so it is skipped instead of surfaced as a value.
-    let (typ, seq) = parse_tag(tag).unwrap_or((ValueType::TypeDeletion, tag >> 8));
-    (typ, seq, ukey)
+    let typ = tag.value_type().unwrap_or(ValueType::TypeDeletion);
+    (typ, tag.seq(), ukey)
 }
 
 /// cmp_internal_key efficiently compares keys in InternalKey format by only parsing the parts that
@@ -521,8 +549,8 @@ pub fn cmp_internal_key(ucmp: &dyn Cmp, a: &InternalKey, b: &InternalKey) -> Ord
         Ordering::Equal => {
             // Only the sequence number is needed for tie-breaking; read it directly so a corrupt
             // type byte doesn't matter.
-            let seqa = atag >> 8;
-            let seqb = btag >> 8;
+            let seqa = atag.seq();
+            let seqb = btag.seq();
             // reverse comparison!
             seqb.cmp(&seqa)
         }
@@ -533,8 +561,13 @@ pub fn cmp_internal_key(ucmp: &dyn Cmp, a: &InternalKey, b: &InternalKey) -> Ord
 /// parse (LevelDB's `InternalKey::DebugString`).
 pub fn debug_internal_key(ikey: &InternalKey) -> String {
     if let Some((ukey, tag)) = ikey.split() {
-        if let Some((typ, seq)) = parse_tag(tag) {
-            return format!("'{}' @ {} : {}", escape(ukey.as_bytes()), seq, typ as u8);
+        if let Some(typ) = tag.value_type() {
+            return format!(
+                "'{}' @ {} : {}",
+                escape(ukey.as_bytes()),
+                tag.seq(),
+                typ as u8
+            );
         }
     }
     format!("(bad){}", escape(ikey.as_bytes()))
@@ -556,10 +589,15 @@ fn escape(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::types::SequenceNumber;
 
     #[test]
     fn test_debug_internal_key() {
-        let k = LookupKey::new_full(b"a\x00~\x7f", 7, ValueType::TypeDeletion);
+        let k = LookupKey::new_full(
+            b"a\x00~\x7f",
+            SequenceNumber::of(7),
+            ValueType::TypeDeletion,
+        );
         assert_eq!(
             debug_internal_key(k.internal_key()),
             "'a\\x00~\\x7f' @ 7 : 0"
@@ -568,7 +606,10 @@ mod tests {
             debug_internal_key(InternalKey::from_bytes(b"ab\n")),
             "(bad)ab\\x0a"
         );
-        let mut unknown_type = LookupKey::new(b"a", 7).internal_key().as_bytes().to_vec();
+        let mut unknown_type = LookupKey::new(b"a", SequenceNumber::of(7))
+            .internal_key()
+            .as_bytes()
+            .to_vec();
         let tag_type = unknown_type.len() - 8;
         unknown_type[tag_type] = 2;
         assert_eq!(
@@ -581,8 +622,8 @@ mod tests {
     fn test_memtable_lookupkey() {
         use integer_encoding::VarInt;
 
-        let lk1 = LookupKey::new("abcde".as_bytes(), 123);
-        let lk2 = LookupKey::new("xyabxy".as_bytes(), 97);
+        let lk1 = LookupKey::new("abcde".as_bytes(), SequenceNumber::of(123));
+        let lk2 = LookupKey::new("xyabxy".as_bytes(), SequenceNumber::of(97));
 
         // Assert correct allocation strategy
         assert_eq!(lk1.key.len(), 14);
@@ -606,12 +647,17 @@ mod tests {
                 "abc".as_bytes(),
                 "123".as_bytes(),
                 ValueType::TypeValue,
-                231
+                SequenceNumber::of(231)
             ),
             vec![11, 97, 98, 99, 1, 231, 0, 0, 0, 0, 0, 0, 3, 49, 50, 51]
         );
         assert_eq!(
-            build_memtable_key("".as_bytes(), "123".as_bytes(), ValueType::TypeValue, 231),
+            build_memtable_key(
+                "".as_bytes(),
+                "123".as_bytes(),
+                ValueType::TypeValue,
+                SequenceNumber::of(231)
+            ),
             vec![8, 1, 231, 0, 0, 0, 0, 0, 0, 3, 49, 50, 51]
         );
         assert_eq!(
@@ -619,7 +665,7 @@ mod tests {
                 "abc".as_bytes(),
                 "123".as_bytes(),
                 ValueType::TypeDeletion,
-                231
+                SequenceNumber::of(231)
             ),
             vec![11, 97, 98, 99, 0, 231, 0, 0, 0, 0, 0, 0, 3, 49, 50, 51]
         );
@@ -628,7 +674,7 @@ mod tests {
                 "abc".as_bytes(),
                 "".as_bytes(),
                 ValueType::TypeDeletion,
-                231
+                SequenceNumber::of(231)
             ),
             vec![11, 97, 98, 99, 0, 231, 0, 0, 0, 0, 0, 0, 0]
         );
@@ -640,17 +686,17 @@ mod tests {
         // Empty buffer: varint decode fails -> degenerate, no panic.
         assert_eq!(
             parse_memtable_key(MemtableKey::from_bytes(&[])),
-            (0, 0, 0, 0, 0)
+            (0, 0, Tag::from_u64(0), 0, 0)
         );
         // A claimed keylen < 8 would underflow `keylen - 8`; guarded against above.
         assert_eq!(
             parse_memtable_key(MemtableKey::from_bytes(&[3, 1, 2, 3])),
-            (0, 0, 0, 0, 0)
+            (0, 0, Tag::from_u64(0), 0, 0)
         );
         // keylen says 8 (user key empty + tag) but the tag bytes are missing: key-only result,
         // no panic.
         let (ulen, _, tag, vlen, _) = parse_memtable_key(MemtableKey::from_bytes(&[8, 1, 2, 3]));
-        assert_eq!((ulen, tag, vlen), (0, 0, 0));
+        assert_eq!((ulen, tag, vlen), (0, Tag::from_u64(0), 0));
     }
 
     #[test]
@@ -659,7 +705,7 @@ mod tests {
         // returns None, and is handled without unwrapping/panicking.
         assert_eq!(
             parse_memtable_key(MemtableKey::from_bytes(&[0xff, 0xff, 0xff, 0xff, 0xff])),
-            (0, 0, 0, 0, 0)
+            (0, 0, Tag::from_u64(0), 0, 0)
         );
     }
 
@@ -669,22 +715,33 @@ mod tests {
             "abc".as_bytes(),
             "123".as_bytes(),
             ValueType::TypeValue,
-            231,
+            SequenceNumber::of(231),
         );
         let (ulen, uoff, tag, vlen, voff) = parse_memtable_key(MemtableKey::from_bytes(&mk));
         assert_eq!(&mk[uoff..uoff + ulen], "abc".as_bytes());
         assert_eq!(&mk[voff..voff + vlen], "123".as_bytes());
-        assert_eq!(parse_tag(tag), Some((ValueType::TypeValue, 231)));
+        assert_eq!(tag.value_type(), Some(ValueType::TypeValue));
+        assert_eq!(tag.seq(), SequenceNumber::of(231));
     }
 
-    // Bug B: parse_tag must reject unknown type bytes as corruption, not coerce to TypeValue.
+    // Bug B: a tag's unknown type byte is corruption, not coerced to TypeValue.
     #[test]
-    fn test_parse_tag_unknown_type_is_corruption() {
-        assert_eq!(parse_tag((5 << 8) | 0), Some((ValueType::TypeDeletion, 5)));
-        assert_eq!(parse_tag((5 << 8) | 1), Some((ValueType::TypeValue, 5)));
+    fn test_tag_unknown_type_is_corruption() {
+        let tag = |raw: u64| Tag::from_u64(raw).value_type();
+        assert_eq!(tag(5 << 8), Some(ValueType::TypeDeletion));
+        assert_eq!(tag((5 << 8) | 1), Some(ValueType::TypeValue));
         // Any other type byte -> None (corruption), not a silent TypeValue.
-        assert_eq!(parse_tag((5 << 8) | 2), None);
-        assert_eq!(parse_tag((5 << 8) | 0xff), None);
+        assert_eq!(tag((5 << 8) | 2), None);
+        assert_eq!(tag((5 << 8) | 0xff), None);
+        assert_eq!(Tag::from_u64((5 << 8) | 0xff).seq(), SequenceNumber::of(5));
+    }
+
+    #[test]
+    fn test_tag_pack() {
+        let tag = Tag::pack(SequenceNumber::of(5), ValueType::TypeValue);
+        assert_eq!(tag.to_u64(), (5 << 8) | 1);
+        assert_eq!(tag.seq(), SequenceNumber::of(5));
+        assert_eq!(tag.value_type(), Some(ValueType::TypeValue));
     }
 
     #[test]
@@ -694,7 +751,7 @@ mod tests {
         ikey.extend_from_slice(&((7u64 << 8) | 0x42).encode_fixed_vec());
         let (typ, seq, ukey) = parse_internal_key(InternalKey::from_bytes(&ikey));
         assert_eq!(typ, ValueType::TypeDeletion);
-        assert_eq!(seq, 7);
+        assert_eq!(seq, SequenceNumber::of(7));
         assert_eq!(ukey.as_bytes(), b"ab");
     }
 
@@ -703,7 +760,7 @@ mod tests {
         // shorter than the 8-byte tag -> safe deletion, no panic.
         let (typ, seq, ukey) = parse_internal_key(InternalKey::from_bytes(&[1, 2, 3]));
         assert_eq!(typ, ValueType::TypeDeletion);
-        assert_eq!(seq, 0);
+        assert_eq!(seq, SequenceNumber::ZERO);
         assert!(ukey.as_bytes().is_empty());
     }
 
@@ -714,26 +771,24 @@ mod tests {
             "k".as_bytes(),
             "v".as_bytes(),
             ValueType::TypeValue,
-            MAX_SEQUENCE_NUMBER,
+            SequenceNumber::MAX,
         );
         let (_, _, tag, _, _) = parse_memtable_key(MemtableKey::from_bytes(&mk));
         // The type byte must be preserved and the sequence intact.
-        assert_eq!(
-            parse_tag(tag),
-            Some((ValueType::TypeValue, MAX_SEQUENCE_NUMBER))
-        );
+        assert_eq!(tag.value_type(), Some(ValueType::TypeValue));
+        assert_eq!(tag.seq(), SequenceNumber::MAX);
     }
 
     #[test]
-    #[should_panic]
-    #[cfg(debug_assertions)]
     fn test_sequence_number_over_max_rejected() {
-        // One past the maximum would overflow into the type byte; debug_assert catches it.
-        build_memtable_key(
-            "k".as_bytes(),
-            "v".as_bytes(),
-            ValueType::TypeValue,
-            MAX_SEQUENCE_NUMBER + 1,
+        // One past the maximum would overflow into the type byte, so it is not a sequence number.
+        let max = SequenceNumber::MAX.get();
+        assert_eq!(SequenceNumber::new(max), Some(SequenceNumber::MAX));
+        assert_eq!(SequenceNumber::new(max + 1), None);
+        assert_eq!(SequenceNumber::MAX.checked_add(1), None);
+        assert_eq!(
+            SequenceNumber::of(max - 1).checked_add(1),
+            Some(SequenceNumber::MAX)
         );
     }
 }
@@ -741,6 +796,7 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     use super::*;
+    use crate::util::types::SequenceNumber;
     use proptest::prelude::*;
 
     proptest! {
@@ -755,10 +811,11 @@ mod proptests {
             let _ = parse_memtable_key(MemtableKey::from_bytes(&data));
         }
 
-        /// Arbitrary u64 fed to parse_tag must never panic.
+        /// Arbitrary u64 read as a tag must never panic.
         #[test]
-        fn parse_tag_arbitrary_no_panic(tag in any::<u64>()) {
-            let _ = parse_tag(tag);
+        fn tag_arbitrary_no_panic(tag in any::<u64>()) {
+            let tag = Tag::from_u64(tag);
+            let _ = (tag.seq(), tag.value_type());
         }
 
         /// Arbitrary bytes fed to parse_internal_key must never panic or
@@ -798,17 +855,16 @@ mod proptests {
         fn memtable_key_roundtrip(
             key in proptest::collection::vec(any::<u8>(), 0..64),
             value in proptest::collection::vec(any::<u8>(), 0..64),
-            seq in 0u64..MAX_SEQUENCE_NUMBER,
+            seq in 0u64..SequenceNumber::MAX.get(),
             is_value in any::<bool>(),
         ) {
             let vt = if is_value { ValueType::TypeValue } else { ValueType::TypeDeletion };
-            let mk = build_memtable_key(&key, &value, vt, seq);
+            let mk = build_memtable_key(&key, &value, vt, SequenceNumber::of(seq));
             let (ulen, uoff, tag, vlen, voff) = parse_memtable_key(MemtableKey::from_bytes(&mk));
             assert_eq!(&mk[uoff..uoff + ulen], key.as_slice());
             assert_eq!(&mk[voff..voff + vlen], value.as_slice());
-            let (parsed_vt, parsed_seq) = parse_tag(tag).expect("tag must round-trip");
-            assert_eq!(parsed_vt, vt);
-            assert_eq!(parsed_seq, seq);
+            assert_eq!(tag.value_type(), Some(vt));
+            assert_eq!(tag.seq(), SequenceNumber::of(seq));
         }
     }
 }

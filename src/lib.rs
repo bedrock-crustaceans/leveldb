@@ -151,4 +151,4 @@ pub use table::filter::{BloomPolicy, FilterPolicy, SharedFilterPolicy};
 pub use util::cmp::{Cmp, DefaultCmp};
 pub use util::error::{Result, Status, StatusCode};
 pub use util::skipmap::SkipMap;
-pub use util::types::LdbIterator;
+pub use util::types::{LdbIterator, SequenceNumber};

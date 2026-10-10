@@ -137,7 +137,7 @@ impl Cmp for InternalKeyCmp {
         // equal-length or widened key) is discarded. It is tagged with the maximum sequence
         // number so that it sorts before every entry of its user key.
         if sep.len() < keya.len() && self.0.cmp(keya, &sep) == Ordering::Less {
-            return LookupKey::new(&sep, types::MAX_SEQUENCE_NUMBER)
+            return LookupKey::new(&sep, types::SequenceNumber::MAX)
                 .internal_key()
                 .as_bytes()
                 .to_vec();
@@ -155,7 +155,7 @@ impl Cmp for InternalKeyCmp {
         let key = key.as_bytes();
         let succ: Vec<u8> = self.0.find_short_succ(key);
         if succ.len() < key.len() && self.0.cmp(key, &succ) == Ordering::Less {
-            return LookupKey::new(&succ, types::MAX_SEQUENCE_NUMBER)
+            return LookupKey::new(&succ, types::SequenceNumber::MAX)
                 .internal_key()
                 .as_bytes()
                 .to_vec();
@@ -214,6 +214,7 @@ impl Cmp for MemtableKeyCmp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::types::SequenceNumber;
     use key_types::LookupKey;
 
     #[test]
@@ -281,7 +282,7 @@ mod tests {
     fn test_cmp_internalkeycmp_shortest_sep() {
         let cmp = InternalKeyCmp(Arc::new(DefaultCmp));
         let ikey = |k: &str, seq| {
-            LookupKey::new(k.as_bytes(), seq)
+            LookupKey::new(k.as_bytes(), SequenceNumber::of(seq))
                 .internal_key()
                 .as_bytes()
                 .to_vec()
@@ -291,7 +292,7 @@ mod tests {
         // that user key.
         assert_eq!(
             cmp.find_shortest_sep(&ikey("abc", 1), &ikey("zzz", 2)),
-            ikey("b", types::MAX_SEQUENCE_NUMBER)
+            ikey("b", types::SequenceNumber::MAX.get())
         );
 
         // Otherwise the start key is kept unchanged, sequence number included.
@@ -320,15 +321,15 @@ mod tests {
     fn test_cmp_internalkeycmp() {
         let cmp = InternalKeyCmp(Arc::new(DefaultCmp));
         // a < b < c
-        let a = LookupKey::new("abc".as_bytes(), 2)
+        let a = LookupKey::new("abc".as_bytes(), SequenceNumber::of(2))
             .internal_key()
             .as_bytes()
             .to_vec();
-        let b = LookupKey::new("abc".as_bytes(), 1)
+        let b = LookupKey::new("abc".as_bytes(), SequenceNumber::of(1))
             .internal_key()
             .as_bytes()
             .to_vec();
-        let c = LookupKey::new("abd".as_bytes(), 3)
+        let c = LookupKey::new("abd".as_bytes(), SequenceNumber::of(3))
             .internal_key()
             .as_bytes()
             .to_vec();
@@ -354,7 +355,7 @@ mod tests {
         use crate::util::key_types::ValueType;
 
         fn ikey(key: &str, seq: u64, vt: ValueType) -> Vec<u8> {
-            LookupKey::new_full(key.as_bytes(), seq, vt)
+            LookupKey::new_full(key.as_bytes(), SequenceNumber::of(seq), vt)
                 .internal_key()
                 .as_bytes()
                 .to_vec()
@@ -405,7 +406,7 @@ mod tests {
 
         // When user keys differ but are correctly ordered.
         assert_eq!(
-            ikey("g", types::MAX_SEQUENCE_NUMBER, ValueType::TypeValue),
+            ikey("g", types::SequenceNumber::MAX.get(), ValueType::TypeValue),
             cmp.find_shortest_sep(
                 &ikey("foo", 100, ValueType::TypeValue),
                 &ikey("hello", 200, ValueType::TypeValue)
@@ -436,7 +437,7 @@ mod tests {
         use crate::util::key_types::ValueType;
 
         fn ikey(key: &str, seq: u64, vt: ValueType) -> Vec<u8> {
-            LookupKey::new_full(key.as_bytes(), seq, vt)
+            LookupKey::new_full(key.as_bytes(), SequenceNumber::of(seq), vt)
                 .internal_key()
                 .as_bytes()
                 .to_vec()
@@ -445,15 +446,19 @@ mod tests {
         let cmp = InternalKeyCmp(Arc::new(DefaultCmp));
 
         assert_eq!(
-            ikey("g", types::MAX_SEQUENCE_NUMBER, ValueType::TypeValue),
+            ikey("g", types::SequenceNumber::MAX.get(), ValueType::TypeValue),
             cmp.find_short_succ(&ikey("foo", 100, ValueType::TypeValue))
         );
         // Raw 0xff bytes (not valid UTF-8), so built directly instead of via the
         // `&str`-based `ikey` helper.
-        let ff_ff = LookupKey::new_full(&[0xffu8, 0xff], 100, ValueType::TypeValue)
-            .internal_key()
-            .as_bytes()
-            .to_vec();
+        let ff_ff = LookupKey::new_full(
+            &[0xffu8, 0xff],
+            SequenceNumber::of(100),
+            ValueType::TypeValue,
+        )
+        .internal_key()
+        .as_bytes()
+        .to_vec();
         assert_eq!(ff_ff, cmp.find_short_succ(&ff_ff));
     }
 

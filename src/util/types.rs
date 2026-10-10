@@ -102,10 +102,65 @@ pub const L0_SLOWDOWN_WRITES_TRIGGER: usize = 8;
 /// Maximum number of level-0 files. We stop writes at this point.
 pub const L0_STOP_WRITES_TRIGGER: usize = 12;
 
-/// Represents a sequence number of a single entry.
-pub type SequenceNumber = u64;
+/// The sequence number of a write: every entry of a database is tagged with one, and a
+/// [`Snapshot`](crate::Snapshot) sees the entries up to its own.
+///
+/// A sequence number is at most 2<sup>56</sup> − 1, so that it fits into an entry's tag next to the
+/// entry's type.
+#[repr(transparent)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SequenceNumber(u64);
 
-pub const MAX_SEQUENCE_NUMBER: SequenceNumber = (1 << 56) - 1;
+impl SequenceNumber {
+    pub const ZERO: SequenceNumber = SequenceNumber(0);
+    /// The largest sequence number, 2<sup>56</sup> − 1.
+    pub const MAX: SequenceNumber = SequenceNumber((1 << 56) - 1);
+
+    /// Returns `n` as a sequence number, or `None` if it is greater than [`SequenceNumber::MAX`].
+    pub const fn new(n: u64) -> Option<SequenceNumber> {
+        if n <= SequenceNumber::MAX.0 {
+            Some(SequenceNumber(n))
+        } else {
+            None
+        }
+    }
+
+    /// Unwraps `SequenceNumber::new(n)`; for tests that name sequence numbers by value.
+    #[cfg(test)]
+    pub fn of(n: u64) -> SequenceNumber {
+        SequenceNumber::new(n).expect("sequence number out of range")
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// Returns `self + n`, or `None` if that is greater than [`SequenceNumber::MAX`].
+    pub const fn checked_add(self, n: u64) -> Option<SequenceNumber> {
+        match self.0.checked_add(n) {
+            Some(sum) => SequenceNumber::new(sum),
+            None => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SequenceNumber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::fmt::Debug for SequenceNumber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl From<SequenceNumber> for u64 {
+    fn from(seq: SequenceNumber) -> u64 {
+        seq.0
+    }
+}
 
 /// A shared thingy with interior mutability.
 ///

@@ -7,7 +7,7 @@ use crate::util::key_types::{
     parse_internal_key, InternalKey, InternalKeyBuf, LookupKey, UserKeyBuf, ValueType,
 };
 use crate::util::merging_iter::MergingIter;
-use crate::util::types::{Direction, LdbIterator, Shared};
+use crate::util::types::{Direction, LdbIterator, SequenceNumber, Shared};
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -214,7 +214,7 @@ impl DBIterator {
                 self.record_read_sample(len);
                 let (typ, seq, ukey) = parse_internal_key(InternalKey::from_bytes(&self.keybuf));
 
-                if seq > 0 && seq <= self.ss.sequence() {
+                if seq > SequenceNumber::ZERO && seq <= self.ss.sequence() {
                     if value_type != ValueType::TypeDeletion
                         && self.cmp.cmp(ukey.as_bytes(), self.savedkey.as_bytes()) == Ordering::Less
                     {

@@ -82,7 +82,7 @@ impl MemTable {
                 .cmp(key.user_key().as_bytes(), ikey.user_key().as_bytes())
                 == std::cmp::Ordering::Equal
             {
-                if ikey.tag().unwrap_or(0) & 0xff == ValueType::TypeValue as u64 {
+                if ikey.value_type() == Some(ValueType::TypeValue) {
                     return LookupResult::Value(foundkey.value().to_vec());
                 } else {
                     return LookupResult::Deleted;
@@ -165,10 +165,8 @@ impl LdbIterator for MemtableIterator {
 mod tests {
     use super::*;
     use crate::options;
-    use crate::util::key_types::{parse_memtable_key, parse_tag, InternalKeyBuf};
-
+    use crate::util::key_types::{parse_memtable_key, InternalKeyBuf, Tag};
     use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
-    use integer_encoding::FixedInt;
 
     fn get_memtable() -> MemTable {
         let mt = MemTable::new(options::for_test().cmp);
@@ -181,22 +179,23 @@ mod tests {
         ];
 
         for e in entries.iter() {
-            assert!(mt.add(e.1, e.0, e.2.as_bytes(), e.3.as_bytes()));
+            assert!(mt.add(SequenceNumber::of(e.1), e.0, e.2.as_bytes(), e.3.as_bytes()));
         }
         mt
     }
 
     #[test]
     fn test_memtable_parse_tag() {
-        let tag = (12345 << 8) | 1;
-        assert_eq!(parse_tag(tag), Some((ValueType::TypeValue, 12345)));
+        let tag = Tag::from_u64((12345 << 8) | 1);
+        assert_eq!(tag.value_type(), Some(ValueType::TypeValue));
+        assert_eq!(tag.seq(), SequenceNumber::of(12345));
     }
 
     #[test]
     fn test_memtable_add() {
         let mt = MemTable::new(options::for_test().cmp);
         assert!(mt.add(
-            123,
+            SequenceNumber::of(123),
             ValueType::TypeValue,
             "abc".as_bytes(),
             "123".as_bytes(),
@@ -218,33 +217,33 @@ mod tests {
 
         // Smaller sequence number doesn't find entry
         assert_eq!(
-            mt.get(&LookupKey::new("abc".as_bytes(), 110)),
+            mt.get(&LookupKey::new("abc".as_bytes(), SequenceNumber::of(110))),
             LookupResult::NotFound
         );
         assert_eq!(
-            mt.get(&LookupKey::new("abf".as_bytes(), 110)),
+            mt.get(&LookupKey::new("abf".as_bytes(), SequenceNumber::of(110))),
             LookupResult::NotFound
         );
 
         // Bigger sequence number falls back to next smaller
         assert_eq!(
-            mt.get(&LookupKey::new("abc".as_bytes(), 116)),
+            mt.get(&LookupKey::new("abc".as_bytes(), SequenceNumber::of(116))),
             LookupResult::Value(b"122".to_vec())
         );
 
         // Exact match works
         assert_eq!(
-            mt.get(&LookupKey::new("abc".as_bytes(), 120)),
+            mt.get(&LookupKey::new("abc".as_bytes(), SequenceNumber::of(120))),
             LookupResult::Value(b"123".to_vec())
         );
 
         assert_eq!(
-            mt.get(&LookupKey::new("abe".as_bytes(), 122)),
+            mt.get(&LookupKey::new("abe".as_bytes(), SequenceNumber::of(122))),
             LookupResult::Deleted
         );
 
         assert_eq!(
-            mt.get(&LookupKey::new("abf".as_bytes(), 129)),
+            mt.get(&LookupKey::new("abf".as_bytes(), SequenceNumber::of(129))),
             LookupResult::Value(b"126".to_vec())
         );
     }
@@ -273,7 +272,7 @@ mod tests {
         assert!(!iter.valid());
 
         iter.seek(
-            LookupKey::new("abc".as_bytes(), 400)
+            LookupKey::new("abc".as_bytes(), SequenceNumber::of(400))
                 .internal_key()
                 .as_bytes(),
         );
@@ -285,14 +284,14 @@ mod tests {
         );
 
         iter.seek(
-            LookupKey::new("xxx".as_bytes(), 400)
+            LookupKey::new("xxx".as_bytes(), SequenceNumber::of(400))
                 .internal_key()
                 .as_bytes(),
         );
         assert!(!iter.valid());
 
         iter.seek(
-            LookupKey::new("abd".as_bytes(), 400)
+            LookupKey::new("abd".as_bytes(), SequenceNumber::of(400))
                 .internal_key()
                 .as_bytes(),
         );
@@ -375,7 +374,10 @@ mod tests {
             parse_memtable_key(MemtableKey::from_bytes(&key));
         assert_eq!(keylen, 3);
         assert_eq!(&key[keyoff..keyoff + keylen], vec![1, 2, 3].as_slice());
-        assert_eq!(tag, (123 << 8) | 1);
+        assert_eq!(
+            tag,
+            Tag::pack(SequenceNumber::of(123), ValueType::TypeValue)
+        );
         assert_eq!(vallen, 3);
         assert_eq!(&key[valoff..valoff + vallen], vec![4, 5, 6].as_slice());
     }
@@ -391,7 +393,12 @@ mod tests {
         ];
 
         for e in entries.iter() {
-            assert!(mt.add(e.0, ValueType::TypeValue, e.1.as_bytes(), e.2.as_bytes()));
+            assert!(mt.add(
+                SequenceNumber::of(e.0),
+                ValueType::TypeValue,
+                e.1.as_bytes(),
+                e.2.as_bytes()
+            ));
         }
 
         test_iterator_properties(mt.iter());
@@ -400,20 +407,35 @@ mod tests {
     #[test]
     fn test_memtable_add_duplicate() {
         let mt = MemTable::new(options::for_test().cmp);
-        assert!(mt.add(7, ValueType::TypeValue, b"abc", b"first"));
-        assert!(!mt.add(7, ValueType::TypeValue, b"abc", b"second"));
-        assert!(mt.add(8, ValueType::TypeValue, b"abc", b"third"));
+        assert!(mt.add(
+            SequenceNumber::of(7),
+            ValueType::TypeValue,
+            b"abc",
+            b"first"
+        ));
+        assert!(!mt.add(
+            SequenceNumber::of(7),
+            ValueType::TypeValue,
+            b"abc",
+            b"second"
+        ));
+        assert!(mt.add(
+            SequenceNumber::of(8),
+            ValueType::TypeValue,
+            b"abc",
+            b"third"
+        ));
         assert_eq!(mt.len(), 2);
         assert_eq!(
-            mt.get(&LookupKey::new(b"abc", 7)),
+            mt.get(&LookupKey::new(b"abc", SequenceNumber::of(7))),
             LookupResult::Value(b"first".to_vec())
         );
     }
 
     /// Splits a memtable iterator key into its user key and sequence number.
     fn split_internal_key(ikey: &[u8]) -> (&[u8], u64) {
-        let (ukey, tag) = ikey.split_at(ikey.len() - 8);
-        (ukey, u64::decode_fixed(tag) >> 8)
+        let ikey = InternalKey::from_bytes(ikey);
+        (ikey.user_key().as_bytes(), ikey.tag().unwrap().seq().get())
     }
 
     /// Key and value lengths straddling the one/two-byte varint boundaries of the entry encoding
@@ -437,7 +459,7 @@ mod tests {
                 // Each key is written twice, so every get must pick the right version.
                 for fill in [b'v', b'w'] {
                     let value = vec![fill; *value_len];
-                    assert!(mt.add(seq, ValueType::TypeValue, &key, &value));
+                    assert!(mt.add(SequenceNumber::of(seq), ValueType::TypeValue, &key, &value));
                     model.insert((key.clone(), Reverse(seq)), value);
                     seq += 1;
                 }
@@ -446,7 +468,7 @@ mod tests {
 
         for ((key, Reverse(seq)), value) in &model {
             assert_eq!(
-                mt.get(&LookupKey::new(key, *seq)),
+                mt.get(&LookupKey::new(key, SequenceNumber::of(*seq))),
                 LookupResult::Value(value.clone()),
                 "{:?}@{}",
                 &key[..5],
@@ -476,18 +498,28 @@ mod tests {
     #[test]
     fn test_memtable_empty_user_key() {
         let mt = MemTable::new(options::for_test().cmp);
-        assert!(mt.add(5, ValueType::TypeValue, b"", b"v5"));
-        assert!(mt.add(6, ValueType::TypeDeletion, b"", b""));
-        assert!(mt.add(7, ValueType::TypeValue, b"a", b"va"));
+        assert!(mt.add(SequenceNumber::of(5), ValueType::TypeValue, b"", b"v5"));
+        assert!(mt.add(SequenceNumber::of(6), ValueType::TypeDeletion, b"", b""));
+        assert!(mt.add(SequenceNumber::of(7), ValueType::TypeValue, b"a", b"va"));
         assert_eq!(
-            mt.get(&LookupKey::new(b"", 5)),
+            mt.get(&LookupKey::new(b"", SequenceNumber::of(5))),
             LookupResult::Value(b"v5".to_vec())
         );
-        assert_eq!(mt.get(&LookupKey::new(b"", 9)), LookupResult::Deleted);
-        assert_eq!(mt.get(&LookupKey::new(b"", 4)), LookupResult::NotFound);
+        assert_eq!(
+            mt.get(&LookupKey::new(b"", SequenceNumber::of(9))),
+            LookupResult::Deleted
+        );
+        assert_eq!(
+            mt.get(&LookupKey::new(b"", SequenceNumber::of(4))),
+            LookupResult::NotFound
+        );
 
         let mut iter = mt.iter();
-        iter.seek(LookupKey::new(b"", 100).internal_key().as_bytes());
+        iter.seek(
+            LookupKey::new(b"", SequenceNumber::of(100))
+                .internal_key()
+                .as_bytes(),
+        );
         let (ikey, _) = iter.current().unwrap();
         assert_eq!(split_internal_key(&ikey), (&b""[..], 6));
     }
@@ -495,27 +527,36 @@ mod tests {
     #[test]
     fn test_memtable_get_does_not_match_prefix_keys() {
         let mt = MemTable::new(options::for_test().cmp);
-        assert!(mt.add(1, ValueType::TypeValue, b"abc", b"1"));
-        assert_eq!(mt.get(&LookupKey::new(b"ab", 10)), LookupResult::NotFound);
-        assert_eq!(mt.get(&LookupKey::new(b"abcd", 10)), LookupResult::NotFound);
+        assert!(mt.add(SequenceNumber::of(1), ValueType::TypeValue, b"abc", b"1"));
         assert_eq!(
-            mt.get(&LookupKey::new(b"abc", 10)),
+            mt.get(&LookupKey::new(b"ab", SequenceNumber::of(10))),
+            LookupResult::NotFound
+        );
+        assert_eq!(
+            mt.get(&LookupKey::new(b"abcd", SequenceNumber::of(10))),
+            LookupResult::NotFound
+        );
+        assert_eq!(
+            mt.get(&LookupKey::new(b"abc", SequenceNumber::of(10))),
             LookupResult::Value(b"1".to_vec())
         );
     }
 
     #[test]
     fn test_memtable_max_sequence_number() {
-        use crate::util::types::MAX_SEQUENCE_NUMBER;
+        use crate::util::types::SequenceNumber;
         let mt = MemTable::new(options::for_test().cmp);
-        assert!(mt.add(MAX_SEQUENCE_NUMBER, ValueType::TypeValue, b"k", b"max"));
-        assert!(mt.add(1, ValueType::TypeValue, b"k", b"one"));
+        assert!(mt.add(SequenceNumber::MAX, ValueType::TypeValue, b"k", b"max"));
+        assert!(mt.add(SequenceNumber::of(1), ValueType::TypeValue, b"k", b"one"));
         assert_eq!(
-            mt.get(&LookupKey::new(b"k", MAX_SEQUENCE_NUMBER)),
+            mt.get(&LookupKey::new(b"k", SequenceNumber::MAX)),
             LookupResult::Value(b"max".to_vec())
         );
         assert_eq!(
-            mt.get(&LookupKey::new(b"k", MAX_SEQUENCE_NUMBER - 1)),
+            mt.get(&LookupKey::new(
+                b"k",
+                SequenceNumber::of(SequenceNumber::MAX.get() - 1)
+            )),
             LookupResult::Value(b"one".to_vec())
         );
     }
@@ -540,16 +581,19 @@ mod tests {
         }
 
         let mt = MemTable::new(Arc::new(CaseInsensitive));
-        assert!(mt.add(1, ValueType::TypeValue, b"Key", b"1"));
-        assert!(mt.add(2, ValueType::TypeDeletion, b"KEY", b""));
-        assert!(mt.add(3, ValueType::TypeValue, b"kEy", b"3"));
+        assert!(mt.add(SequenceNumber::of(1), ValueType::TypeValue, b"Key", b"1"));
+        assert!(mt.add(SequenceNumber::of(2), ValueType::TypeDeletion, b"KEY", b""));
+        assert!(mt.add(SequenceNumber::of(3), ValueType::TypeValue, b"kEy", b"3"));
         assert_eq!(
-            mt.get(&LookupKey::new(b"key", 1)),
+            mt.get(&LookupKey::new(b"key", SequenceNumber::of(1))),
             LookupResult::Value(b"1".to_vec())
         );
-        assert_eq!(mt.get(&LookupKey::new(b"key", 2)), LookupResult::Deleted);
         assert_eq!(
-            mt.get(&LookupKey::new(b"KEY", 3)),
+            mt.get(&LookupKey::new(b"key", SequenceNumber::of(2))),
+            LookupResult::Deleted
+        );
+        assert_eq!(
+            mt.get(&LookupKey::new(b"KEY", SequenceNumber::of(3))),
             LookupResult::Value(b"3".to_vec())
         );
     }
@@ -583,7 +627,7 @@ mod tests {
                                 None => LookupResult::NotFound,
                             };
                             assert_eq!(
-                                mt.get(&LookupKey::new(key.as_bytes(), seq)),
+                                mt.get(&LookupKey::new(key.as_bytes(), SequenceNumber::of(seq))),
                                 expected,
                                 "key {} at {}",
                                 k,
@@ -602,7 +646,12 @@ mod tests {
         for seq in 1..=WRITES {
             let key = format!("key{}", seq % KEYS);
             let value = seq.to_string();
-            assert!(mt.add(seq, ValueType::TypeValue, key.as_bytes(), value.as_bytes()));
+            assert!(mt.add(
+                SequenceNumber::of(seq),
+                ValueType::TypeValue,
+                key.as_bytes(),
+                value.as_bytes()
+            ));
             published.store(seq, Ordering::Release);
         }
         done.store(true, Ordering::Release);

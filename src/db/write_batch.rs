@@ -133,12 +133,21 @@ impl WriteBatch {
 
     #[cfg(test)]
     fn set_sequence(&mut self, s: SequenceNumber) {
-        s.encode_fixed(&mut self.entries[SEQNUM_OFFSET..SEQNUM_OFFSET + 8]);
+        s.get()
+            .encode_fixed(&mut self.entries[SEQNUM_OFFSET..SEQNUM_OFFSET + 8]);
     }
 
-    /// Returns the sequence number stored in the batch header.
-    pub(crate) fn sequence(&self) -> SequenceNumber {
-        u64::decode_fixed(&self.entries[SEQNUM_OFFSET..SEQNUM_OFFSET + 8])
+    /// Returns the sequence number stored in the batch header, or `Corruption` if it is out of
+    /// range (a batch read back from a damaged log may hold one).
+    pub(crate) fn sequence(&self) -> Result<SequenceNumber> {
+        let seq = u64::decode_fixed(&self.entries[SEQNUM_OFFSET..SEQNUM_OFFSET + 8]);
+        match SequenceNumber::new(seq) {
+            Some(seq) => Ok(seq),
+            None => err(
+                StatusCode::Corruption,
+                &format!("WriteBatch sequence number {seq} out of range"),
+            ),
+        }
     }
 
     /// Returns the batch's operations in the order they were added.
@@ -183,15 +192,17 @@ impl WriteBatch {
     /// An entry whose (key, sequence number, type) is already in `mt` can only come from a
     /// replayed log that repeats a record. Re-inserting it would change nothing, so it is
     /// skipped; the number of skipped entries is returned.
-    pub(crate) fn insert_into_memtable(
-        &self,
-        mut seq: SequenceNumber,
-        mt: &MemTable,
-    ) -> Result<u32> {
+    pub(crate) fn insert_into_memtable(&self, first: SequenceNumber, mt: &MemTable) -> Result<u32> {
         let mut found: u32 = 0;
         let mut duplicates: u32 = 0;
         for entry in self.records() {
             let (k, v) = entry?;
+            let Some(seq) = first.checked_add(found.into()) else {
+                return err(
+                    StatusCode::Corruption,
+                    "WriteBatch sequence numbers out of range",
+                );
+            };
             found += 1;
             let inserted = match v {
                 Some(v_) => mt.add(seq, ValueType::TypeValue, k, v_),
@@ -200,7 +211,6 @@ impl WriteBatch {
             if !inserted {
                 duplicates += 1;
             }
-            seq += 1;
         }
 
         if found != self.count() {
@@ -220,7 +230,8 @@ impl WriteBatch {
     /// insert the batch into the memtable from a shared `&WriteBatch`.
     pub(crate) fn encode_with_seq(&self, seq: SequenceNumber) -> Vec<u8> {
         let mut bytes = self.entries.clone();
-        seq.encode_fixed(&mut bytes[SEQNUM_OFFSET..SEQNUM_OFFSET + 8]);
+        seq.get()
+            .encode_fixed(&mut bytes[SEQNUM_OFFSET..SEQNUM_OFFSET + 8]);
         bytes
     }
 
@@ -325,6 +336,7 @@ impl<'a> Iterator for WriteBatchIter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::types::SequenceNumber;
     use std::iter::Iterator;
 
     #[test]
@@ -365,7 +377,7 @@ mod tests {
         }
 
         assert_eq!(i, 5);
-        assert_eq!(b.encode(1).len(), 49);
+        assert_eq!(b.encode(SequenceNumber::of(1)).len(), 49);
     }
 
     fn memtable_for_test() -> MemTable {
@@ -383,7 +395,7 @@ mod tests {
         assert_eq!(b.count(), 3);
 
         let mt = memtable_for_test();
-        b.insert_into_memtable(10, &mt).unwrap();
+        b.insert_into_memtable(SequenceNumber::of(10), &mt).unwrap();
         // 3 entries inserted at sequence 10, 11, 12.
         assert_eq!(mt.len(), 3);
     }
@@ -397,10 +409,31 @@ mod tests {
         b.delete(b"key2");
 
         let mt = memtable_for_test();
-        assert_eq!(b.insert_into_memtable(10, &mt), Ok(0));
+        assert_eq!(b.insert_into_memtable(SequenceNumber::of(10), &mt), Ok(0));
         b.put(b"key3", b"val3");
-        assert_eq!(b.insert_into_memtable(10, &mt), Ok(2));
+        assert_eq!(b.insert_into_memtable(SequenceNumber::of(10), &mt), Ok(2));
         assert_eq!(mt.len(), 3);
+    }
+
+    /// A header sequence number past 2^56 - 1, or one that leaves no room for every record, is
+    /// corrupt: it would not fit into the entries' tags.
+    #[test]
+    fn test_out_of_range_sequence_is_corruption() {
+        let mut b = WriteBatch::new();
+        b.put(b"k1", b"v");
+        b.put(b"k2", b"v");
+
+        let mut bytes = b.as_bytes().to_vec();
+        bytes[..8].copy_from_slice(&(1u64 << 56).to_le_bytes());
+        let mut corrupt = WriteBatch::new();
+        corrupt.set_contents(&bytes).unwrap();
+        assert_eq!(corrupt.sequence().unwrap_err().code, StatusCode::Corruption);
+
+        let mt = memtable_for_test();
+        let r = b.insert_into_memtable(SequenceNumber::MAX, &mt);
+        assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
+        // The entry that fits is inserted, as with any other malformed batch.
+        assert_eq!(mt.len(), 1);
     }
 
     /// (a) Contents shorter than the 12-byte header are rejected and leave the batch as it was,
@@ -417,7 +450,7 @@ mod tests {
         b.delete(b"k");
         assert_eq!(b.count(), 3);
         let mt = memtable_for_test();
-        b.insert_into_memtable(1, &mt).unwrap();
+        b.insert_into_memtable(SequenceNumber::of(1), &mt).unwrap();
         assert_eq!(mt.len(), 3);
     }
 
@@ -429,7 +462,7 @@ mod tests {
         b.put(b"realkey", b"realval");
         // Append a record with an invalid tag (0xff) followed by a key.
         {
-            let raw = b.encode(1);
+            let raw = b.encode(SequenceNumber::of(1));
             let mut bytes = raw;
             bytes.push(0xff); // invalid tag
             bytes.write_varint(3usize).unwrap();
@@ -441,13 +474,16 @@ mod tests {
             b2.set_count(2);
 
             let mt = memtable_for_test();
-            let r = b2.insert_into_memtable(1, &mt);
+            let r = b2.insert_into_memtable(SequenceNumber::of(1), &mt);
             assert!(r.is_err());
             assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
             // Only valid records before the bad tag may have been added; the bad
             // "deletion" must NOT be present.
             assert!(!matches!(
-                mt.get(&crate::util::key_types::LookupKey::new(b"bad", 100)),
+                mt.get(&crate::util::key_types::LookupKey::new(
+                    b"bad",
+                    SequenceNumber::of(100)
+                )),
                 crate::db::memtable::LookupResult::Value(_)
             ));
         }
@@ -463,7 +499,7 @@ mod tests {
         b.set_count(5);
 
         let mt = memtable_for_test();
-        let r = b.insert_into_memtable(1, &mt);
+        let r = b.insert_into_memtable(SequenceNumber::of(1), &mt);
         assert!(r.is_err());
         assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
     }
@@ -473,7 +509,7 @@ mod tests {
     #[test]
     fn test_huge_length_prefix_no_panic() {
         let b = WriteBatch::new();
-        let mut bytes = b.encode(1);
+        let mut bytes = b.encode(SequenceNumber::of(1));
         bytes.push(ValueType::TypeValue as u8);
         // varint for usize::MAX as the key length
         bytes.write_varint(usize::MAX).unwrap();
@@ -483,7 +519,7 @@ mod tests {
         b2.set_count(1);
 
         let mt = memtable_for_test();
-        let r = b2.insert_into_memtable(1, &mt);
+        let r = b2.insert_into_memtable(SequenceNumber::of(1), &mt);
         assert!(r.is_err());
         assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
     }
@@ -496,7 +532,7 @@ mod tests {
         b.delete(b"d");
         assert!(b.validate().is_ok());
 
-        let bytes = b.encode(1);
+        let bytes = b.encode(SequenceNumber::of(1));
         let mut truncated = WriteBatch::new();
         truncated.set_contents(&bytes[..bytes.len() - 1]).unwrap();
         let mut wrong_count = WriteBatch::new();
@@ -552,7 +588,7 @@ mod tests {
     fn batch_with_count(key: &[u8], value: &[u8], count: u32) -> WriteBatch {
         let mut good = WriteBatch::default();
         good.put(key, value);
-        let mut bytes = good.encode(0);
+        let mut bytes = good.encode(SequenceNumber::of(0));
         bytes[8..12].copy_from_slice(&count.to_le_bytes());
         let mut bad = WriteBatch::default();
         bad.set_contents(&bytes).unwrap();
@@ -629,7 +665,7 @@ mod tests {
         use crate::util::types::LdbIterator;
 
         let mt = memtable_for_test();
-        let insert_result = b.insert_into_memtable(b.sequence(), &mt);
+        let insert_result = b.insert_into_memtable(b.sequence().unwrap(), &mt);
 
         let mut state = String::new();
         let mut count = 0;
@@ -679,8 +715,8 @@ mod tests {
         b.put(b"foo", b"bar");
         b.delete(b"box");
         b.put(b"baz", b"boo");
-        b.set_sequence(100);
-        assert_eq!(b.sequence(), 100);
+        b.set_sequence(SequenceNumber::of(100));
+        assert_eq!(b.sequence().unwrap(), SequenceNumber::of(100));
         assert_eq!(b.count(), 3);
         assert_eq!(
             print_contents(&b),
@@ -693,7 +729,7 @@ mod tests {
         let mut b = WriteBatch::new();
         b.put(b"foo", b"bar");
         b.delete(b"box");
-        b.set_sequence(200);
+        b.set_sequence(SequenceNumber::of(200));
         // Truncate the last byte of the encoded contents.
         let contents = b.entries.clone();
         b.set_contents(&contents[0..contents.len() - 1]).unwrap();
@@ -706,8 +742,8 @@ mod tests {
     fn test_cpp_port_write_batch_append() {
         let mut b1 = WriteBatch::new();
         let mut b2 = WriteBatch::new();
-        b1.set_sequence(200);
-        b2.set_sequence(300);
+        b1.set_sequence(SequenceNumber::of(200));
+        b2.set_sequence(SequenceNumber::of(300));
 
         b1.append(&b2);
         assert_eq!(print_contents(&b1), "");
@@ -767,7 +803,7 @@ mod tests {
     fn test_truncated_record() {
         let mut b = WriteBatch::new();
         b.put(b"hello", b"world");
-        let mut bytes = b.encode(1);
+        let mut bytes = b.encode(SequenceNumber::of(1));
         // Chop off the trailing bytes of the value payload.
         bytes.truncate(bytes.len() - 3);
 
@@ -775,7 +811,7 @@ mod tests {
         b2.set_contents(&bytes).unwrap();
 
         let mt = memtable_for_test();
-        let r = b2.insert_into_memtable(1, &mt);
+        let r = b2.insert_into_memtable(SequenceNumber::of(1), &mt);
         assert!(r.is_err());
         assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
     }
@@ -816,7 +852,7 @@ mod proptests {
 
             // insert_into_memtable: Ok or Err, never panics.
             let mt = memtable_for_test();
-            let _ = b.insert_into_memtable(1, &mt);
+            let _ = b.insert_into_memtable(SequenceNumber::of(1), &mt);
 
             b.put(b"k", b"v");
             b.delete(b"k");
@@ -847,12 +883,12 @@ mod proptests {
                 }
             }
 
-            let encoded = b.encode(42);
+            let encoded = b.encode(SequenceNumber::of(42));
 
             let mut b2 = WriteBatch::new();
             b2.set_contents(&encoded).unwrap();
             assert_eq!(b2.count() as usize, expected.len());
-            assert_eq!(b2.sequence(), 42);
+            assert_eq!(b2.sequence().unwrap(), SequenceNumber::of(42));
 
             let recovered: Vec<(Vec<u8>, Option<Vec<u8>>)> = b2.records()
                 .map(|r| {

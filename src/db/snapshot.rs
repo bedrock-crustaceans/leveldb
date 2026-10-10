@@ -84,7 +84,7 @@ impl SnapshotList {
             .keys()
             .next()
             .copied()
-            .unwrap_or(0)
+            .unwrap_or(SequenceNumber::ZERO)
     }
 
     /// newest returns the newest sequence number of all snapshots. If no snapshots are present, it
@@ -97,7 +97,7 @@ impl SnapshotList {
             .keys()
             .next_back()
             .copied()
-            .unwrap_or(0)
+            .unwrap_or(SequenceNumber::ZERO)
     }
 
     pub fn empty(&self) -> bool {
@@ -143,26 +143,26 @@ mod tests {
 
         {
             assert!(l.empty());
-            let a = l.new_snapshot(1);
+            let a = l.new_snapshot(SequenceNumber::of(1));
 
             {
-                let b = l.new_snapshot(2);
+                let b = l.new_snapshot(SequenceNumber::of(2));
 
                 {
-                    let c = l.new_snapshot(3);
+                    let c = l.new_snapshot(SequenceNumber::of(3));
 
                     assert!(!l.empty());
-                    assert_eq!(l.oldest(), 1);
-                    assert_eq!(l.newest(), 3);
+                    assert_eq!(l.oldest(), SequenceNumber::of(1));
+                    assert_eq!(l.newest(), SequenceNumber::of(3));
                 }
 
-                assert_eq!(l.newest(), 2);
-                assert_eq!(l.oldest(), 1);
+                assert_eq!(l.newest(), SequenceNumber::of(2));
+                assert_eq!(l.oldest(), SequenceNumber::of(1));
             }
 
-            assert_eq!(l.oldest(), 1);
+            assert_eq!(l.oldest(), SequenceNumber::of(1));
         }
-        assert_eq!(l.oldest(), 0);
+        assert_eq!(l.oldest(), SequenceNumber::of(0));
     }
 
     // oldest()/newest() must compare sequence numbers, not the order in which snapshots were
@@ -172,16 +172,16 @@ mod tests {
     fn test_oldest_uses_sequence_not_handle_order() {
         let mut l = SnapshotList::new();
 
-        let _high = l.new_snapshot(100);
-        let low = l.new_snapshot(5);
+        let _high = l.new_snapshot(SequenceNumber::of(100));
+        let low = l.new_snapshot(SequenceNumber::of(5));
 
-        assert_eq!(l.oldest(), 5);
-        assert_eq!(l.newest(), 100);
+        assert_eq!(l.oldest(), SequenceNumber::of(5));
+        assert_eq!(l.newest(), SequenceNumber::of(100));
 
         // Dropping the lower snapshot must move oldest up to the remaining one.
         drop(low);
-        assert_eq!(l.oldest(), 100);
-        assert_eq!(l.newest(), 100);
+        assert_eq!(l.oldest(), SequenceNumber::of(100));
+        assert_eq!(l.newest(), SequenceNumber::of(100));
     }
 
     // empty() must report true again once the last snapshot is dropped, so compaction can resume
@@ -191,13 +191,13 @@ mod tests {
         let mut l = SnapshotList::new();
         assert!(l.empty());
 
-        let a = l.new_snapshot(7);
+        let a = l.new_snapshot(SequenceNumber::of(7));
         assert!(!l.empty());
         drop(a);
 
         assert!(l.empty());
-        assert_eq!(l.oldest(), 0);
-        assert_eq!(l.newest(), 0);
+        assert_eq!(l.oldest(), SequenceNumber::of(0));
+        assert_eq!(l.newest(), SequenceNumber::of(0));
     }
 
     // Multiple live snapshots may share a sequence number; the entry must survive until the last
@@ -206,14 +206,14 @@ mod tests {
     fn test_shared_sequence_refcount() {
         let mut l = SnapshotList::new();
 
-        let a = l.new_snapshot(42);
-        let b = l.new_snapshot(42);
-        assert_eq!(l.oldest(), 42);
+        let a = l.new_snapshot(SequenceNumber::of(42));
+        let b = l.new_snapshot(SequenceNumber::of(42));
+        assert_eq!(l.oldest(), SequenceNumber::of(42));
 
         drop(a);
         // Still referenced by `b`.
         assert!(!l.empty());
-        assert_eq!(l.oldest(), 42);
+        assert_eq!(l.oldest(), SequenceNumber::of(42));
 
         drop(b);
         assert!(l.empty());
@@ -223,8 +223,8 @@ mod tests {
     fn test_check_owned() {
         let mut l = SnapshotList::new();
         let mut other = SnapshotList::new();
-        let a = l.new_snapshot(1);
-        let b = other.new_snapshot(1);
+        let a = l.new_snapshot(SequenceNumber::of(1));
+        let b = other.new_snapshot(SequenceNumber::of(1));
         assert!(l.check_owned(&a).is_ok());
         assert!(l.check_owned(&a.clone()).is_ok());
         assert_eq!(

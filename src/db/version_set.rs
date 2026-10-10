@@ -256,7 +256,7 @@ impl VersionSet {
 
             next_file_num: FIRST_MANIFEST.next().unwrap(),
             manifest_num: FIRST_MANIFEST,
-            last_seq: 0,
+            last_seq: SequenceNumber::ZERO,
             log_num: None,
             prev_log_num: None,
 
@@ -335,9 +335,13 @@ impl VersionSet {
         self.last_seq
     }
 
-    /// Accounts for `n` more writes.
+    /// Accounts for `n` more writes. The write path checks that their sequence numbers fit before
+    /// it hands them out, so this panics only on a bug.
     pub fn advance_last_sequence(&mut self, n: u64) {
-        self.last_seq += n;
+        self.last_seq = self
+            .last_seq
+            .checked_add(n)
+            .expect("the write path checked that the sequence numbers fit");
     }
 
     /// Raises the last sequence number to `seq`, unless it is already past it.
@@ -578,7 +582,7 @@ impl VersionSet {
             edit.set_prev_log_num(self.prev_log_num);
         }
         edit.set_next_file(self.next_file_num);
-        edit.set_last_seq(self.last_seq);
+        edit.set_last_seq(self.last_sequence());
 
         let mut v = Version::new(self.cache.clone(), &self.opt);
         {
@@ -1256,7 +1260,7 @@ mod tests {
     use crate::util::cmp::DefaultCmp;
     use crate::util::key_types::LookupKey;
     use crate::util::test_util::LdbIteratorIter;
-    use crate::util::types::{NewFile, MAX_SEQUENCE_NUMBER};
+    use crate::util::types::{NewFile, SequenceNumber};
 
     use std::io::Read;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
@@ -1299,10 +1303,10 @@ mod tests {
         Arc::new(FileMetaData {
             num: FileNum::of(num),
             size: 0,
-            smallest: LookupKey::new(smallest.0, smallest.1)
+            smallest: LookupKey::new(smallest.0, SequenceNumber::of(smallest.1))
                 .internal_key()
                 .to_owned(),
-            largest: LookupKey::new(largest.0, largest.1)
+            largest: LookupKey::new(largest.0, SequenceNumber::of(largest.1))
                 .internal_key()
                 .to_owned(),
             allowed_seeks: AtomicUsize::new(0),
@@ -1314,8 +1318,12 @@ mod tests {
         Arc::new(FileMetaData {
             num: FileNum::of(num),
             size,
-            smallest: LookupKey::new(smallest, 100).internal_key().to_owned(),
-            largest: LookupKey::new(largest, 100).internal_key().to_owned(),
+            smallest: LookupKey::new(smallest, SequenceNumber::of(100))
+                .internal_key()
+                .to_owned(),
+            largest: LookupKey::new(largest, SequenceNumber::of(100))
+                .internal_key()
+                .to_owned(),
             allowed_seeks: AtomicUsize::new(0),
         })
     }
@@ -1470,8 +1478,12 @@ mod tests {
         let fmd = NewFile {
             num: FileNum::of(21),
             size: 123,
-            smallest: LookupKey::new(b"klm", 777).internal_key().to_owned(),
-            largest: LookupKey::new(b"kop", 700).internal_key().to_owned(),
+            smallest: LookupKey::new(b"klm", SequenceNumber::of(777))
+                .internal_key()
+                .to_owned(),
+            largest: LookupKey::new(b"kop", SequenceNumber::of(700))
+                .internal_key()
+                .to_owned(),
         };
 
         let mut ve = VersionEdit::new();
@@ -1479,7 +1491,10 @@ mod tests {
         // This deletion should be undone by apply().
         ve.delete_file(Level::of(1), FileNum::of(21));
         ve.delete_file(Level::ZERO, FileNum::of(2));
-        ve.set_compact_pointer(Level::of(2), LookupKey::new(b"xxx", 123).internal_key());
+        ve.set_compact_pointer(
+            Level::of(2),
+            LookupKey::new(b"xxx", SequenceNumber::of(123)).internal_key(),
+        );
 
         let mut b = Builder::new();
         let mut ptrs: PerLevel<Option<InternalKeyBuf>> = Default::default();
@@ -1545,7 +1560,7 @@ mod tests {
             ve.set_comparator_name("leveldb.BytewiseComparator");
             ve.set_log_num(FileNum::new(10));
             ve.set_next_file(FileNum::of(20));
-            ve.set_last_seq(30);
+            ve.set_last_seq(SequenceNumber::of(30));
 
             // Write first manifest to be recovered from.
             let manifest = manifest_file_name("db", FileNum::of(19));
@@ -1561,7 +1576,7 @@ mod tests {
             vs.recover().unwrap();
             assert_eq!(FileNum::new(10), vs.log_num);
             assert_eq!(21, vs.next_file_num.get());
-            assert_eq!(30, vs.last_sequence());
+            assert_eq!(30, vs.last_sequence().get());
             assert_eq!(0, vs.current.read().files[Level::ZERO].len());
             assert_eq!(0, vs.current.read().files[Level::of(1)].len());
             assert_eq!(35, write_snapshot(&mut vs).unwrap());
@@ -1574,8 +1589,12 @@ mod tests {
             let fmd = NewFile {
                 num: FileNum::of(21),
                 size: 123,
-                smallest: LookupKey::new(b"abc", 777).internal_key().to_owned(),
-                largest: LookupKey::new(b"def", 700).internal_key().to_owned(),
+                smallest: LookupKey::new(b"abc", SequenceNumber::of(777))
+                    .internal_key()
+                    .to_owned(),
+                largest: LookupKey::new(b"def", SequenceNumber::of(700))
+                    .internal_key()
+                    .to_owned(),
             };
             ve.add_file(Level::of(1), fmd);
             vs.log_and_apply(ve).unwrap();
@@ -1588,7 +1607,7 @@ mod tests {
             // next_file_num and last_seq are untouched by log_and_apply
             assert_eq!(21, vs.new_file_number().unwrap().get());
             assert_eq!(22, vs.next_file_num.get());
-            assert_eq!(30, vs.last_sequence());
+            assert_eq!(30, vs.last_sequence().get());
             // the following fields are touched by log_and_apply.
             assert_eq!(FileNum::new(11), vs.log_num);
 
@@ -1688,7 +1707,7 @@ mod tests {
         ve.set_comparator_name(opt.cmp.id());
         ve.set_log_num(FileNum::new(10));
         ve.set_next_file(FileNum::of(20));
-        ve.set_last_seq(30);
+        ve.set_last_seq(SequenceNumber::of(30));
         let manifest = manifest_file_name("db", FileNum::of(19));
         let mut lw = LogWriter::new(opt.env.open_writable_file(&manifest).unwrap());
         lw.add_record(&ve.encode()).unwrap();
@@ -1748,7 +1767,7 @@ mod tests {
             ve.set_comparator_name(opt.cmp.id());
             ve.set_log_num(FileNum::new(log_num));
             ve.set_next_file(FileNum::of(next_file));
-            ve.set_last_seq(30);
+            ve.set_last_seq(SequenceNumber::of(30));
             let manifest = manifest_file_name("db", FileNum::of(19));
             let mut lw = LogWriter::new(opt.env.open_writable_file(&manifest).unwrap());
             lw.add_record(&ve.encode()).unwrap();
@@ -1868,7 +1887,7 @@ mod tests {
         assert_eq!(vec![4], file_nums(&c.inputs.next));
         // The compaction pointer advances to the largest key of the expanded inputs.
         assert_eq!(
-            LookupKey::new(b"i", 100).internal_key(),
+            LookupKey::new(b"i", SequenceNumber::of(100)).internal_key(),
             vs.compaction_ptrs[Level::of(1)].as_deref().unwrap()
         );
     }
@@ -1904,8 +1923,11 @@ mod tests {
                 (1, sized_file(2, 100, b"d", b"f")),
             ],
         );
-        vs.compaction_ptrs[Level::of(1)] =
-            Some(LookupKey::new(b"d", 100).internal_key().to_owned());
+        vs.compaction_ptrs[Level::of(1)] = Some(
+            LookupKey::new(b"d", SequenceNumber::of(100))
+                .internal_key()
+                .to_owned(),
+        );
 
         let c = vs.pick_compaction().unwrap();
         assert_eq!(vec![2], file_nums(&c.inputs.level));
@@ -1933,7 +1955,11 @@ mod tests {
             false,
         );
         let mut cursor = OutputCursor::default();
-        let key = |k: &[u8]| LookupKey::new(k, 100).internal_key().to_owned();
+        let key = |k: &[u8]| {
+            LookupKey::new(k, SequenceNumber::of(100))
+                .internal_key()
+                .to_owned()
+        };
 
         // The first key passes grandparent 1, which is not counted.
         assert!(!cursor.should_stop_before(&c, &key(b"c")));
@@ -1984,15 +2010,15 @@ mod tests {
             let v = vs.current();
             assert_eq!(
                 0,
-                v.read()
-                    .tables()
-                    .approximate_offset(LookupKey::new(b"aaa", 9000).internal_key())
+                v.read().tables().approximate_offset(
+                    LookupKey::new(b"aaa", SequenceNumber::of(9000)).internal_key()
+                )
             );
             assert_eq!(
                 232,
-                v.read()
-                    .tables()
-                    .approximate_offset(LookupKey::new(b"bab", 9000).internal_key())
+                v.read().tables().approximate_offset(
+                    LookupKey::new(b"bab", SequenceNumber::of(9000)).internal_key()
+                )
             );
             // 917, not 1134: approximate_offset compares internal keys with the internal-key
             // comparator. The lookup "fab"@9000 sorts BEFORE the stored "fab"@<lower-seq> entry,
@@ -2000,9 +2026,9 @@ mod tests {
             // key's block, not its full file size.
             assert_eq!(
                 917,
-                v.read()
-                    .tables()
-                    .approximate_offset(LookupKey::new(b"fab", 9000).internal_key())
+                v.read().tables().approximate_offset(
+                    LookupKey::new(b"fab", SequenceNumber::of(9000)).internal_key()
+                )
             );
         }
         // The following tests reuse the same version set and verify that various compactions work
@@ -2010,8 +2036,8 @@ mod tests {
         {
             time_test!("compaction tests");
             // compact level 0 with a partial range.
-            let from = LookupKey::new(b"000", 1000);
-            let to = LookupKey::new(b"ab", 1010);
+            let from = LookupKey::new(b"000", SequenceNumber::of(1000));
+            let to = LookupKey::new(b"ab", SequenceNumber::of(1010));
             let c = vs
                 .compact_range(
                     Level::ZERO,
@@ -2024,8 +2050,8 @@ mod tests {
             assert_eq!(1, c.grandparents.len());
 
             // compact level 0, but entire range of keys in version.
-            let from = LookupKey::new(b"000", 1000);
-            let to = LookupKey::new(b"zzz", 1010);
+            let from = LookupKey::new(b"000", SequenceNumber::of(1000));
+            let to = LookupKey::new(b"zzz", SequenceNumber::of(1010));
             let c = vs
                 .compact_range(
                     Level::ZERO,
@@ -2043,8 +2069,8 @@ mod tests {
             );
 
             // Expand input range on higher level.
-            let from = LookupKey::new(b"dab", 1000);
-            let to = LookupKey::new(b"eab", 1010);
+            let from = LookupKey::new(b"dab", SequenceNumber::of(1000));
+            let to = LookupKey::new(b"eab", SequenceNumber::of(1010));
             let c = vs
                 .compact_range(
                     Level::of(1),
@@ -2062,8 +2088,8 @@ mod tests {
             );
 
             // is_trivial_move
-            let from = LookupKey::new(b"fab", 1000);
-            let to = LookupKey::new(b"fba", 1010);
+            let from = LookupKey::new(b"fab", SequenceNumber::of(1000));
+            let to = LookupKey::new(b"fba", SequenceNumber::of(1010));
             let mut c = vs
                 .compact_range(
                     Level::of(2),
@@ -2080,9 +2106,9 @@ mod tests {
             assert!(c.is_trivial_move());
 
             // should_stop_before
-            let from = LookupKey::new(b"000", 1000);
-            let to = LookupKey::new(b"zzz", 1010);
-            let mid = LookupKey::new(b"abc", 1010);
+            let from = LookupKey::new(b"000", SequenceNumber::of(1000));
+            let to = LookupKey::new(b"zzz", SequenceNumber::of(1010));
+            let mid = LookupKey::new(b"abc", SequenceNumber::of(1010));
             let c = vs
                 .compact_range(
                     Level::ZERO,
@@ -2096,8 +2122,8 @@ mod tests {
             assert!(!cursor.should_stop_before(&c, to.internal_key()));
 
             // is_base_level_for
-            let from = LookupKey::new(b"000", 1000);
-            let to = LookupKey::new(b"zzz", 1010);
+            let from = LookupKey::new(b"000", SequenceNumber::of(1000));
+            let to = LookupKey::new(b"zzz", SequenceNumber::of(1010));
             let c = vs
                 .compact_range(
                     Level::ZERO,
@@ -2110,8 +2136,8 @@ mod tests {
             assert!(!cursor.is_base_level_for(&c, b"hac".as_ref()));
 
             // input/add_input_deletions
-            let from = LookupKey::new(b"000", 1000);
-            let to = LookupKey::new(b"zzz", 1010);
+            let from = LookupKey::new(b"000", SequenceNumber::of(1000));
+            let to = LookupKey::new(b"zzz", SequenceNumber::of(1010));
             let mut c = vs
                 .compact_range(
                     Level::ZERO,
@@ -2142,8 +2168,8 @@ mod tests {
             ],
         );
 
-        let from = LookupKey::new(b"a", MAX_SEQUENCE_NUMBER);
-        let to = LookupKey::new(b"z", 0);
+        let from = LookupKey::new(b"a", SequenceNumber::MAX);
+        let to = LookupKey::new(b"z", SequenceNumber::of(0));
         let c = vs
             .compact_range(
                 Level::of(1),
@@ -2179,8 +2205,12 @@ mod tests {
             let missing = FileMetaData {
                 num: FileNum::of(424242),
                 size: 10,
-                smallest: LookupKey::new(b"aaa", 1).internal_key().to_owned(),
-                largest: LookupKey::new(b"zzz", 1).internal_key().to_owned(),
+                smallest: LookupKey::new(b"aaa", SequenceNumber::of(1))
+                    .internal_key()
+                    .to_owned(),
+                largest: LookupKey::new(b"zzz", SequenceNumber::of(1))
+                    .internal_key()
+                    .to_owned(),
                 allowed_seeks: AtomicUsize::new(0),
             };
             let inputs = Inputs {
@@ -2266,14 +2296,22 @@ mod tests {
         let f_a = NewFile {
             num: FileNum::of(100),
             size: 10,
-            smallest: LookupKey::new(b"a", 5).internal_key().to_owned(),
-            largest: LookupKey::new(b"m", 5).internal_key().to_owned(),
+            smallest: LookupKey::new(b"a", SequenceNumber::of(5))
+                .internal_key()
+                .to_owned(),
+            largest: LookupKey::new(b"m", SequenceNumber::of(5))
+                .internal_key()
+                .to_owned(),
         };
         let f_b = NewFile {
             num: FileNum::of(101),
             size: 10,
-            smallest: LookupKey::new(b"c", 5).internal_key().to_owned(),
-            largest: LookupKey::new(b"z", 5).internal_key().to_owned(),
+            smallest: LookupKey::new(b"c", SequenceNumber::of(5))
+                .internal_key()
+                .to_owned(),
+            largest: LookupKey::new(b"z", SequenceNumber::of(5))
+                .internal_key()
+                .to_owned(),
         };
 
         let mut ve = VersionEdit::new();

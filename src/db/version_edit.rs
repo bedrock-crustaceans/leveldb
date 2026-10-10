@@ -148,7 +148,7 @@ impl VersionEdit {
         self.prev_log_number = Some(num);
     }
 
-    pub fn set_last_seq(&mut self, num: u64) {
+    pub fn set_last_seq(&mut self, num: SequenceNumber) {
         self.last_seq = Some(num)
     }
 
@@ -193,7 +193,7 @@ impl VersionEdit {
 
         if let Some(ls) = self.last_seq {
             buf.write_varint(EditTag::LastSequence as u32).unwrap();
-            buf.write_varint(ls).unwrap();
+            buf.write_varint(ls.get()).unwrap();
         }
 
         for cptr in self.compaction_ptrs.iter() {
@@ -251,7 +251,11 @@ impl VersionEdit {
                     ve.next_file_number = Some(read_file_num(&mut reader, "next file number")?);
                 }
                 EditTag::LastSequence => {
-                    ve.last_seq = Some(read_varint(&mut reader, "last sequence")?);
+                    let ls = read_varint(&mut reader, "last sequence")?;
+                    let Some(ls) = SequenceNumber::new(ls) else {
+                        return corruption(&format!("Last sequence {} out of range", ls));
+                    };
+                    ve.last_seq = Some(ls);
                 }
                 EditTag::CompactPointer => {
                     let level = Level::decode(&mut reader)?;
@@ -300,7 +304,7 @@ mod tests {
     use crate::util::cmp::{Cmp, DefaultCmp};
     use crate::util::error::StatusCode;
     use crate::util::key_types::{InternalKey, InternalKeyBuf, LookupKey};
-    use crate::util::types::{FileNum, Level, NewFile, NUM_LEVELS};
+    use crate::util::types::{FileNum, Level, NewFile, SequenceNumber, NUM_LEVELS};
 
     use integer_encoding::VarIntWriter;
 
@@ -411,7 +415,7 @@ mod tests {
         const K_BIG: u64 = 1u64 << 50;
 
         fn ikey(k: &str, seq: u64, vt: ValueType) -> InternalKeyBuf {
-            InternalKeyBuf::new(k, seq, vt)
+            InternalKeyBuf::new(k, SequenceNumber::of(seq), vt)
         }
 
         let mut edit = VersionEdit::new();
@@ -436,7 +440,7 @@ mod tests {
         edit.set_comparator_name("foo");
         edit.set_log_num(FileNum::new(K_BIG + 100));
         edit.set_next_file(FileNum::of(K_BIG + 200));
-        edit.set_last_seq(K_BIG + 1000);
+        edit.set_last_seq(SequenceNumber::of(K_BIG + 1000));
         test_encode_decode(&edit);
     }
 
@@ -449,8 +453,11 @@ mod tests {
         ve.set_log_num(FileNum::new(11));
         ve.set_prev_log_num(FileNum::new(7));
         ve.set_next_file(FileNum::of(300));
-        ve.set_last_seq(1 << 40);
-        ve.set_compact_pointer(Level::of(2), LookupKey::new(b"ptr", 99).internal_key());
+        ve.set_last_seq(SequenceNumber::of(1 << 40));
+        ve.set_compact_pointer(
+            Level::of(2),
+            LookupKey::new(b"ptr", SequenceNumber::of(99)).internal_key(),
+        );
         ve.delete_file(Level::of(3), FileNum::of(150));
         ve.delete_file(Level::ZERO, FileNum::of(300));
         ve.delete_file(Level::ZERO, FileNum::of(12));
@@ -459,8 +466,12 @@ mod tests {
             NewFile {
                 num: FileNum::of(21),
                 size: 4096,
-                smallest: LookupKey::new(b"a", 5).internal_key().to_owned(),
-                largest: LookupKey::new(b"m", 6).internal_key().to_owned(),
+                smallest: LookupKey::new(b"a", SequenceNumber::of(5))
+                    .internal_key()
+                    .to_owned(),
+                largest: LookupKey::new(b"m", SequenceNumber::of(6))
+                    .internal_key()
+                    .to_owned(),
             },
         );
         ve.add_file(
@@ -468,8 +479,12 @@ mod tests {
             NewFile {
                 num: FileNum::of(200),
                 size: 70000,
-                smallest: LookupKey::new(b"n", 1).internal_key().to_owned(),
-                largest: LookupKey::new(b"zz", 2).internal_key().to_owned(),
+                smallest: LookupKey::new(b"n", SequenceNumber::of(1))
+                    .internal_key()
+                    .to_owned(),
+                largest: LookupKey::new(b"zz", SequenceNumber::of(2))
+                    .internal_key()
+                    .to_owned(),
             },
         );
 
@@ -585,7 +600,10 @@ mod tests {
 
     #[test]
     fn test_version_edit_decode_rejects_out_of_range_level() {
-        let key = LookupKey::new(b"k", 1).internal_key().as_bytes().to_vec();
+        let key = LookupKey::new(b"k", SequenceNumber::of(1))
+            .internal_key()
+            .as_bytes()
+            .to_vec();
 
         let mut ve = VersionEdit::new();
         ve.set_compact_pointer(Level::ZERO, InternalKey::from_bytes(&key));
@@ -602,7 +620,10 @@ mod tests {
 
     #[test]
     fn test_version_edit_decode_rejects_short_internal_keys() {
-        let key = LookupKey::new(b"k", 1).internal_key().as_bytes().to_vec();
+        let key = LookupKey::new(b"k", SequenceNumber::of(1))
+            .internal_key()
+            .as_bytes()
+            .to_vec();
         // Shorter than the 8-byte sequence/type tag every internal key ends with.
         let short = b"short";
 
@@ -617,5 +638,24 @@ mod tests {
         let mut ve = VersionEdit::new();
         ve.add_file(Level::ZERO, file_meta(&key, short));
         assert_decode_corruption(&ve);
+    }
+    #[test]
+    fn test_version_edit_decode_rejects_out_of_range_last_seq() {
+        // The tag's upper 56 bits hold the sequence number: 2^56 does not fit.
+        for (last_seq, ok) in [(u64::MAX, false), (1 << 56, false), ((1 << 56) - 1, true)] {
+            let mut encoded = vec![];
+            encoded.write_varint(4u32).unwrap();
+            encoded.write_varint(last_seq).unwrap();
+            match VersionEdit::decode_from(&encoded) {
+                Ok(ve) => {
+                    assert!(ok);
+                    assert_eq!(ve.last_seq.map(SequenceNumber::get), Some(last_seq));
+                }
+                Err(e) => {
+                    assert!(!ok);
+                    assert_eq!(e.code, StatusCode::Corruption);
+                }
+            }
+        }
     }
 }

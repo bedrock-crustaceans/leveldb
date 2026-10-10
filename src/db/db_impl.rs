@@ -33,7 +33,6 @@ use crate::util::merging_iter::MergingIter;
 use crate::util::types::{
     parse_file_name, share, FileNum, LdbIterator, Level, NewFile, ParsedName, PerLevel,
     SequenceNumber, Shared, L0_SLOWDOWN_WRITES_TRIGGER, L0_STOP_WRITES_TRIGGER,
-    MAX_SEQUENCE_NUMBER,
 };
 
 use std::any::Any;
@@ -709,7 +708,7 @@ impl DBInner {
         ve.set_comparator_name(self.opt.cmp.id());
         ve.set_log_num(None);
         ve.set_next_file(manifest_num.next()?);
-        ve.set_last_seq(0);
+        ve.set_last_seq(SequenceNumber::ZERO);
 
         {
             let manifest = manifest_file_name(&self.path, manifest_num);
@@ -756,7 +755,7 @@ impl DBInner {
         let mut save_manifest = self.vset.write().recover()?;
 
         // Recover from all log files not in the descriptor.
-        let mut max_seq = 0;
+        let mut max_seq = SequenceNumber::ZERO;
         let filenames = self.opt.env.children(&self.path)?;
         let mut expected = self.vset.write().live_files();
         let mut log_files = vec![];
@@ -822,7 +821,7 @@ impl DBInner {
         let mut batch = WriteBatch::new();
 
         let mut compactions = 0;
-        let mut max_seq = 0;
+        let mut max_seq = SequenceNumber::ZERO;
         let mut save_manifest = false;
         let mut dropped_any = false;
 
@@ -851,7 +850,14 @@ impl DBInner {
             // Otherwise, as in LevelDB, the error is logged and replay continues. The entries
             // inserted before the error stay in the memtable, so the batch still counts towards
             // max_seq: their sequence numbers must not be handed out again.
-            match batch.insert_into_memtable(batch.sequence(), &mem) {
+            let first_seq = match batch.sequence() {
+                Ok(seq) => seq,
+                Err(e) => {
+                    self.report_log_corruption(&filename, scratch.len(), e)?;
+                    continue;
+                }
+            };
+            match batch.insert_into_memtable(first_seq, &mem) {
                 Ok(0) => {}
                 Ok(duplicates) => {
                     log!(
@@ -872,7 +878,11 @@ impl DBInner {
                 }
             }
 
-            let last_seq = batch.sequence() + batch.count() as u64 - 1;
+            // `insert_into_memtable` fails before the first entry whose sequence number would be
+            // out of range, so the ones that made it into the memtable end at or below this.
+            let last_seq =
+                SequenceNumber::new((first_seq.get() + u64::from(batch.count())).saturating_sub(1))
+                    .unwrap_or(SequenceNumber::MAX);
             if last_seq > max_seq {
                 max_seq = last_seq
             }
@@ -1142,7 +1152,7 @@ impl DBInner {
             status = Err(e);
         } else {
             // Build the merged group batch, assign sequence numbers.
-            let seq_start = self.vset.read().last_sequence() + 1;
+            let last_seq = self.vset.read().last_sequence();
             let WriteGroup {
                 batch: group,
                 len: group_len,
@@ -1153,6 +1163,16 @@ impl DBInner {
             if len > 1 {
                 core.grouped_commits += 1;
             }
+            let Some(seq_start) = last_seq
+                .checked_add(1)
+                .filter(|_| last_seq.checked_add(count).is_some())
+            else {
+                return (
+                    core,
+                    err(StatusCode::InvalidArgument, "sequence numbers exhausted"),
+                    len,
+                );
+            };
 
             // Clone the live memtable handle, then RELEASE the core lock for the WAL append + fsync +
             // memtable insert. This is safe because w is the sole front writer and therefore the
@@ -1521,8 +1541,8 @@ impl DBInner {
         ranges
             .iter()
             .map(|(start, limit)| {
-                let start_ikey = LookupKey::new(start, MAX_SEQUENCE_NUMBER);
-                let limit_ikey = LookupKey::new(limit, MAX_SEQUENCE_NUMBER);
+                let start_ikey = LookupKey::new(start, SequenceNumber::MAX);
+                let limit_ikey = LookupKey::new(limit, SequenceNumber::MAX);
                 let start_offset = tables.approximate_offset(start_ikey.internal_key()) as u64;
                 let limit_offset = tables.approximate_offset(limit_ikey.internal_key()) as u64;
                 limit_offset.saturating_sub(start_offset)
@@ -2269,8 +2289,9 @@ impl DBInner {
         // in a consistent order.
         self.force_memtable_compaction()?;
 
-        let ifrom = from.map(|k| InternalKeyBuf::new(k, MAX_SEQUENCE_NUMBER, ValueType::TypeValue));
-        let iend = to.map(|k| InternalKeyBuf::new(k, 0, ValueType::TypeDeletion));
+        let ifrom = from.map(|k| InternalKeyBuf::new(k, SequenceNumber::MAX, ValueType::TypeValue));
+        let iend =
+            to.map(|k| InternalKeyBuf::new(k, SequenceNumber::ZERO, ValueType::TypeDeletion));
 
         if self.opt.compaction_mode != CompactionMode::Background {
             // Inline/Manual: drive the manual compaction on this thread. Take the driver lease
@@ -2608,7 +2629,7 @@ impl DBInner {
 
         Ok(MergeCursor {
             input,
-            last_seq_for_key: MAX_SEQUENCE_NUMBER,
+            last_seq_for_key: SequenceNumber::MAX,
             have_ukey: false,
             current_ukey: vec![],
             start_ts,
@@ -2673,10 +2694,10 @@ impl DBInner {
                 self.finish_compaction_output(cs)?;
             }
             let (ktyp, seq, ukey) = parse_internal_key(key);
-            if seq == 0 {
+            if seq == SequenceNumber::ZERO {
                 // Parsing failed.
                 log!(self.opt.log, "Encountered seq=0 in key: {:?}", key);
-                *last_seq_for_key = MAX_SEQUENCE_NUMBER;
+                *last_seq_for_key = SequenceNumber::MAX;
                 *have_ukey = false;
                 current_ukey.clear();
                 input.advance();
@@ -2688,7 +2709,7 @@ impl DBInner {
                 current_ukey.clear();
                 current_ukey.extend_from_slice(ukey.as_bytes());
                 *have_ukey = true;
-                *last_seq_for_key = MAX_SEQUENCE_NUMBER;
+                *last_seq_for_key = SequenceNumber::MAX;
             }
 
             // A newer entry for this user key is visible to every live snapshot, so this one is
@@ -3164,7 +3185,7 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
 
     // -- Phase 4: write descriptor --
     // Compute the maximum sequence number across all tables.
-    let mut max_sequence: SequenceNumber = 0;
+    let mut max_sequence = SequenceNumber::ZERO;
     for t in &tables {
         if t.max_sequence > max_sequence {
             max_sequence = t.max_sequence;
@@ -3277,7 +3298,10 @@ fn convert_log_to_table(
             log!(opt.log, "Log #{}: skipping record: {}", log_num, e);
             continue;
         }
-        if let Err(e) = batch.insert_into_memtable(batch.sequence(), &mem) {
+        let inserted = batch
+            .sequence()
+            .and_then(|seq| batch.insert_into_memtable(seq, &mem));
+        if let Err(e) = inserted {
             log!(opt.log, "Log #{}: ignoring insert error: {}", log_num, e);
             // Keep going with the rest of the file.
         }
@@ -3329,7 +3353,7 @@ fn scan_table(
     let mut entries: usize = 0;
     let mut smallest: Option<InternalKeyBuf> = None;
     let mut largest: Option<InternalKeyBuf> = None;
-    let mut max_sequence: SequenceNumber = 0;
+    let mut max_sequence = SequenceNumber::ZERO;
 
     while iter.advance() {
         if let Some((key, _val)) = iter.current() {
@@ -3462,7 +3486,7 @@ pub mod testutil {
         // 9 files + 1 manifest we write below.
         ve.set_next_file(FileNum::of(11));
         // 30 entries in these tables.
-        ve.set_last_seq(30);
+        ve.set_last_seq(SequenceNumber::of(30));
 
         for (l, files) in v.files.iter_levels() {
             for f in files {
@@ -3556,7 +3580,12 @@ mod tests {
         let mt = MemTable::new(options::for_test().cmp);
         let mut i = 1;
         for k in ["abc", "def", "ghi", "jkl", "mno", "aabc", "test123"].iter() {
-            assert!(mt.add(i, ValueType::TypeValue, k.as_bytes(), b"looooongval"));
+            assert!(mt.add(
+                SequenceNumber::of(i),
+                ValueType::TypeValue,
+                k.as_bytes(),
+                b"looooongval"
+            ));
             i += 1;
         }
         mt
@@ -3699,7 +3728,7 @@ mod tests {
         ve.set_comparator_name(opt.cmp.id());
         ve.set_log_num(None);
         ve.set_next_file(FileNum::of(11));
-        ve.set_last_seq(30);
+        ve.set_last_seq(SequenceNumber::of(30));
         let mut encoded = ve.encode();
         // A new-file record at level 99: one at level 0, with the level byte after its tag
         // replaced.
@@ -3806,7 +3835,7 @@ mod tests {
                 b"def",
                 current
                     .write()
-                    .get(LookupKey::new(b"abc", 1).internal_key())
+                    .get(LookupKey::new(b"abc", SequenceNumber::of(1)).internal_key())
                     .unwrap()
                     .0
                     .unwrap()
@@ -3847,7 +3876,7 @@ mod tests {
             let core = db.core.lock();
             assert_eq!(1, core.mem.len());
             assert_eq!(
-                core.mem.get(&LookupKey::new(b"abe", 3)),
+                core.mem.get(&LookupKey::new(b"abe", SequenceNumber::of(3))),
                 LookupResult::Value(b"def".to_vec())
             );
         }
@@ -4017,8 +4046,14 @@ mod tests {
             .unwrap();
         let path = &Path::new("db").join("000123.ldb");
 
-        assert_eq!(LookupKey::new(b"aabc", 6).internal_key(), &*f.smallest);
-        assert_eq!(LookupKey::new(b"test123", 7).internal_key(), &*f.largest);
+        assert_eq!(
+            LookupKey::new(b"aabc", SequenceNumber::of(6)).internal_key(),
+            &*f.smallest
+        );
+        assert_eq!(
+            LookupKey::new(b"test123", SequenceNumber::of(7)).internal_key(),
+            &*f.largest
+        );
         assert_eq!(383, f.size);
         assert_eq!(123, f.num.get());
         assert!(opt.env.exists(path).unwrap());
@@ -4092,7 +4127,10 @@ mod tests {
         // sync = true takes the log.sync() branch in write().
         db.write(wb, true).unwrap();
 
-        assert_eq!(db.vset.read().last_sequence(), seq_before + 1);
+        assert_eq!(
+            db.vset.read().last_sequence(),
+            seq_before.checked_add(1).unwrap()
+        );
         assert_eq!(b"sync-val", db.get(b"sync-key").unwrap().as_slice());
     }
 
@@ -4100,7 +4138,7 @@ mod tests {
     fn test_db_impl_get_from_table_with_snapshot() {
         let db = build_db().0;
 
-        assert_eq!(30, db.vset.read().last_sequence());
+        assert_eq!(30, db.vset.read().last_sequence().get());
 
         // seq = 31
         db.put(b"xyy", b"123").unwrap();
@@ -4113,16 +4151,34 @@ mod tests {
 
         // memtable get
         assert_eq!(b"123", db.get(b"xyz").unwrap().as_slice());
-        assert!(db.get_internal(31, b"xyy").unwrap().is_some());
-        assert!(db.get_internal(32, b"xyy").unwrap().is_some());
+        assert!(db
+            .get_internal(SequenceNumber::of(31), b"xyy")
+            .unwrap()
+            .is_some());
+        assert!(db
+            .get_internal(SequenceNumber::of(32), b"xyy")
+            .unwrap()
+            .is_some());
 
-        assert!(db.get_internal(31, b"xyz").unwrap().is_none());
-        assert!(db.get_internal(32, b"xyz").unwrap().is_some());
+        assert!(db
+            .get_internal(SequenceNumber::of(31), b"xyz")
+            .unwrap()
+            .is_none());
+        assert!(db
+            .get_internal(SequenceNumber::of(32), b"xyz")
+            .unwrap()
+            .is_some());
 
         // table get
         assert_eq!(b"val2", db.get(b"eab").unwrap().as_slice());
-        assert!(db.get_internal(3, b"eab").unwrap().is_none());
-        assert!(db.get_internal(32, b"eab").unwrap().is_some());
+        assert!(db
+            .get_internal(SequenceNumber::of(3), b"eab")
+            .unwrap()
+            .is_none());
+        assert!(db
+            .get_internal(SequenceNumber::of(32), b"eab")
+            .unwrap()
+            .is_some());
 
         {
             let ss = db.get_snapshot();
@@ -4219,7 +4275,7 @@ mod tests {
 
         // "aab" overlaps more than one file (L0 files 1 and 2), so record_read_sample charges the
         // first file read and -- with allowed_seeks already 0 -- warrants a compaction.
-        let key = LookupKey::new(b"aab", MAX_SEQUENCE_NUMBER);
+        let key = LookupKey::new(b"aab", SequenceNumber::MAX);
         db.record_read_sample(key.internal_key());
 
         // Wait for the background thread to run the scheduled compaction.
@@ -4444,7 +4500,7 @@ mod tests {
             vec![],
             false,
         );
-        let mut cs = CompactionState::new(compaction, 12);
+        let mut cs = CompactionState::new(compaction, SequenceNumber::of(12));
         cs.allocated = vec![FileNum::of(1)];
         cs.cleanup(env.as_ref(), name);
 
@@ -5258,7 +5314,7 @@ mod tests {
 
         // last_seq accounts for exactly one entry per put -- no gaps, no double counts.
         let total = threads * per_thread;
-        assert_eq!(db.vset.read().last_sequence(), total);
+        assert_eq!(db.vset.read().last_sequence().get(), total);
     }
 
     // Mixed concurrent readers and writers on a shared Arc<DB>. Two writer threads and two
@@ -5351,7 +5407,7 @@ mod tests {
         }
 
         assert_eq!(db.core.lock().grouped_commits, 1);
-        assert_eq!(db.vset.read().last_sequence(), writers as u64);
+        assert_eq!(db.vset.read().last_sequence().get(), writers as u64);
         for t in 0..writers {
             assert_eq!(
                 db.get(format!("g{}", t).as_bytes()).as_deref(),

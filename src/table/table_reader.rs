@@ -571,7 +571,7 @@ mod tests {
     use crate::util::compressor::CompressorId;
     use crate::util::key_types::LookupKey;
     use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
-    use crate::util::types::{current_key_val, LdbIterator};
+    use crate::util::types::{current_key_val, LdbIterator, SequenceNumber};
     use crate::{compressor, options};
 
     use super::*;
@@ -629,7 +629,7 @@ mod tests {
             .map(|(k, v)| {
                 i += 1;
                 (
-                    LookupKey::new(k.as_bytes(), i)
+                    LookupKey::new(k.as_bytes(), SequenceNumber::of(i))
                         .internal_key()
                         .as_bytes()
                         .to_vec(),
@@ -1408,7 +1408,9 @@ mod tests {
 
         assert!(next_entry(
             &table,
-            LookupKey::new(b"abc", 1000).internal_key().as_bytes()
+            LookupKey::new(b"abc", SequenceNumber::of(1000))
+                .internal_key()
+                .as_bytes()
         )
         .unwrap()
         .is_some());
@@ -1416,7 +1418,7 @@ mod tests {
         let mut iter = table.iter();
 
         while let Some((k, _)) = iter.next() {
-            let lk = LookupKey::new(&k, 123);
+            let lk = LookupKey::new(&k, SequenceNumber::of(123));
             let userkey = lk.user_key();
 
             assert!(filter_reader.key_may_match(iter.current_block_off as u64, userkey.as_bytes()));

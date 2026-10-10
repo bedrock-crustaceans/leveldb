@@ -6,9 +6,7 @@ use crate::util::error::{Result, Status};
 use crate::util::key_types::{
     debug_internal_key, parse_internal_key, InternalKey, LookupKey, UserKey, UserKeyBuf, ValueType,
 };
-use crate::util::types::{
-    FileMetaData, FileNum, LdbIterator, Level, PerLevel, MAX_SEQUENCE_NUMBER,
-};
+use crate::util::types::{FileMetaData, FileNum, LdbIterator, Level, PerLevel, SequenceNumber};
 
 use std::cmp::Ordering;
 use std::default::Default;
@@ -165,8 +163,8 @@ impl Version {
         if !self.overlap_in_level(level, Some(min), Some(max)) {
             // Go to next level as long as there is no overlap in that level and a limited overlap
             // in the next-higher level.
-            let start = LookupKey::new(min, MAX_SEQUENCE_NUMBER);
-            let limit = LookupKey::new_full(max, 0, ValueType::TypeDeletion);
+            let start = LookupKey::new(min, SequenceNumber::MAX);
+            let limit = LookupKey::new_full(max, SequenceNumber::ZERO, ValueType::TypeDeletion);
 
             const MAX_MEM_COMPACT_LEVEL: Level = Level::new(2).unwrap();
             while level < MAX_MEM_COMPACT_LEVEL {
@@ -808,7 +806,7 @@ fn some_file_overlaps_range_disjoint(
 ) -> bool {
     let ix = match smallest {
         Some(smallest) => {
-            let ikey = LookupKey::new(smallest, MAX_SEQUENCE_NUMBER);
+            let ikey = LookupKey::new(smallest, SequenceNumber::MAX);
             find_file(cmp, files, ikey.internal_key())
         }
         None => (!files.is_empty()).then_some(0),
@@ -867,10 +865,12 @@ pub mod testutil {
             allowed_seeks: AtomicUsize::new(10),
             size: 163840,
             num: FileNum::of(num),
-            smallest: LookupKey::new(smallest, smallestix)
+            smallest: LookupKey::new(smallest, SequenceNumber::of(smallestix))
                 .internal_key()
                 .to_owned(),
-            largest: LookupKey::new(largest, largestix).internal_key().to_owned(),
+            largest: LookupKey::new(largest, SequenceNumber::of(largestix))
+                .internal_key()
+                .to_owned(),
         }
     }
 
@@ -890,7 +890,7 @@ pub mod testutil {
             .iter()
             .map(|&(k, _, typ)| {
                 seq += 1;
-                LookupKey::new_full(k, seq - 1, typ)
+                LookupKey::new_full(k, SequenceNumber::of(seq - 1), typ)
                     .internal_key()
                     .as_bytes()
                     .to_vec()
@@ -1051,7 +1051,7 @@ mod tests {
 
         let mut iter = v.new_concat_iter(Level::of(1));
         iter.seek(
-            LookupKey::new(b"dab", MAX_SEQUENCE_NUMBER)
+            LookupKey::new(b"dab", SequenceNumber::MAX)
                 .internal_key()
                 .as_bytes(),
         );
@@ -1118,7 +1118,7 @@ mod tests {
         assert_eq!(LdbIteratorIter::wrap(&mut miter).count(), 30);
 
         // Check that all elements are in order.
-        let init = LookupKey::new(b"000", MAX_SEQUENCE_NUMBER);
+        let init = LookupKey::new(b"000", SequenceNumber::MAX);
         let cmp = InternalKeyCmp(Arc::new(DefaultCmp));
         LdbIteratorIter::wrap(&mut miter).fold(
             init.internal_key().as_bytes().to_vec(),
@@ -1184,20 +1184,20 @@ mod tests {
             (b"gbb", 100, Ok(None)),
         ];
 
-        cases
-            .iter()
-            .for_each(|c| match v.get(LookupKey::new(c.0, c.1).internal_key()) {
+        cases.iter().for_each(|c| {
+            match v.get(LookupKey::new(c.0, SequenceNumber::of(c.1)).internal_key()) {
                 Ok((Some(val), _)) => assert_eq!(c.2.as_ref().unwrap().as_ref().unwrap(), &val),
                 Ok((None, _)) => assert!(c.2.as_ref().unwrap().as_ref().is_none()),
                 Err(_) => assert!(c.2.is_err()),
-            });
+            }
+        });
     }
 
     #[test]
     fn test_version_get_charges_seek_on_miss_and_tombstone() {
         let (mut v, opt) = make_version();
         // "aay" lies within L0 files 2 and 1 and L1 file 3, but none of them holds it.
-        let key = LookupKey::new(b"aay", 100);
+        let key = LookupKey::new(b"aay", SequenceNumber::of(100));
         let assert_charges_file_2 = |v: &Version| {
             let (value, stats) = v.get(key.internal_key()).unwrap();
             assert!(value.is_none());
@@ -1231,17 +1231,17 @@ mod tests {
         let v = make_version().0;
 
         // Overlapped by tables 1 and 2.
-        let ol = v.get_overlapping(LookupKey::new(b"aay", 50).internal_key());
+        let ol = v.get_overlapping(LookupKey::new(b"aay", SequenceNumber::of(50)).internal_key());
         // Check that sorting order is newest-first in L0.
         assert_eq!(2, ol[Level::ZERO][0].num.get());
         // Check that table from L1 matches.
         assert_eq!(3, ol[Level::of(1)][0].num.get());
 
-        let ol = v.get_overlapping(LookupKey::new(b"cb", 50).internal_key());
+        let ol = v.get_overlapping(LookupKey::new(b"cb", SequenceNumber::of(50)).internal_key());
         assert_eq!(3, ol[Level::of(1)][0].num.get());
         assert_eq!(6, ol[Level::of(2)][0].num.get());
 
-        let ol = v.get_overlapping(LookupKey::new(b"x", 50).internal_key());
+        let ol = v.get_overlapping(LookupKey::new(b"x", SequenceNumber::of(50)).internal_key());
         Level::all().for_each(|i| {
             assert!(ol[i].is_empty());
         });
@@ -1312,8 +1312,8 @@ mod tests {
         v.files = Default::default();
         v.files[Level::ZERO] = vec![new_file(10, b"m", 1, b"z", 1)];
         v.files[Level::of(1)] = vec![new_file(11, b"m", 1, b"z", 1)];
-        let begin = LookupKey::new(b"", MAX_SEQUENCE_NUMBER);
-        let end = LookupKey::new(b"", 0);
+        let begin = LookupKey::new(b"", SequenceNumber::MAX);
+        let end = LookupKey::new(b"", SequenceNumber::of(0));
 
         // "" is an ordinary user key that sorts before "m".
         for level in [Level::ZERO, Level::of(1)] {
@@ -1332,8 +1332,8 @@ mod tests {
         time_test!("overlapping-inputs");
         {
             // Range is expanded in overlapping level-0 files.
-            let from = LookupKey::new("aab".as_bytes(), MAX_SEQUENCE_NUMBER);
-            let to = LookupKey::new("aae".as_bytes(), 0);
+            let from = LookupKey::new("aab".as_bytes(), SequenceNumber::MAX);
+            let to = LookupKey::new("aae".as_bytes(), SequenceNumber::of(0));
             let r = v.overlapping_inputs(
                 Level::ZERO,
                 Some(from.internal_key()),
@@ -1344,8 +1344,8 @@ mod tests {
             assert_eq!(r[1].num.get(), 2);
         }
         {
-            let from = LookupKey::new("cab".as_bytes(), MAX_SEQUENCE_NUMBER);
-            let to = LookupKey::new("cbx".as_bytes(), 0);
+            let from = LookupKey::new("cab".as_bytes(), SequenceNumber::MAX);
+            let to = LookupKey::new("cbx".as_bytes(), SequenceNumber::of(0));
             // expect one file.
             let r = v.overlapping_inputs(
                 Level::of(1),
@@ -1356,8 +1356,8 @@ mod tests {
             assert_eq!(r[0].num.get(), 3);
         }
         {
-            let from = LookupKey::new("cab".as_bytes(), MAX_SEQUENCE_NUMBER);
-            let to = LookupKey::new("ebx".as_bytes(), 0);
+            let from = LookupKey::new("cab".as_bytes(), SequenceNumber::MAX);
+            let to = LookupKey::new("ebx".as_bytes(), SequenceNumber::of(0));
             let r = v.overlapping_inputs(
                 Level::of(1),
                 Some(from.internal_key()),
@@ -1370,8 +1370,8 @@ mod tests {
             assert_eq!(r[2].num.get(), 5);
         }
         {
-            let from = LookupKey::new("hhh".as_bytes(), MAX_SEQUENCE_NUMBER);
-            let to = LookupKey::new("ijk".as_bytes(), 0);
+            let from = LookupKey::new("hhh".as_bytes(), SequenceNumber::MAX);
+            let to = LookupKey::new("ijk".as_bytes(), SequenceNumber::of(0));
             let r = v.overlapping_inputs(
                 Level::of(2),
                 Some(from.internal_key()),
@@ -1390,8 +1390,8 @@ mod tests {
     #[test]
     fn test_version_record_read_sample() {
         let mut v = make_version().0;
-        let k = LookupKey::new("aab".as_bytes(), MAX_SEQUENCE_NUMBER);
-        let only_in_one = LookupKey::new("cax".as_bytes(), MAX_SEQUENCE_NUMBER);
+        let k = LookupKey::new("aab".as_bytes(), SequenceNumber::MAX);
+        let only_in_one = LookupKey::new("cax".as_bytes(), SequenceNumber::MAX);
 
         assert!(!v.record_read_sample(k.internal_key()));
         assert!(!v.record_read_sample(only_in_one.internal_key()));
@@ -1442,7 +1442,7 @@ mod tests {
         // for the result), no seek is charged -- stats.file is None.
         let v = make_version().0;
         // "daa"@100 is found immediately in the first (newest) overlapping file, L1 file 4.
-        let key = LookupKey::new(b"daa", 100);
+        let key = LookupKey::new(b"daa", SequenceNumber::of(100));
         let (value, stats) = v.get(key.internal_key()).expect("get should not error");
         assert!(value.is_some(), "daa should be found");
         assert!(
@@ -1458,7 +1458,7 @@ mod tests {
         let mut v = make_version().0;
         // "aab" overlaps L0 file 1 and L1 file 3 -> contained_in > 1, so the first file (L0,
         // newest) is charged.
-        let key = LookupKey::new(b"aab", MAX_SEQUENCE_NUMBER);
+        let key = LookupKey::new(b"aab", SequenceNumber::MAX);
 
         let ol = v.get_overlapping(key.internal_key());
         let charged = ol.iter().find(|l| !l.is_empty()).map(|l| l[0].num).unwrap();
@@ -1633,7 +1633,7 @@ mod tests {
 
     fn ff_find(files: &[FileMetaHandle], key: &[u8]) -> usize {
         let cmp = ff_cmp();
-        let target = LookupKey::new(key, 100);
+        let target = LookupKey::new(key, SequenceNumber::of(100));
         find_file(&cmp, files, target.internal_key()).unwrap_or(files.len())
     }
 

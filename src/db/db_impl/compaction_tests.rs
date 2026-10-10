@@ -590,8 +590,8 @@ fn cpp_options() -> Options {
 fn compact_level(db: &DB, level: usize, begin: Option<&[u8]>, end: Option<&[u8]>) -> Result<()> {
     assert!(level + 1 < NUM_LEVELS);
     assert_ne!(db.opt.compaction_mode, CompactionMode::Background);
-    let begin = begin.map(|k| InternalKeyBuf::new(k, MAX_SEQUENCE_NUMBER, ValueType::TypeValue));
-    let end = end.map(|k| InternalKeyBuf::new(k, 0, ValueType::TypeDeletion));
+    let begin = begin.map(|k| InternalKeyBuf::new(k, SequenceNumber::MAX, ValueType::TypeValue));
+    let end = end.map(|k| InternalKeyBuf::new(k, SequenceNumber::of(0), ValueType::TypeDeletion));
     let mut result = Ok(());
     let core = db.core.lock();
     let _core = db.with_driver_lease(core, |mut core| {
@@ -618,7 +618,7 @@ fn compact_level(db: &DB, level: usize, begin: Option<&[u8]>, end: Option<&[u8]>
 fn all_entries_for(db: &DB, user_key: &[u8]) -> String {
     let (mut iter, _version) = db.merge_iterators().unwrap();
     iter.seek(
-        LookupKey::new(user_key, MAX_SEQUENCE_NUMBER)
+        LookupKey::new(user_key, SequenceNumber::MAX)
             .internal_key()
             .as_bytes(),
     );

@@ -173,6 +173,7 @@ impl FilterPolicy for InternalFilterPolicy {
 mod tests {
     use super::*;
     use crate::util::key_types::LookupKey;
+    use crate::util::types::SequenceNumber;
 
     const _BITS_PER_KEY: u32 = 12;
 
@@ -200,7 +201,7 @@ mod tests {
         let fpol = InternalFilterPolicy::new(Arc::new(BloomPolicy::new(_BITS_PER_KEY)));
         let ikeys: Vec<LookupKey> = input_data()
             .iter()
-            .map(|key| LookupKey::new(key, 123))
+            .map(|key| LookupKey::new(key, SequenceNumber::of(123)))
             .collect();
         let ikeys: Vec<&[u8]> = ikeys.iter().map(|k| k.internal_key().as_bytes()).collect();
 

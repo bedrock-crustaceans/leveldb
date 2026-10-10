@@ -338,7 +338,7 @@ fn test_failed_write_still_consumes_its_sequence_numbers() {
     env.fail_next_wal_write.store(true, Ordering::SeqCst);
     assert!(db.write(batch, false).is_err());
 
-    assert_eq!(db.get_snapshot().sequence(), before + 2);
+    assert_eq!(db.get_snapshot().sequence(), before.checked_add(2).unwrap());
 }
 
 /// A failed WAL append can leave part of its record in the log or its buffer, so anything
