@@ -224,7 +224,7 @@ impl ManualCompaction {
 ///     a no-op (nothing consumes a schedule), and a latched `bg_error` is both recorded (so later
 ///     writes fail fast, as in Background) and returned directly to the driving call.
 pub struct DBInner {
-    name: PathBuf,
+    /// The database directory, exactly as the caller spelled it: only the Env interprets it.
     path: PathBuf,
 
     internal_cmp: Arc<dyn Cmp + Send + Sync>,
@@ -314,7 +314,7 @@ impl DB {
             let logfile = inner
                 .opt
                 .env
-                .open_writable_file(Path::new(&log_file_name(&inner.name, lognum)))?;
+                .open_writable_file(Path::new(&log_file_name(&inner.path, lognum)))?;
             ve.set_log_num(lognum);
             let mut ls = inner.log.lock();
             ls.log = Some(LogWriter::new(BufWriter::new(logfile)));
@@ -418,29 +418,27 @@ impl DBInner {
 
     /// new initializes a new DBInner, but doesn't touch disk.
     fn new<P: AsRef<Path>>(name: P, opt: Options, this: Weak<DBInner>) -> DBInner {
-        let name = name.as_ref();
+        let path = name.as_ref().to_owned();
         let mut opt = sanitize_options(opt);
         if opt.log.is_none() {
-            let log = open_info_log(opt.env.as_ref(), name);
+            let log = open_info_log(opt.env.as_ref(), &path);
             opt.log = Some(share(log));
         }
-        let path = name.canonicalize().unwrap_or(name.to_owned());
 
         // The block cache capacity is a BYTE budget; pass it through directly. Blocks are charged
         // their byte size at insert time (see table_reader::read_block).
         let block_cache = share(Cache::new(opt.block_cache_capacity_bytes));
         let cache = Arc::new(TableCache::new(
-            name,
+            &path,
             opt.clone(),
             block_cache.clone(),
             opt.max_open_files - NUM_NON_TABLE_CACHE_FILES,
         ));
-        let vset = VersionSet::new(name, opt.clone(), cache.clone());
+        let vset = VersionSet::new(&path, opt.clone(), cache.clone());
 
         let mem = MemTable::new(opt.cmp.clone());
 
         DBInner {
-            name: name.to_owned(),
             path,
             internal_cmp: Arc::new(InternalKeyCmp(opt.cmp.clone())),
             fpol: InternalFilterPolicy::new(opt.filter_policy.clone()),
@@ -3608,6 +3606,32 @@ mod tests {
     }
 
     #[test]
+    fn test_db_open_path_is_not_resolved_against_host_fs() {
+        // The Env alone interprets the path. A MemEnv DB named like a host directory, spelled so
+        // that resolving it on the host would change it, must open and reopen under that name.
+        let base = std::env::temp_dir().join(format!(
+            "rusty-leveldb-path-spelling-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::create_dir_all(base.join("db")).unwrap();
+        let name = base.join("sub").join("..").join("db");
+        assert_ne!(name.canonicalize().unwrap(), name);
+
+        let opt = options::in_memory();
+        let opened = DB::open(&name, opt.clone()).and_then(|db| {
+            db.put(b"k", b"v")?;
+            db.close()?;
+            DB::open(&name, opt.clone())
+        });
+        let _ = std::fs::remove_dir_all(&base);
+        let db = opened.unwrap();
+        assert_eq!(b"v", db.get(b"k").unwrap().as_slice());
+        assert!(opt.env.exists(&name.join("CURRENT")).unwrap());
+    }
+
+    #[test]
     fn test_db_nonreuse_recovery() {
         // Verify that the default (non-reuse) recovery path works: open, write, close, reopen.
         let opt = options::for_test();
@@ -4022,7 +4046,7 @@ mod tests {
     fn test_db_impl_build_db_sanity() {
         let db = build_db().0;
         let env = &db.opt.env;
-        let name = &db.name;
+        let name = &db.path;
 
         assert!(env.exists(Path::new(&log_file_name(name, 12))).unwrap());
     }
@@ -4107,7 +4131,7 @@ mod tests {
         db.maybe_do_compaction().unwrap();
 
         let env = &db.opt.env;
-        let name = &db.name;
+        let name = &db.path;
         assert!(!env.exists(Path::new(&table_file_name(name, 3))).unwrap());
         assert!(!env.exists(Path::new(&table_file_name(name, 4))).unwrap());
         assert!(!env.exists(Path::new(&table_file_name(name, 5))).unwrap());
