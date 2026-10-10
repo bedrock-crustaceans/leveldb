@@ -33,7 +33,7 @@ impl RandomAccess for BufferBackedFile {
 }
 
 /// A MemFile holds a shared, concurrency-safe buffer. It can be shared among several
-/// MemFileReaders and MemFileWriters, each with an independent offset.
+/// MemFileReaders, each with an independent offset, and MemFileWriters, which all append.
 #[derive(Clone)]
 pub struct MemFile(Arc<Mutex<BufferBackedFile>>);
 
@@ -75,35 +75,13 @@ impl Read for MemFileReader {
     }
 }
 
-/// A MemFileWriter holds a reference to a MemFile and a write offset.
-struct MemFileWriter(MemFile, usize);
-
-impl MemFileWriter {
-    fn new(f: MemFile, append: bool) -> MemFileWriter {
-        let len = f.0.lock().len();
-        MemFileWriter(f, if append { len } else { 0 })
-    }
-}
+/// A MemFileWriter appends to a MemFile. Like a file opened with `O_APPEND`, every write lands at
+/// the file's current end, so concurrent writers interleave instead of overwriting each other.
+struct MemFileWriter(MemFile);
 
 impl Write for MemFileWriter {
     fn write(&mut self, src: &[u8]) -> io::Result<usize> {
-        let mut buf = (self.0).0.lock();
-        // Write is append.
-        if self.1 == buf.len() {
-            buf.extend_from_slice(src);
-        } else {
-            // Write in the middle, possibly appending.
-            let remaining = buf.len() - self.1;
-            if src.len() <= remaining {
-                // src fits into buffer.
-                buf[self.1..self.1 + src.len()].copy_from_slice(src);
-            } else {
-                // src doesn't fit; first copy what fits, then append the rest/
-                buf[self.1..self.1 + remaining].copy_from_slice(&src[0..remaining]);
-                buf.extend_from_slice(&src[remaining..src.len()]);
-            }
-        }
-        self.1 += src.len();
+        (self.0).0.lock().extend_from_slice(src);
         Ok(src.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -167,18 +145,14 @@ impl MemFS {
             }
         }
     }
-    /// Open a file for writing.
-    fn open_w(
-        &self,
-        p: &Path,
-        append: bool,
-        truncate: bool,
-    ) -> Result<Box<dyn WritableFile + Send + Sync>> {
+    /// Open a file for appending, creating it if necessary. Truncation empties the existing file
+    /// in place, so handles that are already open observe it.
+    fn open_w(&self, p: &Path, truncate: bool) -> Result<Box<dyn WritableFile + Send + Sync>> {
         let f = self.open(p, true)?;
         if truncate {
             f.0.lock().clear();
         }
-        Ok(Box::new(MemFileWriter::new(f, append)))
+        Ok(Box::new(MemFileWriter(f)))
     }
     fn exists_(&self, p: &Path) -> Result<bool> {
         let fs = self.store.lock();
@@ -314,10 +288,10 @@ impl Env for MemEnv {
             .map(|m| Box::new(m) as Box<dyn RandomAccess + Send + Sync>)
     }
     fn open_writable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
-        self.0.open_w(p, true, true)
+        self.0.open_w(p, true)
     }
     fn open_appendable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
-        self.0.open_w(p, true, false)
+        self.0.open_w(p, false)
     }
 
     fn exists(&self, p: &Path) -> Result<bool> {
@@ -393,19 +367,6 @@ mod tests {
     }
 
     #[test]
-    fn test_mem_fs_memfile_write() {
-        let f = new_memfile(vec![]);
-        let mut w1 = MemFileWriter::new(f.clone(), false);
-        assert_eq!(w1.write(&[1, 2, 3]).unwrap(), 3);
-
-        let mut w2 = MemFileWriter::new(f, true);
-        assert_eq!(w1.write(&[1, 7, 8, 9]).unwrap(), 4);
-        assert_eq!(w2.write(&[4, 5, 6]).unwrap(), 3);
-
-        assert_eq!((w1.0).0.lock().as_ref() as &Vec<u8>, &[1, 2, 3, 4, 5, 6, 9]);
-    }
-
-    #[test]
     fn test_mem_fs_memfile_readat() {
         let f = new_memfile(vec![1, 2, 3, 4, 5]);
 
@@ -432,10 +393,10 @@ mod tests {
         let path = Path::new("/a/b/hello.txt");
 
         {
-            let mut w = fs.open_w(path, false, false).unwrap();
+            let mut w = fs.open_w(path, false).unwrap();
             write!(w, "Hello").unwrap();
             // Append.
-            let mut w2 = fs.open_w(path, true, false).unwrap();
+            let mut w2 = fs.open_w(path, false).unwrap();
             write!(w2, "World").unwrap();
         }
         {
@@ -460,27 +421,28 @@ mod tests {
         let path = Path::new("/a/b/hello.txt");
 
         {
-            let mut w0 = fs.open_w(path, false, true).unwrap();
+            let mut w0 = fs.open_w(path, true).unwrap();
             write!(w0, "Garbage").unwrap();
 
             // Truncate.
-            let mut w = fs.open_w(path, false, true).unwrap();
+            let mut w = fs.open_w(path, true).unwrap();
             write!(w, "Xyz").unwrap();
-            // Write to the beginning.
-            let mut w2 = fs.open_w(path, false, false).unwrap();
-            write!(w2, "OverwritingEverythingWithGarbage").unwrap();
-            // Overwrite the overwritten stuff.
+            // Append without truncating.
+            let mut w2 = fs.open_w(path, false).unwrap();
+            write!(w2, "Appended").unwrap();
+            // Every writer, including the one opened before the truncation, appends.
             write!(w, "Xyz").unwrap();
+            write!(w0, "Tail").unwrap();
             assert!(w.flush().is_ok());
         }
         {
             let mut r = MemFileReader::new(fs.open(path, false).unwrap(), 0);
             let mut s = String::new();
-            assert_eq!(r.read_to_string(&mut s).unwrap(), 32);
-            assert_eq!(s, "OveXyzitingEverythingWithGarbage");
+            assert_eq!(r.read_to_string(&mut s).unwrap(), 18);
+            assert_eq!(s, "XyzAppendedXyzTail");
         }
         assert!(fs.exists_(path).unwrap());
-        assert_eq!(fs.size_of_(path).unwrap(), 32);
+        assert_eq!(fs.size_of_(path).unwrap(), 18);
         assert!(!fs.exists_(Path::new("/non/existing/path")).unwrap());
     }
 
@@ -493,7 +455,7 @@ mod tests {
 
         // Make file/remove file.
         {
-            let mut w = fs.open_w(path, false, false).unwrap();
+            let mut w = fs.open_w(path, false).unwrap();
             write!(w, "Hello").unwrap();
         }
         assert!(fs.exists_(path).unwrap());
@@ -504,7 +466,7 @@ mod tests {
 
         // rename_ file.
         {
-            let mut w = fs.open_w(path, false, false).unwrap();
+            let mut w = fs.open_w(path, false).unwrap();
             write!(w, "Hello").unwrap();
         }
         assert!(fs.exists_(path).unwrap());
@@ -553,7 +515,7 @@ mod tests {
         );
 
         for p in &[&path1, &path2, &path3] {
-            fs.open_w(p, false, false).unwrap();
+            fs.open_w(p, false).unwrap();
         }
         let children = fs.children_of(Path::new("/a")).unwrap();
         assert!(
@@ -578,7 +540,7 @@ mod tests {
         );
 
         for p in &[&path1, &path2, &path3] {
-            fs.open_w(*p, false, false).unwrap();
+            fs.open_w(*p, false).unwrap();
         }
         let children = fs.children_of(&Path::new("\\a")).unwrap();
         assert!(
@@ -598,7 +560,7 @@ mod tests {
         let p = Path::new("/a/lock");
 
         {
-            let mut f = fs.open_w(p, true, true).unwrap();
+            let mut f = fs.open_w(p, true).unwrap();
             f.write_all("abcdef".as_bytes()).expect("write failed");
         }
 
@@ -750,6 +712,43 @@ mod tests {
         let mut read_data = Vec::new();
         seq_file.read_to_end(&mut read_data).unwrap();
         assert_eq!(read_data, write_data);
+    }
+
+    fn read_all(me: &MemEnv, path: &Path) -> Vec<u8> {
+        let mut contents = Vec::new();
+        me.open_sequential_file(path)
+            .unwrap()
+            .read_to_end(&mut contents)
+            .unwrap();
+        contents
+    }
+
+    #[test]
+    fn test_memenv_appendable_handles_write_at_end() {
+        let me = MemEnv::new();
+        let path = Path::new("/log");
+        let mut a = me.open_appendable_file(path).unwrap();
+        let mut b = me.open_appendable_file(path).unwrap();
+
+        a.write_all(b"AAAA").unwrap();
+        b.write_all(b"BB").unwrap();
+        a.write_all(b"CC").unwrap();
+
+        assert_eq!(read_all(&me, path), b"AAAABBCC");
+    }
+
+    #[test]
+    fn test_memenv_writer_appends_after_truncating_reopen() {
+        let me = MemEnv::new();
+        let path = Path::new("/f");
+        let mut stale = me.open_writable_file(path).unwrap();
+        stale.write_all(b"0123456789").unwrap();
+
+        let mut fresh = me.open_writable_file(path).unwrap();
+        fresh.write_all(b"ab").unwrap();
+        stale.write_all(b"X").unwrap();
+
+        assert_eq!(read_all(&me, path), b"abX");
     }
 
     // Overwriting a file that has an open RandomAccessFile handle must make the new data visible
