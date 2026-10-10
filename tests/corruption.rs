@@ -390,6 +390,142 @@ fn table_file() {
     c.check(90, 99);
 }
 
+/// Returns how many entries `iter` yields in the given direction before it becomes invalid.
+fn count_entries(iter: &mut rusty_leveldb::DBIterator, forward: bool) -> u64 {
+    let mut n = 0;
+    if forward {
+        iter.seek_to_first();
+    } else {
+        iter.seek_to_last();
+    }
+    while iter.valid() {
+        n += 1;
+        if forward {
+            iter.advance();
+        } else {
+            iter.prev();
+        }
+    }
+    n
+}
+
+// With block checksums verified (the default), iteration stops at the corrupt
+// block and reports it, instead of skipping its keys unannounced.
+#[test]
+fn table_file_iteration_reports_corruption() {
+    let mut c = Corrupter::new();
+    c.build(100);
+    c.compact_mem();
+    c.compact_all();
+    let mut iter = c.db.as_ref().unwrap().new_iter().unwrap();
+    assert_eq!(count_entries(&mut iter, true), 100);
+    assert!(iter.status().is_ok());
+    drop(iter);
+
+    c.corrupt(FileType::Table, 50 * VALUE_SIZE as i64, 1);
+    c.reopen();
+    let db = c.db.as_ref().unwrap();
+    for forward in [true, false] {
+        let mut iter = db.new_iter().unwrap();
+        let n = count_entries(&mut iter, forward);
+        assert!(0 < n && n < 100, "{n} entries before the corrupt block");
+        let err = iter
+            .status()
+            .expect_err("the corrupt block must be reported");
+        assert_eq!(err.code, StatusCode::Corruption, "{err}");
+
+        // The error is sticky.
+        assert_eq!(count_entries(&mut iter, forward), 0);
+        assert!(iter.status().is_err());
+    }
+}
+
+// Old values of every key in a deeper level, new ones in a table whose middle is corrupt. An
+// iterator that skipped the damaged block would yield the old values of its keys as current.
+#[test]
+fn iteration_never_yields_stale_versions() {
+    let mut c = Corrupter::new();
+    {
+        let db = c.db.as_ref().unwrap();
+        for i in 0..100 {
+            db.put(&key(i), &[b'o'; 500]).unwrap();
+        }
+        db.flush().unwrap();
+        db.compact_range(None, None).unwrap();
+        for i in 0..100 {
+            db.put(&key(i), &[b'n'; 500]).unwrap();
+        }
+        db.flush().unwrap();
+    }
+    c.corrupt(FileType::Table, 20000, 1);
+    c.reopen();
+    let db = c.db.as_ref().unwrap();
+    for forward in [true, false] {
+        let mut iter = db.new_iter().unwrap();
+        if forward {
+            iter.seek_to_first();
+        } else {
+            iter.seek_to_last();
+        }
+        while iter.valid() {
+            let (k, v) = iter.current().unwrap();
+            assert_eq!(v[0], b'n', "stale value of {k:?} (forward: {forward})");
+            if forward {
+                iter.advance();
+            } else {
+                iter.prev();
+            }
+        }
+        assert_eq!(iter.status().unwrap_err().code, StatusCode::Corruption);
+    }
+}
+
+// Many versions of one key spanning several blocks, the block with the newest ones corrupt.
+// Reverse iteration meets the oldest versions first; when it stops at the damaged block it must
+// not yield the newest version it has seen, which is not the key's current value.
+#[test]
+fn reverse_iteration_does_not_yield_key_cut_short() {
+    let mut c = Corrupter::new();
+    c.opts.block_size = 4096;
+    c.reopen();
+    {
+        let db = c.db.as_ref().unwrap();
+        for v in 0..20u8 {
+            db.put(b"k", &[b'a' + v; VALUE_SIZE]).unwrap();
+        }
+        db.flush().unwrap();
+    }
+    c.corrupt(FileType::Table, 100, 1);
+    c.reopen();
+
+    let mut iter = c.db.as_ref().unwrap().new_iter().unwrap();
+    iter.seek_to_last();
+    assert_eq!(iter.current().map(|(k, v)| (k, v[0])), None);
+    assert_eq!(iter.status().unwrap_err().code, StatusCode::Corruption);
+}
+
+#[test]
+fn try_next_reports_the_read_error() {
+    let mut c = Corrupter::new();
+    c.build(100);
+    c.compact_mem();
+    c.corrupt(FileType::Table, 50 * VALUE_SIZE as i64, 1);
+    c.reopen();
+
+    let mut iter = c.db.as_ref().unwrap().new_iter().unwrap();
+    let mut n = 0;
+    let err = loop {
+        match iter.try_next() {
+            Ok(Some(_)) => n += 1,
+            Ok(None) => panic!("the read error must be reported"),
+            Err(e) => break e,
+        }
+    };
+    assert!(0 < n && n < 100, "{n} entries before the error");
+    assert_eq!(err.code, StatusCode::Corruption, "{err}");
+    assert_eq!(iter.try_next().unwrap_err(), err);
+}
+
 #[test]
 fn table_file_repair() {
     let mut c = Corrupter::new();

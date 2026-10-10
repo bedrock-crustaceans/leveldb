@@ -305,4 +305,61 @@ mod tests {
             db.close().await.unwrap();
         });
     }
+
+    // An iterator that stops at a read error returns every entry it read before it, then the
+    // error, and keeps returning the error.
+    #[test]
+    fn test_async_iteration_reports_read_error() {
+        use crate::StatusCode;
+        use std::io::{Read, Write};
+
+        let opt = options::in_memory();
+        let name = Path::new("corruptdb");
+        {
+            let db = DB::open(name, opt.clone()).unwrap();
+            for i in 0..200 {
+                db.put(format!("k{:04}", i).as_bytes(), &[b'v'; 100])
+                    .unwrap();
+            }
+            db.flush().unwrap();
+        }
+        let table = opt
+            .env
+            .children(name)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.extension().is_some_and(|e| e == "ldb"))
+            .unwrap();
+        let path = name.join(table);
+        let mut contents = vec![];
+        opt.env
+            .open_sequential_file(&path)
+            .unwrap()
+            .read_to_end(&mut contents)
+            .unwrap();
+        let mid = contents.len() / 2;
+        contents[mid] ^= 0x80;
+        let mut f = opt.env.open_writable_file(&path).unwrap();
+        f.write_all(&contents).unwrap();
+        f.flush().unwrap();
+        drop(f);
+
+        block_on(async {
+            let db = AsyncDB::new(name, opt).unwrap();
+            let mut iter = db.new_iter().await.unwrap();
+            let mut n = 0;
+            let err = loop {
+                match iter.next().await {
+                    Ok(Some(_)) => n += 1,
+                    Ok(None) => panic!("the read error must be reported"),
+                    Err(e) => break e,
+                }
+            };
+            // More than one batch is returned before the error.
+            assert!(40 < n && n < 200, "{n} entries before the error");
+            assert_eq!(err.code, StatusCode::Corruption, "{err}");
+            assert_eq!(iter.next().await.unwrap_err(), err);
+            db.close().await.unwrap();
+        });
+    }
 }

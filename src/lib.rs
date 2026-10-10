@@ -22,6 +22,8 @@
 //! // next() when iterating over many elements.
 //! assert_eq!((b"Goodbye".to_vec(), b"World".to_vec()), iter.next().unwrap());
 //! assert!(iter.next().is_none());
+//! // The iteration may also end at a read error (e.g. a corrupt block): check for one.
+//! iter.status().unwrap();
 //!
 //! db.close().unwrap();
 //! ```
@@ -30,6 +32,8 @@
 //!
 //! [`DB::get`] returns `None` both for a missing key and for a failed read (e.g. a corrupt
 //! block). [`DB::get_into`] and [`DB::get_at`] return a `Result` that tells the two apart.
+//! Likewise, a [`DBIterator`] that hits a read error stops as if at the end: check
+//! [`LdbIterator::status`], or iterate with [`DBIterator::try_next`].
 //!
 //! # Closing
 //!

@@ -29,7 +29,6 @@ pub(crate) mod agnostic;
 
 use crate::db::db_iter::DBIterator;
 use crate::db::snapshot::Snapshot;
-use crate::util::types::LdbIterator;
 use crate::{AsyncDB, Result, Status, StatusCode, WriteBatch};
 
 /// Build an `AsyncError` status with the given message.
@@ -164,6 +163,7 @@ impl AsyncDB {
             iter: Some(iter),
             buf: std::collections::VecDeque::new(),
             exhausted: false,
+            end: Ok(()),
         })
     }
 }
@@ -206,15 +206,20 @@ pub struct AsyncIter {
     // Entries fetched by the last offloaded batch that haven't been handed out yet, oldest first.
     buf: std::collections::VecDeque<(Vec<u8>, Vec<u8>)>,
     // Set once a batch comes back shorter than `ITER_BATCH_SIZE`, which can only happen when the
-    // underlying iterator ran out of entries mid-batch. Once set, `next()` never offloads again
-    // (there is nothing more to fetch and doing so would be a wasted round-trip); it just drains
-    // `buf` and then returns `Ok(None)` forever, matching a terminal iterator's contract.
+    // underlying iterator ran out of entries or stopped at a read error mid-batch. Once set,
+    // `next()` never offloads again (there is nothing more to fetch and doing so would be a wasted
+    // round-trip); it just drains `buf` and then returns `end` forever, matching a terminal
+    // iterator's contract.
     exhausted: bool,
+    // How the iteration ended: `Ok(())`, or the read error that stopped the iterator.
+    end: Result<()>,
 }
 
 impl AsyncIter {
     /// Returns the next key/value pair in order, or `Ok(None)` when the iterator is exhausted.
-    /// Returns `Err(_)` if the blocking-offload machinery fails (e.g. the pool has shut down).
+    /// Returns `Err(_)` if the blocking-offload machinery fails (e.g. the pool has shut down), or
+    /// if the iterator stopped at a read error such as a corrupt block, once every entry read
+    /// before it has been returned; see [`DBIterator::try_next`].
     ///
     /// If this call's future is dropped before it resolves (cancellation), the `AsyncIter`
     /// becomes permanently unusable -- see the cancellation contract on [`AsyncIter`] itself.
@@ -223,34 +228,44 @@ impl AsyncIter {
             return Ok(Some(kv));
         }
         if self.exhausted {
-            return Ok(None);
+            return self.end.clone().map(|()| None);
         }
         let mut iter = match self.iter.take() {
             Some(it) => it,
             None => return Err(async_err("iterator is no longer usable")),
         };
         // Move the iterator onto a pool thread, advance up to ITER_BATCH_SIZE steps, and move it
-        // back together with the batch of yielded pairs. `DBIterator: Send` makes this sound.
-        let (iter, batch) = self
+        // back together with the batch of yielded pairs and how it ended. `DBIterator: Send` makes
+        // this sound.
+        let (iter, batch, end) = self
             .db
             .offload(move || {
                 let mut batch = Vec::with_capacity(ITER_BATCH_SIZE);
-                for _ in 0..ITER_BATCH_SIZE {
-                    match LdbIterator::next(&mut iter) {
-                        Some(kv) => batch.push(kv),
-                        None => break,
+                let mut end = Ok(());
+                while batch.len() < ITER_BATCH_SIZE {
+                    match iter.try_next() {
+                        Ok(Some(kv)) => batch.push(kv),
+                        Ok(None) => break,
+                        Err(e) => {
+                            end = Err(e);
+                            break;
+                        }
                     }
                 }
-                (iter, batch)
+                (iter, batch, end)
             })
             .await?;
         self.iter = Some(iter);
         if batch.len() < ITER_BATCH_SIZE {
-            // Short batch: the underlying iterator ran out partway through. Remember this so we
-            // never issue another (pointless) offload once `buf` is drained again.
+            // Short batch: the underlying iterator ran out or failed partway through. Remember
+            // this so we never issue another (pointless) offload once `buf` is drained again.
             self.exhausted = true;
+            self.end = end;
         }
         self.buf = batch.into();
-        Ok(self.buf.pop_front())
+        match self.buf.pop_front() {
+            Some(kv) => Ok(Some(kv)),
+            None => self.end.clone().map(|()| None),
+        }
     }
 }

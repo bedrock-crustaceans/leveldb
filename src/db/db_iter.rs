@@ -2,6 +2,7 @@ use crate::db::db_impl::DBInner;
 use crate::db::snapshot::Snapshot;
 use crate::db::version::Version;
 use crate::util::cmp::Cmp;
+use crate::util::error::Result;
 use crate::util::key_types::{parse_internal_key, truncate_to_userkey, LookupKey, ValueType};
 use crate::util::merging_iter::MergingIter;
 use crate::util::types::{Direction, LdbIterator, Shared};
@@ -13,6 +14,26 @@ use std::sync::{Arc, Weak};
 const READ_BYTES_PERIOD: isize = 1048576;
 
 /// DBIterator is an iterator over the contents of a database.
+///
+/// # Read errors
+///
+/// If part of the database cannot be read (e.g. a table block fails its checksum), the iterator
+/// stops there: it becomes invalid as if it had reached the end, and [`LdbIterator::status`]
+/// returns the error. `status()` is `Err` exactly when the iterator stopped at an error, so check
+/// it once iteration ends, or use [`DBIterator::try_next`], which returns the error itself.
+/// [`LdbIterator::next`] returning `None` does not by itself mean the data was exhausted.
+///
+/// Everything the iterator yielded before stopping is correct: the entries form a prefix of the
+/// complete scan (a suffix when iterating backwards). The cut-off can come earlier than the damaged
+/// block's first key: the scan stops as soon as any table reaches the damaged block, so entries of
+/// other tables that sort before that block may not have been yielded yet.
+///
+/// The error is sticky: seeking or restarting the iterator does not clear it, so open a new
+/// iterator to read around the damage (e.g. by seeking past it).
+///
+/// This differs from LevelDB, whose iterators record the error but carry on past the damaged
+/// block. Carrying on can present an older version of a key as current, because the newer version
+/// was in the block that could not be read; stopping rules that out.
 pub struct DBIterator {
     // A user comparator.
     cmp: Arc<dyn Cmp + Send + Sync>,
@@ -62,6 +83,16 @@ impl DBIterator {
             keybuf: vec![],
             savedval: vec![],
             valbuf: vec![],
+        }
+    }
+
+    /// Like [`LdbIterator::next`], but reports a read error instead of ending the iteration:
+    /// `Ok(None)` means every entry has been returned, and once the iterator has stopped at an
+    /// error (see [`DBIterator`]) every call returns that error.
+    pub fn try_next(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        match LdbIterator::next(self) {
+            Some(kv) => Ok(Some(kv)),
+            None => self.status().map(|()| None),
         }
     }
 
@@ -166,7 +197,8 @@ impl DBIterator {
             self.iter.prev();
         }
 
-        if value_type == ValueType::TypeDeletion {
+        // An error may have stopped the scan before a newer version of savedkey.
+        if value_type == ValueType::TypeDeletion || self.iter.status().is_err() {
             self.valid = false;
             self.savedkey.clear();
             self.savedval.clear();
@@ -313,6 +345,11 @@ impl LdbIterator for DBIterator {
         self.savedkey.clear();
         self.savedval.clear();
         self.keybuf.clear();
+    }
+
+    /// Returns the error that stopped the iteration, if any; see [`DBIterator`].
+    fn status(&self) -> Result<()> {
+        self.iter.status()
     }
 }
 
