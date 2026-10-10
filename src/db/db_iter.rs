@@ -3,11 +3,9 @@ use crate::db::snapshot::Snapshot;
 use crate::db::version::Version;
 use crate::util::cmp::Cmp;
 use crate::util::error::{Result, Status};
-use crate::util::key_types::{
-    InternalKey, InternalKeyBuf, LookupKey, ParsedInternalKey, UserKeyBuf, ValueType,
-};
+use crate::util::key_types::{InternalKey, InternalKeyBuf, LookupKey, UserKeyBuf, ValueType};
 use crate::util::merging_iter::MergingIter;
-use crate::util::types::{Direction, LdbIterator, Shared};
+use crate::util::types::{LdbIterator, Shared};
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -16,6 +14,22 @@ use std::mem;
 use std::sync::{Arc, Weak};
 
 const READ_BYTES_PERIOD: isize = 1048576;
+
+/// Where a `DBIterator` is.
+enum State {
+    BeforeFirst,
+    /// On the visible entry the merged iterator is at.
+    Forward,
+    /// Moving backward: on the newest visible version of `key`, whose value is `val`. The merged
+    /// iterator is before all of `key`'s entries.
+    Reverse {
+        key: UserKeyBuf,
+        val: Vec<u8>,
+    },
+    Exhausted,
+    /// Stopped at a read error or at an entry that could not be parsed; see `DBIterator`.
+    Stopped(Status),
+}
 
 /// DBIterator is an iterator over the contents of a database.
 ///
@@ -53,18 +67,13 @@ pub struct DBIterator {
     // compaction that supersedes and drops the version would let its files be deleted
     // mid-iteration.
     _version: Shared<Version>,
-    dir: Direction,
     byte_count: isize,
 
-    valid: bool,
-    // temporarily stored user key.
-    savedkey: UserKeyBuf,
-    // buffer for reading internal keys
+    state: State,
+    // The internal key of the entry the merged iterator was last read at.
     keybuf: Vec<u8>,
-    savedval: Vec<u8>,
-    valbuf: Vec<u8>,
-    /// Set when an entry could not be parsed; like a read error, it stops the iteration.
-    err: Option<Status>,
+    // While scanning forward: a user key whose entries are hidden by a newer one.
+    skip: UserKeyBuf,
 }
 
 impl DBIterator {
@@ -81,15 +90,11 @@ impl DBIterator {
             iter,
             ss,
             _version: version,
-            dir: Direction::Forward,
             byte_count: random_period(),
 
-            valid: false,
-            savedkey: UserKeyBuf::default(),
+            state: State::BeforeFirst,
             keybuf: vec![],
-            savedval: vec![],
-            valbuf: vec![],
-            err: None,
+            skip: UserKeyBuf::default(),
         }
     }
 
@@ -119,6 +124,9 @@ impl DBIterator {
     /// }
     /// ```
     pub fn entries(mut self) -> impl FusedIterator<Item = Result<(Vec<u8>, Vec<u8>)>> {
+        if !self.valid() {
+            self.seek_to_first();
+        }
         // `try_next` advances before reading, so it would skip the entry the iterator is on.
         let mut current = self.current();
         let mut done = false;
@@ -151,284 +159,223 @@ impl DBIterator {
         }
     }
 
-    /// Stops the iteration at `e` for good (see `DBIterator`).
-    fn stop(&mut self, e: Status) {
-        self.err.get_or_insert(e);
-        self.valid = false;
-        self.savedkey.clear();
-        self.savedval.clear();
+    /// The state once the merged iterator has run out of entries: exhausted, or stopped if a read
+    /// error ended it.
+    fn ran_out(&self) -> State {
+        match self.iter.status() {
+            Ok(()) => State::Exhausted,
+            Err(e) => State::Stopped(e),
+        }
     }
 
-    /// find_next_user_entry skips to the next user entry after the one saved in self.savedkey.
+    /// Moves to the first visible entry at or after the one the merged iterator is at. With
+    /// `skipping`, the entries of user keys up to `self.skip` are hidden.
     fn find_next_user_entry(&mut self, mut skipping: bool) -> bool {
-        assert!(self.iter.valid());
-        assert!(self.dir == Direction::Forward);
-
         while self.iter.valid() {
             if let Some((key_bytes, val_bytes)) = self.iter.current() {
                 self.keybuf = key_bytes;
-                self.savedval = val_bytes;
-                let len = self.keybuf.len() + self.savedval.len();
-                self.record_read_sample(len);
-                let ParsedInternalKey {
-                    user_key: ukey,
-                    seq,
-                    value_type: typ,
-                } = match InternalKey::from_bytes(&self.keybuf).parse() {
-                    Ok(parsed) => parsed,
+                self.record_read_sample(self.keybuf.len() + val_bytes.len());
+                let entry = match InternalKey::from_bytes(&self.keybuf).parse() {
+                    Ok(entry) => entry,
                     Err(e) => {
-                        self.stop(e);
+                        self.state = State::Stopped(e);
                         return false;
                     }
                 };
 
                 // Skip keys with a sequence number after our snapshot.
-                if seq <= self.ss.sequence() {
-                    if typ == ValueType::TypeDeletion {
-                        // Mark current (deleted) key to be skipped.
-                        self.savedkey.assign(ukey);
-                        skipping = true;
-                    } else if typ == ValueType::TypeValue {
-                        if skipping
-                            && self.cmp.cmp(ukey.as_bytes(), self.savedkey.as_bytes())
-                                <= Ordering::Equal
-                        {
-                            // Entry hidden, because it's smaller than the key to be skipped.
-                        } else {
-                            self.valid = true;
-                            self.savedkey.clear();
-                            return true;
+                if entry.seq <= self.ss.sequence() {
+                    match entry.value_type {
+                        ValueType::TypeDeletion => {
+                            // Mark current (deleted) key to be skipped.
+                            self.skip.assign(entry.user_key);
+                            skipping = true;
+                        }
+                        ValueType::TypeValue => {
+                            let hidden = skipping
+                                && self
+                                    .cmp
+                                    .cmp(entry.user_key.as_bytes(), self.skip.as_bytes())
+                                    <= Ordering::Equal;
+                            if !hidden {
+                                self.state = State::Forward;
+                                return true;
+                            }
                         }
                     }
                 }
             }
             self.iter.advance();
         }
-        self.savedkey.clear();
-        self.valid = false;
+        self.state = self.ran_out();
         false
     }
 
-    /// find_prev_user_entry, on a backwards-moving iterator, stores the newest non-deleted version
-    /// of the entry with the key == self.savedkey that is in the current snapshot, into
-    /// savedkey/savedval.
-    fn find_prev_user_entry(&mut self) -> bool {
-        assert!(self.dir == Direction::Reverse);
+    /// Moves backward from the entry the merged iterator is at to the newest visible version of
+    /// the first user key that has one. `key` and `val` are buffers for that entry.
+    fn find_prev_user_entry(&mut self, mut key: UserKeyBuf, mut val: Vec<u8>) -> bool {
         let mut value_type = ValueType::TypeDeletion;
 
-        // The iterator should be already set to the previous entry if this is a direction change
-        // (i.e. first prev() call after advance()). savedkey is set to the key of that entry.
-        //
-        // We read the current entry, ignore it for comparison (because the initial value_type is
-        // Deletion), assign it to savedkey and savedval and go back another step (at the end of
-        // the loop).
-        //
-        // We repeat this until we hit the first entry with a different user key (possibly going
-        // through newer versions of the same key, because the newest entry is first in order),
-        // then break. The key and value of the latest entry for the desired key have been stored
-        // in the previous iteration to savedkey and savedval.
+        // Going backward, a user key's entries come oldest first. Each visible one replaces the
+        // previous in key/val (a deletion clears them), until an entry of a smaller user key shows
+        // that the last one seen was the newest.
         while self.iter.valid() {
             if let Some((key_bytes, val_bytes)) = self.iter.current() {
                 self.keybuf = key_bytes;
-                self.valbuf = val_bytes;
-                let len = self.keybuf.len() + self.valbuf.len();
-                self.record_read_sample(len);
-                let ParsedInternalKey {
-                    user_key: ukey,
-                    seq,
-                    value_type: typ,
-                } = match InternalKey::from_bytes(&self.keybuf).parse() {
-                    Ok(parsed) => parsed,
+                self.record_read_sample(self.keybuf.len() + val_bytes.len());
+                let entry = match InternalKey::from_bytes(&self.keybuf).parse() {
+                    Ok(entry) => entry,
                     Err(e) => {
-                        self.stop(e);
+                        self.state = State::Stopped(e);
                         return false;
                     }
                 };
 
-                if seq <= self.ss.sequence() {
+                if entry.seq <= self.ss.sequence() {
                     if value_type != ValueType::TypeDeletion
-                        && self.cmp.cmp(ukey.as_bytes(), self.savedkey.as_bytes()) == Ordering::Less
+                        && self.cmp.cmp(entry.user_key.as_bytes(), key.as_bytes()) == Ordering::Less
                     {
                         // We found a non-deleted entry for a previous key (in the previous iteration)
                         break;
                     }
-                    value_type = typ;
+                    value_type = entry.value_type;
                     if value_type == ValueType::TypeDeletion {
-                        self.savedkey.clear();
-                        self.savedval.clear();
+                        key.clear();
+                        val.clear();
                     } else {
-                        self.savedkey.assign(ukey);
-
-                        mem::swap(&mut self.savedval, &mut self.valbuf);
+                        key.assign(entry.user_key);
+                        val = val_bytes;
                     }
                 }
             }
             self.iter.prev();
         }
 
-        // An error may have stopped the scan before a newer version of savedkey.
-        if value_type == ValueType::TypeDeletion || self.iter.status().is_err() {
-            self.valid = false;
-            self.savedkey.clear();
-            self.savedval.clear();
-            self.dir = Direction::Forward;
+        self.state = if !self.iter.valid() && self.iter.status().is_err() {
+            // The error may have come before a newer version of `key`.
+            self.ran_out()
+        } else if value_type == ValueType::TypeDeletion {
+            State::Exhausted
         } else {
-            self.valid = true;
-        }
-        true
+            State::Reverse { key, val }
+        };
+        self.valid()
     }
 }
 
 impl LdbIterator for DBIterator {
     fn advance(&mut self) -> bool {
-        if !self.valid() {
-            self.seek_to_first();
-            return self.valid();
-        }
-
-        if self.dir == Direction::Reverse {
-            self.dir = Direction::Forward;
-            if !self.iter.valid() {
-                self.iter.seek_to_first();
-            } else {
+        match mem::replace(&mut self.state, State::Exhausted) {
+            State::BeforeFirst => {
+                self.seek_to_first();
+                self.valid()
+            }
+            State::Forward => {
+                // Skip the other entries of the current user key.
+                self.skip
+                    .assign(InternalKey::from_bytes(&self.keybuf).user_key());
                 self.iter.advance();
+                self.find_next_user_entry(true)
             }
-            if !self.iter.valid() {
-                self.valid = false;
-                self.savedkey.clear();
-                return false;
+            State::Reverse { key, .. } => {
+                // The merged iterator is before `key`'s entries: move to the first of them, and
+                // skip them.
+                self.skip = key;
+                if self.iter.valid() {
+                    self.iter.advance();
+                } else {
+                    self.iter.seek_to_first();
+                }
+                self.find_next_user_entry(true)
             }
-        } else {
-            // Save current user key.
-            if let Some((key_bytes, val_bytes)) = self.iter.current() {
-                self.savedkey = InternalKeyBuf::from_vec(key_bytes).into_user_key();
-                self.savedval = val_bytes;
-            } else {
-                panic!("Iterator should be valid here");
+            state @ (State::Exhausted | State::Stopped(_)) => {
+                self.state = state;
+                false
             }
         }
-        self.find_next_user_entry(
-            // skipping=
-            true,
-        )
     }
     fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        if !self.valid() {
-            return None;
-        }
-        // If direction is forward, savedkey and savedval are not used.
-        if self.dir == Direction::Forward {
-            if let Some((key_bytes, val_bytes)) = self.iter.current() {
-                let key = InternalKeyBuf::from_vec(key_bytes).into_user_key();
-                Some((key.into_vec(), val_bytes))
-            } else {
-                None
+        match &self.state {
+            State::Forward => {
+                let (key, val) = self.iter.current()?;
+                Some((
+                    InternalKeyBuf::from_vec(key).into_user_key().into_vec(),
+                    val,
+                ))
             }
-        } else {
-            Some((self.savedkey.as_bytes().to_vec(), self.savedval.clone()))
+            State::Reverse { key, val } => Some((key.as_bytes().to_vec(), val.clone())),
+            _ => None,
         }
     }
     fn prev(&mut self) -> bool {
-        if !self.valid() {
-            return false;
-        }
-
-        if self.dir == Direction::Forward {
-            // scan backwards until we hit a different key; then use the normal scanning procedure:
-            // find_prev_user_entry() wants savedkey to be the key of the entry that is supposed to
-            // be left in savedkey/savedval, which is why we have to go to the previous entry before
-            // calling it.
-            if let Some((key_bytes, val_bytes)) = self.iter.current() {
-                self.savedkey = InternalKeyBuf::from_vec(key_bytes).into_user_key();
-                self.savedval = val_bytes;
+        match mem::replace(&mut self.state, State::Exhausted) {
+            State::Forward => {
+                // Move the merged iterator before the current user key's entries.
+                let mut key = mem::take(&mut self.skip);
+                key.assign(InternalKey::from_bytes(&self.keybuf).user_key());
+                loop {
+                    self.iter.prev();
+                    let Some((prev_key, _)) = self.iter.current() else {
+                        self.state = self.ran_out();
+                        return false;
+                    };
+                    let prev_key = InternalKey::from_bytes(&prev_key).user_key();
+                    if self.cmp.cmp(prev_key.as_bytes(), key.as_bytes()) == Ordering::Less {
+                        break;
+                    }
+                }
+                self.find_prev_user_entry(key, Vec::new())
             }
-            loop {
-                self.iter.prev();
-                if !self.iter.valid() {
-                    self.valid = false;
-                    self.savedkey.clear();
-                    self.savedval.clear();
-                    return false;
-                }
-                // Scan until we hit the next-smaller key.
-                if let Some((key_bytes, _val_bytes)) = self.iter.current() {
-                    self.keybuf = key_bytes;
-                }
-                let ukey = InternalKey::from_bytes(&self.keybuf).user_key();
-                if self.cmp.cmp(ukey.as_bytes(), self.savedkey.as_bytes()) == Ordering::Less {
-                    break;
-                }
+            State::Reverse { key, val } => self.find_prev_user_entry(key, val),
+            state => {
+                self.state = state;
+                false
             }
-            self.dir = Direction::Reverse;
         }
-        self.find_prev_user_entry()
     }
     fn valid(&self) -> bool {
-        self.valid
+        matches!(self.state, State::Forward | State::Reverse { .. })
     }
     fn seek(&mut self, to: &[u8]) {
-        if self.err.is_some() {
+        if let State::Stopped(_) = self.state {
             return;
         }
-        self.dir = Direction::Forward;
-        self.savedkey.clear();
-        self.savedval.clear();
         self.iter.seek(
             LookupKey::new(to, self.ss.sequence())
                 .internal_key()
                 .as_bytes(),
         );
-        if self.iter.valid() {
-            self.find_next_user_entry(
-                // skipping=
-                false,
-            );
-        } else {
-            self.valid = false;
-        }
+        self.find_next_user_entry(false);
     }
     fn seek_to_first(&mut self) {
-        if self.err.is_some() {
+        if let State::Stopped(_) = self.state {
             return;
         }
-        self.dir = Direction::Forward;
-        self.savedval.clear();
         self.iter.seek_to_first();
-        if self.iter.valid() {
-            self.find_next_user_entry(
-                // skipping=
-                false,
-            );
-        } else {
-            self.valid = false;
-        }
+        self.find_next_user_entry(false);
     }
     fn seek_to_last(&mut self) {
-        // Position the underlying merging iterator at its last entry, switch to reverse direction,
-        // then resolve the newest visible version of the last user key via find_prev_user_entry,
-        // which sets self.valid (false if the last user key is a tombstone or the source is empty).
-        if self.err.is_some() {
+        if let State::Stopped(_) = self.state {
             return;
         }
-        self.dir = Direction::Reverse;
-        self.savedkey.clear();
-        self.savedval.clear();
         self.iter.seek_to_last();
-        self.find_prev_user_entry();
+        let key = mem::take(&mut self.skip);
+        self.find_prev_user_entry(key, Vec::new());
     }
+    /// Moves the iterator before the first entry, unless it is stopped (see [`DBIterator`]).
     fn reset(&mut self) {
+        if let State::Stopped(_) = self.state {
+            return;
+        }
         self.iter.reset();
-        self.valid = false;
-        self.savedkey.clear();
-        self.savedval.clear();
-        self.keybuf.clear();
+        self.state = State::BeforeFirst;
     }
 
     /// Returns the error that stopped the iteration, if any; see [`DBIterator`].
     fn status(&self) -> Result<()> {
-        match &self.err {
-            Some(e) => Err(e.clone()),
-            None => self.iter.status(),
+        match &self.state {
+            State::Stopped(e) => Err(e.clone()),
+            _ => Ok(()),
         }
     }
 }
@@ -437,7 +384,7 @@ impl fmt::Debug for DBIterator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DBIterator")
             .field("snapshot", &self.ss)
-            .field("valid", &self.valid)
+            .field("valid", &self.valid())
             .finish_non_exhaustive()
     }
 }
@@ -454,7 +401,13 @@ mod tests {
     use crate::options;
     use crate::util::error::StatusCode;
     use crate::util::test_util::LdbIteratorIter;
-    use crate::util::types::{current_key_val, Direction, SequenceNumber};
+    use crate::util::types::{current_key_val, SequenceNumber};
+
+    #[derive(PartialEq)]
+    enum Direction {
+        Forward,
+        Reverse,
+    }
 
     use std::collections::HashMap;
     use std::collections::HashSet;
@@ -756,7 +709,9 @@ mod tests {
         assert_eq!(iter.next(), Some((b"a".to_vec(), b"a".to_vec())));
         assert_eq!(iter.next(), None);
         assert_eq!(iter.status().unwrap_err().code, StatusCode::Corruption);
-        // The error is sticky.
+        // The error is sticky, across reset() too.
+        iter.reset();
+        assert!(!iter.advance());
         iter.seek_to_first();
         assert!(!iter.valid());
         iter.seek(b"c");
@@ -795,6 +750,45 @@ mod tests {
         iter.prev();
         assert!(!iter.valid());
         assert!(iter.status().is_ok());
+    }
+
+    #[test]
+    fn db_iter_is_fused() {
+        let db = entries_db();
+        let mut iter = db.new_iter().unwrap();
+        while iter.advance() {}
+        assert!(!iter.advance());
+        assert!(!iter.prev());
+        assert!(!iter.valid());
+
+        iter.seek_to_first();
+        assert!(!iter.prev());
+        assert!(!iter.valid());
+        assert!(!iter.advance());
+
+        iter.seek(b"z");
+        assert!(!iter.advance());
+        iter.reset();
+        assert_eq!(iter.next(), Some((b"a".to_vec(), b"a".to_vec())));
+    }
+
+    // Stepping back onto a deleted key that is the first one used to return true while leaving the
+    // iterator invalid.
+    #[test]
+    fn db_iter_prev_onto_tombstone_returns_valid() {
+        let db = entries_db();
+        db.delete(b"a").unwrap();
+        let mut iter = db.new_iter().unwrap();
+        iter.seek(b"b");
+        assert!(!iter.prev());
+        assert!(!iter.valid());
+        assert!(iter.status().is_ok());
+
+        iter.seek_to_last();
+        assert!(iter.prev());
+        assert_eq!(iter.current(), Some((b"b".to_vec(), b"b".to_vec())));
+        assert!(!iter.prev());
+        assert!(!iter.valid());
     }
 
     #[test]

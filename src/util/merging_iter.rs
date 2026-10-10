@@ -1,32 +1,30 @@
 use crate::util::cmp::Cmp;
 use crate::util::error::{Result, Status};
-use crate::util::types::{current_key_val, Direction, LdbIterator};
+use crate::util::types::LdbIterator;
 
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-// Note: update_direction uses the real seek_to_last() primitive to reposition a child iterator
-// whose keys are all below the pivot when switching from forward to reverse, rather than driving
-// it to INVALID via repeated advance(). prev() at the very beginning of a merging iterator may
-// still not be meaningful (there is nothing before the first element), but a valid reverse scan
-// started via seek/seek_to_last works correctly.
-
-#[derive(PartialEq)]
-enum SL {
-    Smallest,
-    Largest,
+/// Where a `MergingIter` is.
+enum Position {
+    BeforeFirst,
+    /// Moving forward: on child `.0`'s entry, the smallest of the children's; the other children
+    /// are at their first entry after it.
+    Fwd(usize),
+    /// Moving backward: on child `.0`'s entry, the largest of the children's; the other children
+    /// are at their last entry before it.
+    Rev(usize),
+    Exhausted,
+    /// A child stopped at this error. The merge stops with it: LevelDB's MergingIterator reports
+    /// it as well but merges on, which presents the other children's entries as if nothing were
+    /// missing (including older versions of the keys the failed child would have shadowed).
+    Failed(Status),
 }
 
 pub struct MergingIter {
     iters: Vec<Box<dyn LdbIterator + Send>>,
-    current: Option<usize>,
-    direction: Direction,
+    pos: Position,
     cmp: Arc<dyn Cmp + Send + Sync>,
-    /// The first error a child stopped at. The merge stops with it: LevelDB's MergingIterator
-    /// reports it as well but merges on, which presents the other children's entries as if
-    /// nothing were missing (including older versions of the keys the failed child would have
-    /// shadowed).
-    err: Option<Status>,
 }
 
 impl MergingIter {
@@ -37,213 +35,173 @@ impl MergingIter {
     ) -> MergingIter {
         MergingIter {
             iters,
-            current: None,
-            direction: Direction::Forward,
+            pos: Position::BeforeFirst,
             cmp,
-            err: None,
         }
     }
 
-    /// Stops the merge if a child has stopped at an error. Returns whether the merge is stopped.
-    fn check_children(&mut self) -> bool {
-        if self.err.is_none() {
-            // A child stopped at an error is invalid, so only those need asking.
-            self.err = self
-                .iters
-                .iter()
-                .filter(|it| !it.valid())
-                .find_map(|it| it.status().err());
-        }
-        if self.err.is_some() {
-            self.current = None;
-        }
-        self.err.is_some()
+    /// Positions the merge on the smallest entry of the children (`Fwd`), or on the largest
+    /// (`Rev`) unless `forward`, or exhausts it, or stops it if a child has stopped at an error.
+    /// Returns whether the merge is on an entry.
+    fn settle(&mut self, forward: bool) -> bool {
+        // A child stopped at an error is invalid, so only those need asking.
+        let failed = self
+            .iters
+            .iter()
+            .filter(|it| !it.valid())
+            .find_map(|it| it.status().err());
+        self.pos = match failed {
+            Some(e) => Position::Failed(e),
+            None => match self.find(forward) {
+                Some(ix) if forward => Position::Fwd(ix),
+                Some(ix) => Position::Rev(ix),
+                None => Position::Exhausted,
+            },
+        };
+        self.valid()
     }
 
-    fn init(&mut self) {
-        for i in 0..self.iters.len() {
-            self.iters[i].reset();
-            self.iters[i].advance();
-            if !self.iters[i].valid() {
-                self.iters[i].reset()
-            }
-        }
-        self.find_smallest();
-        self.direction = Direction::Forward;
-    }
-
-    /// Adjusts the direction of the iterator depending on whether the last
-    /// call was next() or prev(). This basically sets all iterators to one
-    /// entry after (Forward) or one entry before (Reverse) the current() entry.
-    fn update_direction(&mut self, d: Direction) {
-        if self.direction == d {
-            return;
-        }
-
-        if let Some((key, _)) = current_key_val(self) {
-            if let Some(current) = self.current {
-                match d {
-                    Direction::Forward if self.direction == Direction::Reverse => {
-                        self.direction = Direction::Forward;
-                        for i in 0..self.iters.len() {
-                            if i != current {
-                                self.iters[i].seek(&key);
-                                // This doesn't work if two iterators are returning the exact same
-                                // keys. However, in reality, two entries will always have differing
-                                // sequence numbers.
-                                if let Some((current_key, _)) = self.iters[i].current() {
-                                    if self.cmp.cmp(&current_key, &key) == Ordering::Equal {
-                                        self.iters[i].advance();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Direction::Reverse if self.direction == Direction::Forward => {
-                        self.direction = Direction::Reverse;
-                        for i in 0..self.iters.len() {
-                            if i != current {
-                                // Seek to the pivot key; if the child landed on an entry, step it
-                                // back one (prev), otherwise the key is past the child's end, so
-                                // position it at its last entry via seek_to_last(). This keeps a
-                                // child whose keys are all below the pivot in the reverse merge
-                                // instead of dropping it.
-                                self.iters[i].seek(&key);
-                                if self.iters[i].valid() {
-                                    self.iters[i].prev();
-                                } else {
-                                    self.iters[i].seek_to_last();
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    fn find_smallest(&mut self) {
-        self.find(SL::Smallest)
-    }
-    fn find_largest(&mut self) {
-        self.find(SL::Largest)
-    }
-
-    fn find(&mut self, direction: SL) {
-        if self.iters.is_empty() {
-            // Iterator stays invalid.
-            return;
-        }
-
-        let ord = if direction == SL::Smallest {
+    /// Returns the child holding the smallest entry (or the largest, unless `smallest`).
+    fn find(&self, smallest: bool) -> Option<usize> {
+        let ord = if smallest {
             Ordering::Less
         } else {
             Ordering::Greater
         };
-
-        let mut next_ix = 0;
-
-        for i in 1..self.iters.len() {
-            if let Some((current_key, _)) = self.iters[i].current() {
-                if let Some((smallest_key, _)) = self.iters[next_ix].current() {
-                    if self.cmp.cmp(&current_key, &smallest_key) == ord {
-                        next_ix = i;
-                    }
-                } else {
-                    next_ix = i;
+        let mut found: Option<(usize, Vec<u8>)> = None;
+        for (i, it) in self.iters.iter().enumerate() {
+            if let Some((key, _)) = it.current() {
+                if found
+                    .as_ref()
+                    .is_none_or(|(_, best)| self.cmp.cmp(&key, best) == ord)
+                {
+                    found = Some((i, key));
                 }
             }
         }
+        found.map(|(i, _)| i)
+    }
 
-        // With every child exhausted the merge is invalid, as if reset(): the next advance()
-        // restarts from the first entry instead of moving one stale child.
-        self.current = Some(next_ix).filter(|&ix| self.iters[ix].valid());
+    /// Moves every child but `current` to its first entry after `key`, the current entry.
+    fn turn_forward(&mut self, current: usize, key: &[u8]) {
+        for (i, it) in self.iters.iter_mut().enumerate() {
+            if i != current {
+                it.seek(key);
+                // This doesn't work if two iterators are returning the exact same keys. However,
+                // in reality, two entries will always have differing sequence numbers.
+                if let Some((child_key, _)) = it.current() {
+                    if self.cmp.cmp(&child_key, key) == Ordering::Equal {
+                        it.advance();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Moves every child but `current` to its last entry before `key`, the current entry.
+    fn turn_backward(&mut self, current: usize, key: &[u8]) {
+        for (i, it) in self.iters.iter_mut().enumerate() {
+            if i != current {
+                // Seek to the pivot key; if the child landed on an entry, step it back one (prev),
+                // otherwise the key is past the child's end, so position it at its last entry via
+                // seek_to_last(). This keeps a child whose keys are all below the pivot in the
+                // reverse merge instead of dropping it.
+                it.seek(key);
+                if it.valid() {
+                    it.prev();
+                } else {
+                    it.seek_to_last();
+                }
+            }
+        }
+    }
+
+    fn current_key(&self, ix: usize) -> Vec<u8> {
+        self.iters[ix]
+            .current()
+            .expect("the current child is on an entry")
+            .0
     }
 }
 
 impl LdbIterator for MergingIter {
     fn advance(&mut self) -> bool {
-        if self.err.is_some() {
-            return false;
-        }
-        if let Some(current) = self.current {
-            self.update_direction(Direction::Forward);
-            if !self.iters[current].advance() {
-                // Take this iterator out of rotation; this will return false
-                // for every call to current() and thus it will be ignored
-                // from here on.
-                self.iters[current].reset();
+        match self.pos {
+            Position::BeforeFirst => {
+                for it in self.iters.iter_mut() {
+                    it.reset();
+                    it.advance();
+                }
             }
-            self.find_smallest();
-        } else {
-            self.init();
+            Position::Fwd(ix) => {
+                self.iters[ix].advance();
+            }
+            Position::Rev(ix) => {
+                let key = self.current_key(ix);
+                self.turn_forward(ix, &key);
+                self.iters[ix].advance();
+            }
+            Position::Exhausted | Position::Failed(_) => return false,
         }
-        !self.check_children() && self.valid()
+        self.settle(true)
     }
     fn valid(&self) -> bool {
-        if let Some(ix) = self.current {
-            self.iters[ix].valid()
-        } else {
-            false
-        }
+        matches!(self.pos, Position::Fwd(_) | Position::Rev(_))
     }
     fn seek(&mut self, key: &[u8]) {
-        if self.err.is_some() {
+        if let Position::Failed(_) = self.pos {
             return;
         }
-        for i in 0..self.iters.len() {
-            self.iters[i].seek(key);
+        for it in self.iters.iter_mut() {
+            it.seek(key);
         }
-        self.find_smallest();
-        self.direction = Direction::Forward;
-        self.check_children();
+        self.settle(true);
     }
+    /// Moves the merge before its first entry, unless it is stopped.
     fn reset(&mut self) {
-        for i in 0..self.iters.len() {
-            self.iters[i].reset();
+        if let Position::Failed(_) = self.pos {
+            return;
         }
-        self.current = None;
+        for it in self.iters.iter_mut() {
+            it.reset();
+        }
+        self.pos = Position::BeforeFirst;
     }
     fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        if let Some(ix) = self.current {
-            self.iters[ix].current()
-        } else {
-            None
+        match self.pos {
+            Position::Fwd(ix) | Position::Rev(ix) => self.iters[ix].current(),
+            _ => None,
         }
     }
     fn prev(&mut self) -> bool {
-        if let Some(current) = self.current {
-            if self.iters[current].valid() {
-                self.update_direction(Direction::Reverse);
-                self.iters[current].prev();
-                self.find_largest();
-                !self.check_children() && self.valid()
-            } else {
-                false
+        match self.pos {
+            Position::Fwd(ix) => {
+                let key = self.current_key(ix);
+                self.turn_backward(ix, &key);
+                self.iters[ix].prev();
             }
-        } else {
-            false
+            Position::Rev(ix) => {
+                self.iters[ix].prev();
+            }
+            _ => return false,
         }
+        self.settle(false)
     }
     fn seek_to_last(&mut self) {
-        if self.err.is_some() {
+        if let Position::Failed(_) = self.pos {
             return;
         }
-        // Position every child at its last entry, pick the largest as the current one, and
-        // switch to reverse direction.
-        for i in 0..self.iters.len() {
-            self.iters[i].seek_to_last();
+        // Position every child at its last entry and pick the largest as the current one.
+        for it in self.iters.iter_mut() {
+            it.seek_to_last();
         }
-        self.find_largest();
-        self.direction = Direction::Reverse;
-        self.check_children();
+        self.settle(false);
     }
 
     fn status(&self) -> Result<()> {
-        match &self.err {
-            Some(e) => Err(e.clone()),
-            None => self.iters.iter().try_for_each(|it| it.status()),
+        match &self.pos {
+            Position::Failed(e) => Err(e.clone()),
+            _ => self.iters.iter().try_for_each(|it| it.status()),
         }
     }
 }
@@ -463,20 +421,32 @@ mod tests {
     }
 
     #[test]
-    fn test_merging_advance_after_prev_off_the_front_restarts() {
+    fn test_merging_prev_off_the_front_is_fused() {
         let mut iter = b_d_and_a_c();
         iter.seek_to_first();
         assert!(!iter.prev());
         assert!(!iter.valid());
+        assert!(!iter.advance());
+        assert!(!iter.prev());
+        // A seek or a reset repositions it.
+        iter.seek_to_first();
+        assert_eq!(current_key(&iter), Some(b"a".to_vec()));
+        iter.seek_to_first();
+        assert!(!iter.prev());
+        iter.reset();
         let keys: Vec<_> = LdbIteratorIter::wrap(&mut iter).map(|(k, _)| k).collect();
         assert_eq!(keys, all_keys());
     }
 
     #[test]
-    fn test_merging_advance_after_running_off_the_end_restarts() {
+    fn test_merging_running_off_the_end_is_fused() {
         let mut iter = b_d_and_a_c();
         assert_eq!(LdbIteratorIter::wrap(&mut iter).count(), 4);
         assert!(!iter.valid());
+        assert!(!iter.advance());
+        assert!(!iter.prev());
+        assert_eq!(LdbIteratorIter::wrap(&mut iter).count(), 0);
+        iter.reset();
         let keys: Vec<_> = LdbIteratorIter::wrap(&mut iter).map(|(k, _)| k).collect();
         assert_eq!(keys, all_keys());
     }
@@ -486,6 +456,7 @@ mod tests {
     struct FailingIter {
         entries: Vec<Vec<u8>>,
         ix: Option<usize>,
+        exhausted: bool,
         fail_at: Vec<u8>,
         failed: bool,
     }
@@ -495,6 +466,7 @@ mod tests {
             Box::new(FailingIter {
                 entries: entries.iter().map(|e| e.to_vec()).collect(),
                 ix: None,
+                exhausted: false,
                 fail_at: fail_at.to_vec(),
                 failed: false,
             })
@@ -503,12 +475,16 @@ mod tests {
         fn go_to(&mut self, ix: Option<usize>) -> bool {
             self.failed |= ix.is_some_and(|i| self.entries[i] >= self.fail_at);
             self.ix = ix.filter(|_| !self.failed);
+            self.exhausted = self.ix.is_none();
             self.ix.is_some()
         }
     }
 
     impl LdbIterator for FailingIter {
         fn advance(&mut self) -> bool {
+            if self.exhausted {
+                return false;
+            }
             let next = self.ix.map_or(0, |i| i + 1);
             self.go_to(Some(next).filter(|&i| i < self.entries.len()))
         }
@@ -521,12 +497,16 @@ mod tests {
         }
         fn reset(&mut self) {
             self.ix = None;
+            self.exhausted = false;
         }
         fn valid(&self) -> bool {
             self.ix.is_some()
         }
         fn prev(&mut self) -> bool {
-            self.go_to(self.ix.and_then(|i| i.checked_sub(1)))
+            match self.ix {
+                Some(i) => self.go_to(i.checked_sub(1)),
+                None => false,
+            }
         }
         fn seek_to_last(&mut self) {
             self.go_to(self.entries.len().checked_sub(1));
@@ -561,7 +541,9 @@ mod tests {
         assert_eq!(keys, vec![b"a".to_vec(), b"b".to_vec()]);
         assert_stopped(&iter);
 
-        // The error is sticky.
+        // The error is sticky, across reset() too.
+        iter.reset();
+        assert_stopped(&iter);
         iter.seek_to_first();
         assert_stopped(&iter);
         iter.seek(b"a");

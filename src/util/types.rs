@@ -174,59 +174,53 @@ pub fn share<T>(t: T) -> Arc<RwLock<T>> {
     Arc::new(RwLock::new(t))
 }
 
-#[derive(PartialEq)]
-pub enum Direction {
-    Forward,
-    Reverse,
-}
-
-/// An extension of the standard `Iterator` trait that supports some methods necessary for LevelDB.
-/// This works because the iterators used are stateful and keep the last returned element.
+/// A cursor over a sorted sequence of entries, mirroring LevelDB's `Iterator`.
 ///
-/// Note: Implementing types are expected to hold `!valid()` before the first call to `advance()`.
+/// An iterator is in one of these states:
 ///
-/// test_util::test_iterator_properties() verifies that all properties hold.
+/// - *before the first entry*: when it is new or after `reset()`. `advance()` moves to the first
+///   entry; `prev()` does nothing.
+/// - *on an entry*: `valid()`, and `current()` returns it.
+/// - *exhausted*: after `advance()` ran past the last entry, `prev()` past the first, or a seek
+///   found nothing. It stays invalid: `advance()` and `prev()` return false until a seek or
+///   `reset()` repositions it.
+/// - *stopped*: it could not read its source and stays invalid for good, with the error in
+///   `status()`; seeks and `reset()` do not revive it.
+///
+/// `advance()` and `prev()` return what `valid()` returns afterwards.
+/// `test_util::test_iterator_properties()` checks these properties.
 pub trait LdbIterator {
-    /// Advances the position of the iterator by one element (which can be retrieved using
-    /// current(). If no more elements are available, advance() returns false, and the iterator
-    /// becomes invalid (i.e. as if reset() had been called).
+    /// Moves to the next entry, or to the first one if the iterator is before the first entry.
+    /// Returns whether the iterator is on an entry afterwards.
     fn advance(&mut self) -> bool;
-    /// Return the current item (i.e. the item most recently returned by `next()`).
+    /// Returns the current entry, or `None` if the iterator is not on one.
     fn current(&self) -> Option<(Vec<u8>, Vec<u8>)>;
-    /// Seek the iterator to `key` or the next bigger key. If the seek is invalid (past last
-    /// element, or before first element), the iterator is `reset()` and not valid.
+    /// Moves to the first entry at or after `key`; the iterator is exhausted if there is none.
     fn seek(&mut self, key: &[u8]);
-    /// Resets the iterator to be `!valid()`, i.e. positioned before the first element.
+    /// Moves the iterator before the first entry, unless it is stopped.
     fn reset(&mut self);
-    /// Returns true if the iterator is not positioned before the first or after the last element,
-    /// i.e. if `current()` would succeed.
+    /// Returns true if the iterator is on an entry, i.e. if `current()` would succeed.
     fn valid(&self) -> bool;
-    /// Go to the previous item; if the iterator is moved beyond the first element, `prev()`
-    /// returns false and it will be `!valid()`. This is inefficient for most iterator
-    /// implementations.
+    /// Moves to the previous entry; from the first entry, the iterator becomes exhausted. Does
+    /// nothing unless the iterator is on an entry. Returns whether it is on an entry afterwards.
+    /// This is inefficient for most iterator implementations.
     fn prev(&mut self) -> bool;
 
-    /// Seek to the last element. After this call the iterator is positioned at the greatest
-    /// element (i.e. `current()` returns it), or `!valid()` if the source is empty. This is the
-    /// reverse-iteration counterpart of `seek_to_first`; it exists because `advance()` invalidates
-    /// the iterator at the end by design, so there is no way to reach the last element via the
-    /// forward primitives. Mirrors canonical LevelDB's `Iterator::SeekToLast`.
+    /// Moves to the last entry; the iterator is exhausted if there is none. Mirrors LevelDB's
+    /// `Iterator::SeekToLast`.
     ///
-    /// NOTE: this method has no default implementation. A generic default is impossible: reaching
-    /// the last element requires either back-links, a real seek-to-last primitive on the source, or
-    /// cloning the iterator to remember the last-valid position -- none of which `LdbIterator`
-    /// exposes. (A `reset(); while advance() {}` "default" would leave the iterator invalid, which
-    /// is exactly the bug this method fixes.) Adding it is therefore a breaking change for any
-    /// out-of-crate `LdbIterator` implementor, who must supply their own `seek_to_last`.
+    /// There is no default: reaching the last entry takes back-links, a seek-to-last primitive of
+    /// the source, or remembering the last position, none of which the other methods provide.
     fn seek_to_last(&mut self);
 
     // default implementations.
 
     /// Returns the error that stopped this iterator, if any. An iterator that cannot read its
     /// source (e.g. a corrupt block or an unreadable table) becomes `!valid()` at that point and
-    /// stays stopped, reporting the error here, even across `reset()` and seeks. `!valid()` alone
-    /// therefore does not mean the data is exhausted: callers must check `status()` to tell the
-    /// end of the data apart from a failure. Mirrors LevelDB's `Iterator::status()`.
+    /// stays stopped, reporting the error here, even across `reset()` and seeks, so that it cannot
+    /// be reused as if nothing were missing. `!valid()` alone therefore does not mean the data is
+    /// exhausted: callers must check `status()` to tell the end of the data apart from a failure.
+    /// Mirrors LevelDB's `Iterator::status()`.
     ///
     /// The default is for iterators over in-memory data, which cannot fail.
     fn status(&self) -> Result<()> {
@@ -245,7 +239,7 @@ pub trait LdbIterator {
         self.current()
     }
 
-    /// seek_to_first seeks to the first element.
+    /// Moves to the first entry; the iterator is exhausted if there is none.
     fn seek_to_first(&mut self) {
         self.reset();
         self.advance();

@@ -369,43 +369,45 @@ type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 /// position against `model`.
 fn check_iterator_against_model(iter: &mut impl LdbIterator, model: &Model, rng: &mut Rng) {
     let keys: Vec<&Vec<u8>> = model.keys().collect();
-    let mut pos: Option<usize> = None;
+    // `None` before the first entry, `Some(None)` once exhausted.
+    let mut pos: Option<Option<usize>> = None;
     let mut ops = vec![];
     for _ in 0..300 {
         match rng.below(5) {
             0 => {
                 iter.advance();
-                // Advancing an unpositioned iterator starts at the first entry.
-                pos = match pos {
-                    None if !keys.is_empty() => Some(0),
-                    Some(p) if p + 1 < keys.len() => Some(p + 1),
-                    _ => None,
-                };
+                // Advancing a fresh iterator starts at the first entry; an exhausted one stays so.
+                pos = Some(match pos {
+                    None => (!keys.is_empty()).then_some(0),
+                    Some(p) => p.map(|p| p + 1).filter(|&p| p < keys.len()),
+                });
                 ops.push("advance".to_string());
             }
             1 => {
                 iter.prev();
-                pos = pos.filter(|&p| p > 0).map(|p| p - 1);
+                pos = pos.map(|p| p.and_then(|p| p.checked_sub(1)));
                 ops.push("prev".to_string());
             }
             2 => {
                 let target = model_key(rng.below(44));
                 iter.seek(&target);
-                pos = keys.iter().position(|k| **k >= target);
+                pos = Some(keys.iter().position(|k| **k >= target));
                 ops.push(format!("seek {}", String::from_utf8_lossy(&target)));
             }
             3 => {
                 iter.seek_to_first();
-                pos = (!keys.is_empty()).then_some(0);
+                pos = Some((!keys.is_empty()).then_some(0));
                 ops.push("seek_to_first".to_string());
             }
             _ => {
                 iter.seek_to_last();
-                pos = keys.len().checked_sub(1);
+                pos = Some(keys.len().checked_sub(1));
                 ops.push("seek_to_last".to_string());
             }
         }
-        let expected = pos.map(|p| (keys[p].clone(), model[keys[p]].clone()));
+        let expected = pos
+            .flatten()
+            .map(|p| (keys[p].clone(), model[keys[p]].clone()));
         assert_eq!(iter.valid(), expected.is_some(), "after {:?}", ops);
         assert_eq!(iter.current(), expected, "after {:?}", ops);
     }

@@ -402,79 +402,78 @@ impl InnerSkipMap {
 /// for the iterator's whole life, even while a writer concurrently inserts.
 pub struct SkipMapIter {
     map: Arc<InnerSkipMap>,
-    // Points at head (== "not valid / before first") or at a published data node.
+    // Head means "before the first entry", null means "exhausted"; otherwise a published data node.
     current: *const Node,
 }
 
-// SAFETY: the only `!Send`/`!Sync` field is the `current` raw pointer. It always points at head or
+// SAFETY: the only `!Send`/`!Sync` field is the `current` raw pointer. It always points at head,
 // at a node owned by `map` (an `Arc<InnerSkipMap>`), which keeps the node alive and never frees or
-// moves it while the iterator exists. All traversal goes through the atomic links with acquire
-// ordering. Thus moving/sharing the iterator across threads is sound.
+// moves it while the iterator exists, or is null. All traversal goes through the atomic links with
+// acquire ordering. Thus moving/sharing the iterator across threads is sound.
 unsafe impl Send for SkipMapIter {}
 unsafe impl Sync for SkipMapIter {}
 
+impl SkipMapIter {
+    fn node(&self) -> Option<&Node> {
+        if self.valid() {
+            // SAFETY: `valid()` implies `current` is a published data node, valid for the map's
+            // lifetime; its key/value are immutable.
+            Some(unsafe { &*self.current })
+        } else {
+            None
+        }
+    }
+
+    /// Moves to `node`, or exhausts the iterator if it is null.
+    fn go_to(&mut self, node: *const Node) -> bool {
+        self.current = node;
+        !node.is_null()
+    }
+}
+
 impl LdbIterator for SkipMapIter {
     fn advance(&mut self) -> bool {
-        // Move to the level-0 successor; starting from head this yields the first element (skipping
-        // the head sentinel). Reaching the end resets to "before first" and returns false.
+        if self.current.is_null() {
+            return false;
+        }
+        // Move to the level-0 successor; starting from head this yields the first element.
         // SAFETY: `current` is head or a valid published node.
         let next = unsafe { &*self.current }.next(0);
-        if next.is_null() {
-            self.reset();
-            false
-        } else {
-            self.current = next;
-            true
-        }
+        self.go_to(next)
     }
     fn reset(&mut self) {
         self.current = self.map.head;
     }
     fn seek(&mut self, key: &[u8]) {
         let node = self.map.find_greater_or_equal(key);
-        if node.is_null() {
-            self.reset();
-        } else {
-            self.current = node;
-        }
+        self.go_to(node);
     }
     fn valid(&self) -> bool {
         !self.current.is_null() && self.current != self.map.head as *const Node
     }
     fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        if self.valid() {
-            // SAFETY: `valid()` implies `current` is a published data node, valid for the map's
-            // lifetime; its key/value are immutable.
-            let node = unsafe { &*self.current };
-            Some((node.key.to_vec(), node.value.to_vec()))
-        } else {
-            None
-        }
+        self.node()
+            .map(|node| (node.key.to_vec(), node.value.to_vec()))
     }
     fn seek_to_last(&mut self) {
-        // Jump straight to the greatest node via the list's max-level links. An empty list leaves
-        // the iterator invalid (points at head).
+        // Jump straight to the greatest node via the list's max-level links.
         let last = self.map.find_last();
-        if last == self.map.head {
-            self.reset();
+        self.go_to(if last == self.map.head {
+            std::ptr::null()
         } else {
-            self.current = last;
-        }
+            last
+        });
     }
     fn prev(&mut self) -> bool {
         // There are no back links, so seek to the node before the current key.
-        if self.valid() {
-            // SAFETY: `valid()` implies `current` is a valid published node.
-            let key = &unsafe { &*self.current }.key;
-            if let Some(prev) = self.map.get_next_smaller(key) {
-                self.current = prev as *const Node;
-                if !prev.key.is_empty() {
-                    return true;
-                }
-            }
-        }
-        self.reset();
-        false
+        let Some(node) = self.node() else {
+            return false;
+        };
+        let prev = self
+            .map
+            .get_next_smaller(&node.key)
+            .map_or(std::ptr::null(), |prev| prev as *const Node);
+        self.go_to(prev)
     }
 }
 

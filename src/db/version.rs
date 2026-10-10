@@ -574,11 +574,19 @@ pub fn new_version_iter(
         files,
         cache,
         cmp: InternalKeyCmp(ucmp),
-        current: None,
-        current_ix: 0,
-        err: None,
+        pos: VersionIterPos::BeforeFirst,
         verify_checksums: false,
     }
+}
+
+/// Where a `VersionIter` is.
+enum VersionIterPos {
+    BeforeFirst,
+    /// On an entry of the table of file `.0`, which `.1` iterates over (and is valid).
+    At(usize, Box<TableIterator>),
+    Exhausted,
+    /// Stopped by a table that could not be opened or read.
+    Failed(Status),
 }
 
 /// VersionIter iterates over the entries in an ordered list of table files (specifically, for
@@ -592,12 +600,18 @@ pub struct VersionIter {
     cache: Arc<TableCache>,
     cmp: InternalKeyCmp,
 
-    current: Option<TableIterator>,
-    current_ix: usize,
-    /// The error that stopped the iterator: a table that could not be opened or read.
-    err: Option<Status>,
+    pos: VersionIterPos,
     /// Whether to verify block checksums whatever the tables' options say.
     verify_checksums: bool,
+}
+
+/// How `VersionIter::settle` positions a table iterator it moves on to.
+#[derive(Clone, Copy)]
+enum Toward {
+    /// At the first entry of following tables.
+    Next,
+    /// At the last entry of preceding tables.
+    Prev,
 }
 
 impl VersionIter {
@@ -608,150 +622,156 @@ impl VersionIter {
         self
     }
 
-    /// Stops the iterator at `e`.
-    fn fail(&mut self, e: Status) {
-        self.err.get_or_insert(e);
-        self.current = None;
+    fn failed(&self) -> bool {
+        matches!(self.pos, VersionIterPos::Failed(_))
     }
 
-    /// Returns an iterator over the table of file `ix`, or stops this iterator if the table cannot
-    /// be opened.
-    fn open_table(&mut self, ix: usize) -> Option<TableIterator> {
-        let file_num = self.files[ix].num;
-        let table = self.cache.get_table(file_num);
-        match table {
-            Ok(tbl) if self.verify_checksums => Some(tbl.verifying_iter()),
-            Ok(tbl) => Some(tbl.iter()),
+    /// Returns an iterator over the table of file `ix`, or the error opening it.
+    fn open_table(&self, ix: usize) -> Result<TableIterator> {
+        let tbl = self.cache.get_table(self.files[ix].num)?;
+        Ok(if self.verify_checksums {
+            tbl.verifying_iter()
+        } else {
+            tbl.iter()
+        })
+    }
+
+    /// Positions the iterator on `iter`, the table of file `ix`, if it is valid. Otherwise moves
+    /// on through the tables in direction `toward` (LevelDB's `SkipEmptyDataBlocks*`), stopping at
+    /// a table that cannot be opened or read, or exhausting the iterator past the last table.
+    /// Returns whether the iterator is on an entry.
+    fn settle(&mut self, mut ix: usize, mut iter: Box<TableIterator>, toward: Toward) -> bool {
+        loop {
+            if iter.valid() {
+                self.pos = VersionIterPos::At(ix, iter);
+                return true;
+            }
+            if let Err(e) = iter.status() {
+                self.pos = VersionIterPos::Failed(e);
+                return false;
+            }
+            let next = match toward {
+                Toward::Next => Some(ix + 1).filter(|&next| next < self.files.len()),
+                Toward::Prev => ix.checked_sub(1),
+            };
+            let Some(next) = next else {
+                self.pos = VersionIterPos::Exhausted;
+                return false;
+            };
+            ix = next;
+            *iter = match self.open_table(ix) {
+                Ok(iter) => iter,
+                Err(e) => {
+                    self.pos = VersionIterPos::Failed(e);
+                    return false;
+                }
+            };
+            match toward {
+                Toward::Next => iter.advance(),
+                Toward::Prev => {
+                    iter.seek_to_last();
+                    iter.valid()
+                }
+            };
+        }
+    }
+
+    /// Opens the table of file `ix`, positions it with `position`, and settles on it.
+    fn start_at(
+        &mut self,
+        ix: usize,
+        position: impl FnOnce(&mut TableIterator),
+        toward: Toward,
+    ) -> bool {
+        match self.open_table(ix) {
+            Ok(mut iter) => {
+                position(&mut iter);
+                self.settle(ix, Box::new(iter), toward)
+            }
             Err(e) => {
-                self.fail(e);
-                None
+                self.pos = VersionIterPos::Failed(e);
+                false
             }
-        }
-    }
-
-    /// Positions the iterator on `iter`, the table of file `ix`, if `iter` is valid. Otherwise
-    /// stops it if `iter` stopped at an error, or resets it. Returns whether it is valid.
-    fn settle(&mut self, ix: usize, iter: TableIterator) -> bool {
-        if iter.valid() {
-            self.current_ix = ix;
-            self.current = Some(iter);
-            return true;
-        }
-        match iter.status() {
-            Err(e) => self.fail(e),
-            Ok(()) => self.reset(),
-        }
-        false
-    }
-
-    /// Stops the iterator if the current table stopped at an error. Returns whether it did.
-    fn current_failed(&mut self) -> bool {
-        match self.current.as_ref().map(LdbIterator::status) {
-            Some(Err(e)) => {
-                self.fail(e);
-                true
-            }
-            _ => false,
         }
     }
 }
 
 impl LdbIterator for VersionIter {
     fn advance(&mut self) -> bool {
-        assert!(!self.files.is_empty());
-        if self.err.is_some() {
-            return false;
-        }
-
-        if let Some(ref mut t) = self.current {
-            if t.advance() {
-                return true;
+        match std::mem::replace(&mut self.pos, VersionIterPos::Exhausted) {
+            VersionIterPos::BeforeFirst if self.files.is_empty() => false,
+            VersionIterPos::BeforeFirst => self.start_at(
+                0,
+                |iter| {
+                    iter.advance();
+                },
+                Toward::Next,
+            ),
+            VersionIterPos::At(ix, mut iter) => {
+                iter.advance();
+                self.settle(ix, iter, Toward::Next)
             }
-            if self.current_failed() || self.current_ix >= self.files.len() - 1 {
-                // Stopped by an error, or already on the last table.
-                return false;
+            pos @ (VersionIterPos::Exhausted | VersionIterPos::Failed(_)) => {
+                self.pos = pos;
+                false
             }
-
-            // Load next table if current table is exhausted and we have more tables to go through.
-            self.current_ix += 1;
         }
-
-        // Initialize iterator or load next table.
-        self.current = self.open_table(self.current_ix);
-        self.current.is_some() && self.advance()
     }
     fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        if let Some(ref t) = self.current {
-            t.current()
-        } else {
-            None
+        match &self.pos {
+            VersionIterPos::At(_, iter) => iter.current(),
+            _ => None,
         }
     }
     fn seek(&mut self, key: &[u8]) {
-        if self.err.is_some() {
+        if self.failed() {
             return;
         }
-        let Some(ix) = find_file(&self.cmp, &self.files, InternalKey::from_bytes(key)) else {
-            self.reset();
-            return;
-        };
-        if let Some(mut iter) = self.open_table(ix) {
-            iter.seek(key);
-            self.settle(ix, iter);
+        match find_file(&self.cmp, &self.files, InternalKey::from_bytes(key)) {
+            Some(ix) => {
+                self.start_at(ix, |iter| iter.seek(key), Toward::Next);
+            }
+            None => self.pos = VersionIterPos::Exhausted,
         }
     }
     fn reset(&mut self) {
-        self.current = None;
-        self.current_ix = 0;
+        if !self.failed() {
+            self.pos = VersionIterPos::BeforeFirst;
+        }
     }
     fn valid(&self) -> bool {
-        self.current.as_ref().map(|t| t.valid()).unwrap_or(false)
+        matches!(self.pos, VersionIterPos::At(..))
     }
     fn seek_to_last(&mut self) {
-        // Position at the last file, then seek its table iterator to its last entry.
-        if self.err.is_some() {
+        if self.failed() {
             return;
         }
-        if self.files.is_empty() {
-            self.reset();
-            return;
-        }
-        let last_ix = self.files.len() - 1;
-        if let Some(mut iter) = self.open_table(last_ix) {
-            iter.seek_to_last();
-            self.settle(last_ix, iter);
+        match self.files.len().checked_sub(1) {
+            Some(last) => {
+                self.start_at(last, TableIterator::seek_to_last, Toward::Prev);
+            }
+            None => self.pos = VersionIterPos::Exhausted,
         }
     }
     fn prev(&mut self) -> bool {
-        let Some(t) = self.current.as_mut() else {
-            return false;
-        };
-        if t.prev() {
-            return true;
-        }
-        if self.current_failed() {
-            return false;
-        }
-        if self.current_ix == 0 {
-            self.reset();
-            return false;
-        }
-        // Continue at the last entry of the previous table.
-        let ix = self.current_ix - 1;
-        match self.open_table(ix) {
-            Some(mut iter) => {
-                iter.seek_to_last();
-                self.settle(ix, iter)
+        match std::mem::replace(&mut self.pos, VersionIterPos::Exhausted) {
+            VersionIterPos::At(ix, mut iter) => {
+                iter.prev();
+                self.settle(ix, iter, Toward::Prev)
             }
-            None => false,
+            pos => {
+                self.pos = pos;
+                false
+            }
         }
     }
 
     fn status(&self) -> Result<()> {
-        if let Some(e) = &self.err {
-            return Err(e.clone());
+        match &self.pos {
+            VersionIterPos::Failed(e) => Err(e.clone()),
+            VersionIterPos::At(_, iter) => iter.status(),
+            _ => Ok(()),
         }
-        self.current.as_ref().map_or(Ok(()), LdbIterator::status)
     }
 }
 
@@ -1101,6 +1121,42 @@ mod tests {
         let v = make_version().0;
         let iter = v.new_concat_iter(Level::of(3));
         test_iterator_properties(iter);
+    }
+
+    // Level 1 holds three tables: running off either end must not restart in one of them.
+    #[test]
+    fn test_version_concat_iter_is_fused() {
+        let v = make_version().0;
+        let mut iter = v.new_concat_iter(Level::of(1));
+        assert_eq!(LdbIteratorIter::wrap(&mut iter).count(), 9);
+        assert!(!iter.valid());
+        assert!(!iter.prev());
+        assert!(!iter.advance());
+        assert!(!iter.valid());
+
+        iter.seek_to_first();
+        assert!(iter.valid());
+        assert!(!iter.prev());
+        assert!(!iter.advance());
+        assert!(!iter.valid());
+        iter.reset();
+        assert_eq!(LdbIteratorIter::wrap(&mut iter).count(), 9);
+    }
+
+    #[test]
+    fn test_version_concat_iter_without_files() {
+        let v = make_version().0;
+        let mut iter = new_version_iter(vec![], v.table_cache.clone(), v.user_cmp.clone());
+        assert!(!iter.advance());
+        iter.seek_to_last();
+        assert!(!iter.valid());
+        iter.seek(
+            LookupKey::new(b"a", SequenceNumber::MAX)
+                .internal_key()
+                .as_bytes(),
+        );
+        assert!(!iter.valid());
+        assert!(iter.status().is_ok());
     }
 
     #[test]

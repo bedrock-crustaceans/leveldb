@@ -422,8 +422,8 @@ impl TableIterator {
     }
 
     // Moves to the first entry of the next data block that has one (LevelDB's
-    // SkipEmptyDataBlocksForward). The iterator is reset once the index is exhausted, and stops at
-    // a block that cannot be read.
+    // SkipEmptyDataBlocksForward). The iterator is exhausted with the index, and stops at a block
+    // that cannot be read.
     fn skip_empty_blocks_forward(&mut self) {
         while !self.valid() {
             self.release_block();
@@ -434,18 +434,15 @@ impl TableIterator {
                 Ok(true) => {
                     self.current_block.as_mut().unwrap().advance();
                 }
-                Ok(false) => {
-                    self.reset();
-                    return;
-                }
+                Ok(false) => return,
                 Err(e) => self.save_error(e),
             }
         }
     }
 
     // Moves to the last entry of the previous data block that has one (LevelDB's
-    // SkipEmptyDataBlocksBackward). The iterator is reset once the start of the index is passed,
-    // and stops at a block that cannot be read.
+    // SkipEmptyDataBlocksBackward). The iterator is exhausted with the index, and stops at a block
+    // that cannot be read.
     fn skip_empty_blocks_backward(&mut self) {
         while !self.valid() {
             self.release_block();
@@ -453,7 +450,6 @@ impl TableIterator {
                 return;
             }
             if !self.index_block.prev() {
-                self.reset();
                 return;
             }
             self.load_current_block_at_last();
@@ -491,9 +487,8 @@ impl LdbIterator for TableIterator {
         self.release_block();
         self.index_block.seek(to);
 
-        // Seek past the last key.
+        // Seek past the last key: the index is exhausted, and so is this iterator.
         if !self.index_block.valid() {
-            self.reset();
             return;
         }
 
@@ -509,7 +504,7 @@ impl LdbIterator for TableIterator {
     }
 
     fn prev(&mut self) -> bool {
-        let Some(ref mut cb) = self.current_block else {
+        let Some(cb) = self.current_block.as_mut().filter(|cb| cb.valid()) else {
             return false;
         };
         if cb.prev() {
@@ -524,8 +519,6 @@ impl LdbIterator for TableIterator {
         self.release_block();
     }
 
-    // This iterator is special in that it's valid even before the first call to advance(). It
-    // behaves correctly, though.
     fn valid(&self) -> bool {
         self.current_block.is_some() && (self.current_block.as_ref().unwrap().valid())
     }
@@ -545,7 +538,6 @@ impl LdbIterator for TableIterator {
         self.release_block();
         self.index_block.seek_to_last();
         if !self.index_block.valid() {
-            self.reset();
             return;
         }
         self.load_current_block_at_last();
@@ -862,6 +854,10 @@ mod tests {
 
         assert_eq!(i, data.len());
         assert!(!iter.valid());
+
+        // Having run off the end, the iterator stays there until reset.
+        assert!(iter.next().is_none());
+        iter.reset();
 
         // Go forward again, to last entry.
         while let Some((key, _)) = iter.next() {

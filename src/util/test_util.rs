@@ -6,70 +6,67 @@ use std::cmp::Ordering;
 /// TestLdbIter is an LdbIterator over a vector, to be used for testing purposes.
 pub struct TestLdbIter<'a> {
     v: Vec<(&'a [u8], &'a [u8])>,
-    ix: usize,
-    init: bool,
+    pos: TestPos,
+}
+
+enum TestPos {
+    BeforeFirst,
+    At(usize),
+    Exhausted,
 }
 
 impl<'a> TestLdbIter<'a> {
     pub fn new(c: Vec<(&'a [u8], &'a [u8])>) -> TestLdbIter<'a> {
         TestLdbIter {
             v: c,
-            ix: 0,
-            init: false,
+            pos: TestPos::BeforeFirst,
         }
+    }
+
+    fn go_to(&mut self, ix: Option<usize>) -> bool {
+        self.pos = match ix.filter(|&ix| ix < self.v.len()) {
+            Some(ix) => TestPos::At(ix),
+            None => TestPos::Exhausted,
+        };
+        self.valid()
     }
 }
 
 impl LdbIterator for TestLdbIter<'_> {
     fn advance(&mut self) -> bool {
-        if self.ix == self.v.len() - 1 {
-            self.ix += 1;
-            false
-        } else if !self.init {
-            self.init = true;
-            true
-        } else {
-            self.ix += 1;
-            true
+        match self.pos {
+            TestPos::BeforeFirst => self.go_to(Some(0)),
+            TestPos::At(ix) => self.go_to(Some(ix + 1)),
+            TestPos::Exhausted => false,
         }
     }
     fn reset(&mut self) {
-        self.ix = 0;
-        self.init = false;
+        self.pos = TestPos::BeforeFirst;
     }
     fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        if self.init && self.ix < self.v.len() {
-            Some((self.v[self.ix].0.to_vec(), self.v[self.ix].1.to_vec()))
-        } else {
-            None
+        match self.pos {
+            TestPos::At(ix) => Some((self.v[ix].0.to_vec(), self.v[ix].1.to_vec())),
+            _ => None,
         }
     }
     fn valid(&self) -> bool {
-        self.init && self.ix < self.v.len()
+        matches!(self.pos, TestPos::At(_))
     }
     fn seek(&mut self, k: &[u8]) {
-        self.ix = 0;
-        self.init = true;
-        while self.ix < self.v.len() && DefaultCmp.cmp(self.v[self.ix].0, k) == Ordering::Less {
-            self.ix += 1;
-        }
+        let ix = self
+            .v
+            .iter()
+            .position(|(key, _)| DefaultCmp.cmp(key, k) != Ordering::Less);
+        self.go_to(ix);
     }
     fn prev(&mut self) -> bool {
-        if !self.init || self.ix == 0 {
-            self.init = false;
-            false
-        } else {
-            self.ix -= 1;
-            true
+        match self.pos {
+            TestPos::At(ix) => self.go_to(ix.checked_sub(1)),
+            _ => false,
         }
     }
     fn seek_to_last(&mut self) {
-        if self.v.is_empty() {
-            self.reset();
-        } else {
-            self.init = true;
-            self.ix = self.v.len() - 1;
-        }
+        self.go_to(self.v.len().checked_sub(1));
     }
 }
 
@@ -106,8 +103,11 @@ pub fn test_iterator_properties<It: LdbIterator>(mut it: It) {
     assert!(it.advance());
     assert!(it.valid());
     let fourth = current_key_val(&it);
-    // past end is invalid
+    // past end is invalid, and stays so
     assert!(!it.advance());
+    assert!(!it.valid());
+    assert!(!it.advance());
+    assert!(!it.prev());
     assert!(!it.valid());
 
     it.reset();
@@ -130,8 +130,22 @@ pub fn test_iterator_properties<It: LdbIterator>(mut it: It) {
     assert_eq!(second, current_key_val(&it));
     assert!(it.prev());
     assert_eq!(first, current_key_val(&it));
+    // before the first is invalid, and stays so
     assert!(!it.prev());
     assert!(!it.valid());
+    assert!(!it.advance());
+    assert!(!it.valid());
+
+    // a seek past the last element leaves the iterator invalid, and reset() restarts it
+    let mut past_last = fourth.as_ref().unwrap().0.clone();
+    past_last.push(0xff);
+    it.seek(&past_last);
+    assert!(!it.valid());
+    assert!(!it.advance());
+    it.reset();
+    assert!(!it.prev());
+    assert!(it.advance());
+    assert_eq!(first, current_key_val(&it));
 
     // seek_to_last lands on the greatest element, and a full reverse scan from there visits
     // fourth, third, second, first (this exercises the seek_to_last primitive on every impl).

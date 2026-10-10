@@ -103,6 +103,7 @@ impl Block {
 
             key: Vec::new(),
             val_offset: None,
+            exhausted: false,
             error: None,
         }
     }
@@ -167,11 +168,20 @@ pub struct BlockIter {
     /// Offset of the current entry's value within the block (the value ends at `offset`), or
     /// None if the iterator isn't positioned on an entry.
     val_offset: Option<usize>,
+    /// Whether the iterator ran off either end (or a seek found nothing), as opposed to being
+    /// before the first entry; it then stays invalid until repositioned.
+    exhausted: bool,
     /// Set once the block turns out to be corrupt; the iterator then stays invalid.
     error: Option<&'static str>,
 }
 
 impl BlockIter {
+    /// Leaves the iterator invalid until it is repositioned.
+    fn exhaust(&mut self) {
+        self.reset();
+        self.exhausted = true;
+    }
+
     /// Stops the iterator at a corrupt entry (LevelDB's `CorruptionError`).
     fn corruption_error(&mut self) {
         self.error.get_or_insert("bad entry in block");
@@ -291,11 +301,11 @@ impl BlockIter {
 
 impl LdbIterator for BlockIter {
     fn advance(&mut self) -> bool {
-        if self.error.is_some() {
+        if self.error.is_some() || self.exhausted {
             return false;
         }
         if self.offset >= self.restarts_off {
-            self.reset();
+            self.exhaust();
             return false;
         } else {
             self.current_entry_offset = self.offset;
@@ -329,15 +339,19 @@ impl LdbIterator for BlockIter {
         self.val_offset = None;
         self.current_restart_ix = 0;
         self.key.clear();
+        self.exhausted = false;
     }
 
     fn prev(&mut self) -> bool {
+        if !self.valid() {
+            return false;
+        }
         // Seek to the last restart point, then scan forward looking for the key.
         let orig_offset = self.current_entry_offset;
 
-        // On the first entry, or not on any entry (reset() zeroes the offset): nothing to go back to.
+        // On the first entry: nothing to go back to.
         if orig_offset == 0 {
-            self.reset();
+            self.exhaust();
             return false;
         }
 
@@ -370,6 +384,7 @@ impl LdbIterator for BlockIter {
 
         // No restarts means a corrupt block; the restart array can't be indexed safely.
         if self.error.is_some() || self.number_restarts() == 0 {
+            self.exhausted = true;
             return;
         }
 
@@ -421,9 +436,10 @@ impl LdbIterator for BlockIter {
         // it must not be parsed. No restarts means a corrupt block; the restart array can't be
         // indexed safely.
         if self.error.is_some() || self.restarts_off == 0 || self.number_restarts() == 0 {
-            self.reset();
+            self.exhaust();
             return;
         }
+        self.exhausted = false;
 
         let num_restarts = self.number_restarts();
         if !self.seek_to_restart_point(num_restarts - 1) {
@@ -435,8 +451,8 @@ impl LdbIterator for BlockIter {
         // We're checking the position before calling advance; if a restart point points to the
         // last entry, calling advance() will directly reset the iterator.
         //
-        // advance() returns false (and resets) both at the normal end and when it hits a corrupt
-        // entry; return in that case so a corrupt mid-block entry can't spin this loop forever.
+        // advance() returns false both at the normal end and when it hits a corrupt entry; return
+        // in that case so a corrupt mid-block entry can't spin this loop forever.
         while self.offset < self.restarts_off {
             if !self.advance() {
                 return;
