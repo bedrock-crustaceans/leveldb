@@ -3,7 +3,10 @@
 
 use std::sync::Arc;
 
-use rusty_leveldb::{CompactionMode, MemEnv, Options, DB};
+use rusty_leveldb::compressor::SnappyCompressor;
+use rusty_leveldb::{
+    CompactionMode, CompressorId, CompressorList, MemEnv, Options, StatusCode, DB,
+};
 
 fn inline_opts() -> Options {
     Options {
@@ -80,4 +83,51 @@ fn open_with_zero_byte_block_cache() {
         block_cache_capacity_bytes: 0,
         ..inline_opts()
     });
+}
+
+#[test]
+fn open_rejects_unregistered_compressor() {
+    let opt = Options {
+        compressor: 99,
+        ..inline_opts()
+    };
+    assert!(!opt.compressor_list.is_set(99));
+    match DB::open("db", opt) {
+        Err(e) => assert_eq!(e.code, StatusCode::InvalidArgument),
+        Ok(_) => panic!("open accepted a compressor id missing from compressor_list"),
+    }
+}
+
+#[test]
+fn open_rejects_compressor_list_without_none() {
+    // Blocks that do not compress well are stored raw under id 0, so id 0 must be decodable.
+    let mut list = CompressorList::new();
+    list.set(SnappyCompressor);
+    let opt = Options {
+        compressor: SnappyCompressor::ID,
+        compressor_list: Arc::new(list),
+        ..inline_opts()
+    };
+    match DB::open("db", opt) {
+        Err(e) => assert_eq!(e.code, StatusCode::InvalidArgument),
+        Ok(_) => panic!("open accepted a compressor_list without NoneCompressor"),
+    }
+}
+
+#[test]
+fn repair_rejects_unregistered_compressor_and_keeps_log() {
+    let opt = inline_opts();
+    let db = DB::open("db", opt.clone()).unwrap();
+    db.put(b"key", b"value").unwrap();
+    drop(db);
+
+    let bad = Options {
+        compressor: 99,
+        ..opt.clone()
+    };
+    let e = rusty_leveldb::repair_db("db", bad).unwrap_err();
+    assert_eq!(e.code, StatusCode::InvalidArgument);
+
+    let db = DB::open("db", opt).unwrap();
+    assert_eq!(db.get(b"key").as_deref(), Some(&b"value"[..]));
 }

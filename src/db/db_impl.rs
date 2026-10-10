@@ -22,6 +22,7 @@ use crate::options::{CompactionMode, Options};
 use crate::table::filter::{BoxedFilterPolicy, InternalFilterPolicy};
 use crate::table::table_builder::TableBuilder;
 use crate::util::cmp::{Cmp, InternalKeyCmp};
+use crate::util::compressor::{CompressorId, NoneCompressor};
 use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::key_types::{parse_internal_key, InternalKey, LookupKey, ValueType};
 use crate::util::merging_iter::MergingIter;
@@ -259,6 +260,7 @@ impl DB {
     /// Whether a new database is created and what happens if a database exists at the given path
     /// depends on the options set (`create_if_missing`, `error_if_exists`).
     pub fn open<P: AsRef<Path>>(name: P, opt: Options) -> Result<DB> {
+        validate_options(&opt)?;
         let name = name.as_ref();
         let mut db = DB::new(name, opt);
         let inner = &db.inner;
@@ -321,6 +323,22 @@ fn sanitize_options(mut opt: Options) -> Options {
     // LevelDB requires an interval >= 1; 0 is raised rather than rejected.
     opt.block_restart_interval = opt.block_restart_interval.max(1);
     opt
+}
+
+/// Rejects options that cannot work, so the failure surfaces up front instead of on a later
+/// flush.
+fn validate_options(opt: &Options) -> Result<()> {
+    // Blocks that compress poorly are stored raw under `NoneCompressor::ID` whatever compressor is
+    // configured, so that id must be decodable too.
+    for id in [opt.compressor, NoneCompressor::ID] {
+        if !opt.compressor_list.is_set(id) {
+            return err(
+                StatusCode::InvalidArgument,
+                &format!("compressor id {} is not registered in compressor_list", id),
+            );
+        }
+    }
+    Ok(())
 }
 
 impl DBInner {
@@ -2733,6 +2751,7 @@ pub fn destroy_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
 /// After `repair_db`, a subsequent `DB::open` should succeed and see the recovered data.
 /// Some data may be lost if files were irrecoverably corrupted.
 pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
+    validate_options(&opt)?;
     let opt = sanitize_options(opt);
     let dbname = name.as_ref().to_owned();
     let env = opt.env.clone();
