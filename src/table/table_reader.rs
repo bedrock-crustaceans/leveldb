@@ -8,7 +8,7 @@ use crate::table::table_block;
 use crate::table::table_builder::{self, Footer};
 use crate::util::cache::{self, Cache};
 use crate::util::cmp::InternalKeyCmp;
-use crate::util::error::{self, err, Result};
+use crate::util::error::{self, err, Result, Status};
 use crate::util::key_types::InternalKey;
 use crate::util::types::{current_key_val, LdbIterator, Shared};
 
@@ -199,6 +199,7 @@ impl Table {
             current_block_off: 0,
             index_block: self.indexblock.iter(),
             table: self.clone(),
+            err: None,
         }
     }
 
@@ -216,6 +217,7 @@ impl Table {
     pub fn get(&self, key: InternalKey<'_>) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let mut index_iter = self.indexblock.iter();
         index_iter.seek(key);
+        index_iter.status()?;
 
         // NOTE: must accept `key <= last_in_block`, not `key < last_in_block` strictly. An index
         // separator is only ever *shortened* opportunistically (table_builder.rs's
@@ -259,6 +261,7 @@ impl Table {
 
         // Go to entry and check if it's the wanted entry.
         iter.seek(key);
+        iter.status()?;
         if let Some((k, v)) = current_key_val(&iter) {
             if self.opt.cmp.cmp(&k, key) >= Ordering::Equal {
                 return Ok(Some((k, v)));
@@ -281,6 +284,9 @@ pub struct TableIterator {
     current_block: Option<BlockIter>,
     current_block_off: usize,
     index_block: BlockIter,
+    /// The first error hit reading a data block. As in LevelDB's TwoLevelIterator, the iterator
+    /// carries on with the next block.
+    err: Option<Status>,
 }
 
 impl TableIterator {
@@ -315,11 +321,25 @@ impl TableIterator {
         Ok(())
     }
 
+    // Records `e` unless an earlier error is recorded already.
+    fn save_error(&mut self, e: Status) {
+        self.err.get_or_insert(e);
+    }
+
+    // Drops the current data block, recording the error it stopped at, if any (LevelDB's
+    // SetDataIterator).
+    fn release_block(&mut self) {
+        if let Some(Err(e)) = self.current_block.take().as_ref().map(LdbIterator::status) {
+            self.save_error(e);
+        }
+    }
+
     // Moves to the first entry of the next data block that has one (LevelDB's
-    // SkipEmptyDataBlocksForward). Blocks that fail to load are skipped; the iterator is reset once
-    // the index is exhausted.
+    // SkipEmptyDataBlocksForward). Blocks that fail to load are skipped, and their error recorded;
+    // the iterator is reset once the index is exhausted.
     fn skip_empty_blocks_forward(&mut self) {
         while !self.valid() {
+            self.release_block();
             match self.skip_to_next_entry() {
                 Ok(true) => {
                     self.current_block.as_mut().unwrap().advance();
@@ -328,17 +348,17 @@ impl TableIterator {
                     self.reset();
                     return;
                 }
-                Err(_) => self.current_block = None,
+                Err(e) => self.save_error(e),
             }
         }
     }
 
     // Moves to the last entry of the previous data block that has one (LevelDB's
-    // SkipEmptyDataBlocksBackward). Blocks that fail to load are skipped; the iterator is reset
-    // once the start of the index is passed.
+    // SkipEmptyDataBlocksBackward). Blocks that fail to load are skipped, and their error
+    // recorded; the iterator is reset once the start of the index is passed.
     fn skip_empty_blocks_backward(&mut self) {
         while !self.valid() {
-            self.current_block = None;
+            self.release_block();
             if !self.index_block.prev() {
                 self.reset();
                 return;
@@ -350,8 +370,9 @@ impl TableIterator {
     // Loads the block the index iterator points at and positions it at its last entry.
     fn load_current_block_at_last(&mut self) {
         if let Some((_, handle)) = current_key_val(&self.index_block) {
-            if self.load_block(&handle).is_ok() {
-                self.current_block.as_mut().unwrap().seek_to_last();
+            match self.load_block(&handle) {
+                Ok(()) => self.current_block.as_mut().unwrap().seek_to_last(),
+                Err(e) => self.save_error(e),
             }
         }
     }
@@ -371,7 +392,7 @@ impl LdbIterator for TableIterator {
     // A call to valid() after seeking is necessary to ensure that the seek worked (e.g., no error
     // while reading from disk)
     fn seek(&mut self, to: &[u8]) {
-        self.current_block = None;
+        self.release_block();
         self.index_block.seek(to);
 
         // Seek past the last key.
@@ -381,8 +402,9 @@ impl LdbIterator for TableIterator {
         }
 
         if let Some((_, handle)) = current_key_val(&self.index_block) {
-            if self.load_block(&handle).is_ok() {
-                self.current_block.as_mut().unwrap().seek(to);
+            match self.load_block(&handle) {
+                Ok(()) => self.current_block.as_mut().unwrap().seek(to),
+                Err(e) => self.save_error(e),
             }
         }
         // `to` may sort after the block's last key but not after its index separator, in which
@@ -403,7 +425,7 @@ impl LdbIterator for TableIterator {
 
     fn reset(&mut self) {
         self.index_block.reset();
-        self.current_block = None;
+        self.release_block();
     }
 
     // This iterator is special in that it's valid even before the first call to advance(). It
@@ -421,7 +443,7 @@ impl LdbIterator for TableIterator {
     }
 
     fn seek_to_last(&mut self) {
-        self.current_block = None;
+        self.release_block();
         self.index_block.seek_to_last();
         if !self.index_block.valid() {
             self.reset();
@@ -429,6 +451,16 @@ impl LdbIterator for TableIterator {
         }
         self.load_current_block_at_last();
         self.skip_empty_blocks_backward();
+    }
+
+    fn status(&self) -> Result<()> {
+        self.index_block.status()?;
+        if let Some(e) = &self.err {
+            return Err(e.clone());
+        }
+        self.current_block
+            .as_ref()
+            .map_or(Ok(()), LdbIterator::status)
     }
 }
 
@@ -924,22 +956,36 @@ mod tests {
         );
     }
 
-    // Reverse iteration and seek_to_last must skip a data block that cannot be read, just like
-    // forward iteration does, instead of ending early.
+    fn assert_corruption(iter: &TableIterator) {
+        let e = iter
+            .status()
+            .expect_err("an unreadable block must be reported");
+        assert_eq!(e.code, error::StatusCode::Corruption, "{e}");
+    }
+
+    // Iteration in either direction skips a data block that cannot be read, as LevelDB does, but
+    // reports it.
     #[test]
-    fn test_table_iterator_backward_skips_unreadable_block() {
+    fn test_table_iterator_skips_and_reports_unreadable_block() {
         // build_data() makes three data blocks; the second one holds "bsr".."xzz".
         let (src, size) = build_table_with_corrupt_block(1);
         let bc = share(Cache::new(128));
         let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
 
         let mut iter = table.iter();
+        let keys: Vec<_> = LdbIteratorIter::wrap(&mut iter).map(|(k, _)| k).collect();
+        assert_eq!(keys, vec![&b"abc"[..], b"abd", b"bcd", b"zzz"]);
+        assert_corruption(&iter);
+
+        let mut iter = table.iter();
         iter.seek_to_last();
         let mut keys = vec![current_key_val(&iter).unwrap().0];
+        assert!(iter.status().is_ok());
         while iter.prev() {
             keys.push(current_key_val(&iter).unwrap().0);
         }
         assert_eq!(keys, vec![&b"zzz"[..], b"bcd", b"abd", b"abc"]);
+        assert_corruption(&iter);
 
         // The last data block holds only "zzz".
         let (src, size) = build_table_with_corrupt_block(2);
@@ -952,6 +998,45 @@ mod tests {
             current_key_val(&iter).map(|(k, _)| k),
             Some(b"xzz".to_vec())
         );
+        assert_corruption(&iter);
+    }
+
+    // A data block that passes its checksum but holds a corrupt entry is reported like an
+    // unreadable one.
+    #[test]
+    fn test_table_iterator_reports_bad_entry() {
+        let mut opt = options::for_test();
+        opt.block_restart_interval = 2;
+        opt.block_size = 32;
+        opt.compressor = compressor::NoneCompressor::ID;
+        opt.verify_checksums = false;
+        let mut src = Vec::new();
+        {
+            let mut b = TableBuilder::new_raw(opt.clone(), &mut src);
+            for (k, v) in build_data() {
+                b.add(k.as_bytes(), v.as_bytes()).unwrap();
+            }
+            b.finish().unwrap();
+        }
+        let size = src.len();
+        let table = Table::new_raw(
+            opt.clone(),
+            share(Cache::new(128)),
+            wrap_buffer(src.clone()),
+            size,
+        )
+        .unwrap();
+        let (handle, _) = BlockHandle::decode(&table.indexblock.iter().next().unwrap().1).unwrap();
+        // The first entry's key length now runs past the block's data region.
+        src[handle.offset() + 1] = 0x7f;
+
+        let table = Table::new_raw(opt, share(Cache::new(128)), wrap_buffer(src), size).unwrap();
+        let mut iter = table.iter();
+        let keys: Vec<_> = LdbIteratorIter::wrap(&mut iter).map(|(k, _)| k).collect();
+        assert_eq!(keys, vec![&b"bsr"[..], b"xyz", b"xzz", b"zzz"]);
+        let e = iter.status().unwrap_err();
+        assert!(e.err.contains("bad entry in block"), "{e}");
+        assert!(table.get(b"abc").is_err());
     }
 
     #[test]
@@ -1037,25 +1122,10 @@ mod tests {
         assert!(table.filters.is_some());
         assert_eq!(table.filters.as_ref().unwrap().num(), 1);
 
-        {
-            let mut _iter = table.iter();
-            let iter = LdbIteratorIter::wrap(&mut _iter);
-            // first block is skipped
-            assert_eq!(iter.count(), 4);
-        }
-
-        {
-            let mut _iter = table.iter();
-            let iter = LdbIteratorIter::wrap(&mut _iter);
-
-            for (k, _) in iter {
-                if k == build_data()[5].0.as_bytes() {
-                    return;
-                }
-            }
-
-            panic!("Should have hit 5th record in table!");
-        }
+        // The first block fails its checksum and is skipped.
+        let mut iter = table.iter();
+        assert_eq!(LdbIteratorIter::wrap(&mut iter).count(), 4);
+        assert_corruption(&iter);
     }
 
     // verify_checksums (true by default) must detect a corrupted block; turning it off must skip

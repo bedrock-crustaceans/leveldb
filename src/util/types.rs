@@ -90,6 +90,17 @@ pub trait LdbIterator {
 
     // default implementations.
 
+    /// Returns the first error this iterator hit reading its source (e.g. a corrupt block or an
+    /// unreadable table), if any. The error is sticky: it is still reported after `reset()` and
+    /// seeks. Running out of entries therefore does not mean the data is exhausted: callers must
+    /// check `status()` to tell a complete scan apart from one that missed data. Mirrors LevelDB's
+    /// `Iterator::status()`.
+    ///
+    /// The default is for iterators over in-memory data, which cannot fail.
+    fn status(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// next is like Iterator::next(). It's implemented here because Rust disallows implementing a
     /// foreign trait for any type, thus we can't do `impl<T: LdbIterator> Iterator<Item=Vec<u8>>
     /// for T {}`.
@@ -134,6 +145,9 @@ impl LdbIterator for Box<dyn LdbIterator + Send> {
     }
     fn seek_to_last(&mut self) {
         self.as_mut().seek_to_last()
+    }
+    fn status(&self) -> Result<()> {
+        self.as_ref().status()
     }
 }
 

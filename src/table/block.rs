@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 
 use crate::options::Options;
 use crate::util::cmp::Cmp;
+use crate::util::error::{err, Result, StatusCode};
 use crate::util::types::LdbIterator;
 
 use integer_encoding::FixedInt;
@@ -69,12 +70,13 @@ impl Block {
     /// refcounted block contents as this block, meaning that if the iterator isn't released,
     /// the memory occupied by the block isn't, either)
     ///
-    /// If the block's restart array is corrupt (see `valid_restarts`), this returns an empty
-    /// iterator that yields no entries. Together with entry parsing being bounded by the data
-    /// region (see `BlockIter::parse_entry_and_advance`), this guarantees that reading a corrupt
-    /// block can never panic.
+    /// If the block's restart array is corrupt (see `valid_restarts`), this returns an iterator
+    /// that yields no entries and reports Corruption from `status()`. Together with entry parsing
+    /// being bounded by the data region (see `BlockIter::parse_entry_and_advance`), this
+    /// guarantees that reading a corrupt block can never panic.
     pub fn iter(&self) -> BlockIter {
-        let (restart_offset, num_restarts) = self.valid_restarts().unwrap_or((0, 0));
+        let restarts = self.valid_restarts();
+        let (restart_offset, num_restarts) = restarts.unwrap_or((0, 0));
 
         BlockIter {
             block: self.block.clone(),
@@ -88,6 +90,7 @@ impl Block {
 
             key: Vec::new(),
             val_offset: 0,
+            error: restarts.is_none().then_some("bad block contents"),
         }
     }
 
@@ -161,9 +164,17 @@ pub struct BlockIter {
     key: Vec<u8>,
     /// Offset of the current value within the block.
     val_offset: usize,
+    /// Set once the block turns out to be corrupt; the iterator then stays invalid.
+    error: Option<&'static str>,
 }
 
 impl BlockIter {
+    /// Stops the iterator at a corrupt entry (LevelDB's `CorruptionError`).
+    fn corruption_error(&mut self) {
+        self.error.get_or_insert("bad entry in block");
+        self.reset();
+    }
+
     /// Return the number of restarts in this block. This is validated against the block length
     /// when the iterator is constructed and is 0 for a corrupt/invalid block, so callers that index
     /// the restart array via `get_restart_point()` never read out of bounds.
@@ -172,24 +183,26 @@ impl BlockIter {
     }
 
     /// Seek to restart point `ix`. After the seek, current() will return the entry at that restart
-    /// point.
-    fn seek_to_restart_point(&mut self, ix: usize) -> Option<()> {
+    /// point. Returns false, with the iterator stopped at a corruption error, if there is no
+    /// well-formed entry there.
+    fn seek_to_restart_point(&mut self, ix: usize) -> bool {
         let off = self.get_restart_point(ix);
 
         self.offset = off;
         self.current_entry_offset = off;
         self.current_restart_ix = ix;
-        // advances self.offset to point to the next entry
-        let (shared, non_shared, _, head_len) = self.parse_entry_and_advance()?;
-
-        // A well-formed restart point begins a fresh key (shared == 0). A corrupt block could
-        // violate this; treat it as the end of valid data rather than asserting.
-        if shared != 0 {
-            self.reset();
-            return None;
+        // advances self.offset to point to the next entry. A well-formed restart point begins a
+        // fresh key (shared == 0).
+        match self.parse_entry_and_advance() {
+            Some((0, non_shared, _, head_len)) => {
+                self.assemble_key(off + head_len, 0, non_shared);
+                true
+            }
+            _ => {
+                self.corruption_error();
+                false
+            }
         }
-        self.assemble_key(off + head_len, shared, non_shared);
-        Some(())
     }
 
     /// Return the offset that restart `ix` points to.
@@ -210,8 +223,8 @@ impl BlockIter {
     /// Entries only live in the data region `[0, restarts_off)`. All varint decodes and the
     /// resulting key/value byte ranges are bounded against `restarts_off` so a block that passes
     /// restart validation but carries corrupt entry data (e.g. an absurd or truncated length) can
-    /// never slice out of bounds. On corruption this returns None; callers (advance/seek/prev/
-    /// seek_to_last) treat None as end-of-iteration, mirroring the existing degraded-block path.
+    /// never slice out of bounds. On corruption this returns None; callers stop the iterator with
+    /// a corruption error.
     fn parse_entry_and_advance(&mut self) -> Option<(usize, usize, usize, usize)> {
         // The entry header and its key/value must all reside before the restart array. Decoding
         // varints only within this region keeps a corrupt length from reading into (or past) the
@@ -269,6 +282,9 @@ impl BlockIter {
 
 impl LdbIterator for BlockIter {
     fn advance(&mut self) -> bool {
+        if self.error.is_some() {
+            return false;
+        }
         if self.offset >= self.restarts_off {
             self.reset();
             return false;
@@ -292,10 +308,8 @@ impl LdbIterator for BlockIter {
             true
         } else {
             // The entry at current_off is corrupt (a length runs past the data region, a varint is
-            // truncated, or `shared` exceeds the current key). The BlockIter carries no Status, so
-            // the pragmatic safe behavior -- matching the existing degraded-block path -- is to
-            // terminate iteration: reset to an invalid state rather than panic or read OOB.
-            self.reset();
+            // truncated, or `shared` exceeds the current key).
+            self.corruption_error();
             false
         }
     }
@@ -331,8 +345,8 @@ impl LdbIterator for BlockIter {
         // Stop if the next entry would be the original one (self.offset always points to the start
         // of the next entry).
         //
-        // advance() returns false and resets offset to 0 on a corrupt entry; break in that case so
-        // a corrupt entry between this restart point and orig_offset can't spin the loop forever.
+        // advance() returns false on a corrupt entry; break in that case so a corrupt entry
+        // between this restart point and orig_offset can't spin the loop forever.
         loop {
             result = self.advance();
             if !result || self.offset >= orig_offset {
@@ -345,9 +359,8 @@ impl LdbIterator for BlockIter {
     fn seek(&mut self, to: &[u8]) {
         self.reset();
 
-        // No restarts means an empty or corrupt/invalid block; there's nothing to seek to and the
-        // restart array can't be indexed safely.
-        if self.number_restarts() == 0 {
+        // No restarts means a corrupt block; the restart array can't be indexed safely.
+        if self.error.is_some() || self.number_restarts() == 0 {
             return;
         }
 
@@ -357,7 +370,9 @@ impl LdbIterator for BlockIter {
         // Do a binary search over the restart points.
         while left < right {
             let middle = (left + right).div_ceil(2);
-            self.seek_to_restart_point(middle);
+            if !self.seek_to_restart_point(middle) {
+                return;
+            }
 
             let c = self.cmp.cmp(&self.key, to);
 
@@ -401,16 +416,16 @@ impl LdbIterator for BlockIter {
 
     // Seeks to the last restart point, then linearly advances to the final entry of the block.
     fn seek_to_last(&mut self) {
-        if self.number_restarts() == 0 {
-            // No restarts means an empty or corrupt/invalid block; there is nothing to seek to and
-            // the restart array can't be indexed safely.
+        // A block without entries has a single restart point at the (empty) data region's end, so
+        // it must not be parsed. No restarts means a corrupt block; the restart array can't be
+        // indexed safely.
+        if self.error.is_some() || self.restarts_off == 0 || self.number_restarts() == 0 {
             self.reset();
             return;
         }
 
         let num_restarts = self.number_restarts();
-        if self.seek_to_restart_point(num_restarts - 1).is_none() {
-            self.reset();
+        if !self.seek_to_restart_point(num_restarts - 1) {
             return;
         }
 
@@ -419,15 +434,21 @@ impl LdbIterator for BlockIter {
         // We're checking the position before calling advance; if a restart point points to the
         // last entry, calling advance() will directly reset the iterator.
         //
-        // advance() returns false (and resets, setting offset to 0) both at the normal end and when
-        // it hits a corrupt entry; return in that case so a corrupt mid-block entry can't spin this
-        // loop forever (and leaves the iterator invalid, as for an empty source).
+        // advance() returns false (and resets) both at the normal end and when it hits a corrupt
+        // entry; return in that case so a corrupt mid-block entry can't spin this loop forever.
         while self.offset < self.restarts_off {
             if !self.advance() {
                 return;
             }
         }
         debug_assert!(self.valid());
+    }
+
+    fn status(&self) -> Result<()> {
+        match self.error {
+            Some(msg) => err(StatusCode::Corruption, msg),
+            None => Ok(()),
+        }
     }
 }
 
@@ -436,6 +457,7 @@ mod tests {
     use super::*;
     use crate::options;
     use crate::table::block_builder::BlockBuilder;
+    use crate::util::error::StatusCode;
     use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
     use crate::util::types::{current_key_val, LdbIterator};
 
@@ -498,6 +520,7 @@ mod tests {
         assert!(!it.valid());
         it.seek(b"foo");
         assert!(!it.valid());
+        assert_bad_contents(&it);
     }
 
     #[test]
@@ -515,6 +538,7 @@ mod tests {
             it.seek_to_last();
             assert!(!it.valid());
             assert!(!it.prev());
+            assert_bad_contents(&it);
         }
     }
 
@@ -531,6 +555,7 @@ mod tests {
         assert!(!it.valid());
         it.seek_to_last();
         assert!(!it.valid());
+        assert_bad_contents(&it);
     }
 
     #[test]
@@ -551,6 +576,7 @@ mod tests {
         assert!(!it.valid());
         assert!(!it.prev());
         assert!(!it.valid());
+        assert_bad_contents(&it);
     }
 
     #[test]
@@ -563,6 +589,91 @@ mod tests {
 
         assert_eq!(it.next(), None);
         assert!(!it.prev());
+        assert_bad_contents(&it);
+    }
+
+    fn assert_status(it: &BlockIter, msg: &str) {
+        let e = it
+            .status()
+            .expect_err("a corrupt block must report an error");
+        assert_eq!(e.code, StatusCode::Corruption);
+        assert!(e.err.contains(msg), "{e}");
+    }
+
+    fn assert_bad_contents(it: &BlockIter) {
+        assert_status(it, "bad block contents");
+    }
+
+    fn assert_bad_entry(it: &BlockIter) {
+        assert_status(it, "bad entry in block");
+    }
+
+    // A corrupt entry stops the iterator for good: neither reset() nor a seek may restart it and
+    // hand out the entries before the corruption as if the block had ended.
+    #[test]
+    fn test_block_corrupt_entry_is_sticky() {
+        // "a" is well-formed; the second entry's value runs past the data region.
+        let mut data: Vec<u8> = vec![0, 1, 1, b'a', b'v', 0, 1, 200, b'b'];
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        let block = Block::new(options::for_test(), Arc::new(data));
+        let mut it = block.iter();
+
+        assert!(it.advance());
+        assert_eq!(it.current().unwrap().0, b"a");
+        assert!(it.status().is_ok());
+        assert!(!it.advance());
+        assert_bad_entry(&it);
+
+        it.reset();
+        assert!(!it.advance());
+        it.seek(b"a");
+        assert!(!it.valid());
+        it.seek_to_last();
+        assert!(!it.valid());
+        assert_bad_entry(&it);
+    }
+
+    #[test]
+    fn test_block_seek_corrupt_restart_entry() {
+        // Restart 1 points at an entry whose key length runs past the data region; a seek's binary
+        // search over the restart points lands on it.
+        let mut data: Vec<u8> = vec![0, 1, 1, b'a', b'v', 0, 100, 1, b'b', b'v'];
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&5u32.to_le_bytes());
+        data.extend_from_slice(&2u32.to_le_bytes());
+        let block = Block::new(options::for_test(), Arc::new(data));
+        let mut it = block.iter();
+
+        it.seek(b"b");
+        assert!(!it.valid());
+        assert_bad_entry(&it);
+    }
+
+    #[test]
+    fn test_block_intact_status_ok() {
+        let o = options::for_test();
+        let mut builder = BlockBuilder::new(o.clone());
+        for (k, v) in get_data() {
+            builder.add(k, v);
+        }
+        let block = Block::new(o.clone(), builder.finish());
+        let mut it = block.iter();
+        while it.advance() {}
+        it.seek(b"zzz");
+        it.seek_to_last();
+        while it.prev() {}
+        assert!(it.status().is_ok());
+
+        // An empty block is well-formed.
+        let empty = Block::new(o.clone(), BlockBuilder::new(o).finish());
+        let mut it = empty.iter();
+        assert!(!it.advance());
+        it.seek_to_last();
+        assert!(!it.valid());
+        it.seek(b"a");
+        assert!(!it.valid());
+        assert!(it.status().is_ok());
     }
 
     /// Build a single-entry block by hand from raw header bytes. `entry_header` is the
@@ -598,6 +709,7 @@ mod tests {
         it.seek_to_last();
         assert!(!it.valid());
         assert!(!it.prev());
+        assert_bad_entry(&it);
     }
 
     #[test]
@@ -615,6 +727,7 @@ mod tests {
         assert!(!it.valid());
         it.seek_to_last();
         assert!(!it.valid());
+        assert_bad_entry(&it);
     }
 
     #[test]
@@ -632,6 +745,7 @@ mod tests {
         assert!(!it.valid());
         it.seek_to_last();
         assert!(!it.valid());
+        assert_bad_entry(&it);
     }
 
     #[test]
@@ -650,6 +764,7 @@ mod tests {
         it.seek_to_last();
         assert!(!it.valid());
         assert!(!it.prev());
+        assert_bad_entry(&it);
     }
 
     #[test]
@@ -1030,6 +1145,7 @@ mod proptests {
             while let Some((k, v)) = it.next() {
                 recovered.push((k, v));
             }
+            assert!(it.status().is_ok());
             assert_eq!(recovered.len(), sorted.len());
             for (i, (k, v)) in recovered.into_iter().enumerate() {
                 assert_eq!(k, sorted[i].0);
