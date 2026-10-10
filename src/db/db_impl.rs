@@ -1,4 +1,4 @@
-//! db_impl contains the implementation of the database interface and high-level compaction and
+//! `db_impl` contains the implementation of the database interface and high-level compaction and
 //! maintenance logic.
 
 #![allow(unused_attributes)]
@@ -59,7 +59,7 @@ type WalWriter = LogWriter<BufWriter<Box<dyn WritableFile + Send + Sync>>>;
 /// a pathological "compaction cannot reduce the trigger" situation can never spin forever.
 const MAX_INLINE_COMPACTION_ROUNDS: u32 = 10_000;
 
-/// LogState is the write-ahead log plus its file number. It is guarded by its own `Mutex` and is,
+/// `LogState` is the write-ahead log plus its file number. It is guarded by its own `Mutex` and is,
 /// by convention, only touched by whichever writer is currently at the FRONT of the writer queue
 /// (see `DbCore::writers`) or by the single-threaded open/recovery/close paths: "protected by being
 /// the front writer". During a group commit the front writer appends to the WAL with the core lock
@@ -126,7 +126,7 @@ struct WriteGroup {
     sync: bool,
 }
 
-/// DbCore is the mutable heart of the database. Every concurrent writer serializes on the single
+/// `DbCore` is the mutable heart of the database. Every concurrent writer serializes on the single
 /// `DB::core` mutex that wraps it; readers take that same lock only *briefly* to capture a
 /// consistent snapshot of `(mem, imm, current version, last_seq)` before doing their lookups
 /// lock-free.
@@ -180,7 +180,7 @@ struct DbCore {
 }
 
 impl DbCore {
-    /// check_usable fails fast once a background error is latched or the database is closing;
+    /// `check_usable` fails fast once a background error is latched or the database is closing;
     /// the background error wins when both hold.
     fn check_usable(&self) -> Result<()> {
         if let Some(e) = &self.bg_error {
@@ -192,7 +192,7 @@ impl DbCore {
         Ok(())
     }
 
-    /// manual_pending reports whether a manual range compaction still has pieces to run.
+    /// `manual_pending` reports whether a manual range compaction still has pieces to run.
     fn manual_pending(&self) -> bool {
         self.manual.as_ref().map_or(false, |m| !m.is_done())
     }
@@ -267,7 +267,7 @@ impl ManualCompaction {
         }
     }
 
-    /// finish_level moves on to the next level, from the start of the range, or to `Done` after
+    /// `finish_level` moves on to the next level, from the start of the range, or to `Done` after
     /// the last one.
     fn finish_level(&mut self) {
         if let ManualProgress::Level { level, .. } = self.progress {
@@ -284,19 +284,19 @@ impl ManualCompaction {
 
 /// The implementation behind [`DB`], whose public methods forward here.
 ///
-/// DBInner holds all of the database's shared state. It is wrapped in an `Arc` (see [`DB`]) so the
-/// long-lived background compaction thread can hold a clone and call back into the same methods the
-/// foreground uses.
+/// `DBInner` holds all of the database's shared state. It is wrapped in an `Arc` (see [`DB`]) so
+/// the long-lived background compaction thread can hold a clone and call back into the same methods
+/// the foreground uses.
 ///
 /// All of `DBInner`'s methods take `&self`; interior mutability lives in `core`/`log`/`vset`/`cache`
-/// (mutexes and RwLocks), so no `&mut self` is needed even for recovery.
+/// (mutexes and read-write locks), so no `&mut self` is needed even for recovery.
 ///
 /// Lock-order invariant (acquire in this order, never the reverse):
 ///   `core` -> `log` -> `VersionSet` -> `Version` -> `TableCache`
 /// `VersionSet` methods lock the current `Version` internally, so a `Version` guard must never be
-/// held across a `vset` acquisition: clone the `Shared<Version>` out of the VersionSet (e.g. via
-/// `current()`) and lock it in its own short scope. parking_lot RwLocks block new readers behind a
-/// waiting writer, so even a read-read nesting in the wrong order can deadlock.
+/// held across a `vset` acquisition: clone the `Shared<Version>` out of the `VersionSet` (e.g. via
+/// `current()`) and lock it in its own short scope. `parking_lot` read-write locks block new
+/// readers behind a waiting writer, so even a read-read nesting in the wrong order can deadlock.
 /// The background compaction thread obeys the same order. It holds `core` only for metadata
 /// (picking a compaction, reading snapshots, installing version edits, updating `imm`) and RELEASES
 /// it for every file I/O window (building L0/output tables). It never APPENDS to the WAL; its only
@@ -354,6 +354,7 @@ pub struct DBInner {
     ///     `shutting_down`);
     ///   * foreground waiters (`make_room_for_write`'s stop/imm stalls, `compact_range`, `flush`)
     ///     wait on it for "background work finished".
+    ///
     /// Every state change that could satisfy any waiter's predicate is made under `core` and
     /// followed by `notify_all`, so there are no missed wakeups.
     bg_cv: Condvar,
@@ -411,6 +412,19 @@ impl DB {
     ///
     /// Whether a new database is created and what happens if a database exists at the given path
     /// depends on the options set (`create_if_missing`, `error_if_exists`).
+    ///
+    /// # Errors
+    ///
+    /// Fails with `InvalidArgument` if `opt` names a compressor missing from its
+    /// `compressor_list`, if the database does not exist and `create_if_missing` is unset, or if it
+    /// was created with a different comparator; with `AlreadyExists` if it exists and
+    /// `error_if_exists` is set; with `LockError` if another handle holds its lock; with
+    /// `Corruption` if its MANIFEST or a live file is damaged or missing, or (with
+    /// `paranoid_checks`) if a WAL is; and with any I/O error from reading or writing its files.
+    ///
+    /// # Panics
+    ///
+    /// In [`CompactionMode::Background`], panics if the OS cannot spawn the compaction thread.
     pub fn open<P: AsRef<Path>>(name: P, opt: Options) -> Result<DB> {
         let opt = sanitize_options(opt)?;
         let name = name.as_ref();
@@ -475,6 +489,11 @@ impl DB {
     ///
     /// `close` waits for the write in progress, so it hangs if an earlier write panicked while
     /// leading a write group, leaving that writer in the queue. Dropping the handle does not wait.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the final flush (see [`flush`](DB::flush)), else the error of
+    /// releasing the database lock.
     pub fn close(&self) -> Result<()> {
         // Held throughout, so a concurrent `close` returns only once this one has finished.
         let mut bg_thread = self.bg_thread.lock();
@@ -499,11 +518,23 @@ impl DB {
     ///
     /// Takes `&self`: writes are serialized internally, so an `Arc<DB>` can be written from several
     /// threads concurrently.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the latched background error once a compaction or WAL write has failed, with
+    /// `IOError` once the handle is closed, with the I/O error of a failed WAL append (or, for a
+    /// full memtable, of creating the next WAL), and with `InvalidArgument` once sequence numbers
+    /// are exhausted. A write that fails after its WAL append may still be in the log and replay
+    /// on reopen.
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
         self.inner.put(key, value)
     }
 
     /// Deletes a single entry. It has the same durability as [`put`](DB::put).
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`put`](DB::put) does.
     pub fn delete(&self, key: &[u8]) -> Result<()> {
         self.inner.delete(key)
     }
@@ -513,6 +544,11 @@ impl DB {
     ///
     /// Concurrent writers are grouped into a single log write (group commit). As a defensive check,
     /// the batch is validated before it is queued and rejected with `Corruption` if malformed.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `Corruption` if `batch` is malformed, and otherwise as [`put`](DB::put) does; a
+    /// failed `sync` counts as a failed WAL append.
     pub fn write(&self, batch: WriteBatch, sync: bool) -> Result<()> {
         self.inner.write(batch, sync)
     }
@@ -520,6 +556,13 @@ impl DB {
     /// Makes sure that all pending changes (e.g. from [`put`](DB::put)) are stored on disk: it
     /// flushes the write-ahead log and writes the memtable to a level-0 table, waiting until that
     /// is done.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the I/O error of flushing the WAL or of creating the WAL that replaces the
+    /// flushed memtable's, with the latched background error once a compaction (including writing
+    /// this flush's level-0 table) or a WAL write has failed, and with `IOError` once the handle
+    /// is closed.
     pub fn flush(&self) -> Result<()> {
         self.inner.flush()
     }
@@ -537,6 +580,11 @@ impl DB {
 
     /// Reads the latest value for `key`. Returns `Ok(None)` if the key is not present, and
     /// `Err(_)` if the read failed (e.g. on a corrupt block).
+    ///
+    /// # Errors
+    ///
+    /// Fails with the error of reading a table file: `Corruption` for a damaged block or key, or
+    /// the I/O error of opening or reading the file.
     pub fn try_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.inner.try_get(key)
     }
@@ -545,6 +593,11 @@ impl DB {
     /// at the snapshot, and `Err(_)` if the read failed. A snapshot taken from another database
     /// handle (including an earlier handle of the same database) is rejected with
     /// `InvalidArgument`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `InvalidArgument` for a snapshot of another handle, and otherwise as
+    /// [`try_get`](DB::try_get) does.
     pub fn get_at(&self, snapshot: &Snapshot, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.inner.get_at(snapshot, key)
     }
@@ -552,6 +605,10 @@ impl DB {
     /// Reads the latest value for `key` into `buf`, returning `Ok(true)` if found, `Ok(false)` if
     /// not, and `Err(_)` if the read failed. `buf` is cleared first, whatever the outcome, and its
     /// capacity is reused.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`try_get`](DB::try_get) does.
     pub fn get_into(&self, key: &[u8], buf: &mut Vec<u8>) -> Result<bool> {
         self.inner.get_into(key, buf)
     }
@@ -584,12 +641,21 @@ impl DB {
 
     /// Returns an iterator over the current state of the database. It does not see changes made
     /// after its creation.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the I/O or `Corruption` error of opening a table file.
     pub fn new_iter(&self) -> Result<DBIterator> {
         self.inner.new_iter()
     }
 
     /// Returns an iterator over the database as of `snapshot`; the iterator keeps the snapshot
     /// alive. A snapshot taken from another database handle is rejected with `InvalidArgument`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `InvalidArgument` for a snapshot of another handle, and otherwise as
+    /// [`new_iter`](DB::new_iter) does.
     pub fn new_iter_at(&self, snapshot: &Snapshot) -> Result<DBIterator> {
         self.inner.new_iter_at(snapshot)
     }
@@ -608,6 +674,12 @@ impl DB {
     /// `compact_range(None, None)` compacts the whole database. The memtable is flushed first.
     /// Returns once the compaction is done, whatever the [`CompactionMode`]: in `Background`
     /// mode the background thread does the work, otherwise the calling thread does.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the latched background error once a compaction (including one this call ran)
+    /// or a WAL write has failed, with `IOError` once the handle is closed, and with the I/O error
+    /// of creating the WAL that replaces the flushed memtable's.
     pub fn compact_range(&self, from: Option<&[u8]>, to: Option<&[u8]>) -> Result<()> {
         self.inner.compact_range(from, to)
     }
@@ -617,6 +689,11 @@ impl DB {
     /// drive compaction in [`CompactionMode::Manual`], and forces a full catch-up in
     /// [`CompactionMode::Inline`]. In [`CompactionMode::Background`] it waits for the background
     /// thread to finish that work instead.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the latched background error once a compaction has failed (including one this
+    /// call ran), and with `IOError` once the handle is closed.
     pub fn maybe_compact(&self) -> Result<()> {
         self.inner.maybe_compact()
     }
@@ -630,6 +707,10 @@ impl DB {
     /// call can overrun the budget by one of those. In [`CompactionMode::Background`] it does no
     /// work itself; it makes sure the background thread is busy and reports whether work is
     /// outstanding.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`maybe_compact`](DB::maybe_compact) does.
     pub fn compact_step(&self, budget: Duration) -> Result<bool> {
         self.inner.compact_step(budget)
     }
@@ -638,7 +719,7 @@ impl DB {
 impl DBInner {
     // RECOVERY AND INITIALIZATION //
 
-    /// new initializes a new DBInner, but doesn't touch disk.
+    /// new initializes a new `DBInner`, but doesn't touch disk.
     fn new<P: AsRef<Path>>(name: P, opt: SanitizedOptions, this: Weak<DBInner>) -> DBInner {
         let path = name.as_ref().to_owned();
         let opt = if opt.log.is_none() {
@@ -701,7 +782,7 @@ impl DBInner {
         self.vset.read().current()
     }
 
-    /// initialize_db initializes a new database.
+    /// `initialize_db` initializes a new database.
     fn initialize_db(&self) -> Result<()> {
         let manifest_num = FIRST_MANIFEST;
         let mut ve = VersionEdit::new();
@@ -724,7 +805,7 @@ impl DBInner {
     }
 
     /// recover recovers from the existing state on disk. If the wrapped result is `true`, then
-    /// log_and_apply() should be called after recovery has finished.
+    /// `log_and_apply()` should be called after recovery has finished.
     fn recover(&self, ve: &mut VersionEdit) -> Result<bool> {
         let _ = self.opt.env.mkdir(Path::new(&self.path));
         self.acquire_lock()?;
@@ -797,8 +878,8 @@ impl DBInner {
         Ok(save_manifest)
     }
 
-    /// recover_log_file reads a single log file into a memtable, writing new L0 tables if
-    /// necessary. If is_last is true, it checks whether the log file can be reused, and sets up
+    /// `recover_log_file` reads a single log file into a memtable, writing new L0 tables if
+    /// necessary. If `is_last` is true, it checks whether the log file can be reused, and sets up
     /// the database's logging handles appropriately if that's the case.
     fn recover_log_file(
         &self,
@@ -944,8 +1025,8 @@ impl DBInner {
         Ok((save_manifest, max_seq))
     }
 
-    /// report_log_corruption handles `bytes` of a WAL that recovery has to skip because of
-    /// `reason`: with paranoid_checks this fails recovery, otherwise the loss is only logged.
+    /// `report_log_corruption` handles `bytes` of a WAL that recovery has to skip because of
+    /// `reason`: with `paranoid_checks` this fails recovery, otherwise the loss is only logged.
     fn report_log_corruption(&self, filename: &Path, bytes: usize, reason: Status) -> Result<()> {
         log!(
             self.opt.log,
@@ -965,7 +1046,7 @@ impl DBInner {
         Ok(())
     }
 
-    /// clear_pending_outputs releases the in-flight markers for a set of table file numbers once
+    /// `clear_pending_outputs` releases the in-flight markers for a set of table file numbers once
     /// they are either installed in a version or have been cleaned up.
     fn clear_pending_outputs(&self, nums: &[FileNum]) {
         if nums.is_empty() {
@@ -977,7 +1058,7 @@ impl DBInner {
         }
     }
 
-    /// delete_obsolete_files removes files that are no longer needed from the file system.
+    /// `delete_obsolete_files` removes files that are no longer needed from the file system.
     fn delete_obsolete_files(&self, core: &DbCore) -> Result<()> {
         // After a background error it is unknown whether a new version was committed, so the
         // in-memory live set may miss files the MANIFEST references.
@@ -1012,7 +1093,7 @@ impl DBInner {
         Ok(())
     }
 
-    /// acquire_lock acquires the lock file.
+    /// `acquire_lock` acquires the lock file.
     fn acquire_lock(&self) -> Result<()> {
         let lock_r = self.opt.env.lock(Path::new(&lock_file_name(&self.path)));
         match lock_r {
@@ -1028,7 +1109,7 @@ impl DBInner {
         }
     }
 
-    /// release_lock releases the lock file, if it's currently held.
+    /// `release_lock` releases the lock file, if it's currently held.
     fn release_lock(&self) -> Result<()> {
         let l = self.core.lock().file_lock.take();
         if let Some(l) = l {
@@ -1109,7 +1190,7 @@ impl DBInner {
         status
     }
 
-    /// as_front_writer runs `lead` on behalf of `w`, the front of the writer queue. If `lead`
+    /// `as_front_writer` runs `lead` on behalf of `w`, the front of the writer queue. If `lead`
     /// panics, the panic is latched as a background error and `w` is popped before the panic
     /// resumes, so the writers queued behind it take their turn and fail fast instead of waiting
     /// forever for a front writer that is gone. Followers already grouped under `w` get that
@@ -1131,7 +1212,7 @@ impl DBInner {
         }
     }
 
-    /// lead_write_group does the group leader's part of `write`: make room, merge the batches
+    /// `lead_write_group` does the group leader's part of `write`: make room, merge the batches
     /// queued behind `w` into one group, append it to the WAL and insert it into the memtable.
     /// Returns the core guard, the group's status and the number of writers in the group (at the
     /// front of the queue, `w` first).
@@ -1218,8 +1299,8 @@ impl DBInner {
             .unwrap_or(false)
     }
 
-    /// build_batch_group merges the batches of the leader (`leader`, which must be the front of the
-    /// queue) and the writers immediately behind it into a single group batch, subject to these
+    /// `build_batch_group` merges the batches of the leader (`leader`, which must be the front of
+    /// the queue) and the writers immediately behind it into a single group batch, subject to these
     /// limits:
     ///   * total size capped at 1 MiB, or `size + 128 KiB` when the leader's batch is <= 128 KiB
     ///     (so a small leader is not slowed down too much);
@@ -1267,7 +1348,7 @@ impl DBInner {
         group
     }
 
-    /// append_to_log writes `bytes` to the WAL and, when `sync` is set, fsyncs it. Called by the
+    /// `append_to_log` writes `bytes` to the WAL and, when `sync` is set, fsyncs it. Called by the
     /// front writer with the CORE lock released; the log's own mutex (uncontended, since only the
     /// front writer touches the log) provides exclusion.
     ///
@@ -1299,7 +1380,7 @@ impl DBInner {
         r
     }
 
-    /// enter_barrier queues a barrier writer and waits until it is the FRONT of the writer queue,
+    /// `enter_barrier` queues a barrier writer and waits until it is the FRONT of the writer queue,
     /// i.e. until every earlier write has finished. The barrier carries no batch and is never
     /// absorbed into a group (see `build_batch_group`), so once it is the front writer its holder
     /// alone owns `mem`/the log. Must be paired with `leave_barrier`.
@@ -1314,7 +1395,7 @@ impl DBInner {
         (core, w)
     }
 
-    /// leave_barrier pops the barrier `w` from the front of the writer queue and wakes the next
+    /// `leave_barrier` pops the barrier `w` from the front of the writer queue and wakes the next
     /// writer.
     fn leave_barrier(&self, mut core: MutexGuard<'_, DbCore>, w: &Arc<Writer>) {
         let front = core.writers.pop_front().expect("writer queue underflow");
@@ -1323,7 +1404,7 @@ impl DBInner {
         self.write_cv.notify_all();
     }
 
-    /// force_memtable_compaction rotates the current memtable and compacts it, taking a turn as
+    /// `force_memtable_compaction` rotates the current memtable and compacts it, taking a turn as
     /// the FRONT of the writer queue so the rotation can never race a group leader that is
     /// inserting into `mem` with the core lock released.
     fn force_memtable_compaction(&self) -> Result<()> {
@@ -1339,7 +1420,7 @@ impl DBInner {
         r
     }
 
-    /// stop_modifications makes this handle stop touching the database's files: it waits for the
+    /// `stop_modifications` makes this handle stop touching the database's files: it waits for the
     /// write in progress and, in Inline/Manual mode, for the inline compaction driver, then sets
     /// `shutting_down`, after which every write, flush and compaction fails fast. In Background
     /// mode the caller must still join the background thread, which may be mid-compaction.
@@ -1357,9 +1438,9 @@ impl DBInner {
         self.leave_barrier(core, &w);
     }
 
-    /// flush_wal flushes the write-ahead log's buffer to its file (durability of the WAL bytes). It
-    /// does NOT compact the memtable, so data written since the last L0 flush stays recoverable only
-    /// via the WAL. Used by `Drop` and by tests that specifically exercise WAL recovery.
+    /// `flush_wal` flushes the write-ahead log's buffer to its file (durability of the WAL bytes).
+    /// It does NOT compact the memtable, so data written since the last L0 flush stays recoverable
+    /// only via the WAL. Used by `Drop` and by tests that specifically exercise WAL recovery.
     fn flush_wal(&self) -> Result<()> {
         if let Wal::Active(log) = &mut self.log.lock().wal {
             log.flush()?;
@@ -1376,7 +1457,7 @@ impl DBInner {
         self.wait_for_imm_flushed()
     }
 
-    /// wait_for_imm_flushed drains `imm` to an L0 table. In `Background` mode it blocks until the
+    /// `wait_for_imm_flushed` drains `imm` to an L0 table. In `Background` mode it blocks until the
     /// background thread has written `imm` to L0 (or fails fast on a latched background error /
     /// shutdown). In `Inline`/`Manual` mode there is no thread to wait on, so it flushes `imm`
     /// INLINE on the calling thread under the driver lease. Callers must NOT hold the core lock.
@@ -1420,11 +1501,11 @@ impl DBInner {
         )
     }
 
-    /// do_get performs a lookup without holding any DB-wide lock across I/O. It is `&self` so
+    /// `do_get` performs a lookup without holding any DB-wide lock across I/O. It is `&self` so
     /// several gets (and concurrent writers) may run at once.
     ///
     /// Concurrency model: the `(mem, imm, current)` handles are captured together under one brief
-    /// core lock (see `capture`) and are cheap clones sharing storage. The SkipMap supports one
+    /// core lock (see `capture`) and are cheap clones sharing storage. The `SkipMap` supports one
     /// writer + many lock-free readers, which is exactly what group commit produces (only the front
     /// writer inserts). The table-cache/disk I/O below runs holding NO internal DB lock.
     fn do_get(
@@ -1471,8 +1552,9 @@ impl DBInner {
         Ok(result)
     }
 
-    /// get_internal captures a consistent read snapshot (mem/imm/current under one brief core lock)
-    /// and performs the lookup at sequence `seq`. Lets unit tests read at an arbitrary sequence.
+    /// `get_internal` captures a consistent read snapshot (mem/imm/current under one brief core
+    /// lock) and performs the lookup at sequence `seq`. Lets unit tests read at an arbitrary
+    /// sequence.
     #[cfg(test)]
     fn get_internal(&self, seq: SequenceNumber, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let (mem, imm, current) = {
@@ -1639,16 +1721,16 @@ impl DBInner {
         ))
     }
 
-    /// merge_iterators produces a MergingIter merging the entries in the memtable, the immutable
-    /// memtable, and table files from all levels. The memtables and the current version are
-    /// captured together under one brief core lock so the set is consistent; the tables are opened
-    /// after it is released (and without the Version's lock), so a slow open does not hold up
-    /// writers, snapshots or flushes.
+    /// `merge_iterators` produces a `MergingIter` merging the entries in the memtable, the
+    /// immutable memtable, and table files from all levels. The memtables and the current version
+    /// are captured together under one brief core lock so the set is consistent; the tables are
+    /// opened after it is released (and without the Version's lock), so a slow open does not hold
+    /// up writers, snapshots or flushes.
     ///
     /// Returns the merging iterator together with the `Shared<Version>` it was built from, so the
-    /// caller (a DBIterator) can hold a strong reference to that version for its whole lifetime.
-    /// That keeps the version registered as live in the VersionSet and prevents
-    /// delete_obsolete_files from removing the sstables the iterator still reads.
+    /// caller (a `DBIterator`) can hold a strong reference to that version for its whole lifetime.
+    /// That keeps the version registered as live in the `VersionSet` and prevents
+    /// `delete_obsolete_files` from removing the sstables the iterator still reads.
     fn merge_iterators(&self) -> Result<(MergingIter, Shared<Version>)> {
         let mut iters: Vec<Box<dyn LdbIterator + Send>> = vec![];
         let current = {
@@ -1689,7 +1771,7 @@ impl DBInner {
         core.cstats[level].add(cs);
     }
 
-    /// record_read_sample charges a read sample for `k` and, if that marks a seek-compaction
+    /// `record_read_sample` charges a read sample for `k` and, if that marks a seek-compaction
     /// candidate, schedules a background compaction. In Inline/Manual mode the candidate is left
     /// marked for the next foreground compaction driver.
     pub(crate) fn record_read_sample(&self, k: &InternalKey) {
@@ -1707,13 +1789,13 @@ impl DBInner {
 impl DBInner {
     // COMPACTIONS //
 
-    /// num_level_0_files returns the number of files currently in level 0 of the current version.
+    /// `num_level_0_files` returns the number of files currently in level 0 of the current version.
     /// Used to drive L0 write throttling (slowdown/stop triggers).
     fn num_level_0_files(&self) -> usize {
         self.current().read().num_level_files(Level::ZERO)
     }
 
-    /// make_room_for_write ensures there is room for a new write. It applies L0 backpressure and,
+    /// `make_room_for_write` ensures there is room for a new write. It applies L0 backpressure and,
     /// if the memtable has become too large, switches to a new memtable and triggers a compaction.
     ///
     /// This runs on the FRONT writer while it holds the core lock (passed in as `core`). It returns
@@ -1735,6 +1817,7 @@ impl DBInner {
     ///     the stop trigger.
     ///   * Manual mode DISABLES the slowdown/stop throttles entirely (L0 grows unbounded); it still
     ///     flushes `imm` inline on rotation, because otherwise a full memtable could never drain.
+    ///
     /// The 1ms slowdown sleep is kept (Inline), still with the core lock released.
     fn make_room_for_write<'a>(
         &'a self,
@@ -1869,8 +1952,8 @@ impl DBInner {
 
     // -- Background compaction scheduling & the background thread -- //
 
-    /// maybe_schedule_compaction wakes the background compaction thread if there is work to do and
-    /// none is already in flight. Must be called with the core lock held.
+    /// `maybe_schedule_compaction` wakes the background compaction thread if there is work to do
+    /// and none is already in flight. Must be called with the core lock held.
     fn maybe_schedule_compaction(&self, core: &mut DbCore) {
         match self.opt.compaction_mode {
             CompactionMode::Background => {}
@@ -1889,7 +1972,7 @@ impl DBInner {
         self.bg_cv.notify_all();
     }
 
-    /// with_driver_lease runs `drive` holding the single inline-compaction-driver lease
+    /// `with_driver_lease` runs `drive` holding the single inline-compaction-driver lease
     /// (Inline/Manual mode), then releases it and wakes any waiting driver. The `inline_lease` flag
     /// serializes every inline driver against every other. If another driver already holds the
     /// lease, this waits on `bg_cv` (releasing `core`) until it is released. The lease is held for
@@ -1932,7 +2015,7 @@ impl DBInner {
         core
     }
 
-    /// drive_compactions_to_quiescence runs pending compaction work SYNCHRONOUSLY on the calling
+    /// `drive_compactions_to_quiescence` runs pending compaction work SYNCHRONOUSLY on the calling
     /// thread until nothing more is needed (Inline/Manual mode). It flushes `imm` if present, then
     /// runs automatic level compactions until `needs_compaction()` is false, reusing the exact same
     /// per-round driver the background thread uses (`background_compaction`, which releases `core`
@@ -1966,17 +2049,17 @@ impl DBInner {
         })
     }
 
-    /// background_loop is the entry point of the long-lived background compaction thread. It waits
-    /// for scheduled work, performs ONE compaction round (releasing the core lock for all file I/O),
-    /// then re-checks for more work (cascading compactions) and signals waiters. It exits when
-    /// `shutting_down` is set.
+    /// `background_loop` is the entry point of the long-lived background compaction thread. It
+    /// waits for scheduled work, performs ONE compaction round (releasing the core lock for all
+    /// file I/O), then re-checks for more work (cascading compactions) and signals waiters. It
+    /// exits when `shutting_down` is set.
     ///
     /// A panicking round is latched as a background error rather than ending the thread: writers
     /// and `flush`/`compact_range` waiters would otherwise wait forever for a round that never
     /// finishes. With the error latched the DB only serves reads, and the round is not cleaned up:
     /// its output file numbers deliberately stay registered as pending outputs, so
     /// `delete_obsolete_files` keeps away from the half-written tables. A panic inside
-    /// `log_and_apply` may also leave the VersionSet half updated (parking_lot locks do not
+    /// `log_and_apply` may also leave the `VersionSet` half updated (`parking_lot` locks do not
     /// poison), so reads after such a panic are best effort.
     fn background_loop(&self) {
         let mut core = self.core.lock();
@@ -2008,7 +2091,7 @@ impl DBInner {
         }
     }
 
-    /// record_background_error latches the first background compaction failure and wakes everyone
+    /// `record_background_error` latches the first background compaction failure and wakes everyone
     /// so no writer or waiter hangs. Once latched, `maybe_schedule_compaction` stops scheduling
     /// and every write fails fast with this error, instead of a background compaction failing
     /// silently.
@@ -2021,9 +2104,10 @@ impl DBInner {
         }
     }
 
-    /// background_compaction performs ONE unit of background work: flush the immutable memtable if
-    /// present (highest priority), else service a pending manual range compaction, else pick and run
-    /// an automatic compaction. Takes and returns the core guard; releases it internally for I/O.
+    /// `background_compaction` performs ONE unit of background work: flush the immutable memtable
+    /// if present (highest priority), else service a pending manual range compaction, else pick and
+    /// run an automatic compaction. Takes and returns the core guard; releases it internally for
+    /// I/O.
     fn background_compaction<'a>(
         &'a self,
         mut core: MutexGuard<'a, DbCore>,
@@ -2054,7 +2138,7 @@ impl DBInner {
         }
     }
 
-    /// bg_manual_compaction runs the next piece of the pending manual range compaction, advancing
+    /// `bg_manual_compaction` runs the next piece of the pending manual range compaction, advancing
     /// its progress.
     fn bg_manual_compaction<'a>(
         &'a self,
@@ -2095,10 +2179,11 @@ impl DBInner {
         core
     }
 
-    /// run_compaction_bg runs a single already-picked compaction on the background thread. Trivial
-    /// moves are installed under the core lock (metadata only). A real compaction releases the core
-    /// lock for the heavy table-building I/O (`do_compaction_work`), then re-acquires it to
-    /// install the results and delete obsolete files. Errors are latched via record_background_error.
+    /// `run_compaction_bg` runs a single already-picked compaction on the background thread.
+    /// Trivial moves are installed under the core lock (metadata only). A real compaction releases
+    /// the core lock for the heavy table-building I/O (`do_compaction_work`), then re-acquires it
+    /// to install the results and delete obsolete files. Errors are latched via
+    /// `record_background_error`.
     fn run_compaction_bg<'a>(
         &'a self,
         mut core: MutexGuard<'a, DbCore>,
@@ -2125,7 +2210,7 @@ impl DBInner {
         self.complete_compaction(core, state, level, work)
     }
 
-    /// complete_compaction installs the results of a finished compaction (or cleans up after a
+    /// `complete_compaction` installs the results of a finished compaction (or cleans up after a
     /// failed one) and deletes the files it made obsolete. Runs with the core lock held.
     fn complete_compaction<'a>(
         &'a self,
@@ -2166,12 +2251,12 @@ impl DBInner {
         core
     }
 
-    /// bg_compact_memtable flushes the immutable memtable to an L0 table on the background thread,
-    /// releasing the core lock for the file I/O. Crucially, `imm` stays installed in `core.imm`
-    /// until the L0 table's version edit is durable: the frozen imm skiplist is read lock-free via a
-    /// cheap handle clone, so a concurrent reader always sees either the imm or the new L0 file,
-    /// never a gap. The old WAL is only removed by the subsequent delete_obsolete_files, by which
-    /// point the front writer is appending only to the NEW log.
+    /// `bg_compact_memtable` flushes the immutable memtable to an L0 table on the background
+    /// thread, releasing the core lock for the file I/O. Crucially, `imm` stays installed in
+    /// `core.imm` until the L0 table's version edit is durable: the frozen imm skiplist is read
+    /// lock-free via a cheap handle clone, so a concurrent reader always sees either the imm or the
+    /// new L0 file, never a gap. The old WAL is only removed by the subsequent
+    /// `delete_obsolete_files`, by which point the front writer is appending only to the NEW log.
     fn bg_compact_memtable<'a>(&'a self, core: MutexGuard<'a, DbCore>) -> MutexGuard<'a, DbCore> {
         debug_assert!(core.imm.is_some());
         // Clone the frozen imm handle (shares storage) WITHOUT removing it from core.imm.
@@ -2214,8 +2299,8 @@ impl DBInner {
         core
     }
 
-    /// apply_trivial_move installs a trivial-move compaction (a single file promoted one level down
-    /// with no rewrite). Metadata only -- no table I/O -- so it runs under the core lock.
+    /// `apply_trivial_move` installs a trivial-move compaction (a single file promoted one level
+    /// down with no rewrite). Metadata only -- no table I/O -- so it runs under the core lock.
     fn apply_trivial_move(&self, mut compaction: Compaction) -> Result<()> {
         assert_eq!(1, compaction.inputs().level.len());
         let f = compaction.inputs().level[0].to_new_file();
@@ -2446,7 +2531,7 @@ impl DBInner {
         Ok(more)
     }
 
-    /// compaction_pending reports whether a memtable flush, a manual range or an automatic level
+    /// `compaction_pending` reports whether a memtable flush, a manual range or an automatic level
     /// compaction is outstanding.
     fn compaction_pending(&self, core: &DbCore) -> bool {
         core.imm.is_some()
@@ -2455,8 +2540,8 @@ impl DBInner {
             || self.vset.read().needs_compaction()
     }
 
-    /// start_stepped_compaction begins an automatic compaction for `compact_step`, running it until
-    /// `deadline`. Trivial moves are metadata-only and complete immediately.
+    /// `start_stepped_compaction` begins an automatic compaction for `compact_step`, running it
+    /// until `deadline`. Trivial moves are metadata-only and complete immediately.
     fn start_stepped_compaction<'a>(
         &'a self,
         mut core: MutexGuard<'a, DbCore>,
@@ -2490,7 +2575,7 @@ impl DBInner {
         }
     }
 
-    /// run_stepped_compaction continues a paused compaction until `deadline` (or to the end when
+    /// `run_stepped_compaction` continues a paused compaction until `deadline` (or to the end when
     /// there is none) with the core lock released, then either parks it again or installs it.
     fn run_stepped_compaction<'a>(
         &'a self,
@@ -2518,13 +2603,13 @@ impl DBInner {
         self.complete_compaction(core, stepped.state, level, work)
     }
 
-    /// write_l0_table writes the given memtable to a table file. It does NOT touch the core lock
+    /// `write_l0_table` writes the given memtable to a table file. It does NOT touch the core lock
     /// (only vset/cache, which are independently synchronized), so it is safe to call from the
     /// background thread with the core lock released. Returns the chosen output level and its write
     /// stats, or None if the memtable was empty (no table produced).
     ///
-    /// `base` is passed unlocked because this takes the VersionSet lock; it is locked only to pick
-    /// the output level.
+    /// `base` is passed unlocked because this takes the `VersionSet` lock; it is locked only to
+    /// pick the output level.
     fn write_l0_table(
         &self,
         memt: &MemTable,
@@ -2596,7 +2681,7 @@ impl DBInner {
         Ok(Some((level, stats, num)))
     }
 
-    /// do_compaction_work performs the heavy merge of a compaction's input files into new output
+    /// `do_compaction_work` performs the heavy merge of a compaction's input files into new output
     /// tables. It does NOT hold the core lock while iterating (only vset/cache/table I/O), but
     /// periodically re-acquires it to (a) abort promptly on shutdown and (b) flush a newly-frozen
     /// memtable so writers don't stall during a long compaction. Returns the compaction's stats;
@@ -2607,7 +2692,7 @@ impl DBInner {
         self.finish_compaction_work(cs, &cursor)
     }
 
-    /// start_compaction_work opens the merged input iterator of a compaction.
+    /// `start_compaction_work` opens the merged input iterator of a compaction.
     fn start_compaction_work(&self, cs: &CompactionState) -> Result<MergeCursor> {
         {
             let current = self.vset.read().current();
@@ -2636,11 +2721,11 @@ impl DBInner {
         })
     }
 
-    /// continue_compaction_work runs the merge loop from `cursor`. It returns `true` once the input
-    /// is exhausted, or `false` when `deadline` passed first; the cursor then holds where to resume.
-    /// It always merges a few entries before checking the deadline, so every call makes progress.
-    /// An input that stops at a read error fails the compaction, so that it installs nothing and
-    /// keeps its input files.
+    /// `continue_compaction_work` runs the merge loop from `cursor`. It returns `true` once the
+    /// input is exhausted, or `false` when `deadline` passed first; the cursor then holds where to
+    /// resume. It always merges a few entries before checking the deadline, so every call makes
+    /// progress. An input that stops at a read error fails the compaction, so that it installs
+    /// nothing and keeps its input files.
     fn continue_compaction_work(
         &self,
         cs: &mut CompactionState,
@@ -2785,7 +2870,7 @@ impl DBInner {
         Ok(true)
     }
 
-    /// finish_compaction_work closes the last output table of a fully merged compaction.
+    /// `finish_compaction_work` closes the last output table of a fully merged compaction.
     fn finish_compaction_work(
         &self,
         cs: &mut CompactionState,
@@ -2925,7 +3010,7 @@ impl CompactionState {
         }
     }
 
-    /// output_bytes is the total size of the finished output tables.
+    /// `output_bytes` is the total size of the finished output tables.
     fn output_bytes(&self) -> usize {
         self.finished.iter().map(|f| f.size).sum()
     }
@@ -2956,7 +3041,7 @@ impl CompactionStats {
     }
 }
 
-/// build_table writes the entries of `from` to table file `num`. An empty `from` leaves no file
+/// `build_table` writes the entries of `from` to table file `num`. An empty `from` leaves no file
 /// behind and returns `None`.
 pub fn build_table<I: LdbIterator, P: AsRef<Path>>(
     dbname: P,
@@ -3010,8 +3095,8 @@ pub fn build_table<I: LdbIterator, P: AsRef<Path>>(
     }
 }
 
-/// panic_status turns a caught panic into the error latched for it: `what` followed by the panic's
-/// message (`panic!` payloads are a `&str` or a `String`).
+/// `panic_status` turns a caught panic into the error latched for it: `what` followed by the
+/// panic's message (`panic!` payloads are a `&str` or a `String`).
 fn panic_status(what: &str, payload: &(dyn Any + Send)) -> Status {
     let msg = if let Some(s) = payload.downcast_ref::<&str>() {
         s
@@ -3045,6 +3130,11 @@ fn lock_file_name(db: &Path) -> PathBuf {
 ///
 /// The first deletion error encountered is tracked and returned at the end, but deletion
 /// continues for the remaining files.
+///
+/// # Errors
+///
+/// Fails with the lock error if the database is in use, and otherwise with the first error of
+/// deleting one of its files.
 pub fn destroy_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
     let dir = name.as_ref();
     let env = opt.env.as_ref();
@@ -3106,6 +3196,13 @@ pub fn destroy_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
 ///
 /// After `repair_db`, a subsequent `DB::open` should succeed and see the recovered data.
 /// Some data may be lost if files were irrecoverably corrupted.
+///
+/// # Errors
+///
+/// Fails with `InvalidArgument` if `opt` names a compressor missing from its `compressor_list`,
+/// with `IOError` if the directory holds no files, with `Corruption` if a file is numbered
+/// `u64::MAX`, and with the I/O error of listing the directory or of writing and installing the
+/// new MANIFEST. Damaged logs and tables are skipped or archived rather than failing the repair.
 pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
     let opt = sanitize_options(opt)?;
     let dbname = name.as_ref().to_owned();
@@ -3421,7 +3518,8 @@ fn scan_table(
 }
 
 /// Copies the readable entries of the damaged table `tbl` (stored at `src`) into a new table that
-/// takes over its number, and archives `src` (LevelDB's RepairTable). Returns the new table's size.
+/// takes over its number, and archives `src` (LevelDB's `RepairTable`). Returns the new table's
+/// size.
 fn rebuild_table(
     dbname: &Path,
     opt: &Options,
@@ -3472,7 +3570,7 @@ fn archive_file(env: &dyn Env, dbname: &Path, file_path: &Path) {
     }
 }
 
-/// open_info_log moves the database's `LOG` file to `LOG.old` and opens a new one with
+/// `open_info_log` moves the database's `LOG` file to `LOG.old` and opens a new one with
 /// [`Env::new_logger`]. It transparently returns a /dev/null logger in case the open fails.
 fn open_info_log<E: Env + ?Sized, P: AsRef<Path>>(env: &E, db: P) -> Logger {
     let db = db.as_ref();
@@ -3492,7 +3590,7 @@ pub mod testutil {
 
     use crate::db::version::testutil::make_version;
 
-    /// build_db creates a database filled with the tables created by make_version().
+    /// `build_db` creates a database filled with the tables created by `make_version()`.
     pub fn build_db() -> (DB, Options) {
         let name = "db";
         let (v, mut opt) = make_version();
@@ -3522,7 +3620,7 @@ pub mod testutil {
         (DB::open(name, opt.clone()).unwrap(), opt)
     }
 
-    /// set_file_to_compact ensures that the specified table file will be compacted next.
+    /// `set_file_to_compact` ensures that the specified table file will be compacted next.
     pub fn set_file_to_compact(db: &mut DB, num: u64) {
         let num = FileNum::of(num);
         let v = db.current();
@@ -3609,8 +3707,8 @@ mod tests {
         mt
     }
 
-    /// compact_once runs a pending memtable flush, then one automatic compaction round, on the test
-    /// thread. Returns the error it latched, if any.
+    /// `compact_once` runs a pending memtable flush, then one automatic compaction round, on the
+    /// test thread. Returns the error it latched, if any.
     fn compact_once(db: &DB) -> Result<()> {
         let mut core = db.core.lock();
         if core.imm.is_some() {
@@ -3620,10 +3718,10 @@ mod tests {
         core.bg_error.clone().map_or(Ok(()), Err)
     }
 
-    /// wait_for_quiescence blocks (up to `timeout_ms`) until the background compaction thread has no
-    /// scheduled work and no immutable memtable pending -- i.e. all background compaction has drained.
-    /// Returns true on quiescence, false on timeout. Used by tests that trigger background work and
-    /// then assert on the resulting state.
+    /// `wait_for_quiescence` blocks (up to `timeout_ms`) until the background compaction thread has
+    /// no scheduled work and no immutable memtable pending -- i.e. all background compaction has
+    /// drained. Returns true on quiescence, false on timeout. Used by tests that trigger background
+    /// work and then assert on the resulting state.
     fn wait_for_quiescence(db: &DB, timeout_ms: u64) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
         let mut core = db.core.lock();
@@ -4525,7 +4623,7 @@ mod tests {
         assert!(!env.exists(&Path::new("db").join("000001.ldb")).unwrap());
     }
 
-    /// prepend_empty_log_record inserts the zero-length FULL record that LevelDB writes for an
+    /// `prepend_empty_log_record` inserts the zero-length FULL record that LevelDB writes for an
     /// empty slice at the start of the (single-block) log file at `path`.
     fn prepend_empty_log_record(env: &dyn Env, path: &Path) {
         use crate::log::mask_crc;
@@ -5205,10 +5303,10 @@ mod tests {
         assert_send_sync::<Options>();
     };
 
-    /// Because get() is `&self` and holds no DB-wide lock across the table-cache/disk I/O, a
+    /// Because `get()` is `&self` and holds no DB-wide lock across the table-cache/disk I/O, a
     /// populated DB can be shared via a bare `Arc<DB>` (no Mutex!) and read concurrently from
     /// several threads. The data is first compacted into on-disk tables so the reads exercise the
-    /// Version::get / table-cache path, not just the lock-free memtable.
+    /// `Version::get` / table-cache path, not just the lock-free memtable.
     #[test]
     fn test_db_impl_concurrent_readers() {
         use std::thread;

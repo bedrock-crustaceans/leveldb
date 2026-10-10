@@ -17,14 +17,14 @@ fn files_per_level(db: &DB) -> Vec<usize> {
     Level::all().map(|l| v.num_level_files(l)).collect()
 }
 
-/// `FilesPerLevel` from db_test.cc: comma-separated counts, trailing empty levels omitted.
+/// `FilesPerLevel` from `db_test.cc`: comma-separated counts, trailing empty levels omitted.
 fn files_per_level_string(db: &DB) -> String {
     let counts: Vec<String> = files_per_level(db).iter().map(|n| n.to_string()).collect();
     let last = counts.iter().rposition(|n| n != "0").map_or(0, |i| i + 1);
     counts[..last].join(",")
 }
 
-/// `MakeTables` from db_test.cc: `n` single-flush tables, each spanning `small..=large`.
+/// `MakeTables` from `db_test.cc`: `n` single-flush tables, each spanning `small..=large`.
 fn make_tables(db: &DB, n: usize, small: &[u8], large: &[u8]) {
     for _ in 0..n {
         db.put(small, b"begin").unwrap();
@@ -98,7 +98,7 @@ fn test_compact_range_restarts_each_level_from_begin() {
     );
 }
 
-/// Port of db_test.cc `ManualCompaction`.
+/// Port of `db_test.cc` `ManualCompaction`.
 #[test]
 fn test_compact_range_manual_compaction() {
     let mut opt = options::for_test();
@@ -163,7 +163,7 @@ fn test_compaction_stats_charged_to_output_level() {
     assert!(core.cstats[Level::of(2)].read > 0, "{:?}", core.cstats);
 }
 
-/// Port of db_test.cc `FilesDeletedAfterCompaction`.
+/// Port of `db_test.cc` `FilesDeletedAfterCompaction`.
 #[test]
 fn test_compact_range_deletes_obsolete_files() {
     let mut opt = options::for_test();
