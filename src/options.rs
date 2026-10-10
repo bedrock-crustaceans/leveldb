@@ -174,7 +174,7 @@ impl Options {
     /// ```
     pub fn with_compressor<C>(mut self) -> Options
     where
-        C: Compressor + CompressorId + Default + Send + Sync + 'static,
+        C: Compressor + CompressorId + Default + 'static,
     {
         if !self.compressor_list.contains(C::ID) {
             Arc::make_mut(&mut self.compressor_list).set(C::default());
@@ -228,20 +228,20 @@ impl fmt::Debug for Options {
 /// list.set(compressor::ZstdCompressor);
 /// ```
 #[derive(Clone)]
-pub struct CompressorList([Option<Arc<dyn Compressor + Send + Sync>>; 256]);
+pub struct CompressorList([Option<Arc<dyn Compressor>>; 256]);
 
 impl CompressorList {
     /// Create a **Empty** compressor list
     pub fn new() -> Self {
-        const INIT: Option<Arc<dyn Compressor + Send + Sync>> = None;
+        const INIT: Option<Arc<dyn Compressor>> = None;
         Self([INIT; 256])
     }
 
     /// Registers `compressor` under its [`CompressorId::ID`], returning the compressor previously
     /// registered there, if any.
-    pub fn set<T>(&mut self, compressor: T) -> Option<Arc<dyn Compressor + Send + Sync>>
+    pub fn set<T>(&mut self, compressor: T) -> Option<Arc<dyn Compressor>>
     where
-        T: Compressor + CompressorId + Send + Sync + 'static,
+        T: Compressor + CompressorId + 'static,
     {
         self.set_with_id(T::ID, compressor)
     }
@@ -251,8 +251,8 @@ impl CompressorList {
     pub fn set_with_id(
         &mut self,
         id: NonZeroU8,
-        compressor: impl Compressor + Send + Sync + 'static,
-    ) -> Option<Arc<dyn Compressor + Send + Sync>> {
+        compressor: impl Compressor + 'static,
+    ) -> Option<Arc<dyn Compressor>> {
         self.0[id.get() as usize].replace(Arc::new(compressor))
     }
 
@@ -264,7 +264,7 @@ impl CompressorList {
     /// Returns the compressor for the compression type `id` stored with a block. Id 0 always
     /// resolves to [`compressor::NoneCompressor`]: as in LevelDB, it marks uncompressed blocks,
     /// which every table may contain (its filter block and any block that doesn't compress well).
-    pub fn get(&self, id: u8) -> Result<&(dyn Compressor + Send + Sync)> {
+    pub fn get(&self, id: u8) -> Result<&dyn Compressor> {
         if id == NO_COMPRESSION {
             return Ok(&compressor::NoneCompressor);
         }

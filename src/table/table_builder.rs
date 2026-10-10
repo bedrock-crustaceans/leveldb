@@ -1,7 +1,6 @@
 use crate::env::WritableFile;
 use crate::log::mask_crc;
 use crate::options::Options;
-use crate::table::block::BlockContents;
 use crate::table::block_builder::BlockBuilder;
 use crate::table::blockhandle::BlockHandle;
 use crate::table::filter::{InternalFilterPolicy, NoFilterPolicy};
@@ -120,31 +119,30 @@ impl<Dst: Write> BlockWriter<Dst> {
     /// checksum) and returns its handle.
     fn write_block(
         &mut self,
-        block: BlockContents,
-        compressor_id_pair: (u8, &(dyn Compressor + Send + Sync)),
+        block: &[u8],
+        (ctype, compressor): (u8, &dyn Compressor),
     ) -> Result<BlockHandle> {
-        let (ctype, compressor) = compressor_id_pair;
-        let raw = block.to_vec();
-        let raw_len = raw.len();
-        let compressed = compressor.encode(raw.clone())?;
-
         // Only keep the compressed form if it shrank the block by more than 12.5% (i.e.
         // `compressed < raw - raw/8`). Otherwise store the raw bytes with the NoCompression type
         // id, avoiding bloating incompressible blocks and paying decompression cost for no
         // benefit. This applies to any compressor, falling back to the canonical NoCompression
         // id (0) the reader dispatches on.
-        let (ctype, data) = if compressed.len() < raw_len - raw_len / 8 {
-            (ctype, compressed)
-        } else {
-            (NO_COMPRESSION, raw)
+        let compressed = match ctype {
+            NO_COMPRESSION => None,
+            _ => Some(compressor.encode(block)?)
+                .filter(|compressed| compressed.len() < block.len() - block.len() / 8),
+        };
+        let (ctype, data) = match &compressed {
+            Some(compressed) => (ctype, compressed.as_slice()),
+            None => (NO_COMPRESSION, block),
         };
 
         let mut digest = crc::digest();
 
-        digest.update(&data);
+        digest.update(data);
         digest.update(&[ctype; TABLE_BLOCK_COMPRESS_LEN]);
 
-        self.dst.write_all(&data)?;
+        self.dst.write_all(data)?;
         self.dst.write_all(&[ctype; TABLE_BLOCK_COMPRESS_LEN])?;
         self.dst.write_fixedint(mask_crc(digest.finalize()))?;
 
@@ -258,7 +256,7 @@ impl<Dst: Write> TableBuilder<Dst> {
 
         let handle = self
             .file
-            .write_block(contents, block_compressor(&self.opt)?)?;
+            .write_block(&contents, block_compressor(&self.opt)?)?;
 
         let mut handle_enc = [0_u8; BlockHandle::MAX_ENCODED_LEN];
         let enc_len = handle.encode_to(&mut handle_enc);
@@ -300,7 +298,7 @@ impl<Dst: Write> TableBuilder<Dst> {
         let mut meta_ix_block = BlockBuilder::new(opt.clone());
         let filter_key = format!("filter.{}", filter_block.filter_name());
         let fblock_handle = file.write_block(
-            filter_block.finish().into(),
+            &filter_block.finish(),
             (NO_COMPRESSION, &compressor::NoneCompressor),
         )?;
 
@@ -309,10 +307,10 @@ impl<Dst: Write> TableBuilder<Dst> {
         meta_ix_block.add(filter_key.as_bytes(), &handle_enc[0..enc_len]);
 
         // write metaindex block
-        let meta_ix_handle = file.write_block(meta_ix_block.finish(), compressor_id_pair)?;
+        let meta_ix_handle = file.write_block(&meta_ix_block.finish(), compressor_id_pair)?;
 
         // write index block
-        let ix_handle = file.write_block(index_block.finish(), compressor_id_pair)?;
+        let ix_handle = file.write_block(&index_block.finish(), compressor_id_pair)?;
 
         // write footer.
         let footer = Footer::new(meta_ix_handle, ix_handle);
@@ -327,7 +325,7 @@ impl<Dst: Write> TableBuilder<Dst> {
 }
 
 /// The compression type and compressor that `opt` writes table blocks with.
-fn block_compressor(opt: &Options) -> Result<(u8, &(dyn Compressor + Send + Sync))> {
+fn block_compressor(opt: &Options) -> Result<(u8, &dyn Compressor)> {
     let id = opt.compressor.map_or(NO_COMPRESSION, NonZeroU8::get);
     Ok((id, opt.compressor_list.get(id)?))
 }

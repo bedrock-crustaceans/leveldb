@@ -5,6 +5,7 @@ use crate::table::block::Block;
 use crate::table::blockhandle::BlockHandle;
 use crate::table::filter_block::FilterBlockReader;
 use crate::table::table_builder;
+use crate::util::compressor::NO_COMPRESSION;
 use crate::util::crc;
 use crate::util::error::{err, Result, StatusCode};
 
@@ -115,6 +116,10 @@ fn read_block_contents(
             );
         }
     }
+    if compress_type == NO_COMPRESSION {
+        combined_buf.truncate(data_size);
+        return Ok(combined_buf);
+    }
     let Ok(compressor) = opt.compressor_list.get(compress_type) else {
         return err(
             StatusCode::Corruption,
@@ -125,7 +130,7 @@ fn read_block_contents(
             ),
         );
     };
-    compressor.decode(block_data_slice.to_vec())
+    compressor.decode(block_data_slice)
 }
 
 /// Verify checksum of block

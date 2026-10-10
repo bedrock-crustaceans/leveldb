@@ -19,23 +19,27 @@ pub(crate) const NO_COMPRESSION: u8 = 0;
 /// }
 ///
 /// impl Compressor for CustomCompressor {
-///     fn encode(&self, block: Vec<u8>) -> rusty_leveldb::Result<Vec<u8>> {
+///     fn encode(&self, block: &[u8]) -> rusty_leveldb::Result<Vec<u8>> {
 ///         // Do something
-///         Ok(block)
+///         Ok(block.to_vec())
 ///     }
 ///
-///     fn decode(&self, block: Vec<u8>) -> rusty_leveldb::Result<Vec<u8>> {
+///     fn decode(&self, block: &[u8]) -> rusty_leveldb::Result<Vec<u8>> {
 ///         // Do something
-///         Ok(block)
+///         Ok(block.to_vec())
 ///     }
 /// }
 /// ```
 ///
-/// See [crate::CompressorList] for usage
-pub trait Compressor {
-    fn encode(&self, block: Vec<u8>) -> crate::Result<Vec<u8>>;
+/// Compressors are shared by every thread using a database, hence `Send + Sync`. See
+/// [crate::CompressorList] for usage
+pub trait Compressor: Send + Sync {
+    /// Compresses a table block. The table keeps the result only if it is smaller than the block
+    /// by more than 1/8; otherwise the block is stored uncompressed.
+    fn encode(&self, block: &[u8]) -> crate::Result<Vec<u8>>;
 
-    fn decode(&self, block: Vec<u8>) -> crate::Result<Vec<u8>>;
+    /// Decompresses a block that `encode` produced.
+    fn decode(&self, block: &[u8]) -> crate::Result<Vec<u8>>;
 }
 
 /// The id a compressor is registered under by [`CompressorList::set`](crate::CompressorList::set)
@@ -51,12 +55,12 @@ pub trait CompressorId {
 pub struct NoneCompressor;
 
 impl Compressor for NoneCompressor {
-    fn encode(&self, block: Vec<u8>) -> crate::Result<Vec<u8>> {
-        Ok(block)
+    fn encode(&self, block: &[u8]) -> crate::Result<Vec<u8>> {
+        Ok(block.to_vec())
     }
 
-    fn decode(&self, block: Vec<u8>) -> crate::Result<Vec<u8>> {
-        Ok(block)
+    fn decode(&self, block: &[u8]) -> crate::Result<Vec<u8>> {
+        Ok(block.to_vec())
     }
 }
 
@@ -71,13 +75,13 @@ impl CompressorId for SnappyCompressor {
 }
 
 impl Compressor for SnappyCompressor {
-    fn encode(&self, block: Vec<u8>) -> crate::Result<Vec<u8>> {
-        Ok(snap::raw::Encoder::new().compress_vec(&block)?)
+    fn encode(&self, block: &[u8]) -> crate::Result<Vec<u8>> {
+        Ok(snap::raw::Encoder::new().compress_vec(block)?)
     }
 
-    fn decode(&self, block: Vec<u8>) -> crate::Result<Vec<u8>> {
+    fn decode(&self, block: &[u8]) -> crate::Result<Vec<u8>> {
         snap::raw::Decoder::new()
-            .decompress_vec(&block)
+            .decompress_vec(block)
             .map_err(|e| {
                 crate::Status::new(
                     crate::StatusCode::Corruption,
@@ -102,15 +106,15 @@ impl CompressorId for ZstdCompressor {
 
 #[cfg(feature = "zstd")]
 impl Compressor for ZstdCompressor {
-    fn encode(&self, block: Vec<u8>) -> crate::Result<Vec<u8>> {
-        zstd::bulk::compress(&block, 3)
+    fn encode(&self, block: &[u8]) -> crate::Result<Vec<u8>> {
+        zstd::bulk::compress(block, 3)
             .map_err(|e| crate::Status::new(crate::StatusCode::CompressionError, &e.to_string()))
     }
 
-    fn decode(&self, block: Vec<u8>) -> crate::Result<Vec<u8>> {
+    fn decode(&self, block: &[u8]) -> crate::Result<Vec<u8>> {
         // Use a generous capacity limit; zstd embeds the original size in the
         // frame header so the decompressor knows the exact output length.
-        zstd::bulk::decompress(&block, 128 * 1024 * 1024)
+        zstd::bulk::decompress(block, 128 * 1024 * 1024)
             .map_err(|e| crate::Status::new(crate::StatusCode::Corruption, &e.to_string()))
     }
 }
@@ -121,7 +125,7 @@ mod tests {
 
     #[test]
     fn test_snappy_decode_garbage_is_corruption() {
-        let res = SnappyCompressor.decode(vec![0xff; 11]);
+        let res = SnappyCompressor.decode(&[0xff; 11]);
         assert_eq!(
             res.err().map(|e| e.code),
             Some(crate::StatusCode::Corruption)
@@ -141,10 +145,10 @@ mod tests {
         let data = b"Hello, zstd compression in LevelDB! \
                      This is a test of the round-trip encode/decode path."
             .to_vec();
-        let encoded = compressor.encode(data.clone()).unwrap();
+        let encoded = compressor.encode(&data).unwrap();
         // Encoded output should differ from the input (it has a zstd frame header).
         assert_ne!(encoded, data);
-        let decoded = compressor.decode(encoded).unwrap();
+        let decoded = compressor.decode(&encoded).unwrap();
         assert_eq!(decoded, data);
     }
 
@@ -153,8 +157,8 @@ mod tests {
     fn test_zstd_compressor_empty_input() {
         let compressor = ZstdCompressor;
         let data = Vec::new();
-        let encoded = compressor.encode(data.clone()).unwrap();
-        let decoded = compressor.decode(encoded).unwrap();
+        let encoded = compressor.encode(&data).unwrap();
+        let decoded = compressor.decode(&encoded).unwrap();
         assert_eq!(decoded, data);
     }
 
@@ -173,8 +177,8 @@ mod tests {
         // Verify decode dispatch resolves for id 2.
         let compressor = list.get(2).unwrap();
         let data = b"test data for compressor list dispatch".to_vec();
-        let encoded = compressor.encode(data.clone()).unwrap();
-        let decoded = compressor.decode(encoded).unwrap();
+        let encoded = compressor.encode(&data).unwrap();
+        let decoded = compressor.decode(&encoded).unwrap();
         assert_eq!(decoded, data);
     }
 }
