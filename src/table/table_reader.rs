@@ -94,7 +94,11 @@ impl Table {
         let mut metaindexiter = metaix.iter();
         metaindexiter.seek(&filter_name);
 
-        if let Some((_key, val)) = current_key_val(&metaindexiter) {
+        // A table written with another filter policy has no entry for this one; the seek then
+        // lands on some other meta block, which must not be used.
+        if let Some((_key, val)) =
+            current_key_val(&metaindexiter).filter(|(key, _)| *key == filter_name)
+        {
             let fbl = BlockHandle::decode(&val);
             let filter_block_location = match fbl {
                 None => {
@@ -739,6 +743,36 @@ mod tests {
             assert!(filter_reader.key_may_match(iter.current_block_off, &k));
             assert!(!filter_reader.key_may_match(iter.current_block_off, b"somerandomkey"));
         }
+    }
+
+    // A table written with one filter policy and opened with another must not hand the other
+    // policy's filter block to the configured one. "aaa.reject-all" sorts before the bloom
+    // policy's name, so a metaindex seek for it lands on the bloom filter's entry.
+    #[test]
+    fn test_table_ignores_filter_of_other_policy() {
+        struct RejectAll;
+        impl filter::FilterPolicy for RejectAll {
+            fn name(&self) -> &'static str {
+                "aaa.reject-all"
+            }
+            fn create_filter(&self, _: &[u8], _: &[usize]) -> Vec<u8> {
+                vec![]
+            }
+            fn key_may_match(&self, _: &[u8], _: &[u8]) -> bool {
+                false
+            }
+        }
+
+        let (src, size) = build_table(build_data());
+        let mut opt = options::for_test();
+        opt.filter_policy = Arc::new(RejectAll);
+        let table = Table::new_raw(opt, share(Cache::new(128)), wrap_buffer(src), size).unwrap();
+
+        assert!(table.filters.is_none());
+        assert_eq!(
+            table.get(b"abc").unwrap(),
+            Some((b"abc".to_vec(), b"def".to_vec()))
+        );
     }
 
     #[test]
