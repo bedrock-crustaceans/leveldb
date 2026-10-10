@@ -206,8 +206,19 @@ impl Env for PosixDiskEnv {
         Ok(Vec::from_iter(filenames))
     }
     fn size_of(&self, p: &Path) -> Result<usize> {
-        let meta = fs::metadata(p).map_err(|e| map_err_with_name("size_of", p, e))?;
-        Ok(meta.len() as usize)
+        let len = fs::metadata(p)
+            .map_err(|e| map_err_with_name("size_of", p, e))?
+            .len();
+        usize::try_from(len).map_err(|_| {
+            Status::new(
+                StatusCode::NotSupported,
+                &format!(
+                    "size_of: {} bytes do not fit in usize: {}",
+                    len,
+                    p.display()
+                ),
+            )
+        })
     }
 
     fn delete(&self, p: &Path) -> Result<()> {

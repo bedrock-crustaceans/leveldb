@@ -130,7 +130,7 @@ struct CountingFile {
 }
 
 impl RandomAccess for CountingFile {
-    fn read_at(&self, off: usize, dst: &mut [u8]) -> Result<usize> {
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<usize> {
         self.faults.random_reads.fetch_add(1, Ordering::SeqCst);
         self.inner.read_at(off, dst)
     }

@@ -40,7 +40,7 @@ struct GatedFile {
 }
 
 impl RandomAccess for GatedFile {
-    fn read_at(&self, off: usize, dst: &mut [u8]) -> Result<usize> {
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<usize> {
         if thread::current().name() == Some(SLOW_THREAD) {
             self.gate.entered.store(true, Ordering::SeqCst);
             while !self.gate.release.load(Ordering::SeqCst) {

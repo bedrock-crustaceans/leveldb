@@ -27,7 +27,7 @@ fn read_footer(f: &dyn RandomAccess, size: usize) -> Result<Footer> {
         );
     }
     let mut buf = vec![0; footer_len];
-    if f.read_at(size - footer_len, &mut buf)? != footer_len {
+    if f.read_at((size - footer_len) as u64, &mut buf)? != footer_len {
         return err(error::StatusCode::Corruption, "truncated table footer");
     }
     match Footer::decode(&buf) {

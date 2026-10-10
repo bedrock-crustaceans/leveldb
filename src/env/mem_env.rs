@@ -17,18 +17,14 @@ use parking_lot::Mutex;
 pub type BufferBackedFile = Vec<u8>;
 
 impl RandomAccess for BufferBackedFile {
-    fn read_at(&self, off: usize, dst: &mut [u8]) -> Result<usize> {
-        if off > self.len() {
-            return Ok(0);
-        }
-        let remaining = self.len() - off;
-        let to_read = if dst.len() > remaining {
-            remaining
-        } else {
-            dst.len()
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<usize> {
+        let src = match usize::try_from(off) {
+            Ok(off) if off < self.len() => &self[off..],
+            _ => return Ok(0),
         };
-        dst[0..to_read].copy_from_slice(&self[off..off + to_read]);
-        Ok(to_read)
+        let n = dst.len().min(src.len());
+        dst[..n].copy_from_slice(&src[..n]);
+        Ok(n)
     }
 }
 
@@ -98,7 +94,7 @@ impl WritableFile for MemFileWriter {
 }
 
 impl RandomAccess for MemFile {
-    fn read_at(&self, off: usize, dst: &mut [u8]) -> Result<usize> {
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<usize> {
         let guard = self.0.lock();
         let buf: &BufferBackedFile = guard.deref();
         buf.read_at(off, dst)

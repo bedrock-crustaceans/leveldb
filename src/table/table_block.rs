@@ -86,7 +86,7 @@ fn read_block_contents(
     let total_read_size = total_read_size as usize;
 
     let mut combined_buf = vec![0; total_read_size];
-    let bytes_read = f.read_at(location.offset() as usize, &mut combined_buf)?;
+    let bytes_read = f.read_at(location.offset(), &mut combined_buf)?;
 
     if bytes_read != total_read_size {
         return err(

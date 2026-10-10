@@ -9,28 +9,50 @@ pub(crate) mod env_common;
 pub(crate) mod mem_env;
 
 use std::fs::File;
-use std::io::prelude::*;
+use std::io::{self, prelude::*};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 
+/// A file that can be read at arbitrary offsets through a shared reference.
 pub trait RandomAccess {
-    fn read_at(&self, off: usize, dst: &mut [u8]) -> Result<usize>;
+    /// Reads bytes starting at offset `off` into `dst` and returns how many were read.
+    ///
+    /// Unlike `pread(2)`, a short read means end of file: an implementation returns fewer than
+    /// `dst.len()` bytes only when the file ends before `off + dst.len()`, and `Ok(0)` when `off`
+    /// is at or past the end. Callers treat a short read as a truncated file.
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<usize>;
 }
 
-#[cfg(unix)]
-impl RandomAccess for File {
-    fn read_at(&self, off: usize, dst: &mut [u8]) -> Result<usize> {
-        Ok((self as &dyn FileExt).read_at(dst, off as u64)?)
+/// Calls `pread` until `dst` is full or it returns 0 (end of file), retrying reads interrupted by
+/// a signal, and returns the number of bytes read.
+fn read_fully_at(
+    dst: &mut [u8],
+    off: u64,
+    mut pread: impl FnMut(&mut [u8], u64) -> io::Result<usize>,
+) -> io::Result<usize> {
+    let mut done = 0;
+    while done < dst.len() {
+        match pread(&mut dst[done..], off + done as u64) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
     }
+    Ok(done)
 }
 
-#[cfg(windows)]
+#[cfg(any(unix, windows))]
 impl RandomAccess for File {
-    fn read_at(&self, off: usize, dst: &mut [u8]) -> Result<usize> {
-        Ok((self as &dyn FileExt).seek_read(dst, off as u64)?)
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<usize> {
+        #[cfg(unix)]
+        let pread = |buf: &mut [u8], off| FileExt::read_at(self, buf, off);
+        #[cfg(windows)]
+        let pread = |buf: &mut [u8], off| FileExt::seek_read(self, buf, off);
+        Ok(read_fully_at(dst, off, pread)?)
     }
 }
 
@@ -80,6 +102,7 @@ pub trait Env {
 
     fn exists(&self, _: &Path) -> Result<bool>;
     fn children(&self, _: &Path) -> Result<Vec<PathBuf>>;
+    /// The size of the file in bytes. Fails if it does not fit in a `usize`.
     fn size_of(&self, _: &Path) -> Result<usize>;
 
     fn delete(&self, _: &Path) -> Result<()>;
@@ -133,5 +156,124 @@ pub fn path_to_str(p: &Path) -> Result<&str> {
             StatusCode::InvalidArgument,
             &format!("path is not valid UTF-8: {}", p.display()),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{in_memory, MemEnv, DB};
+    use std::sync::Arc;
+
+    /// Like `pread(2)`, returns at most 7 bytes per call, and fails the first call with
+    /// `Interrupted`.
+    fn short_pread(src: &dyn RandomAccess) -> impl FnMut(&mut [u8], u64) -> io::Result<usize> + '_ {
+        let mut interrupted = false;
+        move |buf, off| {
+            if !std::mem::replace(&mut interrupted, true) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let n = buf.len().min(7);
+            src.read_at(off, &mut buf[..n])
+                .map_err(|s| io::Error::other(s.to_string()))
+        }
+    }
+
+    #[test]
+    fn test_read_fully_at_fills_buffer_until_eof() {
+        let src: Vec<u8> = (0..100).collect();
+        let mut dst = [0u8; 50];
+
+        let n = read_fully_at(&mut dst, 10, short_pread(&src)).unwrap();
+        assert_eq!(n, 50);
+        assert_eq!(&dst[..], &src[10..60]);
+
+        let n = read_fully_at(&mut dst, 80, short_pread(&src)).unwrap();
+        assert_eq!(n, 20);
+        assert_eq!(&dst[..20], &src[80..]);
+
+        assert_eq!(read_fully_at(&mut dst, 100, short_pread(&src)).unwrap(), 0);
+    }
+
+    /// A file whose underlying reads are short, as `pread` may be, read through the same loop as
+    /// the disk Env's files.
+    struct ShortReadFile(Box<dyn RandomAccess + Send + Sync>);
+
+    impl RandomAccess for ShortReadFile {
+        fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<usize> {
+            Ok(read_fully_at(dst, off, short_pread(&*self.0))?)
+        }
+    }
+
+    struct ShortReadEnv(MemEnv);
+
+    impl Env for ShortReadEnv {
+        fn open_sequential_file(&self, p: &Path) -> Result<Box<dyn Read + Send>> {
+            self.0.open_sequential_file(p)
+        }
+        fn open_random_access_file(&self, p: &Path) -> Result<Box<dyn RandomAccess + Send + Sync>> {
+            Ok(Box::new(ShortReadFile(self.0.open_random_access_file(p)?)))
+        }
+        fn open_writable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
+            self.0.open_writable_file(p)
+        }
+        fn open_appendable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
+            self.0.open_appendable_file(p)
+        }
+        fn exists(&self, p: &Path) -> Result<bool> {
+            self.0.exists(p)
+        }
+        fn children(&self, p: &Path) -> Result<Vec<PathBuf>> {
+            self.0.children(p)
+        }
+        fn size_of(&self, p: &Path) -> Result<usize> {
+            self.0.size_of(p)
+        }
+        fn delete(&self, p: &Path) -> Result<()> {
+            self.0.delete(p)
+        }
+        fn mkdir(&self, p: &Path) -> Result<()> {
+            self.0.mkdir(p)
+        }
+        fn rmdir(&self, p: &Path) -> Result<()> {
+            self.0.rmdir(p)
+        }
+        fn rename(&self, a: &Path, b: &Path) -> Result<()> {
+            self.0.rename(a, b)
+        }
+        fn sync_directory(&self, p: &Path) -> Result<()> {
+            self.0.sync_directory(p)
+        }
+        fn lock(&self, p: &Path) -> Result<FileLock> {
+            self.0.lock(p)
+        }
+        fn unlock(&self, l: FileLock) -> Result<()> {
+            self.0.unlock(l)
+        }
+        fn new_logger(&self, p: &Path) -> Result<Logger> {
+            self.0.new_logger(p)
+        }
+        fn micros(&self) -> u64 {
+            self.0.micros()
+        }
+        fn sleep_for(&self, micros: u32) {
+            self.0.sleep_for(micros)
+        }
+    }
+
+    // Short reads used to surface as "Corruption: truncated table footer".
+    #[test]
+    fn test_db_reads_tables_through_short_preads() {
+        let mut opt = in_memory();
+        opt.env = Arc::new(ShortReadEnv(MemEnv::new()));
+        let db = DB::open("short-reads", opt).unwrap();
+        for i in 0..200 {
+            db.put(format!("k{i:04}").as_bytes(), &[b'v'; 100]).unwrap();
+        }
+        db.flush().unwrap();
+
+        let mut v = Vec::new();
+        assert!(db.get_into(b"k0001", &mut v).unwrap());
+        assert_eq!(v, [b'v'; 100]);
     }
 }
