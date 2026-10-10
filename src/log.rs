@@ -10,7 +10,6 @@ use crate::util::error::{Result, Status, StatusCode};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use integer_encoding::FixedInt;
-use integer_encoding::FixedIntWriter;
 
 const BLOCK_SIZE: usize = 32 * 1024;
 const HEADER_SIZE: usize = 4 + 2 + 1;
@@ -125,12 +124,14 @@ impl<W: Write> LogWriter<W> {
 
         let chksum = mask_crc(digest.finalize());
 
-        let mut s = 0;
-        s += self.dst.write(&chksum.encode_fixed_vec())?;
-        s += self.dst.write_fixedint(len as u16)?;
-        s += self.dst.write(&[t as u8])?;
-        s += self.dst.write(&data[0..len])?;
+        let mut header = [0u8; HEADER_SIZE];
+        chksum.encode_fixed(&mut header[0..4]);
+        (len as u16).encode_fixed(&mut header[4..6]);
+        header[6] = t as u8;
+        self.dst.write_all(&header)?;
+        self.dst.write_all(&data[0..len])?;
 
+        let s = HEADER_SIZE + len;
         self.current_block_offset += s;
         Ok(s)
     }
@@ -637,6 +638,36 @@ mod tests {
             }
         }
         assert_eq!(old, dst);
+    }
+
+    /// `Write::write` may legally accept fewer bytes than offered (e.g. when the disk is filling
+    /// up); every record must still be written in full.
+    #[test]
+    fn test_writer_completes_short_writes() {
+        struct ShortWriter(Vec<u8>);
+        impl Write for ShortWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(3);
+                self.0.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let records = [
+            vec![b'a'; 10],
+            vec![b'b'; BLOCK_SIZE + 100],
+            // Ends 3 bytes short of a block boundary, so the next record pads the block.
+            vec![b'c'; BLOCK_SIZE - 141],
+            vec![b'd'; 5],
+        ];
+        let mut lw = LogWriter::new(ShortWriter(Vec::new()));
+        for r in &records {
+            lw.add_record(r).unwrap();
+        }
+        assert_eq!(read_all(&lw.dst.0, BLOCK_SIZE, 10), records);
     }
 
     #[test]
