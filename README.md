@@ -59,3 +59,17 @@ Some of the goals of this implementation are
   the original implementation).
 * Coming close-ish to the original implementation; clarifying the translation of
   typical C++ constructs to Rust, and doing a better job at helping understand the internals.
+
+## Building and testing
+
+```sh
+cargo test                       # library, integration tests and doctests
+cargo test --features asyncdb-tokio   # one of asyncdb-tokio / asyncdb-async-std / asyncdb-agnostic
+cargo clippy --workspace --all-targets  # clippy pedantic is enabled in Cargo.toml
+cargo build --workspace --all-targets   # every example and bench except the two below
+cargo build --manifest-path examples/asyncdb-tokio/Cargo.toml
+cargo build --manifest-path examples/asyncdb-async-std/Cargo.toml
+```
+
+The two async examples live outside the workspace because they enable mutually exclusive
+backends of the library.
