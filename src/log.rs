@@ -7,7 +7,7 @@ use crate::env::WritableFile;
 use crate::util::crc;
 use crate::util::error::Result;
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use integer_encoding::FixedInt;
 use integer_encoding::FixedIntWriter;
@@ -343,7 +343,7 @@ impl<R: Read> LogReader<R> {
         // current block. If it doesn't, the length field is corrupt; drop it
         // and resync.
         if length > self.blocksize - self.blk_off {
-            self.resync_to_next_block();
+            self.resync_to_next_block()?;
             return Ok(PhysicalRecord::BadRecord);
         }
 
@@ -367,7 +367,7 @@ impl<R: Read> LogReader<R> {
             // Drop the rest of the block: the length itself may be corrupt, so
             // we can't trust the next header within this block.
             dst.resize(*dst_offset, 0);
-            self.resync_to_next_block();
+            self.resync_to_next_block()?;
             return Ok(PhysicalRecord::BadRecord);
         }
 
@@ -393,7 +393,7 @@ impl<R: Read> LogReader<R> {
             // Unknown record type: report corruption and resync instead of
             // looping forever.
             dst.resize(*dst_offset, 0);
-            self.resync_to_next_block();
+            self.resync_to_next_block()?;
             Ok(PhysicalRecord::BadRecord)
         }
     }
@@ -402,17 +402,14 @@ impl<R: Read> LogReader<R> {
     /// reading and dropping it, so the next read starts at a fresh block
     /// boundary. This guarantees forward progress after a bad record: we always
     /// advance to a strictly later block (or hit EOF), so the resync loop can't
-    /// spin. Best-effort: a read error while draining just leaves us at EOF.
-    fn resync_to_next_block(&mut self) {
-        let remaining = self.blocksize - self.blk_off;
-        if remaining > 0 {
-            let mut sink = vec![0; remaining];
-            // Ignore the result: if the drain fails or short-reads, the next
-            // header read will see EOF and terminate.
-            let n = self.src.read(&mut sink).unwrap_or(0);
-            self.offset_in_file += n;
-        }
+    /// spin. Returns the number of bytes discarded, which is less than the
+    /// remainder of the block only at EOF.
+    fn resync_to_next_block(&mut self) -> Result<usize> {
+        let remaining = (self.blocksize - self.blk_off) as u64;
+        let n = io::copy(&mut (&mut self.src).take(remaining), &mut io::sink())? as usize;
+        self.offset_in_file += n;
         self.blk_off = 0;
+        Ok(n)
     }
 
     /// read_header fills head_scratch with a full HEADER_SIZE header. Returns
@@ -654,6 +651,76 @@ mod tests {
             }
         }
         panic!("reader did not terminate within {} iterations", max_iters);
+    }
+
+    /// A source that returns at most `max_read` bytes per read. If `fail_at_end` is set, the
+    /// first read after `data` is exhausted fails; reads after that return EOF.
+    struct ShortReads<'a> {
+        data: &'a [u8],
+        max_read: usize,
+        fail_at_end: bool,
+    }
+
+    impl Read for ShortReads<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.data.is_empty() && self.fail_at_end {
+                self.fail_at_end = false;
+                return Err(std::io::Error::other("read error"));
+            }
+            let n = buf.len().min(self.max_read).min(self.data.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+
+    /// Builds a log whose first record is corrupt, followed by a record in the same block, a
+    /// record spilling 5 bytes into the second block, and a final intact record.
+    fn log_with_corrupt_first_block() -> Vec<u8> {
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(b"corrupt").unwrap();
+        lw.add_record(b"same-block").unwrap();
+        let spill = BLOCK_SIZE - lw.current_block_offset - HEADER_SIZE + 5;
+        lw.add_record(&big_string(b"p", spill)).unwrap();
+        lw.add_record(b"survivor").unwrap();
+        let mut buf = lw.dst;
+        buf[0] ^= 0xff;
+        buf
+    }
+
+    #[test]
+    fn test_reader_resyncs_across_short_reads() {
+        let buf = log_with_corrupt_first_block();
+        let mut lr = LogReader::new(
+            ShortReads {
+                data: &buf,
+                max_read: 100,
+                fail_at_end: false,
+            },
+            true,
+        );
+        let mut dst = vec![];
+        let mut got = vec![];
+        while lr.read(&mut dst).unwrap() != 0 {
+            got.push(dst.clone());
+            assert!(got.len() < 10, "reader did not terminate");
+        }
+        assert_eq!(got, vec![b"survivor".to_vec()]);
+    }
+
+    #[test]
+    fn test_reader_resync_propagates_read_error() {
+        let buf = log_with_corrupt_first_block();
+        let mut lr = LogReader::new(
+            ShortReads {
+                // Fail while discarding the rest of the block after the corrupt first record.
+                data: &buf[..HEADER_SIZE + b"corrupt".len()],
+                max_read: BLOCK_SIZE,
+                fail_at_end: true,
+            },
+            true,
+        );
+        assert!(lr.read(&mut vec![]).is_err());
     }
 
     #[test]
