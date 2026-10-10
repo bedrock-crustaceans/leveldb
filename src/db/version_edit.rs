@@ -4,7 +4,7 @@ use crate::util::types::{FileNum, Level, NewFile, SequenceNumber};
 
 use integer_encoding::{VarInt, VarIntReader, VarIntWriter};
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::io::Write;
 
 #[derive(PartialEq, Debug, Clone)]
@@ -88,7 +88,8 @@ pub struct VersionEdit {
     pub last_seq: Option<SequenceNumber>,
 
     pub compaction_ptrs: Vec<CompactionPointer>,
-    pub deleted: HashSet<(Level, FileNum)>,
+    /// Ordered, so that the deleted files are encoded in a deterministic order, as in LevelDB.
+    pub deleted: BTreeSet<(Level, FileNum)>,
     pub new_files: Vec<(Level, NewFile)>,
 }
 
@@ -101,7 +102,7 @@ impl VersionEdit {
             next_file_number: None,
             last_seq: None,
             compaction_ptrs: Vec::with_capacity(8),
-            deleted: HashSet::with_capacity(8),
+            deleted: BTreeSet::new(),
             new_files: Vec::with_capacity(8),
         }
     }
@@ -359,11 +360,7 @@ mod tests {
         assert!(decoded.deleted.contains(&(Level::of(1), 132)));
     }
 
-    // `deleted` is a `HashSet` with randomized iteration order, so re-encoding a decoded
-    // `VersionEdit` is not guaranteed to reproduce the original byte sequence even though the
-    // decoded content is equivalent. Asserting structural/semantic equality (rather than a raw
-    // byte comparison) is therefore both correct and a strictly stronger check, since MANIFEST
-    // correctness only depends on the set of edits, not their serialized byte order.
+    // Compares the decoded content field by field, so that a mismatch names the field.
     fn assert_version_edit_matches(edit: &VersionEdit, decoded: &VersionEdit) {
         assert_eq!(decoded.comparator, edit.comparator);
         assert_eq!(decoded.log_number, edit.log_number);
@@ -437,6 +434,9 @@ mod tests {
         ve.set_next_file(300);
         ve.set_last_seq(1 << 40);
         ve.set_compact_pointer(Level::of(2), LookupKey::new(b"ptr", 99).internal_key());
+        ve.delete_file(Level::of(3), 150);
+        ve.delete_file(Level::ZERO, 300);
+        ve.delete_file(Level::ZERO, 12);
         ve.add_file(
             Level::ZERO,
             NewFile {
@@ -468,6 +468,10 @@ mod tests {
             4, 128, 128, 128, 128, 128, 32,
             // Compaction pointer at level 2.
             5, 2, 11, 112, 116, 114, 1, 99, 0, 0, 0, 0, 0, 0,
+            // Deleted files, ordered by level, then number.
+            6, 0, 12,
+            6, 0, 172, 2,
+            6, 3, 150, 1,
             // New file 21 at level 0.
             7, 0, 21, 128, 32,
             9, 97, 1, 5, 0, 0, 0, 0, 0, 0,
