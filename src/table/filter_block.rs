@@ -10,9 +10,8 @@ const FILTER_BASE: u32 = 1 << FILTER_BASE_LOG2; // 2 KiB
 
 /// For a given byte offset, returns the index of the filter that includes the key at that offset.
 #[inline]
-fn get_filter_index(offset: usize, base_lg2: u32) -> u32 {
-    // divide by 2048
-    (offset >> base_lg2 as usize) as u32
+fn get_filter_index(offset: u64, base_lg2: u32) -> u64 {
+    offset >> base_lg2
 }
 
 /// A Filter Block is built like this:
@@ -60,10 +59,10 @@ impl FilterBlockBuilder {
     }
 
     pub fn start_block(&mut self, offset: usize) {
-        let filter_ix = get_filter_index(offset, FILTER_BASE_LOG2);
-        assert!(filter_ix >= self.filter_offsets.len() as u32);
+        let filter_ix = get_filter_index(offset as u64, FILTER_BASE_LOG2);
+        assert!(filter_ix >= self.filter_offsets.len() as u64);
 
-        while filter_ix > self.filter_offsets.len() as u32 {
+        while filter_ix > self.filter_offsets.len() as u64 {
             self.generate_filter();
         }
     }
@@ -153,7 +152,7 @@ impl FilterBlockReader {
 
         // The offset array must start within the data region (before its own footer), and block
         // offsets must be shiftable by the base.
-        if last_word > n - 5 || fbase >= usize::BITS {
+        if last_word > n - 5 || fbase >= u64::BITS {
             return FilterBlockReader {
                 policy: pol,
                 block: data,
@@ -191,13 +190,15 @@ impl FilterBlockReader {
     /// Any corruption or inconsistency is treated conservatively as "may match" (true): the caller
     /// then reads the data block and compares the key. A bloom filter may only return false when it
     /// is certain the key is absent, so degrading to true on uncertainty is always correct.
-    pub fn key_may_match(&self, blk_offset: usize, key: &[u8]) -> bool {
+    pub fn key_may_match(&self, blk_offset: u64, key: &[u8]) -> bool {
         if self.num == 0 {
             return true;
         }
 
         let index = get_filter_index(blk_offset, self.filter_base_lg2);
-        if index < self.num {
+        if index < u64::from(self.num) {
+            // index < num, so it fits in a u32.
+            let index = index as u32;
             let filter_begin = self.offset_of(index);
             let filter_end = self.offset_of(index + 1);
 
@@ -227,6 +228,8 @@ mod tests {
     fn test_filter_index() {
         assert_eq!(get_filter_index(3777, FILTER_BASE_LOG2), 1);
         assert_eq!(get_filter_index(10000, FILTER_BASE_LOG2), 4);
+        // Offsets of 8 TiB and more have filter indices past u32::MAX.
+        assert_eq!(get_filter_index(1 << 45, FILTER_BASE_LOG2), 1 << 34);
     }
 
     fn get_keys() -> Vec<&'static [u8]> {
@@ -275,7 +278,7 @@ mod tests {
         let reader = FilterBlockReader::new_owned(Arc::new(BloomPolicy::new(32)), result);
 
         assert_eq!(
-            reader.offset_of(get_filter_index(5121, FILTER_BASE_LOG2)),
+            reader.offset_of(get_filter_index(5121, FILTER_BASE_LOG2) as u32),
             17
         ); // third block in third filter
 
@@ -474,8 +477,11 @@ mod tests {
         assert!(n > 0);
 
         // Pick an offset whose index lands well beyond `num`.
-        let huge_offset = ((n as usize) + 100) << FILTER_BASE_LOG2;
-        assert!(get_filter_index(huge_offset, FILTER_BASE_LOG2) >= n);
+        let huge_offset = (u64::from(n) + 100) << FILTER_BASE_LOG2;
+        assert!(get_filter_index(huge_offset, FILTER_BASE_LOG2) >= u64::from(n));
+        // An index that truncates to one below `num` as a u32 must not select that filter.
+        let wrapping_offset = ((1 << 32) + 1) << FILTER_BASE_LOG2;
+        assert!(reader.key_may_match(wrapping_offset, b"somerandomkey"));
         // Both known and unknown keys must come back as "may match" (no false negatives, no panic).
         assert!(reader.key_may_match(huge_offset, b"abcd"));
         assert!(reader.key_may_match(huge_offset, b"somerandomkey"));
@@ -497,7 +503,7 @@ mod proptests {
         fn filter_block_arbitrary_bytes_no_panic(
             data in proptest::collection::vec(any::<u8>(), 0..512),
             key in proptest::collection::vec(any::<u8>(), 0..64),
-            blk_offset in 0usize..100_000,
+            blk_offset in 0u64..100_000,
         ) {
             let reader = FilterBlockReader::new_owned(
                 Arc::new(BloomPolicy::new(10)),

@@ -53,6 +53,21 @@ pub struct TableReadOptions {
 /// cache and their offset in the table file.
 pub type BlockCache = Cache<(CacheId, u64), Block>;
 
+/// What `Table::read_filter_block` found.
+///
+/// A filter only lets reads skip data blocks, so, as in LevelDB's `Table::ReadMeta`, a table whose
+/// filter cannot be read is used without one instead of failing. The metaindex and filter blocks'
+/// checksums are still verified (per `verify_checksums`), so a corrupt filter cannot hide existing
+/// keys.
+enum FilterLoad {
+    /// There is no filter policy, or the table has no filter block for it.
+    Absent,
+    Loaded(FilterBlockReader),
+    /// The metaindex block, or the filter block it points to, cannot be read or parsed. The status
+    /// names the block.
+    Unreadable(Status),
+}
+
 /// A table reader. It is shared (`Arc`) by the table cache and by every iterator over it.
 pub struct Table {
     file: Arc<dyn RandomAccess + Send + Sync>,
@@ -85,23 +100,17 @@ impl Table {
             &footer.index,
             size,
         )?;
-        let metaindex = table_block::read_block_contents(
-            compressors,
-            verify,
-            &*file,
-            &footer.meta_index,
-            size,
-        )?;
-        // The metaindex block's keys are raw strings ("filter.<name>"), NOT internal keys, and
-        // must always be compared bytewise regardless of the table's comparator. Reading it with
-        // the table's InternalKeyCmp would strip the last 8 bytes as a fake tag and feed the rest
-        // to the user comparator -- harmlessly wrong with DefaultCmp, but corrupting/panicking
-        // with a custom comparator.
-        //
-        // As in LevelDB, a metaindex block that cannot be parsed only costs the filter.
-        let filter_block_reader = Block::new(Arc::new(DefaultCmp), Arc::new(metaindex))
-            .ok()
-            .and_then(|metaindex| Table::read_filter_block(&metaindex, &*file, size, &opt));
+        let filter_block_reader =
+            match Table::read_filter_block(&footer.meta_index, &*file, size, &opt) {
+                FilterLoad::Absent => None,
+                FilterLoad::Loaded(reader) => Some(reader),
+                FilterLoad::Unreadable(e) => {
+                    if let Some(log) = &opt.log {
+                        log.log(&format!("Ignoring the table's filter: {}", e));
+                    }
+                    None
+                }
+            };
         let cache_id = block_cache.new_id();
 
         Ok(Arc::new(Table {
@@ -117,48 +126,65 @@ impl Table {
     }
 
     /// Reads the filter block of the configured filter policy, if there is one and the table has a
-    /// filter block for it.
-    ///
-    /// A filter only lets reads skip data blocks, so, as in LevelDB, a filter block that cannot be
-    /// read is logged and ignored instead of failing the whole table. Its checksum is still
-    /// verified (per `verify_checksums`), so a corrupt filter cannot hide existing keys.
+    /// filter block for it. The metaindex block at `meta_index` is only read if there is a policy.
     fn read_filter_block(
-        metaix: &Block,
+        meta_index: &BlockHandle,
         file: &dyn RandomAccess,
         file_size: usize,
         options: &Options,
-    ) -> Option<FilterBlockReader> {
-        let policy = options.filter_policy.as_ref()?;
+    ) -> FilterLoad {
+        let Some(policy) = &options.filter_policy else {
+            return FilterLoad::Absent;
+        };
+        let (compressors, verify) = (&options.compressor_list, options.verify_checksums);
+        // The metaindex block's keys are raw strings ("filter.<name>"), NOT internal keys, and
+        // must always be compared bytewise regardless of the table's comparator. Reading it with
+        // the table's InternalKeyCmp would strip the last 8 bytes as a fake tag and feed the rest
+        // to the user comparator -- harmlessly wrong with DefaultCmp, but corrupting/panicking
+        // with a custom comparator.
+        let metaindex = match table_block::read_table_block(
+            Arc::new(DefaultCmp),
+            compressors,
+            verify,
+            file,
+            meta_index,
+            file_size,
+        ) {
+            Ok(metaindex) => metaindex,
+            Err(e) => return FilterLoad::Unreadable(e.annotate("metaindex block")),
+        };
         let filter_name = format!("filter.{}", policy.name()).into_bytes();
 
-        let mut metaindexiter = metaix.iter();
+        let mut metaindexiter = metaindex.iter();
         metaindexiter.seek(&filter_name);
 
         // A table written with another filter policy has no entry for this one; the seek then
         // lands on some other meta block, which must not be used.
-        let (_, val) = current_key_val(&metaindexiter).filter(|(key, _)| *key == filter_name)?;
-        let reader = match BlockHandle::decode(&val) {
-            Some((location, _)) if location.size() == 0 => return None,
-            Some((location, _)) => table_block::read_filter_block(
-                &options.compressor_list,
-                options.verify_checksums,
+        let Some((_, val)) = current_key_val(&metaindexiter).filter(|(key, _)| *key == filter_name)
+        else {
+            return match metaindexiter.status() {
+                Ok(()) => FilterLoad::Absent,
+                Err(e) => FilterLoad::Unreadable(e.annotate("metaindex block")),
+            };
+        };
+        match BlockHandle::decode(&val) {
+            Some((location, _)) if location.size() == 0 => FilterLoad::Absent,
+            Some((location, _)) => match table_block::read_filter_block(
+                compressors,
+                verify,
                 policy.clone(),
                 file,
                 &location,
                 file_size,
-            ),
-            None => err(
+            ) {
+                Ok(reader) => FilterLoad::Loaded(reader),
+                Err(e) => FilterLoad::Unreadable(e.annotate("filter block")),
+            },
+            None => FilterLoad::Unreadable(Status::new(
                 error::StatusCode::Corruption,
-                "couldn't decode the filter block handle",
-            ),
-        };
-        reader
-            .map_err(|e| {
-                if let Some(log) = &options.log {
-                    log.log(&format!("Ignoring unreadable filter block: {}", e));
-                }
-            })
-            .ok()
+                "metaindex block: couldn't decode the filter block handle",
+            )),
+        }
     }
 
     /// Creates a new table reader operating on internal keys (i.e., InternalKey). This means that
@@ -304,9 +330,8 @@ impl Table {
         // found correct block.
 
         // Check bloom (or whatever) filter
-        // An offset past `usize::MAX` can't be in this file; `read_block` below reports it.
-        if let (Some(filters), Ok(offset)) = (&self.filters, usize::try_from(handle.offset())) {
-            if !filters.key_may_match(offset, key) {
+        if let Some(filters) = &self.filters {
+            if !filters.key_may_match(handle.offset(), key) {
                 return Ok(None);
             }
         }
@@ -938,8 +963,8 @@ mod tests {
         let filter_reader = table.filters.clone().unwrap();
         let mut iter = table.iter();
         while let Some((k, _)) = iter.next() {
-            assert!(filter_reader.key_may_match(iter.current_block_off, &k));
-            assert!(!filter_reader.key_may_match(iter.current_block_off, b"somerandomkey"));
+            assert!(filter_reader.key_may_match(iter.current_block_off as u64, &k));
+            assert!(!filter_reader.key_may_match(iter.current_block_off as u64, b"somerandomkey"));
         }
     }
 
@@ -1238,6 +1263,62 @@ mod tests {
         assert!(next_entry(&table, b"abc").is_err());
     }
 
+    /// Without a filter policy the metaindex block is not read, as in LevelDB, so a damaged one
+    /// cannot fail the open; with a policy it only costs the table its filter.
+    #[test]
+    fn test_table_with_unreadable_metaindex() {
+        let (mut src, size) = build_table(build_data());
+        let meta = read_footer(&src, size).unwrap().meta_index;
+        src[meta.offset() as usize] ^= 0x01;
+
+        for filter_policy in [None, options::for_test().filter_policy] {
+            let opt = Options {
+                filter_policy,
+                ..options::for_test()
+            };
+            assert!(opt.verify_checksums);
+            let table = Table::new_raw(
+                opt,
+                Arc::new(Cache::new(128)),
+                wrap_buffer(src.clone()),
+                size,
+            )
+            .unwrap();
+            assert!(table.filters.is_none());
+            for (k, v) in build_data() {
+                let got = next_entry(&table, k.as_bytes()).unwrap();
+                assert_eq!(got, Some((k.as_bytes().to_vec(), v.as_bytes().to_vec())));
+            }
+        }
+    }
+
+    /// As in LevelDB, a metaindex block that cannot be parsed only costs the table its filter.
+    #[test]
+    fn test_table_with_unparsable_metaindex_has_no_filter() {
+        let mut opt = options::for_test();
+        opt.compressor = None;
+        opt.verify_checksums = false;
+        let mut src = Vec::new();
+        {
+            let mut b = TableBuilder::new_raw(opt.clone(), &mut src);
+            for (k, v) in build_data() {
+                b.add(k.as_bytes(), v.as_bytes()).unwrap();
+            }
+            b.finish().unwrap();
+        }
+        let size = src.len();
+        let meta = read_footer(&src, size).unwrap().meta_index;
+        let count_off = (meta.offset() + meta.size()) as usize - 4;
+        src[count_off..count_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        let table = Table::new_raw(opt, Arc::new(Cache::new(128)), wrap_buffer(src), size).unwrap();
+        assert!(table.filters.is_none());
+        for (k, v) in build_data() {
+            let got = next_entry(&table, k.as_bytes()).unwrap();
+            assert_eq!(got, Some((k.as_bytes().to_vec(), v.as_bytes().to_vec())));
+        }
+    }
+
     /// A data block whose restart array is corrupt fails to read, and never enters the cache.
     #[test]
     fn test_table_rejects_block_with_bad_restarts() {
@@ -1332,8 +1413,8 @@ mod tests {
             let lk = LookupKey::new(&k, 123);
             let userkey = lk.user_key();
 
-            assert!(filter_reader.key_may_match(iter.current_block_off, userkey));
-            assert!(!filter_reader.key_may_match(iter.current_block_off, b"somerandomkey"));
+            assert!(filter_reader.key_may_match(iter.current_block_off as u64, userkey));
+            assert!(!filter_reader.key_may_match(iter.current_block_off as u64, b"somerandomkey"));
         }
     }
 
