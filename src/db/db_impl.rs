@@ -6,7 +6,7 @@
 use crate::db::db_iter::DBIterator;
 use crate::util::cache::Cache;
 
-use crate::db::infolog::Logger;
+use crate::db::infolog::{log, Logger};
 use crate::db::memtable::MemTable;
 use crate::db::snapshot::{Snapshot, SnapshotList};
 use crate::db::table_cache::{sst_table_file_name, table_file_name, TableCache};
@@ -664,7 +664,7 @@ impl DBInner {
         let mut opt = sanitize_options(opt);
         if opt.log.is_none() {
             let log = open_info_log(opt.env.as_ref(), &path);
-            opt.log = Some(share(log));
+            opt.log = Some(log);
         }
 
         // The block cache capacity is a BYTE budget; pass it through directly. Blocks are charged
@@ -3474,9 +3474,9 @@ fn open_info_log<E: Env + ?Sized, P: AsRef<Path>>(env: &E, db: P) -> Logger {
         }
     }
     if let Ok(w) = env.open_writable_file(Path::new(&logfilename)) {
-        Logger(w)
+        Logger::new(w)
     } else {
-        Logger(Box::new(io::sink()))
+        Logger::new(io::sink())
     }
 }
 
@@ -3555,7 +3555,7 @@ mod tests {
         let e = MemEnv::new();
         let first_log_size;
         {
-            let l = Some(share(open_info_log(&e, "abc")));
+            let l = Some(open_info_log(&e, "abc"));
             assert!(e.exists(&Path::new("abc").join("LOG")).unwrap());
             log!(l, "hello {}", "world");
             first_log_size = e.size_of(&Path::new("abc").join("LOG")).unwrap();
@@ -3563,7 +3563,7 @@ mod tests {
             assert!(first_log_size > 12);
         }
         {
-            let l = Some(share(open_info_log(&e, "abc")));
+            let l = Some(open_info_log(&e, "abc"));
             assert!(e.exists(&Path::new("abc").join("LOG.old")).unwrap());
             assert!(e.exists(&Path::new("abc").join("LOG")).unwrap());
             assert_eq!(
@@ -4895,7 +4895,7 @@ mod tests {
         file.flush().unwrap();
         drop(file);
 
-        opt.log = Some(share(open_info_log(env.as_ref(), dbname)));
+        opt.log = Some(open_info_log(env.as_ref(), dbname));
         repair_db(dbname, opt.clone()).unwrap();
 
         let mut info_log = String::new();
@@ -5092,7 +5092,7 @@ mod tests {
         // Log lines should be prefixed with a timestamp in
         // "YYYY/MM/DD-HH:MM:SS.ffffff" format.
         let e = MemEnv::new();
-        let l = Some(share(open_info_log(&e, "ts_test")));
+        let l = Some(open_info_log(&e, "ts_test"));
         log!(l, "test message");
 
         let mut s = String::new();

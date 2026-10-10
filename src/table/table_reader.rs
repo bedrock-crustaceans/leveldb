@@ -122,8 +122,7 @@ impl Table {
         reader
             .map_err(|e| {
                 if let Some(log) = &options.log {
-                    log.write()
-                        .log(&format!("Ignoring unreadable filter block: {}", e));
+                    log.log(&format!("Ignoring unreadable filter block: {}", e));
                 }
             })
             .ok()

@@ -1,3 +1,4 @@
+use crate::db::infolog::log;
 use crate::db::table_cache::TableCache;
 use crate::db::version::{
     max_grandparent_overlap_bytes, new_version_iter, total_size, FileMetaHandle, Version,

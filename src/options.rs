@@ -4,7 +4,6 @@ use crate::env::Env;
 use crate::table::filter;
 use crate::util::cmp::{Cmp, DefaultCmp};
 use crate::util::compressor::{self, Compressor, CompressorId};
-use crate::util::types::{share, Shared};
 use crate::Result;
 use crate::{Status, StatusCode};
 
@@ -70,7 +69,9 @@ pub enum CompactionMode {
 pub struct Options {
     pub cmp: Arc<dyn Cmp + Send + Sync>,
     pub env: Arc<dyn Env + Send + Sync>,
-    pub log: Option<Shared<Logger>>,
+    /// Where the database writes its informational log. `None` (the default) logs to a `LOG` file
+    /// in the database directory.
+    pub log: Option<Logger>,
     pub create_if_missing: bool,
     pub error_if_exists: bool,
     pub paranoid_checks: bool,
@@ -226,7 +227,7 @@ pub fn in_memory() -> Options {
 pub fn for_test() -> Options {
     Options {
         env: Arc::new(MemEnv::new()),
-        log: Some(share(infolog::stderr())),
+        log: Some(infolog::stderr()),
         ..Options::default()
     }
 }

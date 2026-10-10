@@ -127,3 +127,34 @@ fn repair_rejects_unregistered_compressor_and_keeps_log() {
     let db = DB::open("db", opt).unwrap();
     assert_eq!(db.get(b"key").as_deref(), Some(&b"value"[..]));
 }
+
+// A caller-supplied info log is a plain `Logger`, built from any `Write`; the database logs to it
+// instead of creating a LOG file.
+#[test]
+fn open_with_custom_info_log() {
+    use rusty_leveldb::infolog::Logger;
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl Write for Buf {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let buf = Buf::default();
+    let opt = Options {
+        log: Some(Logger::new(buf.clone())),
+        ..inline_opts()
+    };
+    let env = opt.env.clone();
+    assert_usable(opt);
+    assert!(!buf.0.lock().unwrap().is_empty());
+    assert!(!env.exists(std::path::Path::new("db/LOG")).unwrap());
+}

@@ -2,7 +2,6 @@
 //! the write-ahead log reader/writer glue, and friends. Depends on `crate::table` and `crate::env`;
 //! nothing outside `crate::db` should depend back into it except via the crate's public re-exports.
 
-#[macro_use]
 pub mod infolog;
 
 pub(crate) mod db_impl;
