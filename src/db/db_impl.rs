@@ -753,8 +753,9 @@ impl DBInner {
 impl DBInner {
     // WRITE //
 
-    /// Adds a single entry. It's a short, non-synchronous, form of `write()`; in order to make
-    /// sure that the written entry is on disk, call `flush()` afterwards.
+    /// Adds a single entry. It's a short, non-synchronous, form of `write()`: the entry reaches
+    /// the OS before this returns, so it survives a process crash, but not necessarily a machine
+    /// crash. Use `write(batch, true)` or call `flush()` afterwards to make sure it is on disk.
     ///
     /// Takes `&self`: writes are serialized internally by the writer queue, so an `Arc<DB>` can be
     /// written from several threads concurrently.
@@ -764,8 +765,7 @@ impl DBInner {
         self.write(wb, false)
     }
 
-    /// Deletes a single entry. Like with `put()`, you can call `flush()` to guarantee that
-    /// the operation made it to disk.
+    /// Deletes a single entry. It has the same durability as `put()`.
     pub fn delete(&self, k: &[u8]) -> Result<()> {
         let mut wb = WriteBatch::new();
         wb.delete(k);

@@ -75,7 +75,7 @@ impl<W: Write> LogWriter<W> {
     pub fn add_record(&mut self, mut record: &[u8]) -> Result<usize> {
         let mut first_frag = true;
         // Runs at least once: an empty record is written as a zero-length FULL record.
-        loop {
+        let written = loop {
             assert!(self.block_size > HEADER_SIZE);
 
             let space_left = self.block_size - self.current_block_offset;
@@ -110,9 +110,14 @@ impl<W: Write> LogWriter<W> {
             record = &record[data_frag_len..];
             first_frag = false;
             if result.is_err() || record.is_empty() {
-                return result;
+                break result?;
             }
-        }
+        };
+        // Hand the record to the OS so it survives a process crash even without a sync. LevelDB
+        // flushes after every physical record (fragment); flushing once per logical record gives
+        // the same guarantee and still lets a buffered `dst` coalesce the fragments.
+        self.dst.flush()?;
+        Ok(written)
     }
 
     fn emit_record(&mut self, t: RecordType, data: &[u8], len: usize) -> Result<usize> {

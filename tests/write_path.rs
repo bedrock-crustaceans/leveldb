@@ -174,6 +174,26 @@ fn test_write_after_rejected_batch_does_not_reuse_its_entries() {
     assert_eq!(db.get(b"dup"), Some(b"good".to_vec()));
 }
 
+/// A non-sync write must reach the WAL file itself, not just a user-space buffer, so that it
+/// survives the process being killed.
+#[test]
+fn test_non_sync_write_reaches_the_wal_file() {
+    let env = Arc::new(MemEnv::new());
+    let db = DB::open("non_sync", options(env.clone())).unwrap();
+    let wal_size = || {
+        env.children(Path::new("non_sync"))
+            .unwrap()
+            .iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "log"))
+            .map(|p| env.size_of(&Path::new("non_sync").join(p)).unwrap())
+            .sum::<usize>()
+    };
+
+    let before = wal_size();
+    db.put(b"k", b"v").unwrap();
+    assert!(wal_size() > before);
+}
+
 /// A failed write may still have left its record in the WAL, so its sequence numbers must never
 /// be handed to a later write.
 #[test]
