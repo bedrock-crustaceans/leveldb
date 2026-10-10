@@ -451,6 +451,43 @@ fn iterate_over_empty_snapshot() {
     assert!(!it2.valid());
 }
 
+// A snapshot pins a sequence number in the database it came from only. Read on another database,
+// its sequence number is meaningless, and that database's compactions may drop the versions it
+// would see; it must be rejected rather than silently return wrong or missing data.
+#[test]
+fn snapshot_from_another_database_is_rejected() {
+    let a = Harness::new("dbt_foreign_snap_a");
+    let b = Harness::new("dbt_foreign_snap_b");
+    a.put(b"k", b"old");
+    a.put(b"k", b"new");
+    b.put(b"x", b"1");
+    let foreign = b.db().get_snapshot();
+
+    let e = a.db().get_at(&foreign, b"k").unwrap_err();
+    assert_eq!(e.code, StatusCode::InvalidArgument, "{e}");
+    let e = a.db().new_iter_at(foreign.clone()).err().unwrap();
+    assert_eq!(e.code, StatusCode::InvalidArgument, "{e}");
+
+    // The owner still accepts it.
+    assert_eq!(b.db().get_at(&foreign, b"x").unwrap(), Some(b"1".to_vec()));
+    assert!(b.db().new_iter_at(foreign).is_ok());
+}
+
+// A reopened database is a different handle: a snapshot of the earlier handle is not pinned by
+// the new one, so it is rejected too.
+#[test]
+fn snapshot_from_previous_handle_is_rejected() {
+    let mut h = Harness::new("dbt_stale_snap");
+    h.put(b"k", b"v");
+    let stale = h.db().get_snapshot();
+    h.reopen();
+
+    let e = h.db().get_at(&stale, b"k").unwrap_err();
+    assert_eq!(e.code, StatusCode::InvalidArgument, "{e}");
+    let e = h.db().new_iter_at(stale).err().unwrap();
+    assert_eq!(e.code, StatusCode::InvalidArgument, "{e}");
+}
+
 // --- level / file selection -------------------------------------------------
 
 #[test]

@@ -1360,7 +1360,8 @@ impl DBInner {
     }
 
     /// get_internal captures a consistent read snapshot (mem/imm/current under one brief core lock)
-    /// and performs the lookup at sequence `seq`.
+    /// and performs the lookup at sequence `seq`. Lets unit tests read at an arbitrary sequence.
+    #[cfg(test)]
     fn get_internal(&self, seq: SequenceNumber, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let (mem, imm, current) = {
             let core = self.core.lock();
@@ -1370,9 +1371,16 @@ impl DBInner {
     }
 
     /// get_at reads the value for a given key at or before snapshot. It returns Ok(None) if the
-    /// entry wasn't found, and Err(_) if an error occurred.
+    /// entry wasn't found, and Err(_) if an error occurred. A snapshot taken from another database
+    /// handle (including an earlier handle of the same database) is rejected with
+    /// `InvalidArgument`.
     pub fn get_at(&self, snapshot: &Snapshot, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.get_internal(snapshot.sequence(), key)
+        let (mem, imm, current) = {
+            let core = self.core.lock();
+            core.snaps.check_owned(snapshot)?;
+            self.capture(&core)
+        };
+        self.do_get(snapshot.sequence(), key, &mem, &imm, &current)
     }
 
     /// get reads the latest value for `key`. A read error (e.g. a corrupt block) is reported as
@@ -1525,8 +1533,10 @@ impl DBInner {
     /// new_iter_at returns a DBIterator at the supplied snapshot. The memtable/immutable-memtable
     /// iterators and the current version are captured together under one brief core lock, so the
     /// iterator sees a coherent view even while writers run concurrently (newly-inserted keys may or
-    /// may not appear).
+    /// may not appear). A snapshot taken from another database handle is rejected with
+    /// `InvalidArgument`.
     pub fn new_iter_at(&self, ss: Snapshot) -> Result<DBIterator> {
+        self.core.lock().snaps.check_owned(&ss)?;
         let (merge, version) = self.merge_iterators()?;
         Ok(DBIterator::new(
             self.opt.cmp.clone(),

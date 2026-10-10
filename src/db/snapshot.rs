@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::util::error::{err, Result, StatusCode};
 use crate::util::types::{share, SequenceNumber, Shared};
 
 use std::sync::Arc;
@@ -90,6 +91,20 @@ impl SnapshotList {
 
     pub fn empty(&self) -> bool {
         self.inner.read().snapshots.is_empty()
+    }
+
+    /// Fails with `InvalidArgument` unless `ss` was taken from this list, i.e. from this database
+    /// handle. A foreign snapshot's sequence number means nothing here, and this list does not pin
+    /// it, so compaction could drop the entries it would read.
+    pub fn check_owned(&self, ss: &Snapshot) -> Result<()> {
+        if Arc::ptr_eq(&self.inner, &ss.inner.sl) {
+            Ok(())
+        } else {
+            err(
+                StatusCode::InvalidArgument,
+                "snapshot belongs to a different database",
+            )
+        }
     }
 }
 
@@ -191,5 +206,20 @@ mod tests {
 
         drop(b);
         assert!(l.empty());
+    }
+
+    #[test]
+    fn test_check_owned() {
+        let mut l = SnapshotList::new();
+        let mut other = SnapshotList::new();
+        let a = l.new_snapshot(1);
+        let b = other.new_snapshot(1);
+        assert!(l.check_owned(&a).is_ok());
+        assert!(l.check_owned(&a.clone()).is_ok());
+        assert_eq!(
+            l.check_owned(&b).unwrap_err().code,
+            StatusCode::InvalidArgument
+        );
+        assert!(other.check_owned(&b).is_ok());
     }
 }

@@ -107,6 +107,21 @@ mod tests {
     }
 
     #[test]
+    fn test_get_at_rejects_foreign_snapshot() {
+        block_on(async {
+            let a = AsyncDB::new("a", options::in_memory()).unwrap();
+            let b = AsyncDB::new("b", options::in_memory()).unwrap();
+            a.put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
+            let foreign = b.get_snapshot().await.unwrap();
+            let e = a.get_at(foreign.clone(), b"k".to_vec()).await.unwrap_err();
+            assert_eq!(e.code, crate::StatusCode::InvalidArgument, "{e}");
+            assert_eq!(b.get_at(foreign, b"k".to_vec()).await, Ok(None));
+            a.close().await.unwrap();
+            b.close().await.unwrap();
+        });
+    }
+
+    #[test]
     fn test_close_completes_pending_ops() {
         // Every acknowledged operation completes without hanging, and after close() the writes are
         // durable: concurrent ops all resolve, close() flushes, and readback sees every write.
