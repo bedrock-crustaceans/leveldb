@@ -3580,7 +3580,7 @@ mod tests {
 
         assert_eq!(LookupKey::new(b"aabc", 6).internal_key(), &f.smallest);
         assert_eq!(LookupKey::new(b"test123", 7).internal_key(), &f.largest);
-        assert_eq!(379, f.size);
+        assert_eq!(383, f.size);
         assert_eq!(123, f.num);
         assert!(opt.env.exists(path).unwrap());
 

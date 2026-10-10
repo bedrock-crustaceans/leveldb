@@ -1139,6 +1139,39 @@ mod tests {
         assert!(table.get(b"abc").unwrap().is_some());
     }
 
+    // Like LevelDB, every index entry is a restart point, whatever the data blocks' restart
+    // interval.
+    #[test]
+    fn test_table_index_block_restart_interval() {
+        use integer_encoding::FixedInt;
+
+        let mut opt = options::for_test();
+        opt.block_size = 100;
+        opt.block_restart_interval = 16;
+        opt.compressor = compressor::NoneCompressor::ID;
+        let mut d = Vec::new();
+        {
+            let mut b = TableBuilder::new_raw(opt.clone(), &mut d);
+            for i in 0..40 {
+                b.add(format!("key{:04}", i).as_bytes(), &[b'v'; 50])
+                    .unwrap();
+            }
+            b.finish().unwrap();
+        }
+        let size = d.len();
+        let table = Table::new_raw(opt, share(Cache::new(128)), wrap_buffer(d), size).unwrap();
+
+        let index = table.indexblock.contents();
+        let num_restarts = u32::decode_fixed(&index[index.len() - 4..]) as usize;
+        let mut iter = table.indexblock.iter();
+        let mut num_entries = 0;
+        while iter.advance() {
+            num_entries += 1;
+        }
+        assert!(num_entries > 16);
+        assert_eq!(num_restarts, num_entries);
+    }
+
     /// Returns the compression-type byte (the trailer type id) of the FIRST data block in a
     /// serialized table. The first data block starts at offset 0; its [data] length is the size
     /// recorded in the BlockHandle stored as the first entry of the index block, and the trailer

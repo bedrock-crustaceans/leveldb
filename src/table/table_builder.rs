@@ -118,6 +118,11 @@ impl<Dst: Write> TableBuilder<Dst> {
 
     /// Like new(), but doesn't wrap the comparator in an InternalKeyCmp (for testing)
     pub fn new_raw(opt: Options, dst: Dst) -> TableBuilder<Dst> {
+        // As in LevelDB, every index entry is a restart point.
+        let index_opt = Options {
+            block_restart_interval: 1,
+            ..opt.clone()
+        };
         TableBuilder {
             opt: opt.clone(),
             dst,
@@ -126,7 +131,7 @@ impl<Dst: Write> TableBuilder<Dst> {
             num_entries: 0,
             data_block: Some(BlockBuilder::new(opt.clone())),
             filter_block: Some(FilterBlockBuilder::new(opt.filter_policy.clone())),
-            index_block: Some(BlockBuilder::new(opt)),
+            index_block: Some(BlockBuilder::new(index_opt)),
         }
     }
 
