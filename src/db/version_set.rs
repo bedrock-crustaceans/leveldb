@@ -298,13 +298,6 @@ impl VersionSet {
         self.current = Some(shared);
     }
 
-    /// record_read_sample charges a read sample for `key` against the current version and returns
-    /// true if that caused a file to be marked as a seek-compaction candidate, which
-    /// `needs_compaction` then reports. Scheduling the compaction is the caller's job.
-    pub fn record_read_sample(&self, key: InternalKey<'_>) -> bool {
-        self.current().write().record_read_sample(key)
-    }
-
     pub fn new_file_number(&mut self) -> FileNum {
         self.next_file_num += 1;
         self.next_file_num - 1

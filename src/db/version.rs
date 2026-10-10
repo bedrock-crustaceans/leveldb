@@ -220,9 +220,20 @@ impl Version {
         level
     }
 
-    /// record_read_sample returns true if there is a new file to be compacted. It counts the
-    /// number of files overlapping a key, and which level contains the first overlap.
+    /// record_read_sample returns true if there is a new file to be compacted. It is the `&mut self`
+    /// convenience form of `sample_read` + `note_seek_compaction`.
+    #[cfg(test)]
     pub fn record_read_sample(&mut self, key: InternalKey<'_>) -> bool {
+        match self.sample_read(key) {
+            Some((file, level)) => self.note_seek_compaction(file, level),
+            None => false,
+        }
+    }
+
+    /// sample_read charges a seek to the first file overlapping `key` if more than one file
+    /// overlaps it, and returns that file and its level once its seek budget is exhausted. The
+    /// charge is atomic, so this needs only a read lock on the Version.
+    pub fn sample_read(&self, key: InternalKey<'_>) -> Option<(FileMetaHandle, usize)> {
         let mut contained_in = 0;
         let mut first_file = None;
         let mut first_file_level = None;
@@ -235,22 +246,22 @@ impl Version {
         }
 
         if contained_in > 1 {
-            self.update_stats(GetStats {
+            charge_seek(GetStats {
                 file: first_file,
                 level: first_file_level.unwrap_or(0),
             })
         } else {
-            false
+            None
         }
     }
 
     /// update_stats updates the number of seeks, and remembers files with too many seeks as
     /// compaction candidates. It returns true if a compaction makes sense.
     ///
-    /// This is the `&mut self` convenience path (used by record_read_sample and tests). The
-    /// concurrent-read path in DBImpl::get_internal instead calls the free `charge_seek` under a
-    /// Version *read* lock (the atomic decrement needs no write lock) and only escalates to
-    /// `note_seek_compaction` under a write lock when a candidate actually appears.
+    /// This is the `&mut self` convenience path (used by tests). The concurrent-read path in
+    /// DBImpl::get_internal instead calls the free `charge_seek` under a Version *read* lock (the
+    /// atomic decrement needs no write lock) and only escalates to `note_seek_compaction` under a
+    /// write lock when a candidate actually appears.
     pub fn update_stats(&mut self, stats: GetStats) -> bool {
         if let Some((file, level)) = charge_seek(stats) {
             return self.note_seek_compaction(file, level);

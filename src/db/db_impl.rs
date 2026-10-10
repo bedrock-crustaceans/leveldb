@@ -92,8 +92,8 @@ struct WriterInner {
 /// consistent snapshot of `(mem, imm, current version, last_seq)` before doing their lookups
 /// lock-free.
 ///
-/// Lock-order invariant (acquire in this order, never the reverse):
-///   `DB::core`  ->  `DB::log`  ->  `VersionSet`/`Version`/`TableCache`  ->  `Writer::inner`
+/// Lock-order invariant (acquire in this order, never the reverse; see `DBInner`):
+///   `DB::core` -> `DB::log` -> `VersionSet` -> `Version` -> `TableCache` -> `Writer::inner`
 /// `DB::log` is additionally acquired *alone* (without `core`) by the front writer during the WAL
 /// append phase; that is safe because only one writer is ever the front writer, so `log` never
 /// contends. `last_seq` lives in the `VersionSet`, but is only ever advanced or read-for-snapshot
@@ -179,7 +179,11 @@ impl ManualCompaction {
 /// (mutexes and RwLocks), so no `&mut self` is needed even for recovery.
 ///
 /// Lock-order invariant (acquire in this order, never the reverse):
-///   `core`  ->  `log`  ->  `VersionSet`/`Version`/`TableCache`  ->  `Writer::inner`
+///   `core` -> `log` -> `VersionSet` -> `Version` -> `TableCache` -> `Writer::inner`
+/// `VersionSet` methods lock the current `Version` internally, so a `Version` guard must never be
+/// held across a `vset` acquisition: clone the `Shared<Version>` out of the VersionSet (e.g. via
+/// `current()`) and lock it in its own short scope. parking_lot RwLocks block new readers behind a
+/// waiting writer, so even a read-read nesting in the wrong order can deadlock.
 /// The background compaction thread obeys the same order. It holds `core` only for metadata
 /// (picking a compaction, reading snapshots, installing version edits, updating `imm`) and RELEASES
 /// it for every file I/O window (building L0/output tables). It never APPENDS to the WAL; its only
@@ -1394,9 +1398,13 @@ impl DBInner {
     /// candidate, schedules a background compaction. In Inline/Manual mode the candidate is left
     /// marked for the next foreground compaction driver.
     pub fn record_read_sample(&self, k: InternalKey<'_>) {
-        if self.vset.read().record_read_sample(k) {
-            let mut core = self.core.lock();
-            self.maybe_schedule_compaction(&mut core);
+        let current = self.current();
+        let candidate = current.read().sample_read(k);
+        if let Some((file, level)) = candidate {
+            if current.write().note_seek_compaction(file, level) {
+                let mut core = self.core.lock();
+                self.maybe_schedule_compaction(&mut core);
+            }
         }
     }
 }
@@ -1849,7 +1857,7 @@ impl DBInner {
         // Release the core lock for the L0 table build (file I/O).
         drop(core);
         let mut ve = VersionEdit::new();
-        let write_result = self.write_l0_table(&imm, &mut ve, Some(&base.read()));
+        let write_result = self.write_l0_table(&imm, &mut ve, Some(&base));
 
         let mut core = self.core.lock();
         match write_result {
@@ -2314,7 +2322,7 @@ impl DBInner {
 
         let imm = core.imm.take().unwrap();
         let mut pending_l0 = None;
-        match self.write_l0_table(&imm, &mut ve, Some(&base.read())) {
+        match self.write_l0_table(&imm, &mut ve, Some(&base)) {
             Err(e) => {
                 core.imm = Some(imm);
                 return Err(e);
@@ -2342,11 +2350,14 @@ impl DBInner {
     /// (only vset/cache, which are independently synchronized), so it is safe to call from the
     /// background thread with the core lock released. Returns the chosen output level and its write
     /// stats, or None if the memtable was empty (no table produced).
+    ///
+    /// `base` is passed unlocked because this takes the VersionSet lock; it is locked only to pick
+    /// the output level.
     fn write_l0_table(
         &self,
         memt: &MemTable,
         ve: &mut VersionEdit,
-        base: Option<&Version>,
+        base: Option<&Shared<Version>>,
     ) -> Result<Option<(usize, CompactionStats, FileNum)>> {
         let start_ts = self.opt.env.micros();
         let num = {
@@ -2396,13 +2407,12 @@ impl DBInner {
             ..Default::default()
         };
 
-        let mut level = 0;
-        if let Some(b) = base {
-            level = b.pick_memtable_output_level(
+        let level = base.map_or(0, |b| {
+            b.read().pick_memtable_output_level(
                 parse_internal_key(&fmd.smallest).2,
                 parse_internal_key(&fmd.largest).2,
-            );
-        }
+            )
+        });
 
         ve.add_file(level, fmd);
 
