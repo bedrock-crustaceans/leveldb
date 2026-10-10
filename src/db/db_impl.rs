@@ -64,8 +64,27 @@ const MAX_INLINE_COMPACTION_ROUNDS: u32 = 10_000;
 /// RELEASED, and the log mutex -- which is effectively uncontended, since only one writer is ever
 /// the front writer -- provides the exclusion.
 struct LogState {
-    log: Option<WalWriter>,
-    log_num: Option<FileNum>,
+    /// The WAL's file number; 0 until a WAL is opened.
+    num: FileNum,
+    wal: Wal,
+}
+
+impl LogState {
+    fn active(num: FileNum, writer: WalWriter) -> LogState {
+        LogState {
+            num,
+            wal: Wal::Active(writer),
+        }
+    }
+}
+
+enum Wal {
+    /// Before `open` has reused or created a WAL.
+    Unopened,
+    Active(WalWriter),
+    /// Closed without flushing after a failed append or sync: part of a record may still be
+    /// buffered, and writing it out later would misframe the log.
+    Poisoned,
 }
 
 /// A single queued writer. Each caller of `write()` creates one, pushes it onto `DbCore::writers`,
@@ -281,7 +300,7 @@ impl ManualCompaction {
 /// The background compaction thread obeys the same order. It holds `core` only for metadata
 /// (picking a compaction, reading snapshots, installing version edits, updating `imm`) and RELEASES
 /// it for every file I/O window (building L0/output tables). It never APPENDS to the WAL; its only
-/// use of the `log` mutex is a brief `log_num` read taken under `core` (order `core -> log`, so
+/// use of the `log` mutex is a brief WAL-number read taken under `core` (order `core -> log`, so
 /// still compliant). A memtable flush reads the *frozen* immutable memtable's
 /// skiplist lock-free (the imm handle is cloned, and stays installed in `core.imm` until the L0
 /// table is durable, so concurrent readers never lose the data), and the old WAL file is only
@@ -392,20 +411,18 @@ impl DB {
         let save_manifest = inner.recover(&mut ve)?;
 
         // Create log file if an old one is not being reused.
-        if inner.log.lock().log.is_none() {
+        if matches!(inner.log.lock().wal, Wal::Unopened) {
             let lognum = inner.vset.write().new_file_number();
             let logfile = inner
                 .opt
                 .env
                 .open_writable_file(Path::new(&log_file_name(&inner.path, lognum)))?;
             ve.set_log_num(lognum);
-            let mut ls = inner.log.lock();
-            ls.log = Some(LogWriter::new(BufWriter::new(logfile)));
-            ls.log_num = Some(lognum);
+            *inner.log.lock() = LogState::active(lognum, LogWriter::new(BufWriter::new(logfile)));
         }
 
         if save_manifest {
-            let logn = inner.log.lock().log_num.unwrap_or(0);
+            let logn = inner.log.lock().num;
             ve.set_log_num(logn);
             inner.vset.write().log_and_apply(ve)?;
         }
@@ -529,8 +546,8 @@ impl DBInner {
             opt,
 
             log: Mutex::new(LogState {
-                log: None,
-                log_num: None,
+                num: 0,
+                wal: Wal::Unopened,
             }),
             cache,
             block_cache,
@@ -775,9 +792,8 @@ impl DBInner {
             let lw = LogWriter::new_with_off(BufWriter::new(oldfile), oldsize);
             {
                 let mut ls = self.log.lock();
-                assert!(ls.log.is_none());
-                ls.log = Some(lw);
-                ls.log_num = Some(log_num);
+                assert!(matches!(ls.wal, Wal::Unopened));
+                *ls = LogState::active(log_num, lw);
             }
             self.core.lock().mem = mem;
         } else if mem.len() > 0 {
@@ -1134,11 +1150,15 @@ impl DBInner {
     /// and writing it out later would misframe the log.
     fn append_to_log(&self, bytes: &[u8], sync: bool) -> Result<()> {
         let mut ls = self.log.lock();
-        let Some(log) = ls.log.as_mut() else {
-            return err(
-                StatusCode::IOError,
-                "the WAL was closed after a write error",
-            );
+        let log = match &mut ls.wal {
+            Wal::Active(log) => log,
+            Wal::Poisoned => {
+                return err(
+                    StatusCode::IOError,
+                    "the WAL was closed after a write error",
+                )
+            }
+            Wal::Unopened => return err(StatusCode::IOError, "the WAL is not open"),
         };
         let mut r = log.add_record(bytes).map(|_| ());
         if r.is_ok() && sync {
@@ -1147,7 +1167,7 @@ impl DBInner {
             r = log.sync();
         }
         if r.is_err() {
-            if let Some(log) = ls.log.take() {
+            if let Wal::Active(log) = mem::replace(&mut ls.wal, Wal::Poisoned) {
                 let (_file, _discarded) = log.into_inner().into_parts();
             }
         }
@@ -1216,8 +1236,7 @@ impl DBInner {
     /// does NOT compact the memtable, so data written since the last L0 flush stays recoverable only
     /// via the WAL. Used by `Drop` and by tests that specifically exercise WAL recovery.
     fn flush_wal(&self) -> Result<()> {
-        let mut ls = self.log.lock();
-        if let Some(ref mut log) = ls.log.as_mut() {
+        if let Wal::Active(log) = &mut self.log.lock().wal {
             log.flush()?;
         }
         Ok(())
@@ -1715,11 +1734,7 @@ impl DBInner {
 
             match logf {
                 Ok(log) => {
-                    {
-                        let mut ls = self.log.lock();
-                        ls.log = Some(LogWriter::new(BufWriter::new(log)));
-                        ls.log_num = Some(logn);
-                    }
+                    *self.log.lock() = LogState::active(logn, LogWriter::new(BufWriter::new(log)));
 
                     let imm = mem::replace(&mut core.mem, MemTable::new(self.opt.cmp.clone()));
                     core.imm = Some(imm);
@@ -2069,7 +2084,7 @@ impl DBInner {
         match write_result {
             Ok(Some((level, stats, num))) => {
                 Self::add_stats(&mut core, level, stats);
-                let logn = self.log.lock().log_num.unwrap_or(0);
+                let logn = self.log.lock().num;
                 ve.set_log_num(logn);
                 if let Err(e) = self.vset.write().log_and_apply(ve) {
                     self.clear_pending_outputs(&[num]);
@@ -2525,7 +2540,7 @@ impl DBInner {
             }
             Ok(None) => {}
         }
-        let logn = self.log.lock().log_num.unwrap_or(0);
+        let logn = self.log.lock().num;
         ve.set_log_num(logn);
         let applied = self.vset.write().log_and_apply(ve);
         if let Some(num) = pending_l0 {
