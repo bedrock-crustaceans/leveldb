@@ -194,7 +194,7 @@ impl DbCore {
 
     /// `manual_pending` reports whether a manual range compaction still has pieces to run.
     fn manual_pending(&self) -> bool {
-        self.manual.as_ref().map_or(false, |m| !m.is_done())
+        self.manual.as_ref().is_some_and(|m| !m.is_done())
     }
 }
 
@@ -760,7 +760,7 @@ impl DBInner {
                 mem,
                 imm: None,
                 snaps: SnapshotList::new(),
-                cstats: Default::default(),
+                cstats: PerLevel::default(),
                 file_lock: None,
                 writers: VecDeque::new(),
                 grouped_commits: 0,
@@ -965,19 +965,11 @@ impl DBInner {
                 SequenceNumber::new((first_seq.get() + u64::from(batch.count())).saturating_sub(1))
                     .unwrap_or(SequenceNumber::MAX);
             if last_seq > max_seq {
-                max_seq = last_seq
+                max_seq = last_seq;
             }
             if mem.approx_mem_usage() > self.opt.write_buffer_size {
                 compactions += 1;
-                {
-                    let mut core = self.core.lock();
-                    if let Some((level, stats, num)) = self.write_l0_table(&mem, ve, None)? {
-                        Self::add_stats(&mut core, level, stats);
-                        // Recovery is single-threaded and `ve` is applied by the caller; the
-                        // in-flight marker is no longer needed once the file exists on disk.
-                        self.clear_pending_outputs(&[num]);
-                    }
-                }
+                self.write_recovered_table(&mem, ve)?;
                 save_manifest = true;
                 mem = MemTable::new(cmp.clone());
             }
@@ -1015,14 +1007,23 @@ impl DBInner {
         } else if mem.len() > 0 {
             // Log is not reused, so write out the accumulated memtable.
             save_manifest = true;
-            let mut core = self.core.lock();
-            if let Some((level, stats, num)) = self.write_l0_table(&mem, ve, None)? {
-                Self::add_stats(&mut core, level, stats);
-                self.clear_pending_outputs(&[num]);
-            }
+            self.write_recovered_table(&mem, ve)?;
         }
 
         Ok((save_manifest, max_seq))
+    }
+
+    /// `write_recovered_table` writes a memtable replayed from a WAL to a table file and adds it
+    /// to `ve`.
+    fn write_recovered_table(&self, mem: &MemTable, ve: &mut VersionEdit) -> Result<()> {
+        let mut core = self.core.lock();
+        if let Some((level, stats, num)) = self.write_l0_table(mem, ve, None)? {
+            Self::add_stats(&mut core, level, stats);
+            // Recovery is single-threaded and `ve` is applied by the caller; the in-flight marker
+            // is no longer needed once the file exists on disk.
+            self.clear_pending_outputs(&[num]);
+        }
+        Ok(())
     }
 
     /// `report_log_corruption` handles `bytes` of a WAL that recovery has to skip because of
@@ -1238,9 +1239,9 @@ impl DBInner {
                 batch: group,
                 len: group_len,
                 sync,
-            } = self.build_batch_group(&core, w);
+            } = Self::build_batch_group(&core, w);
             len = group_len;
-            let count = group.count() as u64;
+            let count = u64::from(group.count());
             if len > 1 {
                 core.grouped_commits += 1;
             }
@@ -1293,10 +1294,7 @@ impl DBInner {
 
     /// Returns true if `w` is the front of the writer queue.
     fn is_front(core: &DbCore, w: &Arc<Writer>) -> bool {
-        core.writers
-            .front()
-            .map(|f| Arc::ptr_eq(f, w))
-            .unwrap_or(false)
+        core.writers.front().is_some_and(|f| Arc::ptr_eq(f, w))
     }
 
     /// `build_batch_group` merges the batches of the leader (`leader`, which must be the front of
@@ -1305,7 +1303,7 @@ impl DBInner {
     ///   * total size capped at 1 MiB, or `size + 128 KiB` when the leader's batch is <= 128 KiB
     ///     (so a small leader is not slowed down too much);
     ///   * a sync follower is never merged into a non-sync leader's group.
-    fn build_batch_group(&self, core: &DbCore, leader: &Arc<Writer>) -> WriteGroup {
+    fn build_batch_group(core: &DbCore, leader: &Arc<Writer>) -> WriteGroup {
         let WriterKind::Write {
             batch: leader_batch,
             sync,
@@ -1513,7 +1511,7 @@ impl DBInner {
         seq: SequenceNumber,
         key: &[u8],
         mem: &MemTable,
-        imm: &Option<MemTable>,
+        imm: Option<&MemTable>,
         current: &Shared<Version>,
     ) -> Result<Option<Vec<u8>>> {
         // Using this lookup key will skip all entries with higher sequence numbers, because they
@@ -1521,7 +1519,7 @@ impl DBInner {
         let lkey = LookupKey::new(key, seq);
 
         // Lock-free memtable / immutable-memtable lookups (SkipMap readers need no lock).
-        for table in std::iter::once(mem).chain(imm.as_ref()) {
+        for table in std::iter::once(mem).chain(imm) {
             match table.get(&lkey) {
                 LookupResult::Value(v) => return Ok(Some(v)),
                 LookupResult::Deleted => return Ok(None),
@@ -1561,7 +1559,7 @@ impl DBInner {
             let core = self.core.lock();
             self.capture(&core)
         };
-        self.do_get(seq, key, &mem, &imm, &current)
+        self.do_get(seq, key, &mem, imm.as_ref(), &current)
     }
 
     /// See [`DB::get_at`]. The ownership check and the capture share one hold of the core lock.
@@ -1571,7 +1569,7 @@ impl DBInner {
             core.snaps.check_owned(snapshot)?;
             self.capture(&core)
         };
-        self.do_get(snapshot.sequence(), key, &mem, &imm, &current)
+        self.do_get(snapshot.sequence(), key, &mem, imm.as_ref(), &current)
     }
 
     /// See [`DB::try_get`].
@@ -1583,7 +1581,7 @@ impl DBInner {
             let (mem, imm, current) = self.capture(&core);
             (seq, mem, imm, current)
         };
-        self.do_get(seq, key, &mem, &imm, &current)
+        self.do_get(seq, key, &mem, imm.as_ref(), &current)
     }
 
     /// See [`DB::get`].
@@ -1601,7 +1599,7 @@ impl DBInner {
             let (mem, imm, current) = self.capture(&core);
             (seq, mem, imm, current)
         };
-        match self.do_get(seq, key, &mem, &imm, &current)? {
+        match self.do_get(seq, key, &mem, imm.as_ref(), &current)? {
             Some(v) => {
                 buf.extend_from_slice(&v);
                 Ok(true)
@@ -1659,7 +1657,12 @@ impl DBInner {
         }
     }
 
+    // The byte and microsecond counts are only displayed, rounded to whole MB and seconds; f64
+    // represents every count below 2^53 exactly, far beyond any real database.
+    #[allow(clippy::cast_precision_loss)]
     fn stats_property(&self) -> String {
+        use std::fmt::Write as _;
+
         const MB: f64 = 1_048_576.0;
         let (cstats, current) = {
             let core = self.core.lock();
@@ -1674,15 +1677,17 @@ impl DBInner {
         for (level, stats) in cstats.iter_levels() {
             let files = v.num_level_files(level);
             if stats.micros > 0 || files > 0 {
-                out.push_str(&format!(
-                    "{:3} {:8} {:8.0} {:9.0} {:8.0} {:9.0}\n",
+                writeln!(
+                    out,
+                    "{:3} {:8} {:8.0} {:9.0} {:8.0} {:9.0}",
                     level,
                     files,
                     v.num_level_bytes(level) as f64 / MB,
                     stats.micros as f64 / 1e6,
                     stats.read as f64 / MB,
                     stats.written as f64 / MB,
-                ));
+                )
+                .expect("writing to a String cannot fail");
             }
         }
         out
@@ -1909,18 +1914,19 @@ impl DBInner {
             }
 
             // Switch to a new memtable and schedule a background compaction of the old one.
-            let logn = match self.vset.write().new_file_number() {
+            let log_num = match self.vset.write().new_file_number() {
                 Ok(n) => n,
                 Err(e) => return (core, Err(e)),
             };
-            let logf = self
+            let log_file = self
                 .opt
                 .env
-                .open_writable_file(Path::new(&log_file_name(&self.path, logn)));
+                .open_writable_file(Path::new(&log_file_name(&self.path, log_num)));
 
-            match logf {
+            match log_file {
                 Ok(log) => {
-                    *self.log.lock() = LogState::active(logn, LogWriter::new(BufWriter::new(log)));
+                    *self.log.lock() =
+                        LogState::active(log_num, LogWriter::new(BufWriter::new(log)));
 
                     let imm = mem::replace(&mut core.mem, MemTable::new(self.opt.cmp.clone()));
                     core.imm = Some(imm);
@@ -1937,13 +1943,12 @@ impl DBInner {
                     } else {
                         self.maybe_schedule_compaction(&mut core);
                     }
-                    // Continue: the fresh memtable is empty, so the next iteration returns Ok. In
+                    // Loop again: the fresh memtable is empty, so the next iteration returns Ok. In
                     // Background mode the flush of `imm` happens on the background thread; in Manual
                     // mode the imm-pending branch flushes `imm` inline next iteration.
-                    continue;
                 }
                 Err(e) => {
-                    self.vset.write().reuse_file_number(logn);
+                    self.vset.write().reuse_file_number(log_num);
                     return (core, Err(e));
                 }
             }
@@ -1991,7 +1996,7 @@ impl DBInner {
         mut core: MutexGuard<'a, DbCore>,
         drive: impl FnOnce(MutexGuard<'a, DbCore>) -> MutexGuard<'a, DbCore>,
     ) -> MutexGuard<'a, DbCore> {
-        debug_assert!(self.opt.compaction_mode != CompactionMode::Background);
+        debug_assert_ne!(self.opt.compaction_mode, CompactionMode::Background);
         while core.inline_lease && !core.shutting_down {
             self.bg_cv.wait(&mut core);
         }
@@ -2221,9 +2226,9 @@ impl DBInner {
     ) -> MutexGuard<'a, DbCore> {
         let allocated = state.allocated.clone();
         match work {
-            Ok(stats) => {
+            Ok(work_stats) => {
                 // Charged to the level written, as LevelDB does.
-                Self::add_stats(&mut core, output_level, stats);
+                Self::add_stats(&mut core, output_level, work_stats);
                 if let Err(e) = self.install_compaction_results(state) {
                     self.clear_pending_outputs(&allocated);
                     self.record_background_error(&mut core, e);
@@ -2316,28 +2321,24 @@ impl DBInner {
         // `current_summary()` read below -- otherwise the write lock would still be held across the
         // match arms and the read would deadlock on the same RwLock.
         let r = self.vset.write().log_and_apply(compaction.into_edit());
-        match r {
-            Err(e) => {
-                log!(self.opt.log, "trivial move failed: {}", e);
-                Err(e)
-            }
-            Ok(()) => {
-                log!(
-                    self.opt.log,
-                    "Moved num={} bytes={} from L{} to L{}",
-                    num,
-                    size,
-                    level,
-                    output_level
-                );
-                log!(
-                    self.opt.log,
-                    "Summary: {}",
-                    self.vset.read().current_summary()
-                );
-                Ok(())
-            }
+        if let Err(e) = r {
+            log!(self.opt.log, "trivial move failed: {}", e);
+            return Err(e);
         }
+        log!(
+            self.opt.log,
+            "Moved num={} bytes={} from L{} to L{}",
+            num,
+            size,
+            level,
+            output_level
+        );
+        log!(
+            self.opt.log,
+            "Summary: {}",
+            self.vset.read().current_summary()
+        );
+        Ok(())
     }
 
     /// See [`DB::compact_range`].
@@ -2457,7 +2458,7 @@ impl DBInner {
         // Clear the slot only if it still holds OUR request, then wake the next waiting caller so
         // it can install its own. If we aborted on bg_error/shutdown before ever installing (or the
         // slot now belongs to someone else), leave it untouched for its owner to clear.
-        if core.manual.as_ref().map_or(false, |m| m.id == my_id) {
+        if core.manual.as_ref().is_some_and(|m| m.id == my_id) {
             core.manual = None;
             self.bg_cv.notify_all();
         }
@@ -2591,7 +2592,7 @@ impl DBInner {
             deadline,
         ) {
             Ok(false) => {
-                debug_assert!(self.opt.compaction_mode != CompactionMode::Background);
+                debug_assert_ne!(self.opt.compaction_mode, CompactionMode::Background);
                 let mut core = self.core.lock();
                 core.parked = Some(stepped);
                 return core;
@@ -2748,29 +2749,14 @@ impl DBInner {
         while input.valid() {
             if let Some(deadline) = deadline {
                 merged += 1;
-                if merged % 64 == 0 && Instant::now() >= deadline {
+                if merged.is_multiple_of(64) && Instant::now() >= deadline {
                     return Ok(false);
                 }
             }
             since_check += 1;
             if since_check >= 1024 {
                 since_check = 0;
-                let mut core = self.core.lock();
-                if core.shutting_down {
-                    // Abort a long compaction promptly so Drop's join doesn't wait behind it.
-                    return err(
-                        StatusCode::IOError,
-                        "compaction aborted: database is shutting down",
-                    );
-                }
-                // If a writer has frozen a new memtable while we run, flush it first so writers
-                // don't stall behind this big compaction.
-                if core.imm.is_some() {
-                    core = self.bg_compact_memtable(core);
-                    // Wake make_room_for_write waiters that were stalled on the imm flush.
-                    self.bg_cv.notify_all();
-                }
-                drop(core);
+                self.compaction_check_in()?;
             }
             let (key, val) = input
                 .current_entry()
@@ -2868,6 +2854,27 @@ impl DBInner {
         }
         input.status()?;
         Ok(true)
+    }
+
+    /// `compaction_check_in` is the merge loop's periodic visit to the core lock. It aborts the
+    /// compaction once the database is shutting down, so `Drop`'s join doesn't wait behind a long
+    /// one, and otherwise flushes a memtable a writer froze meanwhile, so writers don't stall
+    /// behind this compaction.
+    fn compaction_check_in(&self) -> Result<()> {
+        let mut core = self.core.lock();
+        if core.shutting_down {
+            return err(
+                StatusCode::IOError,
+                "compaction aborted: database is shutting down",
+            );
+        }
+        if core.imm.is_some() {
+            core = self.bg_compact_memtable(core);
+            // Wake make_room_for_write waiters that were stalled on the imm flush.
+            self.bg_cv.notify_all();
+        }
+        drop(core);
+        Ok(())
     }
 
     /// `finish_compaction_work` closes the last output table of a fully merged compaction.
@@ -3135,14 +3142,16 @@ fn lock_file_name(db: &Path) -> PathBuf {
 ///
 /// Fails with the lock error if the database is in use, and otherwise with the first error of
 /// deleting one of its files.
+// `opt` is taken by value like `DB::open` and `repair_db` take theirs; borrowing it would break
+// the public signature, which is left to a crate-wide API pass.
+#[allow(clippy::needless_pass_by_value)]
 pub fn destroy_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
     let dir = name.as_ref();
     let env = opt.env.as_ref();
 
     // List directory children. If the directory doesn't exist, return Ok(()).
-    let children = match env.children(dir) {
-        Ok(c) => c,
-        Err(_) => return Ok(()),
+    let Ok(children) = env.children(dir) else {
+        return Ok(());
     };
 
     // Acquire the DB file lock. If another process/instance holds it, return the error.
@@ -3292,9 +3301,23 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
     }
 
     // -- Phase 4: write descriptor --
+    write_repair_descriptor(&dbname, &opt, file_nums.next, &tables, &manifests)
+}
+
+/// Phase 4 of `repair_db`: writes a new MANIFEST holding every recovered table at level 0 (with
+/// `next_file` as the next file number), archives the old `manifests` and points CURRENT at it.
+fn write_repair_descriptor(
+    dbname: &Path,
+    opt: &Options,
+    next_file: FileNum,
+    tables: &[RepairTableInfo],
+    manifests: &[PathBuf],
+) -> Result<()> {
+    let env = opt.env.as_ref();
+
     // Compute the maximum sequence number across all tables.
     let mut max_sequence = SequenceNumber::ZERO;
-    for t in &tables {
+    for t in tables {
         if t.max_sequence > max_sequence {
             max_sequence = t.max_sequence;
         }
@@ -3304,10 +3327,10 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
     let mut edit = VersionEdit::new();
     edit.set_comparator_name(opt.cmp.id());
     edit.set_log_num(None);
-    edit.set_next_file(file_nums.next);
+    edit.set_next_file(next_file);
     edit.set_last_seq(max_sequence);
 
-    for t in &tables {
+    for t in tables {
         edit.add_file(Level::ZERO, t.meta.clone());
     }
 
@@ -3323,18 +3346,16 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
     }
 
     // Archive old manifests.
-    for manifest in &manifests {
-        archive_file(env.as_ref(), &dbname, &dbname.join(manifest));
+    for manifest in manifests {
+        archive_file(env, dbname, &dbname.join(manifest));
     }
 
     // Install new manifest: rename temp to MANIFEST-000001.
-    let new_manifest = manifest_file_name(&dbname, manifest_num);
+    let new_manifest = manifest_file_name(dbname, manifest_num);
     env.rename(Path::new(&tmp), Path::new(&new_manifest))?;
 
     // Set CURRENT to point at the new manifest.
-    set_current_file(env.as_ref(), &dbname, manifest_num)?;
-
-    Ok(())
+    set_current_file(env, dbname, manifest_num)
 }
 
 /// Hands out the numbers of the files `repair_db` writes, above every number already in use.
@@ -3861,7 +3882,7 @@ mod tests {
         lw.flush().unwrap();
         set_current_file(opt.env.as_ref(), name, FileNum::of(10)).unwrap();
 
-        let e = DB::open(name, opt).err().expect("open must fail");
+        let e = DB::open(name, opt).expect_err("open must fail");
         assert_eq!(e.code, StatusCode::Corruption);
     }
 
@@ -4358,8 +4379,7 @@ mod tests {
                 .iter()
                 .find(|f| f.num.get() == 2)
                 .unwrap();
-            let n = f.allowed_seeks.load(std::sync::atomic::Ordering::SeqCst);
-            n
+            f.allowed_seeks.load(std::sync::atomic::Ordering::SeqCst)
         };
 
         let before = allowed_seeks(&db);
@@ -4401,7 +4421,7 @@ mod tests {
         );
 
         // After the background compaction the marked candidate has been consumed.
-        assert!(!db.current().read().file_to_compact.is_some());
+        assert!(db.current().read().file_to_compact.is_none());
         assert!(!db.vset.read().needs_compaction());
     }
 
@@ -4702,35 +4722,20 @@ mod tests {
             db.put(b"xx4", b"222").unwrap();
             let ss2 = db.get_snapshot();
 
-            assert_eq!(
-                Some(b"113".to_vec()),
-                db.get_at(&ss, b"xx3").unwrap().map(|b| b.to_vec())
-            );
+            assert_eq!(Some(b"113".to_vec()), db.get_at(&ss, b"xx3").unwrap());
             assert_eq!(None, db.get_at(&ss, b"xx2").unwrap());
             assert_eq!(None, db.get_at(&ss, b"xx5").unwrap());
 
-            assert_eq!(
-                Some(b"114".to_vec()),
-                db.get_at(&ss, b"xx4").unwrap().map(|b| b.to_vec())
-            );
-            assert_eq!(
-                Some(b"222".to_vec()),
-                db.get_at(&ss2, b"xx4").unwrap().map(|b| b.to_vec())
-            );
+            assert_eq!(Some(b"114".to_vec()), db.get_at(&ss, b"xx4").unwrap());
+            assert_eq!(Some(b"222".to_vec()), db.get_at(&ss2, b"xx4").unwrap());
         }
 
         {
             let db = DB::open("db", opt).unwrap();
 
             let ss = db.get_snapshot();
-            assert_eq!(
-                Some(b"113".to_vec()),
-                db.get_at(&ss, b"xx3").unwrap().map(|b| b.to_vec())
-            );
-            assert_eq!(
-                Some(b"222".to_vec()),
-                db.get_at(&ss, b"xx4").unwrap().map(|b| b.to_vec())
-            );
+            assert_eq!(Some(b"113".to_vec()), db.get_at(&ss, b"xx3").unwrap());
+            assert_eq!(Some(b"222".to_vec()), db.get_at(&ss, b"xx4").unwrap());
             assert_eq!(None, db.get_at(&ss, b"xx2").unwrap());
         }
     }
@@ -5180,7 +5185,7 @@ mod tests {
                 create_if_missing: true,
                 ..Options::default()
             };
-            let mut db = DB::open(dbname, opt).unwrap();
+            let db = DB::open(dbname, opt).unwrap();
             db.put(b"k1", b"v1").unwrap();
             assert!(env.exists(&log_path).unwrap());
             // LOG.old should not exist on first open (nothing to rotate).
@@ -5201,7 +5206,7 @@ mod tests {
                 create_if_missing: false,
                 ..Options::default()
             };
-            let mut db = DB::open(dbname, opt).unwrap();
+            let db = DB::open(dbname, opt).unwrap();
             assert!(
                 env.exists(&old_log_path).unwrap(),
                 "LOG.old should exist after second open"
@@ -5218,7 +5223,7 @@ mod tests {
                 create_if_missing: false,
                 ..Options::default()
             };
-            let mut db = DB::open(dbname, opt).unwrap();
+            let db = DB::open(dbname, opt).unwrap();
             assert!(env.exists(&old_log_path).unwrap());
             // LOG.old now contains the second open's LOG, not the first.
             let old_size = env.size_of(&old_log_path).unwrap();
@@ -5243,7 +5248,7 @@ mod tests {
             create_if_missing: true,
             ..Options::default()
         };
-        let mut db = DB::open(dbname, opt).unwrap();
+        let db = DB::open(dbname, opt).unwrap();
         assert!(env.exists(&log_path).unwrap());
         db.close().unwrap();
     }
@@ -5372,7 +5377,7 @@ mod tests {
         let db = db.lock().unwrap();
         for t in 0..4u8 {
             for i in 0..50u8 {
-                assert!(db.get(&vec![t, i]).is_some());
+                assert!(db.get(&[t, i]).is_some());
             }
         }
     }
@@ -5753,7 +5758,7 @@ mod tests {
                 self.inner.micros()
             }
             fn sleep_for(&self, d: std::time::Duration) {
-                self.inner.sleep_for(d)
+                self.inner.sleep_for(d);
             }
         }
 

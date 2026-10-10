@@ -19,7 +19,10 @@ fn files_per_level(db: &DB) -> Vec<usize> {
 
 /// `FilesPerLevel` from `db_test.cc`: comma-separated counts, trailing empty levels omitted.
 fn files_per_level_string(db: &DB) -> String {
-    let counts: Vec<String> = files_per_level(db).iter().map(|n| n.to_string()).collect();
+    let counts: Vec<String> = files_per_level(db)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
     let last = counts.iter().rposition(|n| n != "0").map_or(0, |i| i + 1);
     counts[..last].join(",")
 }
@@ -378,7 +381,7 @@ impl Env for TableWriteFaultEnv {
         self.inner.micros()
     }
     fn sleep_for(&self, d: std::time::Duration) {
-        self.inner.sleep_for(d)
+        self.inner.sleep_for(d);
     }
     fn sync_directory(&self, p: &Path) -> Result<()> {
         self.inner.sync_directory(p)
@@ -487,7 +490,7 @@ fn test_memtable_flush_write_failure() {
         }
         let tables_before = f.table_files();
 
-        let r = f.with_fault(9000, |db| db.flush());
+        let r = f.with_fault(9000, DB::flush);
 
         assert!(r.is_err(), "{mode:?}");
         f.assert_failed_cleanly(tables_before, 0..400);
