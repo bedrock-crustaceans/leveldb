@@ -435,23 +435,23 @@ impl DBInner {
         // Both create_if_missing and error_if_exists are decided by whether the CURRENT file
         // exists, not by whether the database *directory* exists: a directory-based
         // error_if_exists check would never fire on MemEnv, whose flat filesystem has no
-        // directory entries.
+        // directory entries. Any outcome other than NotFound means CURRENT exists, even if it is
+        // unreadable or corrupt; such errors are reported as they are.
         match read_current_file(self.opt.env.as_ref(), &self.path) {
-            Ok(_) => {
-                if self.opt.error_if_exists {
-                    return err(StatusCode::AlreadyExists, "database already exists");
-                }
-            }
-            Err(e) => {
-                if e.code == StatusCode::NotFound && self.opt.create_if_missing {
-                    self.initialize_db()?;
-                } else {
+            Err(e) if e.code == StatusCode::NotFound => {
+                if !self.opt.create_if_missing {
                     return err(
                         StatusCode::InvalidArgument,
                         "database does not exist and create_if_missing is false",
                     );
                 }
+                self.initialize_db()?;
             }
+            _ if self.opt.error_if_exists => {
+                return err(StatusCode::AlreadyExists, "database already exists");
+            }
+            Err(e) => return Err(e),
+            Ok(_) => {}
         }
 
         // If save_manifest is true, log_and_apply() should run later to write the new manifest.

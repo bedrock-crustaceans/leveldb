@@ -21,6 +21,7 @@
 //!     OverlapInLevel0) are not ported here -- see the report. Total table-file
 //!     count is obtained by listing `.ldb` children through the Env.
 
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -28,7 +29,7 @@ use rusty_leveldb::compressor::{NoneCompressor, SnappyCompressor};
 use rusty_leveldb::env::Env;
 use rusty_leveldb::{
     Cmp, CompactionMode, CompressorId, CompressorList, DBIterator, FilterPolicy, LdbIterator,
-    MemEnv, Options, DB,
+    MemEnv, Options, StatusCode, DB,
 };
 use std::cmp::Ordering;
 
@@ -890,6 +891,47 @@ fn reopen_with_different_compressor_reads_existing_tables() {
     )
     .unwrap();
     assert_eq!(db.get(b"key"), Some(value));
+}
+
+/// Replaces the CURRENT file of database `name` with `contents`.
+fn overwrite_current(env: &MemEnv, name: &str, contents: &[u8]) {
+    let mut f = env
+        .open_writable_file(&Path::new(name).join("CURRENT"))
+        .unwrap();
+    f.write_all(contents).unwrap();
+    f.flush().unwrap();
+}
+
+#[test]
+fn db_open_reports_corrupt_current() {
+    let env = Arc::new(MemEnv::new());
+    let name = "dbt_open_corrupt_current";
+    drop(DB::open(name, default_opts(env.clone())).unwrap());
+    overwrite_current(&env, name, b"MANIFEST-000001");
+
+    // A CURRENT without a trailing newline is corruption, not a missing database, and must not
+    // be "repaired" by create_if_missing.
+    let e = DB::open(name, default_opts(env.clone())).err().unwrap();
+    assert_eq!(e.code, StatusCode::Corruption, "{e:?}");
+
+    // error_if_exists only asks whether CURRENT exists, not whether it is readable.
+    let opts = Options {
+        error_if_exists: true,
+        ..default_opts(env.clone())
+    };
+    let e = DB::open(name, opts).err().unwrap();
+    assert_eq!(e.code, StatusCode::AlreadyExists, "{e:?}");
+}
+
+#[test]
+fn db_open_missing_without_create_is_invalid_argument() {
+    let env = Arc::new(MemEnv::new());
+    let opts = Options {
+        create_if_missing: false,
+        ..default_opts(env)
+    };
+    let e = DB::open("dbt_open_missing", opts).err().unwrap();
+    assert_eq!(e.code, StatusCode::InvalidArgument, "{e:?}");
 }
 
 #[test]
