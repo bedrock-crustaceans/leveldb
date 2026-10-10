@@ -676,6 +676,38 @@ fn iter_with_tiny_block_size() {
     assert_eq!(iter_status(&iter), "b->vb");
 }
 
+/// Block sizes around an empty block's size estimate (8 bytes) must not lose keys on flush.
+#[test]
+fn read_after_flush_with_tiny_block_sizes() {
+    const N: usize = 10;
+    for block_size in [0, 1, 7, 8, 9] {
+        let h = Harness::with_opts(&format!("dbt_tiny_block_size_{}", block_size), |o| {
+            Options { block_size, ..o }
+        });
+        for i in 0..N {
+            h.put(&dkey(i), b"v");
+        }
+        h.compact_mem();
+
+        for i in 0..N {
+            assert_eq!(h.get(&dkey(i)), "v", "block_size {} key {}", block_size, i);
+        }
+        let mut iter = h.db().new_iter().unwrap();
+        let mut scanned = 0;
+        while iter.advance() {
+            scanned += 1;
+        }
+        assert_eq!(scanned, N, "block_size {}", block_size);
+        iter.seek_to_last();
+        assert_eq!(
+            iter.current().map(|(k, _)| k),
+            Some(dkey(N - 1)),
+            "block_size {}",
+            block_size
+        );
+    }
+}
+
 #[test]
 fn iter_small_and_large_mix() {
     let h = Harness::new("dbt_iter_mix");
