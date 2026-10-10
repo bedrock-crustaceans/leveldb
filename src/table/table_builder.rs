@@ -38,7 +38,7 @@ pub struct Footer {
 /// A Table footer contains a pointer to the metaindex block, another pointer to the index block,
 /// and a magic number:
 /// [ { table data ... , METAINDEX blockhandle, INDEX blockhandle, PADDING bytes } = 40 bytes,
-/// MAGIC_FOOTER_ENCODED ]
+/// `MAGIC_FOOTER_ENCODED` ]
 impl Footer {
     pub fn new(metaix: BlockHandle, index: BlockHandle) -> Footer {
         Footer {
@@ -64,9 +64,9 @@ impl Footer {
     }
 
     pub fn encode(&self, to: &mut [u8]) {
+        const HANDLE_LEN: usize = BlockHandle::MAX_ENCODED_LEN;
         assert!(to.len() >= FOOTER_LENGTH + 8);
 
-        const HANDLE_LEN: usize = BlockHandle::MAX_ENCODED_LEN;
         let s1 = self
             .meta_index
             .encode_to((&mut to[..HANDLE_LEN]).try_into().unwrap());
@@ -88,7 +88,7 @@ impl Footer {
 /// DATA BLOCKs, META BLOCKs, INDEX BLOCK and METAINDEX BLOCK are built using the code in
 /// the `block` module.
 ///
-/// The FOOTER consists of a BlockHandle that points to the metaindex block, another pointing to
+/// The FOOTER consists of a `BlockHandle` that points to the metaindex block, another pointing to
 /// the index block, padding to fill up to 40 B and at the end the 8B magic number
 /// 0xdb4775248b80fb57.
 pub struct TableBuilder<Dst: Write> {
@@ -153,12 +153,12 @@ impl<Dst: Write> BlockWriter<Dst> {
     }
 }
 
-/// TableBuilder is used for building a new SSTable. It groups entries into blocks,
+/// `TableBuilder` is used for building a new SSTable. It groups entries into blocks,
 /// calculating checksums and bloom filters.
 impl<Dst: Write> TableBuilder<Dst> {
     /// Create a new table builder.
-    /// The comparator in opt will be wrapped in a InternalKeyCmp, and the filter policy
-    /// in an InternalFilterPolicy.
+    /// The comparator in opt will be wrapped in a `InternalKeyCmp`, and the filter policy
+    /// in an `InternalFilterPolicy`.
     pub fn new(mut opt: Options, dst: Dst) -> TableBuilder<Dst> {
         opt.cmp = Arc::new(InternalKeyCmp(opt.cmp.clone()));
         opt.filter_policy = opt
@@ -167,20 +167,22 @@ impl<Dst: Write> TableBuilder<Dst> {
         TableBuilder::new_raw(opt, dst)
     }
 
-    /// Like new(), but doesn't wrap the comparator in an InternalKeyCmp (for testing)
+    /// Like `new()`, but doesn't wrap the comparator in an `InternalKeyCmp` (for testing)
     pub fn new_raw(opt: Options, dst: Dst) -> TableBuilder<Dst> {
         // As in LevelDB, every index entry is a restart point.
         let index_opt = Options {
             block_restart_interval: 1,
             ..opt.clone()
         };
+        let data_block = BlockBuilder::new(opt.clone());
+        let filter_block = opt.filter_policy.clone().map(FilterBlockBuilder::new);
         TableBuilder {
-            opt: opt.clone(),
+            opt,
             file: BlockWriter { dst, offset: 0 },
             prev_block_last_key: vec![],
             num_entries: 0,
-            data_block: BlockBuilder::new(opt.clone()),
-            filter_block: opt.filter_policy.clone().map(FilterBlockBuilder::new),
+            data_block,
+            filter_block,
             index_block: BlockBuilder::new(index_opt),
             failed: None,
         }
@@ -201,7 +203,7 @@ impl<Dst: Write> TableBuilder<Dst> {
             + FULL_FOOTER_LENGTH
     }
 
-    /// Add a key to the table. The key as to be lexically greater or equal to the last one added.
+    /// Add a key to the table. The key has to sort strictly after the last one added.
     pub fn add(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
         if let Some(ref e) = self.failed {
             return Err(e.clone());
@@ -252,7 +254,7 @@ impl<Dst: Write> TableBuilder<Dst> {
         let block = mem::replace(&mut self.data_block, BlockBuilder::new(self.opt.clone()));
         let sep = self.opt.cmp.find_shortest_sep(block.last_key(), next_key);
         self.prev_block_last_key = Vec::from(block.last_key());
-        let contents = block.finish();
+        let contents = block.finish()?;
 
         let handle = self
             .file
@@ -302,7 +304,7 @@ impl<Dst: Write> TableBuilder<Dst> {
         if let Some(filter_block) = filter_block {
             let filter_key = format!("filter.{}", filter_block.filter_name());
             let fblock_handle = file.write_block(
-                &filter_block.finish(),
+                &filter_block.finish()?,
                 (NO_COMPRESSION, &compressor::NoneCompressor),
             )?;
 
@@ -312,10 +314,10 @@ impl<Dst: Write> TableBuilder<Dst> {
         }
 
         // write metaindex block
-        let meta_ix_handle = file.write_block(&meta_ix_block.finish(), compressor_id_pair)?;
+        let meta_ix_handle = file.write_block(&meta_ix_block.finish()?, compressor_id_pair)?;
 
         // write index block
-        let ix_handle = file.write_block(&index_block.finish(), compressor_id_pair)?;
+        let ix_handle = file.write_block(&index_block.finish()?, compressor_id_pair)?;
 
         // write footer.
         let footer = Footer::new(meta_ix_handle, ix_handle);
@@ -351,6 +353,7 @@ mod tests {
     use crate::options;
     use crate::table::blockhandle::BlockHandle;
     use crate::util::compressor::CompressorId;
+    use std::fmt::Write as _;
 
     #[test]
     fn test_footer() {
@@ -532,7 +535,8 @@ mod tests {
         let mut state = 1u32;
         let mut next_byte = move || {
             state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            (state >> 16) as u8
+            // Bits 16..24 of the state.
+            state.to_le_bytes()[2]
         };
         for i in 0..12u8 {
             let key = format!("key{:03}", i * 7);
@@ -549,7 +553,10 @@ mod tests {
         let size = b.finish().unwrap();
         assert_eq!(size, d.len());
 
-        let hex: String = d.iter().map(|b| format!("{:02x}", b)).collect();
+        let hex = d.iter().fold(String::new(), |mut hex, b| {
+            write!(hex, "{b:02x}").unwrap();
+            hex
+        });
         assert_eq!(hex, GOLDEN_TABLE_HEX);
     }
 

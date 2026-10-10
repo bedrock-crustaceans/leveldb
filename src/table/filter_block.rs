@@ -1,25 +1,26 @@
 use crate::table::block::BlockContents;
 use crate::table::filter::SharedFilterPolicy;
+use crate::util::error::{err, Result, StatusCode};
 
 use std::sync::Arc;
 
 use integer_encoding::FixedInt;
 
-/// log2 of FILTER_BASE, the 2 KiB of table data that each filter covers.
-const FILTER_BASE_LOG2: u32 = 11;
+/// log2 of `FILTER_BASE`, the 2 KiB of table data that each filter covers.
+const FILTER_BASE_LOG2: u8 = 11;
 
 /// For a given byte offset, returns the index of the filter that includes the key at that offset.
 #[inline]
-fn get_filter_index(offset: u64, base_lg2: u32) -> u64 {
+fn get_filter_index(offset: u64, base_lg2: u8) -> u64 {
     offset >> base_lg2
 }
 
 /// A Filter Block is built like this:
 ///
 /// [filter0, filter1, filter2, ..., offset of filter0, offset of filter1, ..., offset of offsets
-/// array, log2 of FILTER_BASE]
+/// array, log2 of `FILTER_BASE`]
 ///
-/// where offsets are 4 bytes, offset of offsets is 4 bytes, and log2 of FILTER_BASE is 1 byte.
+/// where offsets are 4 bytes, offset of offsets is 4 bytes, and log2 of `FILTER_BASE` is 1 byte.
 /// Two consecutive filter offsets may be the same.
 pub struct FilterBlockBuilder {
     policy: SharedFilterPolicy,
@@ -89,27 +90,42 @@ impl FilterBlockBuilder {
         self.key_starts.clear();
     }
 
-    pub fn finish(mut self) -> Vec<u8> {
+    /// Returns the finished filter block.
+    ///
+    /// Fails with `InvalidArgument` if the filters take 4 GiB or more, which the block format's
+    /// u32 offsets cannot address.
+    pub fn finish(mut self) -> Result<Vec<u8>> {
         if !self.key_starts.is_empty() {
             self.generate_filter();
         }
 
+        let too_large = || {
+            err(
+                StatusCode::InvalidArgument,
+                "filter block too large: its filters must take less than 4 GiB",
+            )
+        };
         let mut result = self.filters;
-        let offsets_offset = result.len();
+        let Ok(offsets_offset) = u32::try_from(result.len()) else {
+            return too_large();
+        };
         let mut ix = result.len();
         result.resize(ix + 4 * self.filter_offsets.len() + 5, 0);
 
         // Put filter offsets at the end
-        for offset in self.filter_offsets.into_iter() {
-            (offset as u32).encode_fixed(&mut result[ix..ix + 4]);
+        for offset in self.filter_offsets {
+            let Ok(offset) = u32::try_from(offset) else {
+                return too_large();
+            };
+            offset.encode_fixed(&mut result[ix..ix + 4]);
             ix += 4;
         }
 
-        (offsets_offset as u32).encode_fixed(&mut result[ix..ix + 4]);
+        offsets_offset.encode_fixed(&mut result[ix..ix + 4]);
         ix += 4;
-        result[ix] = FILTER_BASE_LOG2 as u8;
+        result[ix] = FILTER_BASE_LOG2;
 
-        result
+        Ok(result)
     }
 }
 
@@ -121,8 +137,8 @@ pub struct FilterBlockReader {
     // Start of the offset array. When `num` is 0 there are no usable filters.
     offsets_offset: usize,
     // Number of entries in the offset array.
-    num: u32,
-    filter_base_lg2: u32,
+    num: usize,
+    filter_base_lg2: u8,
 }
 
 impl FilterBlockReader {
@@ -147,12 +163,12 @@ impl FilterBlockReader {
             };
         }
 
-        let fbase = data[n - 1] as u32;
+        let fbase = data[n - 1];
         let last_word = u32::decode_fixed(&data[n - 5..n - 1]) as usize;
 
         // The offset array must start within the data region (before its own footer), and block
         // offsets must be shiftable by the base.
-        if last_word > n - 5 || fbase >= u64::BITS {
+        if last_word > n - 5 || u32::from(fbase) >= u64::BITS {
             return FilterBlockReader {
                 policy: pol,
                 block: data,
@@ -162,7 +178,7 @@ impl FilterBlockReader {
             };
         }
 
-        let num = ((n - 5 - last_word) / 4) as u32;
+        let num = (n - 5 - last_word) / 4;
 
         FilterBlockReader {
             policy: pol,
@@ -175,18 +191,18 @@ impl FilterBlockReader {
 
     /// Returns number of filters
     #[cfg(test)]
-    pub fn num(&self) -> u32 {
+    pub fn num(&self) -> usize {
         self.num
     }
 
     /// Returns the offset of the offset with index i.
-    fn offset_of(&self, i: u32) -> usize {
-        let offset_offset = self.offsets_offset + 4 * i as usize;
+    fn offset_of(&self, i: usize) -> usize {
+        let offset_offset = self.offsets_offset + 4 * i;
         u32::decode_fixed(&self.block[offset_offset..offset_offset + 4]) as usize
     }
 
-    /// blk_offset is the offset of the block containing key. Returns whether the key matches the
-    /// filter for the block at blk_offset.
+    /// `blk_offset` is the offset of the block containing key. Returns whether the key matches the
+    /// filter for the block at `blk_offset`.
     ///
     /// Any corruption or inconsistency is treated conservatively as "may match" (true): the caller
     /// then reads the data block and compares the key. A bloom filter may only return false when it
@@ -196,10 +212,8 @@ impl FilterBlockReader {
             return true;
         }
 
-        let index = get_filter_index(blk_offset, self.filter_base_lg2);
-        if index < u64::from(self.num) {
-            // index < num, so it fits in a u32.
-            let index = index as u32;
+        let index = usize::try_from(get_filter_index(blk_offset, self.filter_base_lg2));
+        if let Some(index) = index.ok().filter(|&index| index < self.num) {
             let filter_begin = self.offset_of(index);
             let filter_end = self.offset_of(index + 1);
 
@@ -243,18 +257,18 @@ mod tests {
 
         bld.start_block(0);
 
-        for k in keys.iter() {
+        for k in &keys {
             bld.add_key(k);
         }
 
         // second block
         bld.start_block(5000);
 
-        for k in keys.iter() {
+        for k in &keys {
             bld.add_key(k);
         }
 
-        bld.finish()
+        bld.finish().unwrap()
     }
 
     #[test]
@@ -279,22 +293,20 @@ mod tests {
         let reader = FilterBlockReader::new_owned(Arc::new(BloomPolicy::new(32)), result);
 
         assert_eq!(
-            reader.offset_of(get_filter_index(5121, FILTER_BASE_LOG2) as u32),
+            reader.offset_of(usize::try_from(get_filter_index(5121, FILTER_BASE_LOG2)).unwrap()),
             17
         ); // third block in third filter
 
         let unknown_keys: [&[u8]; 3] = [b"xsb", b"9sad", b"assssaaaass"];
 
-        for block_offset in vec![0, 1024, 5000, 6025].into_iter() {
-            for key in get_keys().iter() {
+        for block_offset in [0, 1024, 5000, 6025] {
+            for key in &get_keys() {
                 assert!(
                     reader.key_may_match(block_offset, key),
-                    "{} {:?} ",
-                    block_offset,
-                    key
+                    "{block_offset} {key:?} "
                 );
             }
-            for key in unknown_keys.iter() {
+            for key in &unknown_keys {
                 assert!(!reader.key_may_match(block_offset, key));
             }
         }
@@ -304,10 +316,10 @@ mod tests {
     fn test_filter_block_reader_empty_or_short() {
         // A block shorter than the 5-byte footer must not panic and must report no filters,
         // degrading every query to "may match" (true).
-        for data in vec![vec![], vec![0u8], vec![0u8; 4]].into_iter() {
+        for data in [vec![], vec![0u8], vec![0u8; 4]] {
             let reader = FilterBlockReader::new_owned(Arc::new(BloomPolicy::new(32)), data);
             assert_eq!(reader.num(), 0);
-            for off in vec![0, 1024, 5000].into_iter() {
+            for off in [0, 1024, 5000] {
                 assert!(reader.key_may_match(off, b"anything"));
                 assert!(reader.key_may_match(off, b""));
             }
@@ -325,8 +337,8 @@ mod tests {
 
         let reader = FilterBlockReader::new_owned(Arc::new(BloomPolicy::new(32)), data);
         assert_eq!(reader.num(), 0);
-        for off in vec![0, 1024, 5000, 6025].into_iter() {
-            for key in get_keys().iter() {
+        for off in [0, 1024, 5000, 6025] {
+            for key in &get_keys() {
                 assert!(reader.key_may_match(off, key));
             }
             assert!(reader.key_may_match(off, b"somerandomkey"));
@@ -353,7 +365,7 @@ mod tests {
     fn test_hash(data: &[u8], seed: u32) -> u32 {
         let mut h: u32 = seed ^ 0x811c_9dc5;
         for &b in data {
-            h ^= b as u32;
+            h ^= u32::from(b);
             h = h.wrapping_mul(16_777_619);
         }
         h
@@ -387,12 +399,12 @@ mod tests {
     #[test]
     fn test_cpp_port_filter_block_empty_builder() {
         let builder = FilterBlockBuilder::new(Arc::new(TestHashFilter));
-        let block = builder.finish();
+        let block = builder.finish().unwrap();
         assert_eq!(block, vec![0, 0, 0, 0, 0x0b]);
 
         let reader = FilterBlockReader::new_owned(Arc::new(TestHashFilter), block);
         assert!(reader.key_may_match(0, b"foo"));
-        assert!(reader.key_may_match(100000, b"foo"));
+        assert!(reader.key_may_match(100_000, b"foo"));
     }
 
     // A single filter chunk covering several blocks matches known keys and rejects unknown ones.
@@ -407,7 +419,7 @@ mod tests {
         builder.add_key(b"box");
         builder.start_block(300);
         builder.add_key(b"hello");
-        let block = builder.finish();
+        let block = builder.finish().unwrap();
 
         let reader = FilterBlockReader::new_owned(Arc::new(TestHashFilter), block);
         assert!(reader.key_may_match(100, b"foo"));
@@ -441,7 +453,7 @@ mod tests {
         builder.add_key(b"box");
         builder.add_key(b"hello");
 
-        let block = builder.finish();
+        let block = builder.finish().unwrap();
         let reader = FilterBlockReader::new_owned(Arc::new(TestHashFilter), block);
 
         // Check first filter.
@@ -478,8 +490,9 @@ mod tests {
         assert!(n > 0);
 
         // Pick an offset whose index lands well beyond `num`.
-        let huge_offset = (u64::from(n) + 100) << FILTER_BASE_LOG2;
-        assert!(get_filter_index(huge_offset, FILTER_BASE_LOG2) >= u64::from(n));
+        let n = u64::try_from(n).unwrap();
+        let huge_offset = (n + 100) << FILTER_BASE_LOG2;
+        assert!(get_filter_index(huge_offset, FILTER_BASE_LOG2) >= n);
         // An index that truncates to one below `num` as a u32 must not select that filter.
         let wrapping_offset = ((1 << 32) + 1) << FILTER_BASE_LOG2;
         assert!(reader.key_may_match(wrapping_offset, b"somerandomkey"));

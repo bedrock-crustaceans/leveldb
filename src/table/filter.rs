@@ -23,46 +23,55 @@ pub trait FilterPolicy: Send + Sync {
 /// A shared filter policy, as stored in [`Options::filter_policy`](crate::Options::filter_policy).
 pub type SharedFilterPolicy = Arc<dyn FilterPolicy>;
 
-const BLOOM_SEED: u32 = 0xbc9f1d34;
+const BLOOM_SEED: u32 = 0xbc9f_1d34;
+
+/// The most bits a bloom filter has, the largest multiple of 8 below 2^32: the probes index them
+/// with a u32 hash. (LevelDB has no such cap, but a filter only needs more bits for some 400
+/// million keys.)
+const MAX_BLOOM_BITS: u32 = !7;
 
 /// A filter policy using a bloom filter internally.
 #[derive(Clone)]
 pub struct BloomPolicy {
     bits_per_key: u32,
-    k: u32,
+    /// The number of probes per key, in [1, 30].
+    k: u8,
 }
 
 /// Beware the magic numbers...
 impl BloomPolicy {
-    /// Returns a new boxed BloomPolicy.
+    /// Returns a new `BloomPolicy` using `bits_per_key` bits of filter per key.
+    #[must_use]
     pub fn new(bits_per_key: u32) -> BloomPolicy {
         BloomPolicy::new_unwrapped(bits_per_key)
     }
 
-    /// Returns a new BloomPolicy with the given parameter.
+    /// Returns a new `BloomPolicy` with the given parameter.
     fn new_unwrapped(bits_per_key: u32) -> BloomPolicy {
-        let mut k = (bits_per_key as f32 * 0.69) as u32;
-
-        k = k.clamp(1, 30);
+        // bits_per_key * ln(2) (~0.69) probes minimize the false positive rate.
+        let k = (bits_per_key.saturating_mul(69) / 100).clamp(1, 30);
+        let k = u8::try_from(k).expect("k is clamped to [1, 30]");
 
         BloomPolicy { bits_per_key, k }
     }
 
-    fn bloom_hash(&self, data: &[u8]) -> u32 {
-        let m: u32 = 0xc6a4a793;
+    // Like LevelDB's, the hash mixes in the key length truncated to 32 bits.
+    #[allow(clippy::cast_possible_truncation)]
+    fn bloom_hash(data: &[u8]) -> u32 {
+        let m: u32 = 0xc6a4_a793;
         let r: u32 = 24;
 
         let mut ix = 0;
         let limit = data.len();
 
-        let mut h: u32 = BLOOM_SEED ^ (limit as u64 * m as u64) as u32;
+        let mut h: u32 = BLOOM_SEED ^ (limit as u32).wrapping_mul(m);
 
         while ix + 4 <= limit {
             let w = u32::decode_fixed(&data[ix..ix + 4]);
             ix += 4;
 
-            h = (h as u64 + w as u64) as u32;
-            h = (h as u64 * m as u64) as u32;
+            h = h.wrapping_add(w);
+            h = h.wrapping_mul(m);
             h ^= h >> 16;
         }
 
@@ -71,10 +80,10 @@ impl BloomPolicy {
 
         if limit - ix > 0 {
             for (i, b) in data[ix..].iter().enumerate() {
-                h = h.overflowing_add((*b as u32) << (8 * i)).0;
+                h = h.wrapping_add(u32::from(*b) << (8 * i));
             }
 
-            h = (h as u64 * m as u64) as u32;
+            h = h.wrapping_mul(m);
             h ^= h >> r;
         }
         h
@@ -88,24 +97,27 @@ impl FilterPolicy for BloomPolicy {
     fn create_filter(&self, keys: &[&[u8]], dst: &mut Vec<u8>) {
         // Small key counts get a 64-bit filter: a smaller one would have a high false positive
         // rate.
-        let bytes = (keys.len() * self.bits_per_key as usize)
+        let wanted = keys.len().saturating_mul(self.bits_per_key as usize);
+        let bits = u32::try_from(wanted)
+            .map_or(MAX_BLOOM_BITS, |bits| bits.min(MAX_BLOOM_BITS))
             .max(64)
-            .div_ceil(8);
-        let bits = (bytes * 8) as u32;
+            .div_ceil(8)
+            * 8;
+        let bytes = bits as usize / 8;
 
         let start = dst.len();
         dst.resize(start + bytes, 0);
         // Encode k at the end of the filter.
-        dst.push(self.k as u8);
+        dst.push(self.k);
         let filter = &mut dst[start..start + bytes];
 
         for key in keys {
-            let mut h = self.bloom_hash(key);
+            let mut h = Self::bloom_hash(key);
             let delta = h.rotate_left(15);
             for _ in 0..self.k {
                 let bitpos = (h % bits) as usize;
                 filter[bitpos / 8] |= 1 << (bitpos % 8);
-                h = (h as u64 + delta as u64) as u32;
+                h = h.wrapping_add(delta);
             }
         }
     }
@@ -114,26 +126,32 @@ impl FilterPolicy for BloomPolicy {
         // 0 keys added -- or a corrupt/truncated filter -- can't possibly contain `key`. A
         // length-1 filter (no bits, just the trailing `k` byte) must also be rejected here rather
         // than falling through, since `bits` below would be 0 and divide by zero.
-        if filter.len() < 2 {
+        let Some((&k, filter_adj)) = filter.split_last().filter(|(_, bits)| !bits.is_empty())
+        else {
             return false;
-        }
+        };
 
-        let bits = (filter.len() - 1) as u32 * 8;
-        let k = filter[filter.len() - 1];
-        let filter_adj = &filter[0..filter.len() - 1];
+        // `create_filter` never builds a filter with more bits than a u32 holds, so a longer one
+        // is corrupt; it may match.
+        let Some(bits) = u32::try_from(filter_adj.len())
+            .ok()
+            .and_then(|bytes| bytes.checked_mul(8))
+        else {
+            return true;
+        };
 
         if k > 30 {
             return true;
         }
 
-        let mut h = self.bloom_hash(key);
+        let mut h = Self::bloom_hash(key);
         let delta = h.rotate_left(15);
         for _ in 0..k {
             let bitpos = (h % bits) as usize;
             if (filter_adj[bitpos / 8] & (1 << (bitpos % 8))) == 0 {
                 return false;
             }
-            h = (h as u64 + delta as u64) as u32;
+            h = h.wrapping_add(delta);
         }
         true
     }
@@ -161,7 +179,7 @@ impl FilterPolicy for InternalFilterPolicy {
 
     fn create_filter(&self, keys: &[&[u8]], dst: &mut Vec<u8>) {
         let user_keys: Vec<&[u8]> = keys.iter().map(|key| &key[..key.len() - 8]).collect();
-        self.user.create_filter(&user_keys, dst)
+        self.user.create_filter(&user_keys, dst);
     }
 
     fn key_may_match(&self, key: &[u8], filter: &[u8]) -> bool {
@@ -186,7 +204,7 @@ mod tests {
         ]
     }
 
-    /// Creates a filter using the keys from input_data().
+    /// Creates a filter using the keys from `input_data()`.
     fn create_filter() -> Vec<u8> {
         let fpol = BloomPolicy::new(_BITS_PER_KEY);
         let mut filter = vec![];
@@ -196,7 +214,7 @@ mod tests {
         filter
     }
 
-    /// Creates a filter using the keys from input_data() but converted to InternalKey format.
+    /// Creates a filter using the keys from `input_data()` but converted to `InternalKey` format.
     fn create_internalkey_filter() -> Vec<u8> {
         let fpol = InternalFilterPolicy::new(Arc::new(BloomPolicy::new(_BITS_PER_KEY)));
         let ikeys: Vec<LookupKey> = input_data()
@@ -229,7 +247,7 @@ mod tests {
         assert_eq!(dst[6..], create_filter());
     }
 
-    /// This test verifies that InternalFilterPolicy works correctly.
+    /// This test verifies that `InternalFilterPolicy` works correctly.
     #[test]
     fn test_filter_internal_keys_identical() {
         assert_eq!(create_filter(), create_internalkey_filter());
@@ -282,7 +300,7 @@ mod tests {
                     result += 1;
                 }
             }
-            result as f64 / 10000.0
+            f64::from(result) / 10000.0
         }
     }
 
@@ -306,7 +324,7 @@ mod tests {
         assert!(!h.matches(b"foo"));
     }
 
-    fn next_length(length: i32) -> i32 {
+    fn next_length(length: u32) -> u32 {
         if length < 10 {
             length + 1
         } else if length < 100 {
@@ -324,31 +342,25 @@ mod tests {
         let mut mediocre_filters = 0;
         let mut good_filters = 0;
 
-        let mut length = 1;
+        let mut length: u32 = 1;
         while length <= 10000 {
             h.reset();
             for i in 0..length {
-                h.add(&(i as u32).to_le_bytes());
+                h.add(&i.to_le_bytes());
             }
             h.build();
 
             assert!(
                 h.filter.len() <= (length as usize * 10 / 8) + 40,
-                "length={}",
-                length
+                "length={length}"
             );
 
             for i in 0..length {
-                assert!(
-                    h.matches(&(i as u32).to_le_bytes()),
-                    "length={}; key={}",
-                    length,
-                    i
-                );
+                assert!(h.matches(&i.to_le_bytes()), "length={length}; key={i}");
             }
 
             let rate = h.false_positive_rate();
-            assert!(rate <= 0.02, "false positive rate too high: {}", rate);
+            assert!(rate <= 0.02, "false positive rate too high: {rate}");
             if rate > 0.0125 {
                 mediocre_filters += 1;
             } else {
@@ -359,9 +371,7 @@ mod tests {
         }
         assert!(
             mediocre_filters <= good_filters / 5,
-            "mediocre={}, good={}",
-            mediocre_filters,
-            good_filters
+            "mediocre={mediocre_filters}, good={good_filters}"
         );
     }
 
@@ -372,11 +382,35 @@ mod tests {
         let d3 = vec![0xe2, 0x99, 0xa5];
         let d4 = vec![0xe1, 0x80, 0xb9, 0x32];
 
-        let fp = BloomPolicy::new_unwrapped(_BITS_PER_KEY);
+        assert_eq!(BloomPolicy::bloom_hash(&d1), 0xef13_45c4);
+        assert_eq!(BloomPolicy::bloom_hash(&d2), 0x5b66_3814);
+        assert_eq!(BloomPolicy::bloom_hash(&d3), 0x323c_078f);
+        assert_eq!(BloomPolicy::bloom_hash(&d4), 0xed21_633a);
+    }
 
-        assert_eq!(fp.bloom_hash(&d1), 0xef1345c4);
-        assert_eq!(fp.bloom_hash(&d2), 0x5b663814);
-        assert_eq!(fp.bloom_hash(&d3), 0x323c078f);
-        assert_eq!(fp.bloom_hash(&d4), 0xed21633a);
+    /// `k` is stored in every filter, so it must be LevelDB's
+    /// `clamp(static_cast<size_t>(bits_per_key * 0.69), 1, 30)` (in double) and the f32 version
+    /// this crate used before. The integer formula agrees with both: below 44 bits per key no
+    /// product is within rounding error of an integer, and from 44 on all three clamp to 30.
+    // The casts reproduce LevelDB's (and the old) floating-point computation to compare against.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    #[test]
+    fn test_filter_bloom_k_matches_leveldb() {
+        assert_eq!(BloomPolicy::new(10).k, 6);
+        // 100 * 0.69 is 68.99999999999999 in double; that and 69 both clamp to 30.
+        assert_eq!(BloomPolicy::new(100).k, 30);
+
+        let edge_cases = [u32::MAX - 1, u32::MAX];
+        for bits_per_key in (0..=100_000).chain(edge_cases) {
+            let leveldb = ((f64::from(bits_per_key) * 0.69) as u64).clamp(1, 30);
+            let old_f32 = ((bits_per_key as f32 * 0.69) as u32).clamp(1, 30);
+            let k = BloomPolicy::new(bits_per_key).k;
+            assert_eq!(u64::from(k), leveldb, "bits_per_key={bits_per_key}");
+            assert_eq!(u32::from(k), old_f32, "bits_per_key={bits_per_key}");
+        }
     }
 }

@@ -2,16 +2,18 @@ use std::cmp::Ordering;
 
 use crate::options::Options;
 use crate::table::block::BlockContents;
+use crate::util::error::{err, Result, StatusCode};
 
 use integer_encoding::{FixedIntWriter, VarIntWriter};
 use std::sync::Arc;
 
-/// BlockBuilder contains functionality for building a block consisting of consecutive key-value
+/// `BlockBuilder` contains functionality for building a block consisting of consecutive key-value
 /// entries.
 pub struct BlockBuilder {
     opt: Options,
     buffer: Vec<u8>,
-    restarts: Vec<u32>,
+    /// Offsets of the restart points in `buffer`; `finish` encodes them as u32s.
+    restarts: Vec<usize>,
 
     last_key: Vec<u8>,
     restart_counter: usize,
@@ -63,7 +65,8 @@ impl BlockBuilder {
         // in release.
         debug_assert!(
             self.buffer.is_empty()
-                || self.opt.cmp.cmp(self.last_key.as_slice(), key) == Ordering::Less
+                || self.opt.cmp.cmp(self.last_key.as_slice(), key) == Ordering::Less,
+            "keys must be added in strictly increasing order"
         );
 
         let mut shared = 0;
@@ -79,7 +82,7 @@ impl BlockBuilder {
                 shared += 1;
             }
         } else {
-            self.restarts.push(self.buffer.len() as u32);
+            self.restarts.push(self.buffer.len());
             self.last_key.clear();
             self.restart_counter = 0;
         }
@@ -106,23 +109,40 @@ impl BlockBuilder {
         self.counter += 1;
     }
 
-    pub fn finish(mut self) -> BlockContents {
+    /// Appends the restart array to the entries and returns the finished block.
+    ///
+    /// Fails with `InvalidArgument` if a restart point lies 4 GiB or more into the block, which
+    /// the block format's u32 restart offsets cannot address.
+    pub fn finish(mut self) -> Result<BlockContents> {
+        let too_large = || {
+            err(
+                StatusCode::InvalidArgument,
+                "block too large: its restart points must lie within its first 4 GiB",
+            )
+        };
         self.buffer.reserve(self.restarts.len() * 4 + 4);
 
         // 1. Append RESTARTS
-        for r in self.restarts.iter() {
+        for &r in &self.restarts {
+            let Ok(r) = u32::try_from(r) else {
+                return too_large();
+            };
             self.buffer
-                .write_fixedint(*r)
+                .write_fixedint(r)
                 .expect("write to buffer failed");
         }
 
-        // 2. Append N_RESTARTS
+        // 2. Append N_RESTARTS. Each entry takes at least 3 bytes, so with every restart offset
+        // below 4 GiB, their count is, too.
+        let Ok(num_restarts) = u32::try_from(self.restarts.len()) else {
+            return too_large();
+        };
         self.buffer
-            .write_fixedint(self.restarts.len() as u32)
+            .write_fixedint(num_restarts)
             .expect("write to buffer failed");
 
         // done
-        Arc::new(self.buffer)
+        Ok(Arc::new(self.buffer))
     }
 }
 
@@ -154,7 +174,7 @@ mod tests {
         let mut builder = BlockBuilder::new(o);
         let d = get_data();
 
-        for &(k, v) in d.iter() {
+        for &(k, v) in &d {
             builder.add(k, v);
             assert!(builder.restart_counter <= 3);
             assert_eq!(builder.last_key(), k);
@@ -163,7 +183,7 @@ mod tests {
         assert_eq!(149, builder.size_estimate());
         assert_eq!(d.len(), builder.entries());
 
-        let block = builder.finish();
+        let block = builder.finish().unwrap();
         assert_eq!(block.len(), 149);
     }
 
@@ -174,7 +194,7 @@ mod tests {
         let mut builder = BlockBuilder::new(o);
         let d = get_data();
 
-        for &(k, v) in d.iter() {
+        for &(k, v) in &d {
             builder.add(k, v);
             assert!(builder.restart_counter <= 3);
             assert_eq!(builder.last_key(), k);
@@ -197,7 +217,7 @@ mod tests {
         builder.add(b"y", b"2");
 
         // Without restart point 0 the block's restart array is wrong and the block unreadable.
-        let block = Block::new(o.cmp, builder.finish()).unwrap();
+        let block = Block::new(o.cmp, builder.finish().unwrap()).unwrap();
         let mut it = block.iter();
         it.seek(b"y");
         assert_eq!(it.current(), Some((b"y".to_vec(), b"2".to_vec())));
@@ -206,7 +226,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "keys must be added in strictly increasing order")]
     #[cfg(debug_assertions)]
     fn test_block_builder_panics() {
         let mut d = get_data();
@@ -214,7 +234,7 @@ mod tests {
         d[4].0 = b"prefix_key1";
 
         let mut builder = BlockBuilder::new(options::for_test());
-        for &(k, v) in d.iter() {
+        for &(k, v) in &d {
             builder.add(k, v);
             assert_eq!(k, builder.last_key());
         }

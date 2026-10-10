@@ -492,7 +492,7 @@ mod tests {
         for &(k, v) in data.iter() {
             builder.add(k, v);
         }
-        let block_contents = builder.finish();
+        let block_contents = builder.finish().unwrap();
 
         let block = Block::new(o.cmp.clone(), block_contents).unwrap().iter();
         test_iterator_properties(block);
@@ -504,7 +504,7 @@ mod tests {
         o.block_restart_interval = 16;
         let builder = BlockBuilder::new(o);
 
-        let blockc = builder.finish();
+        let blockc = builder.finish().unwrap();
         assert_eq!(blockc.len(), 8);
         assert_eq!(*blockc, vec![0, 0, 0, 0, 1, 0, 0, 0]);
 
@@ -633,7 +633,7 @@ mod tests {
         for (k, v) in get_data() {
             builder.add(k, v);
         }
-        let block = Block::new(o.cmp.clone(), builder.finish()).unwrap();
+        let block = Block::new(o.cmp.clone(), builder.finish().unwrap()).unwrap();
         let mut it = block.iter();
         while it.advance() {}
         it.seek(b"zzz");
@@ -642,7 +642,7 @@ mod tests {
         assert!(it.status().is_ok());
 
         // An empty block is well-formed.
-        let empty = Block::new(o.cmp.clone(), BlockBuilder::new(o).finish()).unwrap();
+        let empty = Block::new(o.cmp.clone(), BlockBuilder::new(o).finish().unwrap()).unwrap();
         let mut it = empty.iter();
         assert!(!it.advance());
         it.seek_to_last();
@@ -752,7 +752,7 @@ mod tests {
             builder.add(k, v);
         }
 
-        let block_contents = builder.finish();
+        let block_contents = builder.finish().unwrap();
         let mut block = Block::new(test_cmp(), block_contents).unwrap().iter();
         let mut i = 0;
 
@@ -772,7 +772,7 @@ mod tests {
         let mut builder = BlockBuilder::new(o.clone());
         builder.add(b"", b"v0");
         builder.add(b"a", b"v1");
-        let block = Block::new(o.cmp, builder.finish()).unwrap();
+        let block = Block::new(o.cmp, builder.finish().unwrap()).unwrap();
         let mut it = block.iter();
 
         assert_eq!(it.next(), Some((b"".to_vec(), b"v0".to_vec())));
@@ -797,7 +797,7 @@ mod tests {
             builder.add(k, v);
         }
 
-        let block_contents = builder.finish();
+        let block_contents = builder.finish().unwrap();
         let mut block = Block::new(o.cmp.clone(), block_contents).unwrap().iter();
 
         assert!(!block.valid());
@@ -829,7 +829,7 @@ mod tests {
         builder.add(b"a", b"1");
         builder.add(b"b", b"2");
         builder.add(b"c", b"3");
-        let block = Block::new(o.cmp, builder.finish()).unwrap();
+        let block = Block::new(o.cmp, builder.finish().unwrap()).unwrap();
         let mut it = block.iter();
 
         while it.advance() {}
@@ -854,7 +854,7 @@ mod tests {
             builder.add(k, v);
         }
 
-        let block_contents = builder.finish();
+        let block_contents = builder.finish().unwrap();
 
         let mut block = Block::new(o.cmp.clone(), block_contents).unwrap().iter();
 
@@ -906,7 +906,7 @@ mod tests {
                 builder.add(k, v);
             }
 
-            let block_contents = builder.finish();
+            let block_contents = builder.finish().unwrap();
 
             let mut block = Block::new(o.cmp.clone(), block_contents).unwrap().iter();
 
@@ -951,7 +951,7 @@ mod tests {
                 for (k, v) in model.iter() {
                     builder.add(k, v);
                 }
-                let block_contents = builder.finish();
+                let block_contents = builder.finish().unwrap();
                 let block = Block::new(opt.cmp, block_contents).unwrap();
 
                 test_iterator_matches_model(&model, || block.iter(), &mut rnd);
@@ -985,7 +985,7 @@ mod proptests {
         for (k, v) in kvs {
             builder.add(k, v);
         }
-        let mut data = (*builder.finish()).clone();
+        let mut data = (*builder.finish().unwrap()).clone();
 
         let len = data.len();
         let num_restarts = u32::decode_fixed(&data[len - 4..]) as usize;
@@ -1116,7 +1116,7 @@ mod proptests {
             for (k, v) in sorted.iter() {
                 builder.add(k, v);
             }
-            let contents = builder.finish();
+            let contents = builder.finish().unwrap();
             let block = Block::new(opt.cmp, contents).unwrap();
             let mut it = block.iter();
 

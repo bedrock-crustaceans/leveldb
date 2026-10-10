@@ -751,7 +751,7 @@ mod tests {
 
         let mut bb = BlockBuilder::new(opt.clone());
         bb.add(b"zzz", &[0xff]);
-        let corrupt_index = block::Block::new(opt.cmp, bb.finish()).unwrap();
+        let corrupt_index = block::Block::new(opt.cmp, bb.finish().unwrap()).unwrap();
         Arc::get_mut(&mut table).unwrap().indexblock = corrupt_index;
 
         // Must fall back to the metaindex offset rather than panicking on the corrupt handle.
@@ -777,7 +777,7 @@ mod tests {
         // is an unterminated varint, i.e. not a decodable BlockHandle.
         let mut bb = BlockBuilder::new(opt.clone());
         bb.add(b"zzz", &[0xff]);
-        let corrupt_index = block::Block::new(opt.cmp, bb.finish()).unwrap();
+        let corrupt_index = block::Block::new(opt.cmp, bb.finish().unwrap()).unwrap();
         Arc::get_mut(&mut table).unwrap().indexblock = corrupt_index;
 
         assert!(next_entry(&table, b"abc").is_err());
