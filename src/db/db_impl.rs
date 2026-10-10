@@ -134,8 +134,8 @@ struct DbCore {
 }
 
 /// A manual range-compaction request submitted by `compact_range` and serviced by the background
-/// thread. `begin` carries across pieces AND across levels (not reset between levels), so
-/// file-number allocation order is preserved. `begin`/`end` are encoded internal keys.
+/// thread. Levels `0..=max_level` are compacted in turn, each over the whole requested range.
+/// `range_begin`/`begin`/`end` are encoded internal keys.
 struct ManualCompaction {
     /// Unique per-request identity (see `DbCore::next_manual_id`). Used by `compact_range` in
     /// Background mode to recognize its own installed request and to clear the slot only when it
@@ -143,9 +143,27 @@ struct ManualCompaction {
     id: u64,
     level: usize,
     max_level: usize,
+    /// Start of the requested range; every level pass restarts from here.
+    range_begin: Vec<u8>,
+    /// Where the current level pass resumes: `range_begin`, then the largest key of each
+    /// compacted piece.
     begin: Vec<u8>,
     end: Vec<u8>,
     done: bool,
+}
+
+impl ManualCompaction {
+    fn new(id: u64, max_level: usize, range_begin: Vec<u8>, end: Vec<u8>) -> ManualCompaction {
+        ManualCompaction {
+            id,
+            level: 0,
+            max_level,
+            begin: range_begin.clone(),
+            range_begin,
+            end,
+            done: false,
+        }
+    }
 }
 
 /// DBInner holds all of the database's shared state. It is wrapped in an `Arc` (see [`DB`]) so the
@@ -1623,8 +1641,7 @@ impl DBInner {
     }
 
     /// bg_manual_compaction runs the next piece of the pending manual range compaction, advancing
-    /// its `begin`/`level` cursor. `begin` carries across pieces and across levels, so file-number
-    /// allocation order is preserved.
+    /// its `begin`/`level` cursor.
     fn bg_manual_compaction<'a>(
         &'a self,
         mut core: MutexGuard<'a, DbCore>,
@@ -1641,6 +1658,7 @@ impl DBInner {
                 None => {
                     let m = core.manual.as_mut().unwrap();
                     m.level += 1;
+                    m.begin.clone_from(&m.range_begin);
                     if m.level > m.max_level {
                         m.done = true;
                         self.bg_cv.notify_all();
@@ -1649,7 +1667,7 @@ impl DBInner {
                 }
             }
         };
-        // Advance `begin` to just past this piece (largest key of the last L0-side input file).
+        // The next piece starts at this piece's largest key (that of its last L0-side input file).
         let ix = compaction.num_inputs(0) - 1;
         let new_begin = compaction.input(0, ix).largest.clone();
 
@@ -1899,14 +1917,7 @@ impl DBInner {
             let mut core = self.acquire_driver_lease(core);
             let id = core.next_manual_id;
             core.next_manual_id = core.next_manual_id.wrapping_add(1);
-            core.manual = Some(ManualCompaction {
-                id,
-                level: 0,
-                max_level,
-                begin: ifrom,
-                end: iend,
-                done: false,
-            });
+            core.manual = Some(ManualCompaction::new(id, max_level, ifrom, iend));
             let mut rounds: u32 = 0;
             let result = loop {
                 if let Some(e) = &core.bg_error {
@@ -1957,14 +1968,12 @@ impl DBInner {
                 }
                 // The slot is idle: install our request and kick the background thread.
                 None => {
-                    core.manual = Some(ManualCompaction {
-                        id: my_id,
-                        level: 0,
+                    core.manual = Some(ManualCompaction::new(
+                        my_id,
                         max_level,
-                        begin: ifrom.clone(),
-                        end: iend.clone(),
-                        done: false,
-                    });
+                        ifrom.clone(),
+                        iend.clone(),
+                    ));
                     self.maybe_schedule_compaction(&mut core);
                 }
                 // Another caller's request occupies the slot; wait for it to free.
@@ -5531,3 +5540,6 @@ mod tests {
         assert_eq!(typ, crate::util::types::FileType::DBLock);
     }
 }
+
+#[cfg(test)]
+mod compaction_tests;
