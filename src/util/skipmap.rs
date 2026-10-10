@@ -1181,4 +1181,89 @@ pub mod tests {
             }
         }
     }
+
+    /// One writer inserts in scattered order, so towers of every height get linked mid-list, while
+    /// readers check `seek`, `prev` and `seek_to_last` against invariants that hold for every state
+    /// of a growing sorted set.
+    #[test]
+    fn test_skipmap_scattered_writer_vs_seek_prev_readers() {
+        use std::sync::atomic::{AtomicBool, Ordering as O};
+        use std::thread;
+
+        const N: u64 = 10_000;
+        let encode = |k: u64| k.to_be_bytes().to_vec();
+        let decode = |b: &[u8]| u64::from_be_bytes(b.try_into().unwrap());
+        let skm = SkipMap::new(options::for_test().cmp);
+        let done = Arc::new(AtomicBool::new(false));
+
+        let readers: Vec<_> = (0..4u64)
+            .map(|t| {
+                let (skm, done) = (skm.clone(), done.clone());
+                thread::spawn(move || {
+                    let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ t;
+                    let mut max_last = 0;
+                    loop {
+                        let finished = done.load(O::Acquire);
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let target = x % (N * 3);
+
+                        let mut it = skm.iter();
+                        it.seek(&encode(target));
+                        if let Some((k, _)) = it.current() {
+                            let at = decode(&k);
+                            assert!(at >= target, "seek({}) landed on {}", target, at);
+                            if it.prev() {
+                                let before = decode(&it.current().unwrap().0);
+                                assert!(before < at, "prev of {} is {}", at, before);
+                            }
+                        }
+
+                        // The set only grows, so its last key never decreases.
+                        let mut it = skm.iter();
+                        it.seek_to_last();
+                        if let Some((k, _)) = it.current() {
+                            let last = decode(&k);
+                            assert!(
+                                last >= max_last,
+                                "last key went from {} to {}",
+                                max_last,
+                                last
+                            );
+                            max_last = last;
+                        }
+                        if finished {
+                            break;
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        // Visit 0..N in a scattered order: 7919 is coprime with N.
+        for i in 0..N {
+            skm.insert(encode((i * 7919 % N) * 3), b"v".to_vec());
+        }
+        done.store(true, O::Release);
+        for r in readers {
+            r.join().expect("reader thread panicked");
+        }
+        assert_eq!(skm.len(), N as usize);
+
+        let mut forward = vec![];
+        let mut it = skm.iter();
+        while it.advance() {
+            forward.push(decode(&it.current().unwrap().0));
+        }
+        assert_eq!(forward, (0..N).map(|k| k * 3).collect::<Vec<_>>());
+        let mut backward = vec![];
+        it.seek_to_last();
+        while let Some((k, _)) = it.current() {
+            backward.push(decode(&k));
+            it.prev();
+        }
+        backward.reverse();
+        assert_eq!(forward, backward);
+    }
 }

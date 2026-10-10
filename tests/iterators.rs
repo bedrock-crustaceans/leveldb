@@ -344,3 +344,132 @@ fn concurrent_iterators_see_a_consistent_prefix() {
         writer.join().unwrap();
     }
 }
+
+// --- model check (db_test.cc Randomized compares iterators the same way) ----------------------
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+}
+
+fn model_key(i: u64) -> Vec<u8> {
+    format!("k{:03}", i).into_bytes()
+}
+
+type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// Drives `iter` with random seek/seek_to_first/seek_to_last/advance/prev steps and checks every
+/// position against `model`.
+fn check_iterator_against_model(iter: &mut impl LdbIterator, model: &Model, rng: &mut Rng) {
+    let keys: Vec<&Vec<u8>> = model.keys().collect();
+    let mut pos: Option<usize> = None;
+    let mut ops = vec![];
+    for _ in 0..300 {
+        match rng.below(5) {
+            0 => {
+                iter.advance();
+                // Advancing an unpositioned iterator starts at the first entry.
+                pos = match pos {
+                    None if !keys.is_empty() => Some(0),
+                    Some(p) if p + 1 < keys.len() => Some(p + 1),
+                    _ => None,
+                };
+                ops.push("advance".to_string());
+            }
+            1 => {
+                iter.prev();
+                pos = pos.filter(|&p| p > 0).map(|p| p - 1);
+                ops.push("prev".to_string());
+            }
+            2 => {
+                let target = model_key(rng.below(44));
+                iter.seek(&target);
+                pos = keys.iter().position(|k| **k >= target);
+                ops.push(format!("seek {}", String::from_utf8_lossy(&target)));
+            }
+            3 => {
+                iter.seek_to_first();
+                pos = (!keys.is_empty()).then_some(0);
+                ops.push("seek_to_first".to_string());
+            }
+            _ => {
+                iter.seek_to_last();
+                pos = keys.len().checked_sub(1);
+                ops.push("seek_to_last".to_string());
+            }
+        }
+        let expected = pos.map(|p| (keys[p].clone(), model[keys[p]].clone()));
+        assert_eq!(iter.valid(), expected.is_some(), "after {:?}", ops);
+        assert_eq!(iter.current(), expected, "after {:?}", ops);
+    }
+}
+
+/// Random puts and deletes spread over the memtable and every table level, with a snapshot taken
+/// half-way; iterators over the live DB and over the snapshot must match their models.
+fn iterator_model(mode: CompactionMode, write_buffer_size: usize, seeds: std::ops::Range<u64>) {
+    for seed in seeds {
+        let db = DB::open(
+            "iter_model",
+            Options {
+                write_buffer_size,
+                ..opts(Arc::new(MemEnv::new()), mode)
+            },
+        )
+        .unwrap();
+        let mut rng = Rng(seed + 1);
+        let mut model = Model::new();
+        let mut snapshot = None;
+        for round in 0..8 {
+            if round == 4 {
+                snapshot = Some((db.get_snapshot(), model.clone()));
+            }
+            for _ in 0..60 {
+                let key = model_key(rng.below(40));
+                if rng.below(3) == 0 {
+                    db.delete(&key).unwrap();
+                    model.remove(&key);
+                } else {
+                    let value = format!("v{}-{}", round, rng.below(1000)).into_bytes();
+                    db.put(&key, &value).unwrap();
+                    model.insert(key, value);
+                }
+            }
+            match rng.below(3) {
+                0 => {
+                    db.flush().unwrap();
+                    db.maybe_compact().unwrap();
+                }
+                1 => db.flush().unwrap(),
+                _ => {}
+            }
+        }
+
+        let mut iter = db.new_iter().unwrap();
+        check_iterator_against_model(&mut iter, &model, &mut rng);
+        let (snapshot, snapshot_model) = snapshot.unwrap();
+        let mut iter = db.new_iter_at(snapshot).unwrap();
+        check_iterator_against_model(&mut iter, &snapshot_model, &mut rng);
+    }
+}
+
+#[test]
+fn iterator_model_inline() {
+    iterator_model(CompactionMode::Inline, 4 << 20, 0..20);
+}
+
+#[test]
+fn iterator_model_inline_small_write_buffer() {
+    iterator_model(CompactionMode::Inline, 1024, 0..20);
+}
+
+#[test]
+fn iterator_model_background_small_write_buffer() {
+    iterator_model(CompactionMode::Background, 1024, 0..20);
+}

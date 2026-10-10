@@ -386,4 +386,204 @@ mod tests {
             Some(b"first".to_vec())
         );
     }
+
+    /// Splits a memtable iterator key into its user key and sequence number.
+    fn split_internal_key(ikey: &[u8]) -> (&[u8], u64) {
+        let (ukey, tag) = ikey.split_at(ikey.len() - 8);
+        (ukey, u64::decode_fixed(tag) >> 8)
+    }
+
+    /// Key and value lengths straddling the one/two-byte varint boundaries of the entry encoding
+    /// (127/128, 16383/16384), checked against a `BTreeMap` model through get, forward and
+    /// backward iteration.
+    #[test]
+    fn test_memtable_varint_boundaries_model() {
+        use std::cmp::Reverse;
+        use std::collections::BTreeMap;
+
+        let mt = MemTable::new(options::for_test().cmp);
+        let mut model = BTreeMap::new();
+        let mut seq = 1;
+        for (i, key_len) in [5, 118, 119, 120, 121, 127, 128, 200, 300]
+            .iter()
+            .enumerate()
+        {
+            for (j, value_len) in [0, 1, 127, 128, 129, 16383, 16384].iter().enumerate() {
+                let mut key = format!("{:05}", i * 10 + j).into_bytes();
+                key.resize(*key_len, b'x');
+                // Each key is written twice, so every get must pick the right version.
+                for fill in [b'v', b'w'] {
+                    let value = vec![fill; *value_len];
+                    assert!(mt.add(seq, ValueType::TypeValue, &key, &value));
+                    model.insert((key.clone(), Reverse(seq)), value);
+                    seq += 1;
+                }
+            }
+        }
+
+        for ((key, Reverse(seq)), value) in &model {
+            let (got, deleted) = mt.get(&LookupKey::new(key, *seq));
+            assert!(!deleted);
+            assert_eq!(got.as_ref(), Some(value), "{:?}@{}", &key[..5], seq);
+        }
+
+        let mut iter = mt.iter();
+        for ((key, Reverse(seq)), value) in &model {
+            assert!(iter.advance());
+            let (ikey, v) = iter.current().unwrap();
+            assert_eq!(split_internal_key(&ikey), (key.as_slice(), *seq));
+            assert_eq!(&v, value);
+        }
+        assert!(!iter.advance());
+
+        iter.seek_to_last();
+        for ((key, Reverse(seq)), value) in model.iter().rev() {
+            let (ikey, v) = iter.current().unwrap();
+            assert_eq!(split_internal_key(&ikey), (key.as_slice(), *seq));
+            assert_eq!(&v, value);
+            iter.prev();
+        }
+        assert!(!iter.valid());
+    }
+
+    #[test]
+    fn test_memtable_empty_user_key() {
+        let mt = MemTable::new(options::for_test().cmp);
+        assert!(mt.add(5, ValueType::TypeValue, b"", b"v5"));
+        assert!(mt.add(6, ValueType::TypeDeletion, b"", b""));
+        assert!(mt.add(7, ValueType::TypeValue, b"a", b"va"));
+        assert_eq!(
+            mt.get(&LookupKey::new(b"", 5)),
+            (Some(b"v5".to_vec()), false)
+        );
+        assert_eq!(mt.get(&LookupKey::new(b"", 9)), (None, true));
+        assert_eq!(mt.get(&LookupKey::new(b"", 4)), (None, false));
+
+        let mut iter = mt.iter();
+        iter.seek(LookupKey::new(b"", 100).internal_key());
+        let (ikey, _) = iter.current().unwrap();
+        assert_eq!(split_internal_key(&ikey), (&b""[..], 6));
+    }
+
+    #[test]
+    fn test_memtable_get_does_not_match_prefix_keys() {
+        let mt = MemTable::new(options::for_test().cmp);
+        assert!(mt.add(1, ValueType::TypeValue, b"abc", b"1"));
+        assert_eq!(mt.get(&LookupKey::new(b"ab", 10)), (None, false));
+        assert_eq!(mt.get(&LookupKey::new(b"abcd", 10)), (None, false));
+        assert_eq!(
+            mt.get(&LookupKey::new(b"abc", 10)),
+            (Some(b"1".to_vec()), false)
+        );
+    }
+
+    #[test]
+    fn test_memtable_max_sequence_number() {
+        use crate::util::types::MAX_SEQUENCE_NUMBER;
+        let mt = MemTable::new(options::for_test().cmp);
+        assert!(mt.add(MAX_SEQUENCE_NUMBER, ValueType::TypeValue, b"k", b"max"));
+        assert!(mt.add(1, ValueType::TypeValue, b"k", b"one"));
+        assert_eq!(
+            mt.get(&LookupKey::new(b"k", MAX_SEQUENCE_NUMBER))
+                .0
+                .unwrap(),
+            b"max"
+        );
+        assert_eq!(
+            mt.get(&LookupKey::new(b"k", MAX_SEQUENCE_NUMBER - 1))
+                .0
+                .unwrap(),
+            b"one"
+        );
+    }
+
+    /// A comparator under which distinct byte strings are equal: lookups follow the comparator.
+    #[test]
+    fn test_memtable_get_uses_user_comparator() {
+        struct CaseInsensitive;
+        impl Cmp for CaseInsensitive {
+            fn cmp(&self, a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+                a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
+            }
+            fn id(&self) -> &'static str {
+                "test.CaseInsensitive"
+            }
+            fn find_shortest_sep(&self, a: &[u8], _: &[u8]) -> Vec<u8> {
+                a.to_vec()
+            }
+            fn find_short_succ(&self, a: &[u8]) -> Vec<u8> {
+                a.to_vec()
+            }
+        }
+
+        let mt = MemTable::new(Arc::new(CaseInsensitive));
+        assert!(mt.add(1, ValueType::TypeValue, b"Key", b"1"));
+        assert!(mt.add(2, ValueType::TypeDeletion, b"KEY", b""));
+        assert!(mt.add(3, ValueType::TypeValue, b"kEy", b"3"));
+        assert_eq!(
+            mt.get(&LookupKey::new(b"key", 1)),
+            (Some(b"1".to_vec()), false)
+        );
+        assert_eq!(mt.get(&LookupKey::new(b"key", 2)), (None, true));
+        assert_eq!(
+            mt.get(&LookupKey::new(b"KEY", 3)),
+            (Some(b"3".to_vec()), false)
+        );
+    }
+
+    /// One writer publishes each added sequence number; readers looking up at a published
+    /// sequence number must see exactly the newest write at or below it.
+    #[test]
+    fn test_memtable_concurrent_snapshot_reads() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::thread;
+
+        const KEYS: u64 = 7;
+        const WRITES: u64 = 5000;
+        let mt = MemTable::new(options::for_test().cmp);
+        let published = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let (mt, published, done) = (mt.clone(), published.clone(), done.clone());
+                thread::spawn(move || {
+                    let mut checks = 0;
+                    loop {
+                        let finished = done.load(Ordering::Acquire);
+                        let seq = published.load(Ordering::Acquire);
+                        for k in 0..KEYS {
+                            let key = format!("key{}", k);
+                            let (value, deleted) = mt.get(&LookupKey::new(key.as_bytes(), seq));
+                            assert!(!deleted);
+                            // Key k is written at every sequence number s with s % KEYS == k.
+                            let expected = (1..=seq).rev().find(|s| s % KEYS == k);
+                            assert_eq!(
+                                value,
+                                expected.map(|s| s.to_string().into_bytes()),
+                                "key {} at {}",
+                                k,
+                                seq
+                            );
+                            checks += 1;
+                        }
+                        if finished {
+                            break checks;
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        for seq in 1..=WRITES {
+            let key = format!("key{}", seq % KEYS);
+            let value = seq.to_string();
+            assert!(mt.add(seq, ValueType::TypeValue, key.as_bytes(), value.as_bytes()));
+            published.store(seq, Ordering::Release);
+        }
+        done.store(true, Ordering::Release);
+        for r in readers {
+            assert!(r.join().unwrap() > 0);
+        }
+    }
 }
