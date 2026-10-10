@@ -55,6 +55,9 @@ pub enum CompactionMode {
     /// **unbounded** until the user compacts. Reads remain correct at all times, but get slower as
     /// L0 accumulates (every L0 file may have to be consulted). It is the user's responsibility to
     /// call [`DB::maybe_compact`] (or [`DB::compact_range`]) periodically to keep L0 in check.
+    ///
+    /// [`DB::compact_range`]: crate::DBInner::compact_range
+    /// [`DB::maybe_compact`]: crate::DBInner::maybe_compact
     Manual,
 }
 

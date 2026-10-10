@@ -174,6 +174,9 @@ impl ManualCompaction {
     }
 }
 
+/// The database handle's method set, reached through [`DB`]'s `Deref`; it is never constructed
+/// directly.
+///
 /// DBInner holds all of the database's shared state. It is wrapped in an `Arc` (see [`DB`]) so the
 /// long-lived background compaction thread can hold a clone and call back into the same methods the
 /// foreground uses.
