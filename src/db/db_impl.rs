@@ -854,11 +854,11 @@ impl DBInner {
                 // fast rather than trusting a WAL that may or may not contain this record.
                 self.record_background_error(&mut core, status.clone().unwrap_err());
             }
-            if status.is_ok() {
-                // Advance last_seq ONLY after the whole group is in the memtable, and under the core
-                // lock, so a concurrent reader capturing last_seq never observes half a group.
-                self.vset.write().last_seq += count;
-            }
+            // Advance last_seq ONLY after the whole group is in the memtable, and under the core
+            // lock, so a concurrent reader capturing last_seq never observes half a group. Advance
+            // it even when the write failed: the group's record may already be in the WAL, and a
+            // later write reusing its sequence numbers would replay as duplicate internal keys.
+            self.vset.write().last_seq += count;
         }
 
         // Pop every writer in this group (front .. last_writer), fan the shared status out to each
