@@ -33,8 +33,8 @@ impl WriteBatch {
     /// Initializes a WriteBatch with a serialized WriteBatch.
     ///
     /// Contents too short to hold the 12-byte header are rejected with `Corruption` and leave the
-    /// batch unchanged. The records themselves are not checked here; `insert_into_memtable`
-    /// reports a malformed one as `Corruption`.
+    /// batch unchanged. The records themselves are not checked here: `DB::write` rejects a
+    /// malformed batch, and `insert_into_memtable` reports one as `Corruption`.
     pub fn set_contents(&mut self, from: &[u8]) -> Result<()> {
         if from.len() < HEADER_SIZE {
             return err(StatusCode::Corruption, "malformed WriteBatch (too small)");
@@ -113,6 +113,19 @@ impl WriteBatch {
             batch: self,
             ix: HEADER_SIZE,
         }
+    }
+
+    /// Checks that the batch holds exactly `count()` well-formed records.
+    pub(crate) fn validate(&self) -> Result<()> {
+        let mut found: u32 = 0;
+        for entry in self.iter() {
+            entry?;
+            found += 1;
+        }
+        if found != self.count() {
+            return err(StatusCode::Corruption, "WriteBatch has wrong count");
+        }
+        Ok(())
     }
 
     /// Decodes every record in the batch and inserts it into `mt`. The batch may
@@ -416,6 +429,25 @@ mod tests {
         let r = b2.insert_into_memtable(1, &mt);
         assert!(r.is_err());
         assert_eq!(r.unwrap_err().code, StatusCode::Corruption);
+    }
+
+    #[test]
+    fn test_validate() {
+        let mut b = WriteBatch::new();
+        assert!(b.validate().is_ok());
+        b.put(b"k", b"v");
+        b.delete(b"d");
+        assert!(b.validate().is_ok());
+
+        let bytes = b.encode(1);
+        let mut truncated = WriteBatch::new();
+        truncated.set_contents(&bytes[..bytes.len() - 1]).unwrap();
+        let mut wrong_count = WriteBatch::new();
+        wrong_count.set_contents(&bytes).unwrap();
+        wrong_count.set_count(3);
+        for bad in [truncated, wrong_count] {
+            assert_eq!(bad.validate().unwrap_err().code, StatusCode::Corruption);
+        }
     }
 
     // Ports of the reference write batch tests below.

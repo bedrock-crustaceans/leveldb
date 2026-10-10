@@ -781,7 +781,11 @@ impl DBInner {
     /// the core lock RELEASED (safe because it alone owns the log while it is the front writer),
     /// then re-locks, advances `last_seq`, and wakes every writer in the group with the shared
     /// result.
+    ///
+    /// A malformed batch (see [`WriteBatch::set_contents`]) is rejected with `Corruption` before it
+    /// is queued, so it never reaches the WAL or the memtable.
     pub fn write(&self, batch: WriteBatch, sync: bool) -> Result<()> {
+        batch.validate()?;
         let w = Arc::new(Writer {
             sync,
             barrier: false,
