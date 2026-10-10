@@ -1414,6 +1414,38 @@ mod tests {
         assert!(compaction_files.is_empty());
     }
 
+    // Port of version_set_test.cc AddBoundaryInputsTest.TestTwoBoundaryFiles.
+    #[test]
+    fn test_add_boundary_inputs_two_boundary_files() {
+        let icmp = InternalKeyCmp(Arc::new(DefaultCmp));
+        let f1 = boundary_file(1, (b"100", 6), (b"100", 5));
+        let f2 = boundary_file(2, (b"100", 2), (b"300", 1));
+        let f3 = boundary_file(3, (b"100", 4), (b"100", 3));
+
+        let level_files = vec![f2, f3, f1.clone()];
+        let mut compaction_files = vec![f1];
+        add_boundary_inputs(&icmp, &level_files, &mut compaction_files);
+
+        assert_eq!(vec![1, 3, 2], file_nums(&compaction_files));
+    }
+
+    // Port of version_set_test.cc AddBoundaryInputsTest.TestDisjoinFilePointers: the compaction
+    // file is not itself one of the level's files.
+    #[test]
+    fn test_add_boundary_inputs_disjoint_file_pointers() {
+        let icmp = InternalKeyCmp(Arc::new(DefaultCmp));
+        let f1 = boundary_file(1, (b"100", 6), (b"100", 5));
+        let f2 = boundary_file(2, (b"100", 6), (b"100", 5));
+        let f3 = boundary_file(3, (b"100", 2), (b"300", 1));
+        let f4 = boundary_file(4, (b"100", 4), (b"100", 3));
+
+        let level_files = vec![f2, f3, f4];
+        let mut compaction_files = vec![f1];
+        add_boundary_inputs(&icmp, &level_files, &mut compaction_files);
+
+        assert_eq!(vec![1, 4, 3], file_nums(&compaction_files));
+    }
+
     #[test]
     fn test_version_set_merge_iters() {
         let v1 = vec![2, 4, 6, 8, 10];
@@ -1739,6 +1771,109 @@ mod tests {
             assert_eq!(1, c.level);
             assert!(c.input_version.is_some());
         }
+    }
+
+    /// size_compaction_at returns a VersionSet holding `files` whose current version asks for a
+    /// size compaction of `level`.
+    fn size_compaction_at(
+        level: usize,
+        opt: &Options,
+        files: Vec<(usize, FileMetaHandle)>,
+    ) -> VersionSet {
+        let vs = version_set_with(opt, files);
+        let current = vs.current();
+        current.write().compaction_score = Some(2.0);
+        current.write().compaction_level = Some(level);
+        vs
+    }
+
+    #[test]
+    fn test_version_set_setup_other_inputs_expands_level_inputs() {
+        // Picking L1 file 1 pulls in L2 file 4, which overlaps all of L1; L1 can then grow to
+        // files 1-3 without adding any L2 input.
+        let opt = options::for_test();
+        let mut vs = size_compaction_at(
+            1,
+            &opt,
+            vec![
+                (1, sized_file(1, 100, b"a", b"c")),
+                (1, sized_file(2, 100, b"d", b"f")),
+                (1, sized_file(3, 100, b"g", b"i")),
+                (2, sized_file(4, 100, b"a", b"i")),
+            ],
+        );
+
+        let c = vs.pick_compaction().unwrap();
+        assert_eq!(vec![1, 2, 3], file_nums(&c.inputs[0]));
+        assert_eq!(vec![4], file_nums(&c.inputs[1]));
+        // The compaction pointer advances to the largest key of the expanded inputs.
+        assert_eq!(
+            LookupKey::new(b"i", 100).internal_key(),
+            vs.compaction_ptrs[1].as_slice()
+        );
+    }
+
+    #[test]
+    fn test_version_set_setup_other_inputs_expansion_respects_byte_limit() {
+        let mut opt = options::for_test();
+        opt.max_file_size = 100;
+        // Expanding to files 1-3 would compact 3100 bytes, over the 25 * max_file_size limit.
+        let mut vs = size_compaction_at(
+            1,
+            &opt,
+            vec![
+                (1, sized_file(1, 1000, b"a", b"c")),
+                (1, sized_file(2, 1000, b"d", b"f")),
+                (1, sized_file(3, 1000, b"g", b"i")),
+                (2, sized_file(4, 100, b"a", b"i")),
+            ],
+        );
+
+        let c = vs.pick_compaction().unwrap();
+        assert_eq!(vec![1], file_nums(&c.inputs[0]));
+    }
+
+    #[test]
+    fn test_version_set_pick_compaction_wraps_compaction_pointer() {
+        let opt = options::for_test();
+        let mut vs = size_compaction_at(
+            1,
+            &opt,
+            vec![
+                (1, sized_file(1, 100, b"a", b"c")),
+                (1, sized_file(2, 100, b"d", b"f")),
+            ],
+        );
+        vs.compaction_ptrs[1] = LookupKey::new(b"d", 100).internal_key().to_vec();
+
+        let c = vs.pick_compaction().unwrap();
+        assert_eq!(vec![2], file_nums(&c.inputs[0]));
+        // The pointer is now past every file, so picking starts over at the first one.
+        let c = vs.pick_compaction().unwrap();
+        assert_eq!(vec![1], file_nums(&c.inputs[0]));
+    }
+
+    #[test]
+    fn test_compaction_should_stop_before_grandparent_overlap() {
+        let mut opt = options::for_test();
+        opt.max_file_size = 100;
+        let mut c = Compaction::new(&opt, 0, None);
+        c.grandparents = Some(vec![
+            sized_file(1, 600, b"a", b"b"),
+            sized_file(2, 600, b"c", b"d"),
+            sized_file(3, 600, b"e", b"f"),
+            sized_file(4, 600, b"g", b"h"),
+        ]);
+        let key = |k: &[u8]| LookupKey::new(k, 100).internal_key().to_vec();
+
+        // The first key passes grandparent 1, which is not counted.
+        assert!(!c.should_stop_before(&key(b"c")));
+        // Passing grandparent 2 makes 600 bytes.
+        assert!(!c.should_stop_before(&key(b"e")));
+        // Passing grandparent 3 makes 1200 bytes, over 10 * max_file_size; the count restarts
+        // for the next output file.
+        assert!(c.should_stop_before(&key(b"g")));
+        assert!(!c.should_stop_before(&key(b"g")));
     }
 
     /// iterator_properties tests that it contains len elements and that they are ordered in
