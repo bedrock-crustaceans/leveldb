@@ -19,22 +19,25 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 crc32c = "0.6.8"
-integer-encoding = "4"
+integer-encoding = "4.1"
 parking_lot = "0.12"
 rand = "0.10"
-snap = "1.0"
+snap = "1.1"
 
 zstd = { optional = true, version = "0.14" }
 
-tokio = { optional = true, features = ["rt", "sync"], version = "1.39.3" }
-async-std = { optional = true, version = "1.12.0" }
-async-channel = { optional = true, version = "2.3" }
+tokio = { optional = true, features = ["rt"], version = "1.53" }
+async-std = { optional = true, version = "1.13" }
+async-channel = { optional = true, version = "2.5" }
 
 [features]
 default = ["fs"]
 # The asyncdb-* backends are mutually exclusive: enable at most one.
 async = ["asyncdb-tokio"]
 asyncdb-tokio = ["tokio"]
+# async-std is discontinued upstream (1.13 is its final release; its maintainers recommend `smol`).
+# The backend is kept for existing users; new code should prefer `asyncdb-agnostic` (which works
+# with smol) or `asyncdb-tokio`.
 asyncdb-async-std = ["async-std"]
 asyncdb-agnostic = ["async-channel"]
 # Enables `PosixDiskEnv` (on-disk storage, locked with std's `File::try_lock`) and makes it the
@@ -44,8 +47,8 @@ zstd = ["dep:zstd"]
 
 [dev-dependencies]
 time-test = "0.3"
-futures-lite = "2.3"
-proptest = "1.6"
+futures-lite = "2.6"
+proptest = "1.11"
 criterion = "0.5"
 
 [[bench]]
