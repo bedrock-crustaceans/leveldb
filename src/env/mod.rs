@@ -1,7 +1,7 @@
 //! An `env` is an abstraction layer that allows the database to run both on different platforms as
 //! well as persisting data on disk or in memory.
 
-use crate::util::error::{err, Result, StatusCode};
+use crate::util::error::Result;
 
 #[cfg(feature = "fs")]
 pub(crate) mod disk_env;
@@ -129,6 +129,13 @@ impl<W: WritableFile> WritableFile for std::io::BufWriter<W> {
 /// The file system and clock a database runs on.
 ///
 /// A database shares its `Env` between threads, hence the `Send + Sync` bound.
+///
+/// [`MemEnv`](crate::MemEnv) does not model directories: `mkdir` fails only where a file is in
+/// the way, `rmdir` always succeeds, `exists` is false for a directory, and `children` lists the
+/// files whose parent is the given path (none if there are no such files). It compares paths
+/// with `Path`'s `==`, which ignores repeated separators, a trailing separator and interior `.`
+/// components (`a//b`, `a/./b` and `a/b/` all equal `a/b`) but not a leading `.` (`./a/b` is
+/// another file than `a/b`, and `children(".")` differs from `children("")`).
 pub trait Env: Send + Sync {
     fn open_sequential_file(&self, _: &Path) -> Result<Box<dyn Read + Send>>;
     fn open_random_access_file(&self, _: &Path) -> Result<Box<dyn RandomAccess + Send + Sync>>;
@@ -136,11 +143,14 @@ pub trait Env: Send + Sync {
     fn open_appendable_file(&self, _: &Path) -> Result<Box<dyn WritableFile + Send + Sync>>;
 
     fn exists(&self, _: &Path) -> Result<bool>;
+    /// The names (not full paths) of the entries directly in the directory, in unspecified order.
     fn children(&self, _: &Path) -> Result<Vec<PathBuf>>;
     /// The size of the file in bytes. Fails if it does not fit in a `usize`.
     fn size_of(&self, _: &Path) -> Result<usize>;
 
     fn delete(&self, _: &Path) -> Result<()>;
+    /// Creates the directory and any missing parents. Succeeds if it already exists as a
+    /// directory.
     fn mkdir(&self, _: &Path) -> Result<()>;
     /// Removes the directory if it is empty; never deletes its contents.
     fn rmdir(&self, _: &Path) -> Result<()>;
@@ -183,22 +193,6 @@ impl Logger {
     pub fn log(&mut self, message: &str) {
         let _ = self.dst.write(message.as_bytes());
         let _ = self.dst.write("\n".as_bytes());
-    }
-}
-
-/// path_to_string returns p as a String, or `InvalidArgument` if p is not valid UTF-8.
-pub fn path_to_string(p: &Path) -> Result<String> {
-    path_to_str(p).map(String::from)
-}
-
-/// path_to_str returns p as a &str, or `InvalidArgument` if p is not valid UTF-8.
-pub fn path_to_str(p: &Path) -> Result<&str> {
-    match p.to_str() {
-        Some(s) => Ok(s),
-        None => err(
-            StatusCode::InvalidArgument,
-            &format!("path is not valid UTF-8: {}", p.display()),
-        ),
     }
 }
 

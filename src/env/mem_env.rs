@@ -1,6 +1,6 @@
 //! An in-memory implementation of Env.
 
-use crate::env::{path_to_str, path_to_string, Env, FileLock, Logger, RandomAccess, WritableFile};
+use crate::env::{Env, FileLock, Logger, RandomAccess, WritableFile};
 use crate::util::error::{err, Result, StatusCode};
 
 use std::collections::hash_map::Entry;
@@ -102,8 +102,11 @@ impl RandomAccess for MemFile {
 
 /// MemFS implements a completely in-memory file system, both for testing and temporary in-memory
 /// databases. It supports full concurrency.
+///
+/// Files are keyed by `PathBuf`, so paths compare as `Path`'s `==` does (see [`Env`]).
+/// Directories are not modelled.
 pub struct MemFS {
-    store: Arc<Mutex<HashMap<String, MemFile>>>,
+    store: Arc<Mutex<HashMap<PathBuf, MemFile>>>,
     /// The token of the `FileLock` held on each locked path. Independent of `store`: deleting or
     /// renaming a locked file does not release its lock.
     locks: Mutex<HashMap<PathBuf, u64>>,
@@ -120,15 +123,14 @@ impl MemFS {
     /// Open a file. The caller can use the MemFile either inside a MemFileReader or as
     /// RandomAccess.
     fn open(&self, p: &Path, create: bool) -> Result<MemFile> {
-        let name = path_to_string(p)?;
         let mut fs = self.store.lock();
-        match fs.entry(name) {
+        match fs.entry(p.to_path_buf()) {
             Entry::Occupied(o) => Ok(o.get().clone()),
             Entry::Vacant(v) => {
                 if !create {
                     return err(
                         StatusCode::NotFound,
-                        &format!("open: file not found: {}", v.key()),
+                        &format!("open: file not found: {}", p.display()),
                     );
                 }
                 Ok(v.insert(MemFile::new()).clone())
@@ -145,57 +147,46 @@ impl MemFS {
         Ok(Box::new(MemFileWriter(f)))
     }
     fn exists_(&self, p: &Path) -> Result<bool> {
-        let name = path_to_str(p)?;
-        Ok(self.store.lock().contains_key(name))
+        Ok(self.store.lock().contains_key(p))
     }
-    fn children_of(&self, p: &Path) -> Result<Vec<PathBuf>> {
-        let mut prefix = path_to_string(p)?;
+    /// The names of the files directly in `dir`, but not those in subdirectories, which are not
+    /// modelled.
+    fn children_of(&self, dir: &Path) -> Result<Vec<PathBuf>> {
         let fs = self.store.lock();
-        let main_separator_str = std::path::MAIN_SEPARATOR.to_string();
-        if !prefix.ends_with(&main_separator_str) {
-            prefix.push(std::path::MAIN_SEPARATOR);
-        }
-
-        let mut children = Vec::new();
-        for k in fs.keys() {
-            if k.starts_with(&prefix) {
-                children.push(Path::new(k.strip_prefix(&prefix).unwrap_or(k)).to_owned());
-            }
-        }
-        Ok(children)
+        Ok(fs
+            .keys()
+            .filter(|k| k.parent() == Some(dir))
+            .filter_map(|k| k.file_name().map(PathBuf::from))
+            .collect())
     }
     fn size_of_(&self, p: &Path) -> Result<usize> {
-        let name = path_to_str(p)?;
-        match self.store.lock().get(name) {
+        match self.store.lock().get(p) {
             Some(f) => Ok(f.0.lock().len()),
             None => err(
                 StatusCode::NotFound,
-                &format!("size_of: file not found: {}", name),
+                &format!("size_of: file not found: {}", p.display()),
             ),
         }
     }
     fn delete_(&self, p: &Path) -> Result<()> {
-        let name = path_to_str(p)?;
-        match self.store.lock().remove(name) {
+        match self.store.lock().remove(p) {
             Some(_) => Ok(()),
             None => err(
                 StatusCode::NotFound,
-                &format!("delete: file not found: {}", name),
+                &format!("delete: file not found: {}", p.display()),
             ),
         }
     }
     fn rename_(&self, from: &Path, to: &Path) -> Result<()> {
-        let from = path_to_str(from)?;
-        let to = path_to_string(to)?;
         let mut fs = self.store.lock();
         match fs.remove(from) {
             Some(v) => {
-                fs.insert(to, v);
+                fs.insert(to.to_path_buf(), v);
                 Ok(())
             }
             _ => err(
                 StatusCode::NotFound,
-                &format!("rename: file not found: {}", from),
+                &format!("rename: file not found: {}", from.display()),
             ),
         }
     }
@@ -769,22 +760,50 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_mem_env_rejects_non_utf8_paths() {
+    fn test_mem_env_accepts_non_utf8_paths() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
         let me = MemEnv::new();
-        let p = Path::new(OsStr::from_bytes(b"caf\xe9"));
-        let code = |r: Result<()>| r.unwrap_err().code;
+        let dir = Path::new("/d");
+        let p = dir.join(OsStr::from_bytes(b"caf\xe9"));
+        me.open_writable_file(&p).unwrap().write_all(b"x").unwrap();
+        assert!(me.exists(&p).unwrap());
+        assert_eq!(me.children(dir).unwrap(), [p.file_name().unwrap()]);
+        me.unlock(me.lock(&p).unwrap()).unwrap();
+        me.rename(&p, Path::new("/d/a")).unwrap();
+        me.rename(Path::new("/d/a"), &p).unwrap();
+        assert_eq!(me.size_of(&p).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_mem_env_paths_compare_by_component() {
+        let me = MemEnv::new();
+        me.open_writable_file(Path::new("/a//b")).unwrap();
+        assert!(me.exists(Path::new("/a/b")).unwrap());
+        assert!(me.exists(Path::new("/a/./b")).unwrap());
+        assert!(me.exists(Path::new("/a/b/")).unwrap());
+        me.delete(Path::new("/a/b")).unwrap();
+        assert!(!me.exists(Path::new("/a//b")).unwrap());
+
+        // A leading `.` is a component of its own.
+        me.open_writable_file(Path::new("f")).unwrap();
+        assert!(!me.exists(Path::new("./f")).unwrap());
+        assert_eq!(me.children(Path::new("")).unwrap(), [s2p("f")]);
+        assert!(me.children(Path::new(".")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_mem_env_children_are_direct_children_only() {
+        let me = MemEnv::new();
+        for p in ["/root/top", "/root/sub/nested", "/rootless", "/root"] {
+            me.open_writable_file(Path::new(p)).unwrap();
+        }
+        assert_eq!(me.children(Path::new("/root")).unwrap(), [s2p("top")]);
         assert_eq!(
-            StatusCode::InvalidArgument,
-            code(me.open_writable_file(p).map(|_| ()))
+            me.children(Path::new("/root/sub")).unwrap(),
+            [s2p("nested")]
         );
-        assert_eq!(StatusCode::InvalidArgument, code(me.exists(p).map(|_| ())));
-        assert_eq!(StatusCode::InvalidArgument, code(me.lock(p).map(|_| ())));
-        assert_eq!(
-            StatusCode::InvalidArgument,
-            code(me.rename(Path::new("a"), p))
-        );
+        assert!(me.children(Path::new("/missing")).unwrap().is_empty());
     }
 }
