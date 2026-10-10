@@ -272,7 +272,7 @@ fn test_table_files_synced_before_manifest_commit() {
             db.put(&key(i), &value(i + 1)).unwrap();
         }
         db.flush().unwrap();
-        db.compact_range(b"", &[0xff; 20]).unwrap();
+        db.compact_range(None, None).unwrap();
 
         let tables: Vec<PathBuf> = env
             .children(Path::new("syncprobe"))
@@ -348,7 +348,7 @@ fn fault_injection_test(reuse: bool) {
             for i in 0..num_pre_sync {
                 db.put(&key(i), &value(i)).unwrap();
             }
-            db.compact_range(b"", &[0xff; 20]).unwrap();
+            db.compact_range(None, None).unwrap();
             for i in num_pre_sync..num_pre_sync + num_post_sync {
                 db.put(&key(i), &value(i)).unwrap();
             }

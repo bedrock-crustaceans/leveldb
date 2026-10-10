@@ -159,7 +159,12 @@ impl Harness {
     }
 
     fn compact(&self, start: &[u8], limit: &[u8]) {
-        self.db().compact_range(start, limit).unwrap();
+        self.db().compact_range(Some(start), Some(limit)).unwrap();
+    }
+
+    /// C++ `CompactRange(nullptr, nullptr)`.
+    fn compact_all(&self) {
+        self.db().compact_range(None, None).unwrap();
     }
 
     /// C++ `FillLevels`: one overlapping table per level so later flushes land in level 0.
@@ -429,7 +434,7 @@ fn hidden_values_are_removed() {
     assert_eq!(hidden.len(), 100_000);
     let with_snapshot = h.size(b"a", b"z");
     drop(snapshot);
-    h.compact(b"", b"\xff");
+    h.compact_all();
     let without_snapshot = h.size(b"a", b"z");
 
     assert!(with_snapshot > 50_000, "{with_snapshot}");
@@ -933,7 +938,7 @@ fn approximate_sizes_mix_of_small_and_large() {
         assert!(between(h.size(b"", &dkey(7)), 540000, 541000));
         assert!(between(h.size(b"", &dkey(8)), 550000, 560000));
         assert!(between(h.size(&dkey(3), &dkey(5)), 110000, 111000));
-        h.compact(b"", &[0xffu8; 20]);
+        h.compact_all();
     }
 }
 
@@ -1378,7 +1383,10 @@ fn manifest_write_error() {
         };
         // Recording the compaction in the MANIFEST fails; the data must survive it.
         fault.store(true, AtomicOrdering::SeqCst);
-        assert!(db.compact_range(b"a", b"z").is_err(), "iter {iter}");
+        assert!(
+            db.compact_range(Some(&b"a"[..]), Some(&b"z"[..])).is_err(),
+            "iter {iter}"
+        );
         assert_eq!(db.get(b"foo").unwrap(), b"bar");
         drop(db);
 
@@ -1479,7 +1487,8 @@ fn custom_comparator() {
         assert_eq!(db.get(b"[0x14]").as_deref(), Some(&b"twenty"[..]));
         assert_eq!(db.get(b"[15]"), None);
         assert_eq!(db.get(b"[0xf]"), None);
-        db.compact_range(b"[0]", b"[9999]").unwrap();
+        db.compact_range(Some(&b"[0]"[..]), Some(&b"[9999]"[..]))
+            .unwrap();
     }
 
     for run in 0..2 {
@@ -1488,7 +1497,8 @@ fn custom_comparator() {
             db.put(&buf, &buf).unwrap();
         }
         let _ = run;
-        db.compact_range(b"[0]", b"[1000000]").unwrap();
+        db.compact_range(Some(&b"[0]"[..]), Some(&b"[1000000]"[..]))
+            .unwrap();
     }
 }
 

@@ -107,10 +107,10 @@ fn run_model(ops: &[Op], dbname: &str, mode: CompactionMode) -> Result<(), TestC
             }
             Op::Flush => {
                 db.flush().unwrap();
-                let _ = db.compact_range(b"\x00", b"\xff");
+                let _ = db.compact_range(Some(&b"\x00"[..]), Some(&b"\xff"[..]));
             }
             Op::CompactRange => {
-                let _ = db.compact_range(b"\x00", b"\xff");
+                let _ = db.compact_range(Some(&b"\x00"[..]), Some(&b"\xff"[..]));
             }
             Op::Reopen => {
                 drop(db);
@@ -199,10 +199,10 @@ proptest! {
                     // memtable to become an L0 file by calling
                     // make_room_for_write(true) internally.
                     db.flush().unwrap();
-                    let _ = db.compact_range(b"\x00", b"\xff");
+                    let _ = db.compact_range(Some(&b"\x00"[..]), Some(&b"\xff"[..]));
                 }
                 Op::CompactRange => {
-                    let _ = db.compact_range(b"\x00", b"\xff");
+                    let _ = db.compact_range(Some(&b"\x00"[..]), Some(&b"\xff"[..]));
                 }
                 Op::Reopen => {
                     // Drop the DB (flushes WAL, releases lock) then reopen with
@@ -345,7 +345,7 @@ fn regression_version_get_deletion_key_mismatch() {
     // Sequence that triggers the bug (from proptest minimization):
     db.put(keys[11], b"val").unwrap(); // put "l"
     db.flush().unwrap();
-    let _ = db.compact_range(b"\x00", b"\xff");
+    let _ = db.compact_range(Some(&b"\x00"[..]), Some(&b"\xff"[..]));
     db.put(keys[0], b"").unwrap();
     db.put(keys[5], b"").unwrap();
     db.put(keys[0], &[0u8; 27]).unwrap();

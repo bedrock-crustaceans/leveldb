@@ -132,9 +132,11 @@ impl AsyncDB {
         Ok(())
     }
 
-    pub async fn compact_range(&self, from: Vec<u8>, to: Vec<u8>) -> Result<()> {
+    /// See [`DB::compact_range`]: a `None` bound leaves that end of the range unbounded.
+    pub async fn compact_range(&self, from: Option<Vec<u8>>, to: Option<Vec<u8>>) -> Result<()> {
         let db = self.db_handle();
-        self.offload(move || db.compact_range(&from, &to)).await?
+        self.offload(move || db.compact_range(from.as_deref(), to.as_deref()))
+            .await?
     }
 
     /// Returns the approximate number of bytes of file system space used by keys in each of the

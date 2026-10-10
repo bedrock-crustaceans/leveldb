@@ -36,7 +36,12 @@ pub struct Version {
     pub compaction_level: Option<usize>,
 }
 
-struct DoSearchResult(Option<(Vec<u8>, Vec<u8>)>, Vec<FileMetaHandle>);
+/// A user-key range whose `None` bounds are unbounded.
+type UserRange = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// An overlapping_inputs search result: either a widened range to search again, or the
+/// overlapping files.
+struct DoSearchResult(Option<UserRange>, Vec<FileMetaHandle>);
 
 impl Version {
     pub fn new(cache: Shared<TableCache>, opt: &Options) -> Version {
@@ -187,7 +192,7 @@ impl Version {
 
     pub fn pick_memtable_output_level(&self, min: UserKey<'_>, max: UserKey<'_>) -> usize {
         let mut level = 0;
-        if !self.overlap_in_level(0, min, max) {
+        if !self.overlap_in_level(0, Some(min), Some(max)) {
             // Go to next level as long as there is no overlap in that level and a limited overlap
             // in the next-higher level.
             let start = LookupKey::new(min, MAX_SEQUENCE_NUMBER);
@@ -195,14 +200,14 @@ impl Version {
 
             const MAX_MEM_COMPACT_LEVEL: usize = 2;
             while level < MAX_MEM_COMPACT_LEVEL {
-                if self.overlap_in_level(level + 1, min, max) {
+                if self.overlap_in_level(level + 1, Some(min), Some(max)) {
                     break;
                 }
                 if level + 2 < NUM_LEVELS {
                     let overlaps = self.overlapping_inputs(
                         level + 2,
-                        start.internal_key(),
-                        limit.internal_key(),
+                        Some(start.internal_key()),
+                        Some(limit.internal_key()),
                     );
                     let size = total_size(overlaps.iter());
                     if size > max_grandparent_overlap_bytes(self.max_file_size) {
@@ -274,7 +279,7 @@ impl Version {
         for lvl in 1..NUM_LEVELS - 1 {
             for f in &self.files[lvl] {
                 let f = f.read();
-                let ols = self.overlapping_inputs(lvl + 1, &f.smallest, &f.largest);
+                let ols = self.overlapping_inputs(lvl + 1, Some(&f.smallest), Some(&f.largest));
                 let sum = total_size(ols.iter());
                 if sum > max {
                     max = sum;
@@ -285,12 +290,12 @@ impl Version {
     }
 
     /// overlap_in_level returns true if the specified level's files overlap the range [smallest;
-    /// largest].
+    /// largest]. A `None` bound leaves that end of the range unbounded.
     pub fn overlap_in_level<'a>(
         &self,
         level: usize,
-        smallest: UserKey<'a>,
-        largest: UserKey<'a>,
+        smallest: Option<UserKey<'a>>,
+        largest: Option<UserKey<'a>>,
     ) -> bool {
         assert!(level < NUM_LEVELS);
         // Level-0 files may overlap each other and are not sorted by key, so EVERY file must be
@@ -315,17 +320,18 @@ impl Version {
         }
     }
 
-    /// overlapping_inputs returns all files that may contain keys between begin and end.
+    /// overlapping_inputs returns all files that may contain keys between begin and end. A `None`
+    /// bound leaves that end of the range unbounded.
     pub fn overlapping_inputs(
         &self,
         level: usize,
-        begin: InternalKey<'_>,
-        end: InternalKey<'_>,
+        begin: Option<InternalKey<'_>>,
+        end: Option<InternalKey<'_>>,
     ) -> Vec<FileMetaHandle> {
         assert!(level < NUM_LEVELS);
         let (mut ubegin, mut uend) = (
-            parse_internal_key(begin).2.to_vec(),
-            parse_internal_key(end).2.to_vec(),
+            begin.map(|k| parse_internal_key(k).2.to_vec()),
+            end.map(|k| parse_internal_key(k).2.to_vec()),
         );
 
         loop {
@@ -344,8 +350,8 @@ impl Version {
         fn do_search(
             myself: &Version,
             level: usize,
-            ubegin: Vec<u8>,
-            uend: Vec<u8>,
+            ubegin: Option<Vec<u8>>,
+            uend: Option<Vec<u8>>,
         ) -> DoSearchResult {
             let mut inputs = vec![];
             for f_ in myself.files[level].iter() {
@@ -355,12 +361,12 @@ impl Version {
                     parse_internal_key(&f.largest).2,
                 );
                 // Skip files that are not overlapping.
-                let ubegin_nonempty = !ubegin.is_empty();
-                let uend_nonempty = !uend.is_empty();
-                let block_before_current =
-                    ubegin_nonempty && myself.user_cmp.cmp(flargest, &ubegin) == Ordering::Less;
-                let block_after_current =
-                    uend_nonempty && myself.user_cmp.cmp(fsmallest, &uend) == Ordering::Greater;
+                let block_before_current = ubegin
+                    .as_ref()
+                    .is_some_and(|b| myself.user_cmp.cmp(flargest, b) == Ordering::Less);
+                let block_after_current = uend
+                    .as_ref()
+                    .is_some_and(|e| myself.user_cmp.cmp(fsmallest, e) == Ordering::Greater);
                 let is_overlapping = !(block_before_current || block_after_current);
                 if is_overlapping {
                     inputs.push(f_.clone());
@@ -368,14 +374,16 @@ impl Version {
                     // before ubegin or ends after uend, and expand the range, if so. Then, restart
                     // the search.
                     if level == 0 {
-                        if !ubegin.is_empty()
-                            && myself.user_cmp.cmp(fsmallest, &ubegin) == Ordering::Less
+                        if ubegin
+                            .as_ref()
+                            .is_some_and(|b| myself.user_cmp.cmp(fsmallest, b) == Ordering::Less)
                         {
-                            return DoSearchResult(Some((fsmallest.to_vec(), uend)), inputs);
-                        } else if !uend.is_empty()
-                            && myself.user_cmp.cmp(flargest, &uend) == Ordering::Greater
+                            return DoSearchResult(Some((Some(fsmallest.to_vec()), uend)), inputs);
+                        } else if uend
+                            .as_ref()
+                            .is_some_and(|e| myself.user_cmp.cmp(flargest, e) == Ordering::Greater)
                         {
-                            return DoSearchResult(Some((ubegin, flargest.to_vec())), inputs);
+                            return DoSearchResult(Some((ubegin, Some(flargest.to_vec()))), inputs);
                         }
                     }
                 } else {
@@ -590,18 +598,20 @@ pub fn total_size<'a, I: Iterator<Item = &'a FileMetaHandle>>(files: I) -> usize
     files.fold(0, |a, f| a + f.read().size)
 }
 
-/// key_is_after_file returns true if the given user key is larger than the largest key in f.
-fn key_is_after_file(cmp: &InternalKeyCmp, key: UserKey<'_>, f: &FileMetaHandle) -> bool {
+/// key_is_after_file returns true if the given user key is larger than the largest key in f. An
+/// unbounded (`None`) key is never after a file.
+fn key_is_after_file(cmp: &InternalKeyCmp, key: Option<UserKey<'_>>, f: &FileMetaHandle) -> bool {
     let f = f.read();
     let ulargest = parse_internal_key(&f.largest).2;
-    !key.is_empty() && cmp.cmp_inner(key, ulargest) == Ordering::Greater
+    key.is_some_and(|k| cmp.cmp_inner(k, ulargest) == Ordering::Greater)
 }
 
-/// key_is_before_file returns true if the given user key is larger than the largest key in f.
-fn key_is_before_file(cmp: &InternalKeyCmp, key: UserKey<'_>, f: &FileMetaHandle) -> bool {
+/// key_is_before_file returns true if the given user key is smaller than the smallest key in f. An
+/// unbounded (`None`) key is never before a file.
+fn key_is_before_file(cmp: &InternalKeyCmp, key: Option<UserKey<'_>>, f: &FileMetaHandle) -> bool {
     let f = f.read();
     let usmallest = parse_internal_key(&f.smallest).2;
-    !key.is_empty() && cmp.cmp_inner(key, usmallest) == Ordering::Less
+    key.is_some_and(|k| cmp.cmp_inner(k, usmallest) == Ordering::Less)
 }
 
 /// find_file returns the index of the file in files that potentially contains the internal key
@@ -633,15 +643,17 @@ fn find_file(
 fn some_file_overlaps_range_disjoint(
     cmp: &InternalKeyCmp,
     files: &[FileMetaHandle],
-    smallest: UserKey<'_>,
-    largest: UserKey<'_>,
+    smallest: Option<UserKey<'_>>,
+    largest: Option<UserKey<'_>>,
 ) -> bool {
-    let ikey = LookupKey::new(smallest, MAX_SEQUENCE_NUMBER);
-    if let Some(ix) = find_file(cmp, files, ikey.internal_key()) {
-        !key_is_before_file(cmp, largest, &files[ix])
-    } else {
-        false
-    }
+    let ix = match smallest {
+        Some(smallest) => {
+            let ikey = LookupKey::new(smallest, MAX_SEQUENCE_NUMBER);
+            find_file(cmp, files, ikey.internal_key())
+        }
+        None => (!files.is_empty()).then_some(0),
+    };
+    ix.is_some_and(|ix| !key_is_before_file(cmp, largest, &files[ix]))
 }
 
 /// some_file_overlaps_range returns true if any of the given possibly overlapping files contains
@@ -649,8 +661,8 @@ fn some_file_overlaps_range_disjoint(
 fn some_file_overlaps_range(
     cmp: &InternalKeyCmp,
     files: &[FileMetaHandle],
-    smallest: UserKey<'_>,
-    largest: UserKey<'_>,
+    smallest: Option<UserKey<'_>>,
+    largest: Option<UserKey<'_>>,
 ) -> bool {
     for f in files {
         if !(key_is_after_file(cmp, smallest, f) || key_is_before_file(cmp, largest, f)) {
@@ -969,9 +981,9 @@ mod tests {
             (2, ("gac".as_bytes(), "gaz".as_bytes()), true),
         ] {
             if want {
-                assert!(v.overlap_in_level(level, k1, k2));
+                assert!(v.overlap_in_level(level, Some(k1), Some(k2)));
             } else {
-                assert!(!v.overlap_in_level(level, k1, k2));
+                assert!(!v.overlap_in_level(level, Some(k1), Some(k2)));
             }
         }
     }
@@ -1010,6 +1022,25 @@ mod tests {
     }
 
     #[test]
+    fn test_version_empty_user_key_is_not_unbounded() {
+        let (mut v, _) = make_version();
+        v.files = Default::default();
+        v.files[0] = vec![new_file(10, b"m", 1, b"z", 1)];
+        v.files[1] = vec![new_file(11, b"m", 1, b"z", 1)];
+        let begin = LookupKey::new(b"", MAX_SEQUENCE_NUMBER);
+        let end = LookupKey::new(b"", 0);
+
+        // "" is an ordinary user key that sorts before "m".
+        for level in 0..2 {
+            assert!(!v.overlap_in_level(level, Some(b""), Some(b"")));
+            let inputs =
+                v.overlapping_inputs(level, Some(begin.internal_key()), Some(end.internal_key()));
+            assert!(inputs.is_empty());
+        }
+        assert_eq!(2, v.pick_memtable_output_level(b"", b""));
+    }
+
+    #[test]
     fn test_version_overlapping_inputs() {
         let v = make_version().0;
 
@@ -1018,7 +1049,7 @@ mod tests {
             // Range is expanded in overlapping level-0 files.
             let from = LookupKey::new("aab".as_bytes(), MAX_SEQUENCE_NUMBER);
             let to = LookupKey::new("aae".as_bytes(), 0);
-            let r = v.overlapping_inputs(0, from.internal_key(), to.internal_key());
+            let r = v.overlapping_inputs(0, Some(from.internal_key()), Some(to.internal_key()));
             assert_eq!(r.len(), 2);
             assert_eq!(r[0].read().num, 1);
             assert_eq!(r[1].read().num, 2);
@@ -1027,14 +1058,14 @@ mod tests {
             let from = LookupKey::new("cab".as_bytes(), MAX_SEQUENCE_NUMBER);
             let to = LookupKey::new("cbx".as_bytes(), 0);
             // expect one file.
-            let r = v.overlapping_inputs(1, from.internal_key(), to.internal_key());
+            let r = v.overlapping_inputs(1, Some(from.internal_key()), Some(to.internal_key()));
             assert_eq!(r.len(), 1);
             assert_eq!(r[0].read().num, 3);
         }
         {
             let from = LookupKey::new("cab".as_bytes(), MAX_SEQUENCE_NUMBER);
             let to = LookupKey::new("ebx".as_bytes(), 0);
-            let r = v.overlapping_inputs(1, from.internal_key(), to.internal_key());
+            let r = v.overlapping_inputs(1, Some(from.internal_key()), Some(to.internal_key()));
             // Assert that correct number of files and correct files were returned.
             assert_eq!(r.len(), 3);
             assert_eq!(r[0].read().num, 3);
@@ -1044,9 +1075,9 @@ mod tests {
         {
             let from = LookupKey::new("hhh".as_bytes(), MAX_SEQUENCE_NUMBER);
             let to = LookupKey::new("ijk".as_bytes(), 0);
-            let r = v.overlapping_inputs(2, from.internal_key(), to.internal_key());
+            let r = v.overlapping_inputs(2, Some(from.internal_key()), Some(to.internal_key()));
             assert_eq!(r.len(), 0);
-            let r = v.overlapping_inputs(1, from.internal_key(), to.internal_key());
+            let r = v.overlapping_inputs(1, Some(from.internal_key()), Some(to.internal_key()));
             assert_eq!(r.len(), 0);
         }
     }
@@ -1168,8 +1199,8 @@ mod tests {
 
         // Keys before file.
         for k in &[&[0][..], &[1], &[1, 0], &[0, 9, 9, 9]] {
-            assert!(key_is_before_file(&cmp, k, &fmh));
-            assert!(!key_is_after_file(&cmp, k, &fmh));
+            assert!(key_is_before_file(&cmp, Some(*k), &fmh));
+            assert!(!key_is_after_file(&cmp, Some(*k), &fmh));
         }
         // Keys in file.
         for k in &[
@@ -1179,13 +1210,13 @@ mod tests {
             &[1, 9, 9],
             &[2, 0, 0],
         ] {
-            assert!(!key_is_before_file(&cmp, k, &fmh));
-            assert!(!key_is_after_file(&cmp, k, &fmh));
+            assert!(!key_is_before_file(&cmp, Some(*k), &fmh));
+            assert!(!key_is_after_file(&cmp, Some(*k), &fmh));
         }
         // Keys after file.
         for k in &[&[2, 0, 1][..], &[9, 9, 9], &[9, 9, 9, 9]] {
-            assert!(!key_is_before_file(&cmp, k, &fmh));
-            assert!(key_is_after_file(&cmp, k, &fmh));
+            assert!(!key_is_before_file(&cmp, Some(*k), &fmh));
+            assert!(key_is_after_file(&cmp, Some(*k), &fmh));
         }
     }
 
@@ -1208,81 +1239,81 @@ mod tests {
         assert!(some_file_overlaps_range(
             &cmp,
             &files_joint,
-            &[2, 5, 0],
-            &[3, 1, 0]
+            Some(&[2, 5, 0]),
+            Some(&[3, 1, 0])
         ));
         assert!(some_file_overlaps_range(
             &cmp,
             &files_joint,
-            &[2, 5, 0],
-            &[7, 0, 0]
+            Some(&[2, 5, 0]),
+            Some(&[7, 0, 0])
         ));
         assert!(some_file_overlaps_range(
             &cmp,
             &files_joint,
-            &[0, 0],
-            &[2, 0, 0]
+            Some(&[0, 0]),
+            Some(&[2, 0, 0])
         ));
         assert!(some_file_overlaps_range(
             &cmp,
             &files_joint,
-            &[0, 0],
-            &[7, 0, 0]
+            Some(&[0, 0]),
+            Some(&[7, 0, 0])
         ));
         assert!(!some_file_overlaps_range(
             &cmp,
             &files_joint,
-            &[0, 0],
-            &[0, 5]
+            Some(&[0, 0]),
+            Some(&[0, 5])
         ));
         assert!(!some_file_overlaps_range(
             &cmp,
             &files_joint,
-            &[6, 0],
-            &[7, 5]
+            Some(&[6, 0]),
+            Some(&[7, 5])
         ));
 
         assert!(some_file_overlaps_range_disjoint(
             &cmp,
             &files_disjoint,
-            &[2, 0, 1],
-            &[2, 5, 0]
+            Some(&[2, 0, 1]),
+            Some(&[2, 5, 0])
         ));
         assert!(some_file_overlaps_range_disjoint(
             &cmp,
             &files_disjoint,
-            &[3, 0, 1],
-            &[4, 9, 0]
+            Some(&[3, 0, 1]),
+            Some(&[4, 9, 0])
         ));
         assert!(some_file_overlaps_range_disjoint(
             &cmp,
             &files_disjoint,
-            &[2, 0, 1],
-            &[6, 5, 0]
+            Some(&[2, 0, 1]),
+            Some(&[6, 5, 0])
         ));
         assert!(some_file_overlaps_range_disjoint(
             &cmp,
             &files_disjoint,
-            &[0, 0, 1],
-            &[2, 5, 0]
+            Some(&[0, 0, 1]),
+            Some(&[2, 5, 0])
         ));
         assert!(some_file_overlaps_range_disjoint(
             &cmp,
             &files_disjoint,
-            &[0, 0, 1],
-            &[6, 5, 0]
+            Some(&[0, 0, 1]),
+            Some(&[6, 5, 0])
         ));
         assert!(!some_file_overlaps_range_disjoint(
             &cmp,
             &files_disjoint,
-            &[0, 0, 1],
-            &[0, 1]
+            Some(&[0, 0, 1]),
+            Some(&[0, 1])
         ));
         assert!(!some_file_overlaps_range_disjoint(
             &cmp,
             &files_disjoint,
-            &[6, 0, 1],
-            &[7, 0, 1]
+            Some(&[6, 0, 1]),
+            Some(&[7, 0, 1])
         ));
     }
 
@@ -1292,8 +1323,8 @@ mod tests {
     // `Add(smallest, largest, smallest_seq=100, largest_seq=100)` maps to
     // `new_file`. `Find(key)` builds an InternalKey at seq 100 and looks it up,
     // returning files.len() when not found (`find_file` returns None in that
-    // case). An unbounded boundary is represented as an empty user key, which
-    // `key_is_before/after_file` treat as unbounded, so `b""` stands in for it.
+    // case). The reference passes nullptr for an unbounded boundary; the
+    // `ff_overlaps*` helpers take `b""` in its place and map it to `None`.
     // The `disjoint` variant selects between `some_file_overlaps_range_disjoint`
     // (default, sorted non-overlapping files) and `some_file_overlaps_range`.
     // -----------------------------------------------------------------------
@@ -1308,14 +1339,18 @@ mod tests {
         find_file(&cmp, files, target.internal_key()).unwrap_or(files.len())
     }
 
+    fn ff_bound(key: &[u8]) -> Option<&[u8]> {
+        (!key.is_empty()).then_some(key)
+    }
+
     /// Overlaps with `disjoint_sorted_files_ = true` (the FindFileTest default).
     fn ff_overlaps(files: &[FileMetaHandle], smallest: &[u8], largest: &[u8]) -> bool {
-        some_file_overlaps_range_disjoint(&ff_cmp(), files, smallest, largest)
+        some_file_overlaps_range_disjoint(&ff_cmp(), files, ff_bound(smallest), ff_bound(largest))
     }
 
     /// Overlaps with `disjoint_sorted_files_ = false` (OverlappingFiles case).
     fn ff_overlaps_nondisjoint(files: &[FileMetaHandle], smallest: &[u8], largest: &[u8]) -> bool {
-        some_file_overlaps_range(&ff_cmp(), files, smallest, largest)
+        some_file_overlaps_range(&ff_cmp(), files, ff_bound(smallest), ff_bound(largest))
     }
 
     #[test]

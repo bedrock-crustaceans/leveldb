@@ -397,7 +397,7 @@ impl VersionSet {
 
             if level == 0 {
                 let (smallest, largest) = get_range(&self.cmp, c.inputs[0].iter());
-                c.inputs[0] = current.overlapping_inputs(0, &smallest, &largest);
+                c.inputs[0] = current.overlapping_inputs(0, Some(&smallest), Some(&largest));
                 assert!(!c.inputs[0].is_empty());
             }
         }
@@ -407,11 +407,13 @@ impl VersionSet {
         Some(c)
     }
 
+    /// compact_range returns a compaction of the files in `level` overlapping [from; to], where a
+    /// `None` bound leaves that end of the range unbounded.
     pub fn compact_range(
         &mut self,
         level: usize,
-        from: InternalKey<'_>,
-        to: InternalKey<'_>,
+        from: Option<InternalKey<'_>>,
+        to: Option<InternalKey<'_>>,
     ) -> Option<Compaction> {
         assert!(self.current.is_some());
         let mut inputs = self
@@ -456,7 +458,8 @@ impl VersionSet {
         let (mut smallest, mut largest) = get_range(&self.cmp, compaction.inputs[0].iter());
 
         // Set up level+1 inputs.
-        compaction.inputs[1] = current.overlapping_inputs(level + 1, &smallest, &largest);
+        compaction.inputs[1] =
+            current.overlapping_inputs(level + 1, Some(&smallest), Some(&largest));
         add_boundary_inputs(
             &self.cmp,
             &current.files[level + 1],
@@ -473,7 +476,7 @@ impl VersionSet {
         // Check if we can add more inputs in the current level without having to compact more
         // inputs from level+1.
         if !compaction.inputs[1].is_empty() {
-            let mut expanded0 = current.overlapping_inputs(level, &allstart, &alllimit);
+            let mut expanded0 = current.overlapping_inputs(level, Some(&allstart), Some(&alllimit));
             add_boundary_inputs(&self.cmp, &current.files[level], &mut expanded0);
             let inputs1_size = total_size(compaction.inputs[1].iter());
             let expanded0_size = total_size(expanded0.iter());
@@ -482,7 +485,8 @@ impl VersionSet {
                 && (inputs1_size + expanded0_size) < 25 * self.opt.max_file_size
             {
                 let (new_start, new_limit) = get_range(&self.cmp, expanded0.iter());
-                let mut expanded1 = current.overlapping_inputs(level + 1, &new_start, &new_limit);
+                let mut expanded1 =
+                    current.overlapping_inputs(level + 1, Some(&new_start), Some(&new_limit));
                 add_boundary_inputs(&self.cmp, &current.files[level + 1], &mut expanded1);
                 if expanded1.len() == compaction.num_inputs(1) {
                     log!(
@@ -518,7 +522,8 @@ impl VersionSet {
         // Set the list of grandparent (l+2) inputs to the files overlapped by the current overall
         // range.
         if level + 2 < NUM_LEVELS {
-            let grandparents = current.overlapping_inputs(level + 2, &allstart, &alllimit);
+            let grandparents =
+                current.overlapping_inputs(level + 2, Some(&allstart), Some(&alllimit));
             compaction.grandparents = Some(grandparents);
         }
 
@@ -1627,7 +1632,7 @@ mod tests {
             let from = LookupKey::new(b"000", 1000);
             let to = LookupKey::new(b"ab", 1010);
             let c = vs
-                .compact_range(0, from.internal_key(), to.internal_key())
+                .compact_range(0, Some(from.internal_key()), Some(to.internal_key()))
                 .unwrap();
             assert_eq!(2, c.inputs[0].len());
             assert_eq!(1, c.inputs[1].len());
@@ -1637,7 +1642,7 @@ mod tests {
             let from = LookupKey::new(b"000", 1000);
             let to = LookupKey::new(b"zzz", 1010);
             let c = vs
-                .compact_range(0, from.internal_key(), to.internal_key())
+                .compact_range(0, Some(from.internal_key()), Some(to.internal_key()))
                 .unwrap();
             assert_eq!(2, c.inputs[0].len());
             assert_eq!(1, c.inputs[1].len());
@@ -1652,7 +1657,7 @@ mod tests {
             let from = LookupKey::new(b"dab", 1000);
             let to = LookupKey::new(b"eab", 1010);
             let c = vs
-                .compact_range(1, from.internal_key(), to.internal_key())
+                .compact_range(1, Some(from.internal_key()), Some(to.internal_key()))
                 .unwrap();
             assert_eq!(3, c.inputs[0].len());
             assert_eq!(1, c.inputs[1].len());
@@ -1667,7 +1672,7 @@ mod tests {
             let from = LookupKey::new(b"fab", 1000);
             let to = LookupKey::new(b"fba", 1010);
             let mut c = vs
-                .compact_range(2, from.internal_key(), to.internal_key())
+                .compact_range(2, Some(from.internal_key()), Some(to.internal_key()))
                 .unwrap();
             // A manual compaction must never take the trivial-move fast path, even when
             // the inputs would otherwise qualify (single file, no overlap).
@@ -1682,7 +1687,7 @@ mod tests {
             let to = LookupKey::new(b"zzz", 1010);
             let mid = LookupKey::new(b"abc", 1010);
             let mut c = vs
-                .compact_range(0, from.internal_key(), to.internal_key())
+                .compact_range(0, Some(from.internal_key()), Some(to.internal_key()))
                 .unwrap();
             assert!(!c.should_stop_before(from.internal_key()));
             assert!(!c.should_stop_before(mid.internal_key()));
@@ -1692,7 +1697,7 @@ mod tests {
             let from = LookupKey::new(b"000", 1000);
             let to = LookupKey::new(b"zzz", 1010);
             let mut c = vs
-                .compact_range(0, from.internal_key(), to.internal_key())
+                .compact_range(0, Some(from.internal_key()), Some(to.internal_key()))
                 .unwrap();
             assert!(c.is_base_level_for(b"aaa"));
             assert!(!c.is_base_level_for(b"hac"));
@@ -1701,7 +1706,7 @@ mod tests {
             let from = LookupKey::new(b"000", 1000);
             let to = LookupKey::new(b"zzz", 1010);
             let mut c = vs
-                .compact_range(0, from.internal_key(), to.internal_key())
+                .compact_range(0, Some(from.internal_key()), Some(to.internal_key()))
                 .unwrap();
             for inp in &[(0, 0, 1), (0, 1, 2), (1, 0, 3)] {
                 let f = &c.inputs[inp.0][inp.1];

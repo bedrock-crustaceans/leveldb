@@ -68,7 +68,7 @@ fn regression_memtable_flush_below_older_l0_version() {
 
     // compact_range flushes the memtable (the buggy placement put its table at level 2, below
     // the L0 file with the old "j") and then compacts L0 into L1.
-    let _ = db.compact_range(b"\x00", b"\xff");
+    let _ = db.compact_range(Some(&b"\x00"[..]), Some(&b"\xff"[..]));
 
     assert_eq!(
         db.get(b"j").as_deref(),

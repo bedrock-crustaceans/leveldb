@@ -85,7 +85,8 @@ fn test_compact_range_restarts_each_level_from_begin() {
     db.flush().unwrap();
     assert_eq!(&files_per_level(&db)[..3], &[2, 1, 1]);
 
-    db.compact_range(b"b000", b"z999").unwrap();
+    db.compact_range(Some(&b"b000"[..]), Some(&b"z999"[..]))
+        .unwrap();
 
     let levels = files_per_level(&db);
     assert_eq!(levels[0], 0);
@@ -107,15 +108,16 @@ fn test_compact_range_manual_compaction() {
     assert_eq!(files_per_level_string(&db), "1,1,1");
 
     // Compaction range falls before files.
-    db.compact_range(b"", b"c").unwrap();
+    db.compact_range(Some(&b""[..]), Some(&b"c"[..])).unwrap();
     assert_eq!(files_per_level_string(&db), "1,1,1");
 
     // Compaction range falls after files.
-    db.compact_range(b"r", b"z").unwrap();
+    db.compact_range(Some(&b"r"[..]), Some(&b"z"[..])).unwrap();
     assert_eq!(files_per_level_string(&db), "1,1,1");
 
     // Compaction range overlaps files.
-    db.compact_range(b"p1", b"p9").unwrap();
+    db.compact_range(Some(&b"p1"[..]), Some(&b"p9"[..]))
+        .unwrap();
     assert_eq!(files_per_level_string(&db), "0,0,1");
 
     // Populate a different range.
@@ -123,13 +125,13 @@ fn test_compact_range_manual_compaction() {
     assert_eq!(files_per_level_string(&db), "1,1,2");
 
     // Compact just the new range.
-    db.compact_range(b"b", b"f").unwrap();
+    db.compact_range(Some(&b"b"[..]), Some(&b"f"[..])).unwrap();
     assert_eq!(files_per_level_string(&db), "0,0,2");
 
     // Compact all.
     make_tables(&db, 1, b"a", b"z");
     assert_eq!(files_per_level_string(&db), "0,1,2");
-    db.compact_range(b"", &[0xff; 16]).unwrap();
+    db.compact_range(None, None).unwrap();
     assert_eq!(files_per_level_string(&db), "0,0,1");
 }
 
@@ -141,7 +143,8 @@ fn test_compact_range_keeps_deepest_level_in_place() {
     db.flush().unwrap();
     assert_eq!(files_per_level_string(&db), "0,0,1");
 
-    db.compact_range(b"a000", b"a999").unwrap();
+    db.compact_range(Some(&b"a000"[..]), Some(&b"a999"[..]))
+        .unwrap();
     assert_eq!(files_per_level_string(&db), "0,0,1");
 }
 
@@ -155,11 +158,11 @@ fn test_compact_range_deletes_obsolete_files() {
     let count_files = || env.children(Path::new("deleted")).unwrap().len();
 
     db.put(b"foo", b"v2").unwrap();
-    db.compact_range(b"a", b"z").unwrap();
+    db.compact_range(Some(&b"a"[..]), Some(&b"z"[..])).unwrap();
     let num_files = count_files();
     for _ in 0..10 {
         db.put(b"foo", b"v2").unwrap();
-        db.compact_range(b"a", b"z").unwrap();
+        db.compact_range(Some(&b"a"[..]), Some(&b"z"[..])).unwrap();
     }
     assert_eq!(count_files(), num_files);
 }
@@ -446,7 +449,9 @@ fn test_compaction_output_write_failure() {
 
         // Each ~4 KiB output fits in its 8 KiB BufWriter and reaches the file in one write when
         // it is finished, so 9000 bytes let about two outputs through before the next one fails.
-        let r = f.with_fault(9000, |db| db.compact_range(b"k0000", b"k9999"));
+        let r = f.with_fault(9000, |db| {
+            db.compact_range(Some(&b"k0000"[..]), Some(&b"k9999"[..]))
+        });
 
         assert!(r.is_err(), "{:?}", mode);
         f.assert_failed_cleanly(tables_before, 1..399);

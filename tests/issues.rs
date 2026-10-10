@@ -89,7 +89,7 @@ fn issue178_manual_compaction_keeps_deletes() {
     // the deleted second-range keys reappear).
     let start_key = key1(0);
     let end_key = key1(NUM_KEYS - 1);
-    db.compact_range(&start_key, &end_key).unwrap();
+    db.compact_range(Some(&start_key), Some(&end_key)).unwrap();
 
     // Count the keys: exactly the first range must survive.
     let mut num_keys = 0;

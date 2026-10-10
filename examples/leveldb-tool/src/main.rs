@@ -42,8 +42,12 @@ fn iter(db: &mut DB) {
     }
 }
 
+/// Compacts [from; to]; an empty bound leaves that end of the range unbounded.
 fn compact(db: &mut DB, from: &str, to: &str) {
-    db.compact_range(from.as_bytes(), to.as_bytes()).unwrap();
+    fn bound(k: &str) -> Option<&[u8]> {
+        (!k.is_empty()).then_some(k.as_bytes())
+    }
+    db.compact_range(bound(from), bound(to)).unwrap();
 }
 
 fn main() {

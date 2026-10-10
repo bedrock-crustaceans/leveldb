@@ -180,7 +180,7 @@ impl Corrupter {
 
     fn compact_all(&self) {
         let db = self.db.as_ref().unwrap();
-        db.compact_range(b"", &[0xffu8; 20]).unwrap();
+        db.compact_range(None, None).unwrap();
     }
 
     /// Corrupts `bytes_to_corrupt` bytes at `offset` (negative = from EOF) of the

@@ -135,7 +135,7 @@ struct DbCore {
 
 /// A manual range-compaction request submitted by `compact_range` and serviced by the background
 /// thread. Levels `0..=last_level` are compacted in turn, each over the whole requested range.
-/// `range_begin`/`begin`/`end` are encoded internal keys.
+/// `range_begin`/`begin`/`end` are encoded internal keys; `None` leaves that end unbounded.
 struct ManualCompaction {
     /// Unique per-request identity (see `DbCore::next_manual_id`). Used by `compact_range` in
     /// Background mode to recognize its own installed request and to clear the slot only when it
@@ -144,16 +144,21 @@ struct ManualCompaction {
     level: usize,
     last_level: usize,
     /// Start of the requested range; every level pass restarts from here.
-    range_begin: Vec<u8>,
+    range_begin: Option<Vec<u8>>,
     /// Where the current level pass resumes: `range_begin`, then the largest key of each
     /// compacted piece.
-    begin: Vec<u8>,
-    end: Vec<u8>,
+    begin: Option<Vec<u8>>,
+    end: Option<Vec<u8>>,
     done: bool,
 }
 
 impl ManualCompaction {
-    fn new(id: u64, last_level: usize, range_begin: Vec<u8>, end: Vec<u8>) -> ManualCompaction {
+    fn new(
+        id: u64,
+        last_level: usize,
+        range_begin: Option<Vec<u8>>,
+        end: Option<Vec<u8>>,
+    ) -> ManualCompaction {
         ManualCompaction {
             id,
             level: 0,
@@ -1718,7 +1723,10 @@ impl DBInner {
                 let m = core.manual.as_ref().unwrap();
                 (m.level, m.begin.clone(), m.end.clone())
             };
-            let c = self.vset.write().compact_range(level, &begin, &end);
+            let c = self
+                .vset
+                .write()
+                .compact_range(level, begin.as_deref(), end.as_deref());
             match c {
                 Some(c) => break c,
                 None => {
@@ -1744,7 +1752,7 @@ impl DBInner {
             if has_err {
                 m.done = true;
             } else {
-                m.begin = new_begin;
+                m.begin = Some(new_begin);
             }
         }
         self.bg_cv.notify_all();
@@ -1939,8 +1947,9 @@ impl DBInner {
         }
     }
 
-    /// compact_range triggers an immediate compaction on the specified key range. Repeatedly
-    /// calling this without actually adding new keys is not useful.
+    /// compact_range triggers an immediate compaction on the key range [from; to]. A `None` bound
+    /// leaves that end of the range unbounded, so `compact_range(None, None)` compacts the whole
+    /// database. Repeatedly calling this without actually adding new keys is not useful.
     ///
     /// The memtable is rotated via the writer-queue barrier, then a manual-compaction request is
     /// serviced -- flushing the frozen memtable to L0 first, then compacting the requested range
@@ -1949,7 +1958,7 @@ impl DBInner {
     /// driven INLINE on the calling thread (under the driver lease), reusing the same
     /// `background_compaction` per-round code the thread uses. Either way file numbers are
     /// allocated in the same order.
-    pub fn compact_range(&self, from: &[u8], to: &[u8]) -> Result<()> {
+    pub fn compact_range(&self, from: Option<&[u8]>, to: Option<&[u8]>) -> Result<()> {
         // The deepest level overlapping the range is the compaction target; it is not itself
         // pushed further down.
         let mut max_level_with_files = 1;
@@ -1971,12 +1980,16 @@ impl DBInner {
         // in a consistent order.
         self.force_memtable_compaction()?;
 
-        let ifrom = LookupKey::new(from, MAX_SEQUENCE_NUMBER)
-            .internal_key()
-            .to_vec();
-        let iend = LookupKey::new_full(to, 0, ValueType::TypeDeletion)
-            .internal_key()
-            .to_vec();
+        let ifrom = from.map(|k| {
+            LookupKey::new(k, MAX_SEQUENCE_NUMBER)
+                .internal_key()
+                .to_vec()
+        });
+        let iend = to.map(|k| {
+            LookupKey::new_full(k, 0, ValueType::TypeDeletion)
+                .internal_key()
+                .to_vec()
+        });
 
         if self.opt.compaction_mode != CompactionMode::Background {
             // Inline/Manual: drive the manual compaction on this thread. Take the driver lease
@@ -3532,7 +3545,8 @@ mod tests {
             "children before: {:?}",
             env.children(&Path::new("db").join("")).unwrap()
         );
-        db.compact_range(b"aaa", b"dba").unwrap();
+        db.compact_range(Some(&b"aaa"[..]), Some(&b"dba"[..]))
+            .unwrap();
         eprintln!(
             "children after: {:?}",
             env.children(&Path::new("db").join("")).unwrap()
@@ -3581,6 +3595,25 @@ mod tests {
     }
 
     #[test]
+    fn test_db_impl_compact_range_unbounded_compacts_everything() {
+        let (db, _) = build_db();
+        let populated_levels = |db: &DB| -> Vec<usize> {
+            let v = db.current();
+            let v = v.read();
+            (0..NUM_LEVELS)
+                .filter(|&l| v.num_level_files(l) > 0)
+                .collect()
+        };
+        let deepest = *populated_levels(&db).last().unwrap();
+
+        db.compact_range(None, None).unwrap();
+
+        // Every file was compacted into the deepest previously populated level.
+        assert_eq!(vec![deepest], populated_levels(&db));
+        assert_eq!(b"val3".to_vec(), db.get(b"fab").unwrap());
+    }
+
+    #[test]
     fn test_db_impl_compact_range_memtable() {
         let (db, opt) = build_db();
         let env = &opt.env;
@@ -3591,7 +3624,8 @@ mod tests {
             "children before: {:?}",
             env.children(Path::new("db")).unwrap()
         );
-        db.compact_range(b"aaa", b"dba").unwrap();
+        db.compact_range(Some(&b"aaa"[..]), Some(&b"dba"[..]))
+            .unwrap();
         eprintln!(
             "children after: {:?}",
             env.children(Path::new("db")).unwrap()
@@ -4274,7 +4308,8 @@ mod tests {
             db.put(b"key3", b"val3").unwrap();
             db.flush().unwrap();
             // Force a memtable compaction to produce an SST file.
-            db.compact_range(b"key1", b"key3").unwrap();
+            db.compact_range(Some(&b"key1"[..]), Some(&b"key3"[..]))
+                .unwrap();
         }
 
         // Verify files exist before destroy.
@@ -4417,7 +4452,8 @@ mod tests {
                 db.put(k, v).unwrap();
             }
             // Force a compaction to flush the memtable to an SST file.
-            db.compact_range(b"key_sst_1", b"key_sst_3").unwrap();
+            db.compact_range(Some(&b"key_sst_1"[..]), Some(&b"key_sst_3"[..]))
+                .unwrap();
 
             // Write WAL-only keys (no flush after these).
             for &(k, v) in &wal_keys {
@@ -4709,7 +4745,8 @@ mod tests {
             db.put(k.as_bytes(), v.as_bytes()).unwrap();
         }
         // Push the data down into SSTables so gets go through the version/table-cache I/O path.
-        db.compact_range(b"key0000", b"key0099").unwrap();
+        db.compact_range(Some(&b"key0000"[..]), Some(&b"key0099"[..]))
+            .unwrap();
 
         let db = Arc::new(db);
         let mut handles = Vec::new();
@@ -5327,7 +5364,8 @@ mod tests {
             assert!(db.core.lock().imm.is_none());
 
             db.put(b"zzz", b"late").unwrap();
-            db.compact_range(b"k0000", b"k0049").unwrap();
+            db.compact_range(Some(&b"k0000"[..]), Some(&b"k0049"[..]))
+                .unwrap();
             // maybe_compact runs to quiescence inline.
             db.maybe_compact().unwrap();
             assert!(!db.vset.read().needs_compaction());
@@ -5519,7 +5557,8 @@ mod tests {
                 let k = format!("m{:04}", i);
                 db.put(k.as_bytes(), b"v").unwrap();
             }
-            db.compact_range(b"m0000", b"m0039").unwrap();
+            db.compact_range(Some(&b"m0000"[..]), Some(&b"m0039"[..]))
+                .unwrap();
             for i in 0..40u64 {
                 let k = format!("m{:04}", i);
                 assert_eq!(db.get(k.as_bytes()).as_deref(), Some(&b"v"[..]));
@@ -5630,7 +5669,7 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             handles.push(thread::spawn(move || {
                 barrier.wait();
-                db.compact_range(lo, hi)
+                db.compact_range(Some(lo), Some(hi))
             }));
         }
         for h in handles {

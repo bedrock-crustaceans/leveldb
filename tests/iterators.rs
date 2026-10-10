@@ -232,7 +232,7 @@ fn iterators_and_snapshots_are_stable_across_compaction() {
                 }
             }
             db.flush().unwrap();
-            db.compact_range(b"", b"\xff").unwrap();
+            db.compact_range(None, None).unwrap();
         }
 
         assert_eq!(entries_forward(&mut forward), expected, "{mode:?}");
@@ -261,7 +261,7 @@ fn snapshots_with_equal_sequence_survive_compaction() {
 
     drop(first);
     db.flush().unwrap();
-    db.compact_range(b"", b"\xff").unwrap();
+    db.compact_range(None, None).unwrap();
 
     assert_eq!(db.get_at(&second, b"a").unwrap(), Some(b"1".to_vec()));
     assert_eq!(db.get_at(&empty, b"a").unwrap(), None);

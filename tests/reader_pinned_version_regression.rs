@@ -65,7 +65,7 @@ fn iterator_pinned_version_survives_compaction() {
         db.put(&key_for(i), &v1).expect("put v1");
     }
     // Force an initial compaction so there are real on-disk tables in a settled version.
-    db.compact_range(&key_for(0), &key_for(num))
+    db.compact_range(Some(&key_for(0)), Some(&key_for(num)))
         .expect("initial compact");
 
     // Expected view: the iterator captures a snapshot at creation, so it must yield exactly the v1
@@ -98,7 +98,7 @@ fn iterator_pinned_version_survives_compaction() {
         for i in 0..num {
             db.put(&key_for(i), &v2).expect("put v2");
         }
-        db.compact_range(&key_for(0), &key_for(num))
+        db.compact_range(Some(&key_for(0)), Some(&key_for(num)))
             .unwrap_or_else(|e| panic!("compact round {round} failed: {e}"));
     }
 

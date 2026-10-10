@@ -237,7 +237,7 @@ fn test_closed_handle_rejects_modifications() {
         );
         assert!(db.flush().is_err(), "{mode:?}: flush");
         assert!(
-            db.compact_range(b"a", b"z").is_err(),
+            db.compact_range(Some(&b"a"[..]), Some(&b"z"[..])).is_err(),
             "{mode:?}: compact_range"
         );
         assert!(db.maybe_compact().is_err(), "{mode:?}: maybe_compact");
