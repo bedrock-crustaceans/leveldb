@@ -79,10 +79,10 @@ impl Compaction {
             .expect("a compaction never starts at the last level")
     }
 
-    pub fn input(&self, parent: usize, ix: usize) -> FileMetaData {
+    pub fn input(&self, parent: usize, ix: usize) -> &FileMetaData {
         assert!(parent < 2);
         assert!(ix < self.inputs[parent].len());
-        FileMetaData::clone(&self.inputs[parent][ix])
+        &self.inputs[parent][ix]
     }
 
     pub fn num_inputs(&self, parent: usize) -> usize {
@@ -527,7 +527,7 @@ impl VersionSet {
         // Save files.
         for (level, fs) in current.files.iter_levels() {
             for f in fs {
-                edit.add_file(level, FileMetaData::clone(f));
+                edit.add_file(level, f.to_new_file());
             }
         }
         log.add_record(&edit.encode())
@@ -917,18 +917,13 @@ impl Builder {
         for &(level, num) in edit.deleted.iter() {
             self.deleted[level].push(num);
         }
-        for &(level, ref f) in edit.new_files.iter() {
-            let f = f.clone();
-            let seeks = std::cmp::max(f.size / 16384, 100);
-            // `f` is freshly owned here, so this atomic store just initializes its seek budget.
-            f.allowed_seeks
-                .store(seeks, std::sync::atomic::Ordering::SeqCst);
+        for (level, f) in edit.new_files.iter() {
             // Remove this file from the list of deleted files.
-            self.deleted[level] = self.deleted[level]
+            self.deleted[*level] = self.deleted[*level]
                 .iter()
                 .filter_map(|d| if *d != f.num { Some(*d) } else { None })
                 .collect();
-            self.added[level].push(Arc::new(f));
+            self.added[*level].push(Arc::new(FileMetaData::from(f.clone())));
         }
     }
 
@@ -1222,10 +1217,10 @@ mod tests {
     use crate::util::cmp::DefaultCmp;
     use crate::util::key_types::LookupKey;
     use crate::util::test_util::LdbIteratorIter;
-    use crate::util::types::{FileMetaData, MAX_SEQUENCE_NUMBER};
+    use crate::util::types::{NewFile, MAX_SEQUENCE_NUMBER};
 
     use std::io::Read;
-    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 
     fn example_files() -> Vec<FileMetaHandle> {
         let f1 = FileMetaData {
@@ -1233,28 +1228,28 @@ mod tests {
             size: 10,
             smallest: b"f".to_vec(),
             largest: b"g".to_vec(),
-            ..Default::default()
+            allowed_seeks: AtomicUsize::new(0),
         };
         let f2 = FileMetaData {
             num: 2,
             size: 20,
             smallest: b"e".to_vec(),
             largest: b"f".to_vec(),
-            ..Default::default()
+            allowed_seeks: AtomicUsize::new(0),
         };
         let f3 = FileMetaData {
             num: 3,
             size: 30,
             smallest: b"a".to_vec(),
             largest: b"b".to_vec(),
-            ..Default::default()
+            allowed_seeks: AtomicUsize::new(0),
         };
         let f4 = FileMetaData {
             num: 4,
             size: 40,
             smallest: b"q".to_vec(),
             largest: b"z".to_vec(),
-            ..Default::default()
+            allowed_seeks: AtomicUsize::new(0),
         };
         vec![f1, f2, f3, f4].into_iter().map(Arc::new).collect()
     }
@@ -1273,7 +1268,7 @@ mod tests {
                 .internal_key()
                 .to_vec()
                 .into(),
-            ..Default::default()
+            allowed_seeks: AtomicUsize::new(0),
         })
     }
 
@@ -1284,7 +1279,7 @@ mod tests {
             size,
             smallest: LookupKey::new(smallest, 100).internal_key().to_vec(),
             largest: LookupKey::new(largest, 100).internal_key().to_vec(),
-            ..Default::default()
+            allowed_seeks: AtomicUsize::new(0),
         })
     }
 
@@ -1431,12 +1426,11 @@ mod tests {
     fn test_version_set_builder() {
         let (v, opt) = make_version();
 
-        let fmd = FileMetaData {
+        let fmd = NewFile {
             num: 21,
             size: 123,
             smallest: LookupKey::new(b"klm", 777).internal_key().to_vec(),
             largest: LookupKey::new(b"kop", 700).internal_key().to_vec(),
-            ..Default::default()
         };
 
         let mut ve = VersionEdit::new();
@@ -1536,12 +1530,11 @@ mod tests {
         {
             let mut ve = VersionEdit::new();
             ve.set_log_num(11);
-            let fmd = FileMetaData {
+            let fmd = NewFile {
                 num: 21,
                 size: 123,
                 smallest: LookupKey::new(b"abc", 777).internal_key().to_vec(),
                 largest: LookupKey::new(b"def", 700).internal_key().to_vec(),
-                ..Default::default()
             };
             ve.add_file(Level::of(1), fmd);
             vs.log_and_apply(ve).unwrap();
@@ -2090,7 +2083,7 @@ mod tests {
                 size: 10,
                 smallest: LookupKey::new(b"aaa", 1).internal_key().to_vec(),
                 largest: LookupKey::new(b"zzz", 1).internal_key().to_vec(),
-                ..Default::default()
+                allowed_seeks: AtomicUsize::new(0),
             };
             c.add_input(0, Arc::new(missing));
 
@@ -2141,10 +2134,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut ve = VersionEdit::new();
-            ve.add_file(
-                Level::of(1),
-                FileMetaData::clone(&sized_file(5, 100, b"a", b"b")),
-            );
+            ve.add_file(Level::of(1), sized_file(5, 100, b"a", b"b").to_new_file());
             tx.send(vs.log_and_apply(ve)).unwrap();
         });
         let result = rx.recv_timeout(std::time::Duration::from_secs(10));
@@ -2174,19 +2164,17 @@ mod tests {
 
         // Two files at level 1 whose ranges overlap -- not producible by a correct compaction,
         // but perfectly representable (and hence possible after corruption) in a VersionEdit.
-        let f_a = FileMetaData {
+        let f_a = NewFile {
             num: 100,
             size: 10,
             smallest: LookupKey::new(b"a", 5).internal_key().to_vec(),
             largest: LookupKey::new(b"m", 5).internal_key().to_vec(),
-            ..Default::default()
         };
-        let f_b = FileMetaData {
+        let f_b = NewFile {
             num: 101,
             size: 10,
             smallest: LookupKey::new(b"c", 5).internal_key().to_vec(),
             largest: LookupKey::new(b"z", 5).internal_key().to_vec(),
-            ..Default::default()
         };
 
         let mut ve = VersionEdit::new();

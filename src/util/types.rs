@@ -3,7 +3,7 @@
 use crate::util::error::{err, Result, StatusCode};
 
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -237,15 +237,24 @@ impl LdbIterator for Box<dyn LdbIterator + Send> {
 /// The unique (sequential) number of a file.
 pub type FileNum = u64;
 
-/// Describes a file on disk.
+/// A table file as a VersionEdit records it in the MANIFEST, apart from its level.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewFile {
+    pub num: FileNum,
+    pub size: usize,
+    // these are in InternalKey format:
+    pub smallest: Vec<u8>,
+    pub largest: Vec<u8>,
+}
+
+/// Describes a table file of a Version.
 ///
 /// `allowed_seeks` is an `AtomicUsize`: a seek can be charged against a file through a shared
 /// `FileMetaHandle` during a lock-free concurrent read, so a lookup never needs a Version write
-/// lock across its table-cache/disk I/O just to record a read sample. Clone and PartialEq are hand-written because `AtomicUsize` is neither `Clone` nor
-/// `PartialEq`; Debug and Default are still derived (`AtomicUsize` implements both).
-#[derive(Debug, Default)]
+/// lock across its table-cache/disk I/O just to record a read sample.
+#[derive(Debug)]
 pub struct FileMetaData {
-    // default: size / 16384.
+    /// The seeks left before the file becomes a seek-compaction candidate.
     pub allowed_seeks: AtomicUsize,
     pub num: FileNum,
     pub size: usize,
@@ -254,13 +263,10 @@ pub struct FileMetaData {
     pub largest: Vec<u8>,
 }
 
-impl Clone for FileMetaData {
-    fn clone(&self) -> Self {
-        FileMetaData {
-            // Relaxed everywhere on allowed_seeks: it is a self-contained seek-budget counter --
-            // no other memory is published through it, and the seek-compaction candidacy it feeds
-            // is re-validated under the Version write lock before being acted on.
-            allowed_seeks: AtomicUsize::new(self.allowed_seeks.load(Ordering::Relaxed)),
+impl FileMetaData {
+    /// The MANIFEST record of this file.
+    pub fn to_new_file(&self) -> NewFile {
+        NewFile {
             num: self.num,
             size: self.size,
             smallest: self.smallest.clone(),
@@ -269,13 +275,18 @@ impl Clone for FileMetaData {
     }
 }
 
-impl PartialEq for FileMetaData {
-    fn eq(&self, other: &Self) -> bool {
-        self.allowed_seeks.load(Ordering::Relaxed) == other.allowed_seeks.load(Ordering::Relaxed)
-            && self.num == other.num
-            && self.size == other.size
-            && self.smallest == other.smallest
-            && self.largest == other.largest
+impl From<NewFile> for FileMetaData {
+    fn from(f: NewFile) -> FileMetaData {
+        // As in LevelDB: a seek costs about as much as compacting 40KB, so allow one seek per
+        // 16KiB of data, and at least 100.
+        let seeks = std::cmp::max(f.size / 16384, 100);
+        FileMetaData {
+            allowed_seeks: AtomicUsize::new(seeks),
+            num: f.num,
+            size: f.size,
+            smallest: f.smallest,
+            largest: f.largest,
+        }
     }
 }
 

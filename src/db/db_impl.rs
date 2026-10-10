@@ -29,7 +29,7 @@ use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::key_types::{parse_internal_key, InternalKey, LookupKey, ValueType};
 use crate::util::merging_iter::MergingIter;
 use crate::util::types::{
-    parse_file_name, share, FileMetaData, FileNum, FileType, LdbIterator, Level, PerLevel,
+    parse_file_name, share, FileNum, FileType, LdbIterator, Level, NewFile, PerLevel,
     SequenceNumber, Shared, L0_SLOWDOWN_WRITES_TRIGGER, L0_STOP_WRITES_TRIGGER,
     MAX_SEQUENCE_NUMBER,
 };
@@ -2114,7 +2114,7 @@ impl DBInner {
     /// with no rewrite). Metadata only -- no table I/O -- so it runs under the core lock.
     fn apply_trivial_move(&self, mut compaction: Compaction) -> Result<()> {
         assert_eq!(1, compaction.num_inputs(0));
-        let f = compaction.input(0, 0);
+        let f = compaction.input(0, 0).to_new_file();
         let num = f.num;
         let size = f.size;
         let level = compaction.level();
@@ -2470,14 +2470,19 @@ impl DBInner {
                 return Err(e);
             }
         };
-        log!(self.opt.log, "L0 table {:06} has {} bytes", num, fmd.size);
+        log!(
+            self.opt.log,
+            "L0 table {:06} has {} bytes",
+            num,
+            fmd.as_ref().map_or(0, |f| f.size)
+        );
 
-        // Wrote empty table.
-        if fmd.size == 0 {
+        let Some(fmd) = fmd else {
+            // Wrote empty table.
             self.clear_pending_outputs(&[num]);
             self.vset.write().reuse_file_number(num);
             return Ok(None);
-        }
+        };
 
         let cache_result = self.cache.get_table(num);
         if let Err(e) = cache_result {
@@ -2666,9 +2671,11 @@ impl DBInner {
                 let fname = table_file_name(&self.path, fnum);
                 let f = self.opt.env.open_writable_file(Path::new(&fname))?;
                 cs.open = Some(OpenOutput {
-                    meta: FileMetaData {
+                    meta: NewFile {
                         num: fnum,
-                        ..Default::default()
+                        size: 0,
+                        smallest: vec![],
+                        largest: vec![],
                     },
                     builder: TableBuilder::new(self.opt.clone(), BufWriter::new(f)),
                 });
@@ -2808,14 +2815,14 @@ struct CompactionState {
     /// Every output file number allocated so far, each registered as a pending output: the
     /// finished outputs, the open one, and one whose file failed to open.
     allocated: Vec<FileNum>,
-    finished: Vec<FileMetaData>,
+    finished: Vec<NewFile>,
     open: Option<OpenOutput>,
 }
 
 /// The output table a compaction is writing.
 struct OpenOutput {
     /// Its number and key range so far; the size is filled in when it is finished.
-    meta: FileMetaData,
+    meta: NewFile,
     builder: TableBuilder<BufWriter<Box<dyn WritableFile + Send + Sync>>>,
 }
 
@@ -2861,12 +2868,14 @@ impl CompactionStats {
     }
 }
 
+/// build_table writes the entries of `from` to table file `num`. An empty `from` leaves no file
+/// behind and returns `None`.
 pub fn build_table<I: LdbIterator, P: AsRef<Path>>(
     dbname: P,
     opt: &Options,
     mut from: I,
     num: FileNum,
-) -> Result<FileMetaData> {
+) -> Result<Option<NewFile>> {
     from.reset();
     let filename = table_file_name(dbname.as_ref(), num);
 
@@ -2902,19 +2911,18 @@ pub fn build_table<I: LdbIterator, P: AsRef<Path>>(
         return Err(e);
     }
 
-    let mut md = FileMetaData::default();
     match firstkey {
         None => {
             let _ = opt.env.delete(Path::new(&filename));
+            Ok(None)
         }
-        Some(key) => {
-            md.num = num;
-            md.size = opt.env.size_of(Path::new(&filename))?;
-            md.smallest = key;
-            md.largest = kbuf;
-        }
+        Some(key) => Ok(Some(NewFile {
+            num,
+            size: opt.env.size_of(Path::new(&filename))?,
+            smallest: key,
+            largest: kbuf,
+        })),
     }
-    Ok(md)
 }
 
 /// panic_status turns a caught panic into the error latched for it: `what` followed by the panic's
@@ -3209,8 +3217,7 @@ fn convert_log_to_table(
     let table_num = *next_file_number;
     *next_file_number += 1;
 
-    let fmd = build_table(dbname, opt, mem.iter(), table_num)?;
-    if fmd.size == 0 {
+    if build_table(dbname, opt, mem.iter(), table_num)?.is_none() {
         return Ok(None);
     }
 
@@ -3219,7 +3226,7 @@ fn convert_log_to_table(
 
 /// Metadata extracted from scanning a single table file.
 struct RepairTableInfo {
-    meta: FileMetaData,
+    meta: NewFile,
     max_sequence: SequenceNumber,
 }
 
@@ -3268,12 +3275,11 @@ fn scan_table(
 
     let mut info = match (smallest, largest) {
         (Some(s), Some(l)) => RepairTableInfo {
-            meta: FileMetaData {
+            meta: NewFile {
                 num,
                 size: file_size,
                 smallest: s,
                 largest: l,
-                ..Default::default()
             },
             max_sequence,
         },
@@ -3391,7 +3397,7 @@ pub mod testutil {
 
         for (l, files) in v.files.iter_levels() {
             for f in files {
-                ve.add_file(l, FileMetaData::clone(f));
+                ve.add_file(l, f.to_new_file());
             }
         }
 
@@ -3627,7 +3633,7 @@ mod tests {
         // A new-file record at level 99: one at level 0, with the level byte after its tag
         // replaced.
         let mut new_file = VersionEdit::new();
-        new_file.add_file(Level::ZERO, file_meta(1, b"a", 1, b"b", 2));
+        new_file.add_file(Level::ZERO, file_meta(1, b"a", 1, b"b", 2).to_new_file());
         let mut new_file = new_file.encode();
         new_file[1] = 99;
         encoded.extend_from_slice(&new_file);
@@ -3935,7 +3941,7 @@ mod tests {
         opt.block_size = 128;
         let mt = build_memtable();
 
-        let f = build_table("db", &opt, mt.iter(), 123).unwrap();
+        let f = build_table("db", &opt, mt.iter(), 123).unwrap().unwrap();
         let path = &Path::new("db").join("000123.ldb");
 
         assert_eq!(LookupKey::new(b"aabc", 6).internal_key(), &f.smallest);

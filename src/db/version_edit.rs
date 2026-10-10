@@ -1,6 +1,6 @@
 use crate::util::error::{err, Result, StatusCode};
 use crate::util::key_types::InternalKey;
-use crate::util::types::{FileMetaData, FileNum, Level, SequenceNumber};
+use crate::util::types::{FileNum, Level, NewFile, SequenceNumber};
 
 use integer_encoding::{VarInt, VarIntReader, VarIntWriter};
 
@@ -89,7 +89,7 @@ pub struct VersionEdit {
 
     pub compaction_ptrs: Vec<CompactionPointer>,
     pub deleted: HashSet<(Level, FileNum)>,
-    pub new_files: Vec<(Level, FileMetaData)>,
+    pub new_files: Vec<(Level, NewFile)>,
 }
 
 impl VersionEdit {
@@ -110,7 +110,7 @@ impl VersionEdit {
         *self = VersionEdit::new();
     }
 
-    pub fn add_file(&mut self, level: Level, file: FileMetaData) {
+    pub fn add_file(&mut self, level: Level, file: NewFile) {
         self.new_files.push((level, file))
     }
 
@@ -259,12 +259,11 @@ impl VersionEdit {
                     let largest = read_internal_key(&mut reader, "largest")?;
                     ve.new_files.push((
                         level,
-                        FileMetaData {
+                        NewFile {
                             num,
                             size,
                             smallest,
                             largest,
-                            allowed_seeks: std::sync::atomic::AtomicUsize::new(0),
                         },
                     ));
                 }
@@ -289,7 +288,7 @@ mod tests {
     use crate::util::cmp::{Cmp, DefaultCmp};
     use crate::util::error::StatusCode;
     use crate::util::key_types::LookupKey;
-    use crate::util::types::{FileMetaData, Level, NUM_LEVELS};
+    use crate::util::types::{Level, NewFile, NUM_LEVELS};
 
     use integer_encoding::VarIntWriter;
 
@@ -305,8 +304,7 @@ mod tests {
         ve.set_compact_pointer(Level::of(2), &[6, 7, 8, 9, 10, 11, 12, 13]);
         ve.add_file(
             Level::ZERO,
-            FileMetaData {
-                allowed_seeks: std::sync::atomic::AtomicUsize::new(12345),
+            NewFile {
                 num: 901,
                 size: 234,
                 smallest: vec![5, 6, 7, 8, 9, 10, 11, 12],
@@ -349,8 +347,7 @@ mod tests {
             decoded.new_files[0],
             (
                 Level::ZERO,
-                FileMetaData {
-                    allowed_seeks: std::sync::atomic::AtomicUsize::new(0),
+                NewFile {
                     num: 901,
                     size: 234,
                     smallest: vec![5, 6, 7, 8, 9, 10, 11, 12],
@@ -394,7 +391,6 @@ mod tests {
     fn test_cpp_port_version_edit_encode_decode() {
         use crate::util::key_types::LookupKey;
         use crate::util::key_types::ValueType;
-        use std::sync::atomic::AtomicUsize;
 
         const K_BIG: u64 = 1u64 << 50;
 
@@ -409,8 +405,7 @@ mod tests {
             test_encode_decode(&edit);
             edit.add_file(
                 Level::of(3),
-                FileMetaData {
-                    allowed_seeks: AtomicUsize::new(0),
+                NewFile {
                     num: K_BIG + 300 + i,
                     size: (K_BIG + 400 + i) as usize,
                     smallest: ikey("foo", K_BIG + 500 + i, ValueType::TypeValue),
@@ -435,8 +430,6 @@ mod tests {
     /// the on-disk encoding unnoticed.
     #[test]
     fn test_version_edit_golden_encoding() {
-        use std::sync::atomic::AtomicUsize;
-
         let mut ve = VersionEdit::new();
         ve.set_comparator_name("leveldb.BytewiseComparator");
         ve.set_log_num(11);
@@ -446,8 +439,7 @@ mod tests {
         ve.set_compact_pointer(Level::of(2), LookupKey::new(b"ptr", 99).internal_key());
         ve.add_file(
             Level::ZERO,
-            FileMetaData {
-                allowed_seeks: AtomicUsize::new(0),
+            NewFile {
                 num: 21,
                 size: 4096,
                 smallest: LookupKey::new(b"a", 5).internal_key().to_vec(),
@@ -456,8 +448,7 @@ mod tests {
         );
         ve.add_file(
             Level::of(3),
-            FileMetaData {
-                allowed_seeks: AtomicUsize::new(0),
+            NewFile {
                 num: 200,
                 size: 70000,
                 smallest: LookupKey::new(b"n", 1).internal_key().to_vec(),
@@ -542,9 +533,8 @@ mod tests {
         assert_eq!(e.code, StatusCode::Corruption);
     }
 
-    fn file_meta(smallest: &[u8], largest: &[u8]) -> FileMetaData {
-        FileMetaData {
-            allowed_seeks: std::sync::atomic::AtomicUsize::new(0),
+    fn file_meta(smallest: &[u8], largest: &[u8]) -> NewFile {
+        NewFile {
             num: 1,
             size: 1,
             smallest: smallest.to_vec(),
