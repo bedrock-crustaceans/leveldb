@@ -3458,23 +3458,18 @@ fn archive_file(env: &dyn Env, dbname: &Path, file_path: &Path) {
     }
 }
 
-/// open_info_log opens an info log file in the given database. It transparently returns a
-/// /dev/null logger in case the open fails.
+/// open_info_log moves the database's `LOG` file to `LOG.old` and opens a new one with
+/// [`Env::new_logger`]. It transparently returns a /dev/null logger in case the open fails.
 fn open_info_log<E: Env + ?Sized, P: AsRef<Path>>(env: &E, db: P) -> Logger {
     let db = db.as_ref();
     let logfilename = db.join("LOG");
     let oldlogfilename = db.join("LOG.old");
-    let _ = env.mkdir(Path::new(db));
-    if let Ok(e) = env.exists(Path::new(&logfilename)) {
-        if e {
-            let _ = env.rename(Path::new(&logfilename), Path::new(&oldlogfilename));
-        }
+    let _ = env.mkdir(db);
+    if let Ok(true) = env.exists(&logfilename) {
+        let _ = env.rename(&logfilename, &oldlogfilename);
     }
-    if let Ok(w) = env.open_writable_file(Path::new(&logfilename)) {
-        Logger::new(w)
-    } else {
-        Logger::new(io::sink())
-    }
+    env.new_logger(&logfilename)
+        .unwrap_or_else(|_| Logger::new(io::sink()))
 }
 
 #[cfg(test)]
@@ -5591,7 +5586,7 @@ mod tests {
             fn unlock(&self, l: FileLock) -> Result<()> {
                 self.inner.unlock(l)
             }
-            fn new_logger(&self, p: &Path) -> Result<crate::env::Logger> {
+            fn new_logger(&self, p: &Path) -> Result<Logger> {
                 self.inner.new_logger(p)
             }
             fn micros(&self) -> u64 {

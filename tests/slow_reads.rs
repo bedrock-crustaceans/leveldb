@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rusty_leveldb::env::{Env, FileLock, Logger, RandomAccess, WritableFile};
+use rusty_leveldb::env::{Env, FileLock, RandomAccess, WritableFile};
+use rusty_leveldb::Logger;
 use rusty_leveldb::{CompactionMode, MemEnv, Options, Result, DB};
 
 /// Name of the thread whose table reads block.

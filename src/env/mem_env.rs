@@ -1,6 +1,7 @@
 //! An in-memory implementation of Env.
 
-use crate::env::{Env, FileLock, Logger, RandomAccess, WritableFile};
+use crate::env::{Env, FileLock, RandomAccess, WritableFile};
+use crate::infolog::Logger;
 use crate::util::error::{err, Result, StatusCode};
 
 use std::collections::hash_map::Entry;
@@ -294,8 +295,7 @@ impl Env for MemEnv {
     }
 
     fn new_logger(&self, p: &Path) -> Result<Logger> {
-        self.open_appendable_file(p)
-            .map(|dst| Logger::new(Box::new(dst)))
+        self.open_appendable_file(p).map(Logger::new)
     }
 
     fn micros(&self) -> u64 {

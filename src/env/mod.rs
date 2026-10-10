@@ -1,6 +1,7 @@
 //! An `env` is an abstraction layer that allows the database to run both on different platforms as
 //! well as persisting data on disk or in memory.
 
+use crate::infolog::Logger;
 use crate::util::error::Result;
 
 #[cfg(feature = "fs")]
@@ -172,6 +173,9 @@ pub trait Env: Send + Sync {
     /// other `FileLock`.
     fn unlock(&self, l: FileLock) -> Result<()>;
 
+    /// Opens the file for appending, creating it if necessary, and returns a logger that writes
+    /// timestamped lines to it. A database opens its `LOG` file with this unless
+    /// [`Options::log`](crate::Options::log) is set.
     fn new_logger(&self, _: &Path) -> Result<Logger>;
 
     /// Microseconds since the Unix epoch. The built-in Envs read the system clock and saturate
@@ -179,21 +183,6 @@ pub trait Env: Send + Sync {
     /// two readings should saturate too.
     fn micros(&self) -> u64;
     fn sleep_for(&self, d: Duration);
-}
-
-pub struct Logger {
-    dst: Box<dyn Write + Send + Sync>,
-}
-
-impl Logger {
-    pub fn new(w: Box<dyn Write + Send + Sync>) -> Logger {
-        Logger { dst: w }
-    }
-
-    pub fn log(&mut self, message: &str) {
-        let _ = self.dst.write(message.as_bytes());
-        let _ = self.dst.write("\n".as_bytes());
-    }
 }
 
 #[cfg(test)]

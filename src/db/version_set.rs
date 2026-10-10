@@ -1212,7 +1212,8 @@ mod tests {
     use super::*;
     use crate::db::version::testutil::make_version;
     use crate::env::mem_env::MemEnv;
-    use crate::env::{FileLock, Logger, RandomAccess};
+    use crate::env::{FileLock, RandomAccess};
+    use crate::infolog::Logger;
     use crate::options;
     use crate::util::cache::Cache;
     use crate::util::cmp::DefaultCmp;

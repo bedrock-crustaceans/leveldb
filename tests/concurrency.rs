@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rusty_leveldb::env::{Env, FileLock, Logger, RandomAccess, WritableFile};
+use rusty_leveldb::env::{Env, FileLock, RandomAccess, WritableFile};
+use rusty_leveldb::Logger;
 use rusty_leveldb::{
     in_memory, CompactionMode, LdbIterator, MemEnv, Options, Result, WriteBatch, DB,
 };

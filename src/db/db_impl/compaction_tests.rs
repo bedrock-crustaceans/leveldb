@@ -3,7 +3,7 @@
 use super::*;
 
 use crate::env::mem_env::MemEnv;
-use crate::env::{Logger, RandomAccess};
+use crate::env::RandomAccess;
 use crate::options;
 use crate::util::types::NUM_LEVELS;
 

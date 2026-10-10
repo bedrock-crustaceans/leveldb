@@ -371,11 +371,15 @@ fn children_are_names_relative_to_dir() {
 fn logger_writes_lines_and_clock_advances() {
     for_each_env("logger", |label, env, dir| {
         let path = dir.join("LOG");
-        let mut logger = env.new_logger(&path).unwrap();
+        let logger = env.new_logger(&path).unwrap();
         logger.log("hello");
         logger.log("world");
         drop(logger);
-        assert_eq!(read_file(env, &path), b"hello\nworld\n", "{label}");
+        let text = String::from_utf8(read_file(env, &path)).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{label}: {text}");
+        assert!(lines[0].ends_with(" hello"), "{label}: {text}");
+        assert!(lines[1].ends_with(" world"), "{label}: {text}");
 
         let start = env.micros();
         env.sleep_for(std::time::Duration::from_millis(2));

@@ -1,4 +1,5 @@
-use crate::env::{Env, FileLock, Logger, RandomAccess, WritableFile};
+use crate::env::{Env, FileLock, RandomAccess, WritableFile};
+use crate::infolog::Logger;
 use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::types::{share, Shared};
 use fs2::FileExt;
@@ -341,8 +342,7 @@ impl Env for PosixDiskEnv {
     }
 
     fn new_logger(&self, p: &Path) -> Result<Logger> {
-        self.open_appendable_file(p)
-            .map(|dst| Logger::new(Box::new(dst)))
+        self.open_appendable_file(p).map(Logger::new)
     }
 
     fn micros(&self) -> u64 {

@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use rusty_leveldb::env::{Env, FileLock, Logger, RandomAccess, WritableFile};
+use rusty_leveldb::env::{Env, FileLock, RandomAccess, WritableFile};
+use rusty_leveldb::Logger;
 use rusty_leveldb::{CompactionMode, MemEnv, Options, Result, WriteBatch, DB};
 
 fn options(env: Arc<dyn Env + Send + Sync>) -> Options {

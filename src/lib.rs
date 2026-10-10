@@ -139,6 +139,7 @@ pub use util::compressor;
 
 pub use db::db_impl::{destroy_db, repair_db, DB};
 pub use db::db_iter::DBIterator;
+pub use db::infolog::Logger;
 pub use db::snapshot::Snapshot;
 pub use db::write_batch::{BatchOp, WriteBatch};
 pub use util::compressor::{Compressor, CompressorId};
