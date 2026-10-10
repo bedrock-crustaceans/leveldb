@@ -99,7 +99,7 @@ impl Compaction {
         self.edit
     }
 
-    /// add_input_deletions marks the current input files as deleted in the inner VersionEdit.
+    /// Marks the current input files as deleted in the inner `VersionEdit`.
     pub fn add_input_deletions(&mut self) {
         let inputs = [
             (self.level, &self.inputs.level),
@@ -137,9 +137,9 @@ pub struct OutputCursor {
 }
 
 impl OutputCursor {
-    /// is_base_level_for checks whether the given key may exist in levels higher than `c`'s
-    /// level plus 2. I.e., whether the levels for this compaction are the last ones to contain
-    /// the key. Keys must be passed in increasing order.
+    /// Checks whether the given key may exist in levels higher than `c`'s level plus 2. I.e.,
+    /// whether the levels for this compaction are the last ones to contain the key. Keys must be
+    /// passed in increasing order.
     pub fn is_base_level_for(&mut self, c: &Compaction, k: &UserKey) -> bool {
         let v = c.input_version.read();
         let Some(grandparent_level) = c.output_level.next() else {
@@ -162,9 +162,8 @@ impl OutputCursor {
         true
     }
 
-    /// should_stop_before returns whether `c`'s current output file should end before `k`, so
-    /// that it does not overlap too many grandparent bytes. Keys must be passed in increasing
-    /// order.
+    /// Returns whether `c`'s current output file should end before `k`, so that it does not
+    /// overlap too many grandparent bytes. Keys must be passed in increasing order.
     pub fn should_stop_before(&mut self, c: &Compaction, k: &InternalKey) -> bool {
         let grandparents = &c.grandparents;
         while self.grandparent_ix < grandparents.len()
@@ -202,7 +201,7 @@ enum Manifest {
     Poisoned(Status),
 }
 
-/// VersionSet managed the various versions that are live within a database. A single version
+/// Manages the various versions that are live within a database. A single version
 /// contains references to the files on disk as they were at a certain point.
 pub struct VersionSet {
     dbname: PathBuf,
@@ -268,13 +267,13 @@ impl VersionSet {
         }
     }
 
-    /// add_pending_output records `num` as an in-flight table build so that `live_files` (and hence
+    /// Records `num` as an in-flight table build so that `live_files` (and hence
     /// `delete_obsolete_files`) will not delete it while it is being written.
     pub fn add_pending_output(&mut self, num: FileNum) {
         self.pending_outputs.insert(num);
     }
 
-    /// remove_pending_output clears the in-flight marker set by `add_pending_output`, to be called
+    /// Clears the in-flight marker set by `add_pending_output`, to be called
     /// once the file is either installed in a version or has been cleaned up.
     pub fn remove_pending_output(&mut self, num: FileNum) {
         self.pending_outputs.remove(&num);
@@ -284,7 +283,7 @@ impl VersionSet {
         self.current.read().level_summary()
     }
 
-    /// live_files returns the file numbers of every table referenced by any live version, plus the
+    /// Returns the file numbers of every table referenced by any live version, plus the
     /// in-flight table builds. It walks ALL live versions rather than only `current`: a reader
     /// (get, iterator, snapshot-in-use) may still hold an older version whose files must not be
     /// deleted, even though a newer version has since become `current`.
@@ -315,7 +314,7 @@ impl VersionSet {
         files
     }
 
-    /// current returns a reference to the current version.
+    /// Returns a reference to the current version.
     pub fn current(&self) -> Shared<Version> {
         self.current.clone()
     }
@@ -370,7 +369,7 @@ impl VersionSet {
         Ok(())
     }
 
-    /// needs_compaction returns true if a compaction makes sense at this point.
+    /// Returns true if a compaction makes sense at this point.
     pub fn needs_compaction(&self) -> bool {
         let v = self.current.read();
         v.size_compaction.is_some_and(|(_, score)| score >= 1.0) || v.file_to_compact.is_some()
@@ -412,8 +411,8 @@ impl VersionSet {
         Some(self.setup_other_inputs(level, inputs, false))
     }
 
-    /// compact_range returns a compaction of the files in `level` overlapping [from; to], where a
-    /// `None` bound leaves that end of the range unbounded.
+    /// Returns a compaction of the files in `level` overlapping [from; to], where a `None` bound
+    /// leaves that end of the range unbounded.
     pub fn compact_range(
         &mut self,
         level: Level,
@@ -439,7 +438,7 @@ impl VersionSet {
         Some(self.setup_other_inputs(level, inputs, true))
     }
 
-    /// setup_other_inputs plans a compaction of `level_inputs` at `level`, adding the files they
+    /// Plans a compaction of `level_inputs` at `level`, adding the files they
     /// overlap in the level below, and more files of `level` where that adds no files below.
     fn setup_other_inputs(
         &mut self,
@@ -542,7 +541,7 @@ impl VersionSet {
         compaction
     }
 
-    /// write_snapshot writes the current version, with all files, to a MANIFEST.
+    /// Writes the current version, with all files, to a MANIFEST.
     fn write_snapshot(&self, log: &mut ManifestWriter) -> Result<usize> {
         let mut edit = VersionEdit::new();
         edit.set_comparator_name(self.opt.cmp.id());
@@ -564,8 +563,8 @@ impl VersionSet {
         log.add_record(&edit.encode())
     }
 
-    /// log_and_apply merges the given edit with the current state and generates a new version. It
-    /// writes the VersionEdit to the manifest.
+    /// Merges the given edit with the current state and generates a new version. It writes the
+    /// `VersionEdit` to the manifest.
     pub fn log_and_apply(&mut self, mut edit: VersionEdit) -> Result<()> {
         if let Manifest::Poisoned(e) = &self.manifest {
             return Err(e.clone());
@@ -941,8 +940,8 @@ impl Builder {
         }
     }
 
-    /// apply applies the edits recorded in edit to the builder state. compaction pointers are
-    /// copied to the supplied compaction_ptrs array.
+    /// Applies the edits recorded in `edit` to the builder state. Compaction pointers are copied
+    /// to the supplied `compaction_ptrs` array.
     fn apply(
         &mut self,
         edit: &VersionEdit,
@@ -964,7 +963,7 @@ impl Builder {
         }
     }
 
-    /// maybe_add_file adds a file f at level to version v, if it's not already marked as deleted
+    /// Adds a file `f` at `level` to version `v`, if it's not already marked as deleted
     /// in this edit. It also checks that the ordering of files is preserved: the MANIFEST is
     /// on-disk, trusted-but-unvalidated input, so a violation here means a corrupt/malicious
     /// MANIFEST rather than an internal bug, and must surface as `Err(Corruption)` instead of
@@ -996,8 +995,8 @@ impl Builder {
         Ok(())
     }
 
-    /// save_to saves the edits applied to the builder to v, adding all non-deleted files from
-    /// Version base to v. base is only read: it may be the published current Version. Returns
+    /// Saves the edits applied to the builder to `v`, adding all non-deleted files from
+    /// Version `base` to `v`. `base` is only read: it may be the published current Version. Returns
     /// `Err(Corruption)` if the resulting files violate the no-overlap invariant for level>0,
     /// since that state can only be reached via a corrupt MANIFEST.
     fn save_to(&mut self, cmp: &InternalKeyCmp, base: &Version, v: &mut Version) -> Result<()> {
@@ -1069,7 +1068,7 @@ pub fn read_current_file(env: &dyn Env, dbname: &Path) -> Result<String> {
     Ok(current)
 }
 
-/// current_may_name_manifest returns whether CURRENT names the given MANIFEST. An unreadable
+/// Returns whether CURRENT names the given MANIFEST. An unreadable
 /// CURRENT counts as naming it, so that a MANIFEST it might reference is never deleted.
 fn current_may_name_manifest(env: &dyn Env, dbname: &Path, manifest_num: FileNum) -> bool {
     match read_current_file(env, dbname) {
@@ -1105,12 +1104,12 @@ pub fn set_current_file<P: AsRef<Path>>(
     Ok(())
 }
 
-/// sort_files_by_smallest sorts the list of files by the smallest keys of the files.
+/// Sorts the list of files by the smallest keys of the files.
 fn sort_files_by_smallest(cmp: &InternalKeyCmp, files: &mut [FileMetaHandle]) {
     files.sort_by(|a, b| cmp.compare(&a.smallest, &b.smallest))
 }
 
-/// merge_iters merges and collects the items from two sorted iterators.
+/// Merges and collects the items from two sorted iterators.
 fn merge_iters<
     Item,
     C: Fn(&Item, &Item) -> Ordering,
@@ -1153,8 +1152,7 @@ fn merge_iters<
     out
 }
 
-/// get_range returns the indices of the files within files that have the smallest lower bound
-/// respectively the largest upper bound.
+/// Returns the smallest lower bound and the largest upper bound of `files`.
 fn get_range<'a, I: Iterator<Item = &'a FileMetaHandle>>(
     c: &InternalKeyCmp,
     files: I,
@@ -1178,7 +1176,7 @@ fn get_range<'a, I: Iterator<Item = &'a FileMetaHandle>>(
     (smallest.unwrap(), largest.unwrap())
 }
 
-/// find_largest_key returns the largest internal key (in `icmp` order) among `files`, or None if
+/// Returns the largest internal key (in `icmp` order) among `files`, or None if
 /// `files` is empty.
 fn find_largest_key(icmp: &InternalKeyCmp, files: &[FileMetaHandle]) -> Option<InternalKeyBuf> {
     let mut largest: Option<InternalKeyBuf> = None;
@@ -1194,8 +1192,8 @@ fn find_largest_key(icmp: &InternalKeyCmp, files: &[FileMetaHandle]) -> Option<I
     largest
 }
 
-/// find_smallest_boundary_file finds the file b2=(l2, u2) in `level_files` with the smallest
-/// boundary l2 such that l2 > largest_key and user_key(l2) == user_key(largest_key).
+/// Finds the file `b2=(l2, u2)` in `level_files` with the smallest boundary `l2` such that
+/// `l2 > largest_key` and `user_key(l2) == user_key(largest_key)`.
 fn find_smallest_boundary_file(
     icmp: &InternalKeyCmp,
     level_files: &[FileMetaHandle],
@@ -1220,7 +1218,7 @@ fn find_smallest_boundary_file(
     smallest_boundary_file
 }
 
-/// add_boundary_inputs extends `compaction_files` with "boundary" files from `level_files`: files
+/// Extends `compaction_files` with "boundary" files from `level_files`: files
 /// that share a user key with the largest key of `compaction_files`.
 ///
 /// NOTE: a user key can be split across two files at the same level when its versions straddle a
@@ -1313,7 +1311,7 @@ mod tests {
         })
     }
 
-    /// sized_file returns a file of `size` bytes spanning the user keys [smallest, largest].
+    /// Returns a file of `size` bytes spanning the user keys [smallest, largest].
     fn sized_file(num: u64, size: usize, smallest: &[u8], largest: &[u8]) -> FileMetaHandle {
         Arc::new(FileMetaData {
             num: FileNum::of(num),
@@ -1328,8 +1326,7 @@ mod tests {
         })
     }
 
-    /// version_set_with returns a VersionSet whose current version holds the given
-    /// `(level, file)` pairs.
+    /// Returns a `VersionSet` whose current version holds the given `(level, file)` pairs.
     fn version_set_with(opt: &Options, files: Vec<(usize, FileMetaHandle)>) -> VersionSet {
         let cache = Arc::new(TableCache::new(
             "db",
@@ -1525,7 +1522,7 @@ mod tests {
         assert_eq!(21, v2.files[Level::of(1)][3].num.get());
     }
 
-    /// write_snapshot appends a snapshot of `vs` to its open MANIFEST.
+    /// Appends a snapshot of `vs` to its open MANIFEST.
     fn write_snapshot(vs: &mut VersionSet) -> Result<usize> {
         let Manifest::Open(mut log) = std::mem::replace(&mut vs.manifest, Manifest::Unopened)
         else {
@@ -1619,7 +1616,7 @@ mod tests {
         }
     }
 
-    /// An Env whose sync_directory fails while `fail_sync_dir` is set.
+    /// An Env whose `sync_directory` fails while `fail_sync_dir` is set.
     struct FlakyDirEnv {
         inner: MemEnv,
         fail_sync_dir: AtomicBool,
@@ -1692,8 +1689,8 @@ mod tests {
         VersionSet::new("db", options::sanitized(&opt), Arc::new(cache))
     }
 
-    /// failed_manifest_install returns a VersionSet whose install of a fresh MANIFEST failed in the
-    /// directory sync after CURRENT had been renamed to name it. The returned Options' env is
+    /// Returns a `VersionSet` whose install of a fresh MANIFEST failed in the directory sync after
+    /// CURRENT had been renamed to name it. The returned Options' env is
     /// healthy again.
     fn failed_manifest_install() -> (VersionSet, Options) {
         let env = Arc::new(FlakyDirEnv {
@@ -1853,8 +1850,8 @@ mod tests {
         }
     }
 
-    /// size_compaction_at returns a VersionSet holding `files` whose current version asks for a
-    /// size compaction of `level`.
+    /// Returns a `VersionSet` holding `files` whose current version asks for a size compaction of
+    /// `level`.
     fn size_compaction_at(
         level: usize,
         opt: &Options,

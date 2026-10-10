@@ -13,7 +13,7 @@ use std::default::Default;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::Arc;
 
-/// FileMetaHandle is a reference-counted FileMetaData, shared by every Version that holds the file.
+/// A reference-counted `FileMetaData`, shared by every Version that holds the file.
 /// Only its seek budget changes after creation, and that is atomic.
 pub type FileMetaHandle = Arc<FileMetaData>;
 
@@ -39,7 +39,7 @@ pub struct Version {
 /// A user-key range whose `None` bounds are unbounded.
 type UserRange = (Option<UserKeyBuf>, Option<UserKeyBuf>);
 
-/// An overlapping_inputs search result: either a widened range to search again, or the
+/// An `overlapping_inputs` search result: either a widened range to search again, or the
 /// overlapping files.
 struct DoSearchResult(Option<UserRange>, Vec<FileMetaHandle>);
 
@@ -81,7 +81,7 @@ impl Version {
         }
     }
 
-    /// get_overlapping returns the files overlapping key in each level.
+    /// Returns the files overlapping `key` in each level.
     fn get_overlapping(&self, key: &InternalKey) -> PerLevel<Vec<FileMetaHandle>> {
         let mut levels: PerLevel<Vec<FileMetaHandle>> = Default::default();
         let ikey = key;
@@ -114,7 +114,7 @@ impl Version {
         levels
     }
 
-    /// level_summary returns a summary of the distribution of tables and bytes in this version.
+    /// Returns a summary of the distribution of tables and bytes in this version.
     pub fn level_summary(&self) -> String {
         let mut acc = String::with_capacity(256);
         for (level, fs) in self.files.iter_levels() {
@@ -134,7 +134,7 @@ impl Version {
         acc
     }
 
-    /// debug_string lists every level and its files, one per line, as
+    /// Lists every level and its files, one per line, as
     /// ` <number>:<size>[<smallest> .. <largest>]` (LevelDB's `Version::DebugString`).
     pub fn debug_string(&self) -> String {
         let mut acc = String::new();
@@ -191,8 +191,8 @@ impl Version {
         level
     }
 
-    /// record_read_sample returns true if there is a new file to be compacted. It is the `&mut self`
-    /// convenience form of `sample_read` + `note_seek_compaction`.
+    /// Returns true if there is a new file to be compacted. It is the `&mut self` convenience form
+    /// of `sample_read` + `note_seek_compaction`.
     #[cfg(test)]
     pub fn record_read_sample(&mut self, key: &InternalKey) -> bool {
         match self.sample_read(key) {
@@ -201,7 +201,7 @@ impl Version {
         }
     }
 
-    /// sample_read charges a seek to the first file overlapping `key` if more than one file
+    /// Charges a seek to the first file overlapping `key` if more than one file
     /// overlaps it, and returns that file and its level once its seek budget is exhausted. The
     /// charge is atomic, so this needs only a read lock on the Version.
     pub fn sample_read(&self, key: &InternalKey) -> Option<(FileMetaHandle, Level)> {
@@ -221,11 +221,11 @@ impl Version {
         }
     }
 
-    /// update_stats updates the number of seeks, and remembers files with too many seeks as
+    /// Updates the number of seeks, and remembers files with too many seeks as
     /// compaction candidates. It returns true if a compaction makes sense.
     ///
     /// This is the `&mut self` convenience path (used by tests). The concurrent-read path in
-    /// DBInner::do_get instead calls the free `charge_seek`, which takes no Version lock, and only
+    /// `DBInner::do_get` instead calls the free `charge_seek`, which takes no Version lock, and only
     /// escalates to `note_seek_compaction` under a write lock when a candidate actually appears.
     #[cfg(test)]
     pub fn update_stats(&mut self, stats: GetStats) -> bool {
@@ -235,7 +235,7 @@ impl Version {
         false
     }
 
-    /// note_seek_compaction records `file` (at `level`) as the next seek-compaction candidate,
+    /// Records `file` (at `level`) as the next seek-compaction candidate,
     /// unless one is already pending. Requires a write lock on the Version. Returns true if the
     /// file was newly marked (i.e. a compaction is now warranted). Separated out so the lock-free
     /// read path can take the Version write lock only in the rare case a file's seek budget hits
@@ -248,7 +248,7 @@ impl Version {
         false
     }
 
-    /// max_next_level_overlapping_bytes returns how many bytes of tables are overlapped in l+1 by
+    /// Returns how many bytes of tables are overlapped in l+1 by
     /// tables in l, for the maximum case.
     #[cfg(test)]
     fn max_next_level_overlapping_bytes(&self) -> usize {
@@ -268,7 +268,7 @@ impl Version {
         max
     }
 
-    /// overlap_in_level returns true if the specified level's files overlap the range [smallest;
+    /// Returns true if the specified level's files overlap the range [smallest;
     /// largest]. A `None` bound leaves that end of the range unbounded.
     pub fn overlap_in_level<'a>(
         &self,
@@ -298,8 +298,8 @@ impl Version {
         }
     }
 
-    /// overlapping_inputs returns all files that may contain keys between begin and end. A `None`
-    /// bound leaves that end of the range unbounded.
+    /// Returns all files that may contain keys between `begin` and `end`. A `None` bound leaves
+    /// that end of the range unbounded.
     pub fn overlapping_inputs(
         &self,
         level: Level,
@@ -373,7 +373,7 @@ impl Version {
         }
     }
 
-    /// new_concat_iter returns an iterator that iterates over the files in a level. Note that this
+    /// Returns an iterator that iterates over the files in a level. Note that this
     /// only really makes sense for levels > 0.
     #[cfg(test)]
     fn new_concat_iter(&self, level: Level) -> VersionIter {
@@ -384,8 +384,7 @@ impl Version {
         )
     }
 
-    /// new_iters returns a set of iterators that can be merged to yield all entries in this
-    /// version.
+    /// Returns a set of iterators that can be merged to yield all entries in this version.
     #[cfg(test)]
     pub fn new_iters(&self) -> Result<Vec<Box<dyn LdbIterator + Send>>> {
         self.tables().new_iters()
@@ -411,7 +410,7 @@ pub struct VersionTables {
 }
 
 impl VersionTables {
-    /// approximate_offset returns the approximate byte offset of `key` in the captured tables, as
+    /// Returns the approximate byte offset of `key` in the captured tables, as
     /// if they were laid end to end, level by level. Tables that `key` falls inside are opened to
     /// look up its offset.
     pub fn approximate_offset(&self, key: &InternalKey) -> usize {
@@ -440,8 +439,8 @@ impl VersionTables {
         offset
     }
 
-    /// new_iters returns a set of iterators that can be merged to yield all entries in the
-    /// captured tables. Level-0 tables are opened here; the other levels open theirs as they are
+    /// Returns a set of iterators that can be merged to yield all entries in the captured
+    /// tables. Level-0 tables are opened here; the other levels open theirs as they are
     /// iterated.
     pub fn new_iters(self) -> Result<Vec<Box<dyn LdbIterator + Send>>> {
         let [level0, rest @ ..] = self.files.into_array();
@@ -475,9 +474,9 @@ pub struct TableLookup {
 impl TableLookup {
     /// get searches the captured tables for `key`.
     ///
-    /// The returned GetStats records the first file that was read if at least two files were
-    /// consulted, whether the key was found, deleted or missing. DBImpl::do_get charges that file
-    /// a seek, which is what drives seek-compaction.
+    /// The returned `GetStats` records the first file that was read if at least two files were
+    /// consulted, whether the key was found, deleted or missing. `DBImpl::do_get` charges that
+    /// file a seek, which is what drives seek-compaction.
     pub fn get(&self, key: &InternalKey) -> Result<(Option<Vec<u8>>, GetStats)> {
         let ikey = key;
         let ukey = ikey.user_key();
@@ -532,9 +531,9 @@ impl TableLookup {
     }
 }
 
-/// charge_seek atomically charges the seek recorded in `stats` against the file it points at: it
+/// Atomically charges the seek recorded in `stats` against the file it points at: it
 /// decrements the file's seek budget first, then tests whether the budget has hit zero. The
-/// decrement is done through the shared FileMetaHandle (the `AtomicUsize`), so it needs no lock on
+/// decrement is done through the shared `FileMetaHandle` (the `AtomicUsize`), so it needs no lock on
 /// the Version.
 ///
 /// NOTE: the decrement is guarded to fire only while the budget is `> 0`, since `allowed_seeks` is
@@ -563,7 +562,7 @@ pub(crate) fn charge_seek(stats: GetStats) -> Option<(FileMetaHandle, Level)> {
     Some((file, level))
 }
 
-/// new_version_iter returns an iterator over the entries in the specified ordered list of table
+/// Returns an iterator over the entries in the specified ordered list of table
 /// files.
 pub fn new_version_iter(
     files: Vec<FileMetaHandle>,
@@ -589,10 +588,10 @@ enum VersionIterPos {
     Failed(Status),
 }
 
-/// VersionIter iterates over the entries in an ordered list of table files (specifically, for
+/// Iterates over the entries in an ordered list of table files (specifically, for
 /// example, the tables in a level).
 ///
-/// Note that VersionIter returns entries of type Deletion.
+/// Note that `VersionIter` returns entries of type Deletion.
 pub struct VersionIter {
     // NOTE: could change this to Rc to support modification of the file set after creation of the
     // iterator, but Versions should be immutable.
@@ -775,31 +774,31 @@ impl LdbIterator for VersionIter {
     }
 }
 
-/// max_grandparent_overlap_bytes returns how many bytes of level+2 files a single level+1 output
+/// Returns how many bytes of level+2 files a single level+1 output
 /// file may overlap.
 pub fn max_grandparent_overlap_bytes(max_file_size: usize) -> usize {
     10 * max_file_size
 }
 
-/// total_size returns the sum of sizes of the given files.
+/// Returns the sum of sizes of the given files.
 pub fn total_size<'a, I: Iterator<Item = &'a FileMetaHandle>>(files: I) -> usize {
     files.fold(0, |a, f| a + f.size)
 }
 
-/// key_is_after_file returns true if the given user key is larger than the largest key in f. An
-/// unbounded (`None`) key is never after a file.
+/// Returns true if the given user key is larger than the largest key in `f`. An unbounded
+/// (`None`) key is never after a file.
 fn key_is_after_file(cmp: &InternalKeyCmp, key: Option<&UserKey>, f: &FileMetaHandle) -> bool {
     key.is_some_and(|k| cmp.user_compare(k, f.largest.user_key()) == Ordering::Greater)
 }
 
-/// key_is_before_file returns true if the given user key is smaller than the smallest key in f. An
-/// unbounded (`None`) key is never before a file.
+/// Returns true if the given user key is smaller than the smallest key in `f`. An unbounded
+/// (`None`) key is never before a file.
 fn key_is_before_file(cmp: &InternalKeyCmp, key: Option<&UserKey>, f: &FileMetaHandle) -> bool {
     key.is_some_and(|k| cmp.user_compare(k, f.smallest.user_key()) == Ordering::Less)
 }
 
-/// find_file returns the index of the file in files that potentially contains the internal key
-/// key. files must not overlap and be ordered ascendingly. If no file can contain the key, None is
+/// Returns the index of the file in `files` that potentially contains the internal key `key`.
+/// `files` must not overlap and be ordered ascendingly. If no file can contain the key, `None` is
 /// returned.
 fn find_file(cmp: &InternalKeyCmp, files: &[FileMetaHandle], key: &InternalKey) -> Option<usize> {
     let (mut left, mut right) = (0, files.len());
@@ -818,8 +817,7 @@ fn find_file(cmp: &InternalKeyCmp, files: &[FileMetaHandle], key: &InternalKey) 
     }
 }
 
-/// some_file_overlaps_range_disjoint returns true if any of the given disjoint files (i.e. level >
-/// 1) contain keys in the range defined by the user keys [smallest; largest].
+/// Returns true if any of the given disjoint files (i.e. level > 1) contain keys in the range defined by the user keys [smallest; largest].
 fn some_file_overlaps_range_disjoint(
     cmp: &InternalKeyCmp,
     files: &[FileMetaHandle],
@@ -836,7 +834,7 @@ fn some_file_overlaps_range_disjoint(
     ix.is_some_and(|ix| !key_is_before_file(cmp, largest, &files[ix]))
 }
 
-/// some_file_overlaps_range returns true if any of the given possibly overlapping files contains
+/// Returns true if any of the given possibly overlapping files contains
 /// keys in the range [smallest; largest].
 fn some_file_overlaps_range(
     cmp: &InternalKeyCmp,
@@ -896,8 +894,8 @@ pub mod testutil {
         }
     }
 
-    /// write_table creates a table with the given number and contents (must be sorted!) in the
-    /// memenv. The sequence numbers given to keys start with startseq.
+    /// Creates a table with the given number and contents (must be sorted!) in the
+    /// memenv. The sequence numbers given to keys start with `startseq`.
     pub fn write_table(
         me: &dyn Env,
         contents: &[(&[u8], &[u8], ValueType)],
@@ -1746,12 +1744,12 @@ mod tests {
         (!key.is_empty()).then_some(UserKey::from_bytes(key))
     }
 
-    /// Overlaps with `disjoint_sorted_files_ = true` (the FindFileTest default).
+    /// Overlaps with `disjoint_sorted_files_ = true` (the `FindFileTest` default).
     fn ff_overlaps(files: &[FileMetaHandle], smallest: &[u8], largest: &[u8]) -> bool {
         some_file_overlaps_range_disjoint(&ff_cmp(), files, ff_bound(smallest), ff_bound(largest))
     }
 
-    /// Overlaps with `disjoint_sorted_files_ = false` (OverlappingFiles case).
+    /// Overlaps with `disjoint_sorted_files_ = false` (`OverlappingFiles` case).
     fn ff_overlaps_nondisjoint(files: &[FileMetaHandle], smallest: &[u8], largest: &[u8]) -> bool {
         some_file_overlaps_range(&ff_cmp(), files, ff_bound(smallest), ff_bound(largest))
     }

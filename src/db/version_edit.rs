@@ -38,7 +38,7 @@ fn tag_to_enum(t: u32) -> Option<EditTag> {
     }
 }
 
-/// Reports a malformed VersionEdit record, mirroring C++ `Status::Corruption("VersionEdit", ..)`.
+/// Reports a malformed `VersionEdit` record, mirroring C++ `Status::Corruption("VersionEdit", ..)`.
 fn corruption<T>(msg: &str) -> Result<T> {
     err(StatusCode::Corruption, &format!("VersionEdit: {}", msg))
 }
@@ -163,7 +163,7 @@ impl VersionEdit {
         })
     }
 
-    /// Encode this VersionEdit into a buffer.
+    /// Encode this `VersionEdit` into a buffer.
     pub fn encode(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(256);
 
