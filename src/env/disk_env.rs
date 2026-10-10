@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
-use std::iter::FromIterator;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -16,13 +15,16 @@ use parking_lot::Mutex;
 
 /// Process-wide table of currently-locked file paths.
 ///
-/// POSIX advisory locks (`fcntl`/`flock`, used here via `fs2`) are *per
-/// process*: a second lock attempt on the same file from the SAME process
-/// succeeds even though the file is already locked. That would let one process
-/// open the same database twice and corrupt it. A process-wide lock table,
-/// consulted before taking the OS lock, guards against this. The per-instance
-/// map below is not sufficient because `Options::default()` builds a fresh
-/// `PosixDiskEnv` (with an empty map) on every open.
+/// On most unix systems `fs2` locks with `flock(2)`, whose locks belong to the
+/// open file description, so two opens of the lock file in one process already
+/// conflict; `LockFileEx` on Windows behaves the same. The table is defence in
+/// depth for where that does not hold: `fs2` falls back to `fcntl(2)` locks on
+/// some platforms (e.g. Solaris), and Linux emulates `flock` with `fcntl` on NFS.
+/// `fcntl` locks are per process, so a second lock from the same process would
+/// succeed and let it open the same database twice. The table also reports a
+/// second lock from this process as such, rather than as another process's.
+/// The per-instance map below is not sufficient because `Options::default()`
+/// builds a fresh `PosixDiskEnv` (with an empty map) on every open.
 static LOCKED_FILES: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
@@ -196,20 +198,15 @@ impl Env for PosixDiskEnv {
     }
 
     fn exists(&self, p: &Path) -> Result<bool> {
-        Ok(p.exists())
+        p.try_exists()
+            .map_err(|e| map_err_with_name("exists", p, e))
     }
     fn children(&self, p: &Path) -> Result<Vec<PathBuf>> {
-        let dir_reader = fs::read_dir(p).map_err(|e| map_err_with_name("children", p, e))?;
-        let filenames = dir_reader
-            .map(|r| match r {
-                Ok(_) => {
-                    let direntry = r.unwrap();
-                    Path::new(&direntry.file_name()).to_owned()
-                }
-                Err(_) => Path::new("").to_owned(),
-            })
-            .filter(|s| !s.as_os_str().is_empty());
-        Ok(Vec::from_iter(filenames))
+        let map_err = |e| map_err_with_name("children", p, e);
+        fs::read_dir(p)
+            .map_err(map_err)?
+            .map(|entry| Ok(entry.map_err(map_err)?.file_name().into()))
+            .collect()
     }
     fn size_of(&self, p: &Path) -> Result<usize> {
         let len = fs::metadata(p)
@@ -271,8 +268,10 @@ impl Env for PosixDiskEnv {
                 .map_err(|e| map_err_with_name("lock", p, e))?;
 
             // Reserve the path in the process-wide lock table BEFORE taking the
-            // OS lock. The OS lock alone cannot detect a second lock attempt
-            // from the same process, so this in-process check must come first.
+            // OS lock: where the OS lock is a per-process `fcntl` lock, taking it
+            // again would succeed. (As in C++, the lock file is already open
+            // here, so with `fcntl` locks closing it after a rejected attempt
+            // still drops the holder's lock.)
             let key = lock_key(p);
             {
                 let mut globally_locked = LOCKED_FILES.lock();
@@ -507,7 +506,7 @@ mod tests {
     fn test_locking_same_process_two_envs() {
         // Two fresh PosixDiskEnv instances (as Options::default() would build)
         // must NOT both be able to lock the same path from the same process.
-        // The OS lock alone allows this; the process-wide table must reject it.
+        // The process-wide table rejects this even where the OS lock would not.
         let dir = std::env::temp_dir().join("rusty_leveldb_lock_twoenvs");
         let env1 = PosixDiskEnv::new();
         let _ = env1.mkdir(&dir);
@@ -599,6 +598,29 @@ mod tests {
         env.unlock(lock).unwrap();
         env.delete(&p).unwrap();
         env.rmdir(p.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_exists_reports_permission_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let env = PosixDiskEnv::new();
+        let dir = unique_temp_dir("exists-eacces");
+        let sub = dir.join("sub");
+        env.mkdir(&sub).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let r = env.exists(&sub.join("f"));
+        // Permission bits do not restrict root.
+        if !matches!(r, Ok(false)) {
+            assert_eq!(r.unwrap_err().code, StatusCode::PermissionDenied);
+        }
+        assert!(!env.exists(&dir.join("missing")).unwrap());
+
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+        env.rmdir(&sub).unwrap();
+        env.rmdir(&dir).unwrap();
     }
 
     #[test]
