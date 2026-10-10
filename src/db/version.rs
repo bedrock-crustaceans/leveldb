@@ -836,7 +836,7 @@ pub mod testutil {
     use super::*;
     use crate::db::table_cache::table_file_name;
     use crate::env::Env;
-    use crate::options::{self, Options};
+    use crate::options::{self, sanitize_options, Options};
     use crate::table::table_builder::TableBuilder;
     use crate::util::cache::Cache;
     use crate::util::key_types::ValueType;
@@ -980,7 +980,12 @@ pub mod testutil {
         ];
         let t9 = write_table(env.as_ref(), f9, 1, 9);
 
-        let cache = TableCache::new("db", opts.clone(), Arc::new(Cache::new(128)), 100);
+        let cache = TableCache::new(
+            "db",
+            sanitize_options(opts.clone()).unwrap(),
+            Arc::new(Cache::new(128)),
+            100,
+        );
         let mut v = Version::new(Arc::new(cache), &opts);
         v.files[Level::ZERO] = vec![t1, t2];
         v.files[Level::of(1)] = vec![t3, t4, t5];

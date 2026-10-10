@@ -19,7 +19,9 @@ use crate::db::version_set::{
 use crate::db::write_batch::WriteBatch;
 use crate::env::{Env, FileLock, WritableFile};
 use crate::log::{LogReader, LogWriter};
-use crate::options::{CompactionMode, Options};
+use crate::options::{
+    sanitize_options, CompactionMode, Options, SanitizedOptions, NUM_NON_TABLE_CACHE_FILES,
+};
 use crate::table::table_builder::TableBuilder;
 use crate::table::table_reader::{BlockCache, Table};
 use crate::util::cmp::{Cmp, InternalKeyCmp};
@@ -330,7 +332,7 @@ pub struct DBInner {
     path: PathBuf,
 
     internal_cmp: Arc<dyn Cmp + Send + Sync>,
-    opt: Options,
+    opt: SanitizedOptions,
 
     /// The WAL, owned by the front writer (see `LogState`).
     log: Mutex<LogState>,
@@ -396,7 +398,7 @@ impl DB {
     /// new initializes a new DB object, but doesn't touch disk and does NOT spawn the background
     /// compaction thread (that happens in `open`). Bare `DB::new` handles are used by unit tests
     /// that drive compaction on the test thread.
-    fn new<P: AsRef<Path>>(name: P, opt: Options) -> DB {
+    fn new<P: AsRef<Path>>(name: P, opt: SanitizedOptions) -> DB {
         DB {
             inner: Arc::new_cyclic(|this| DBInner::new(name, opt, this.clone())),
             bg_thread: Mutex::new(None),
@@ -409,7 +411,7 @@ impl DB {
     /// Whether a new database is created and what happens if a database exists at the given path
     /// depends on the options set (`create_if_missing`, `error_if_exists`).
     pub fn open<P: AsRef<Path>>(name: P, opt: Options) -> Result<DB> {
-        validate_options(&opt)?;
+        let opt = sanitize_options(opt)?;
         let name = name.as_ref();
         let mut db = DB::new(name, opt);
         let inner = &db.inner;
@@ -632,48 +634,18 @@ impl DB {
     }
 }
 
-/// Files the DB keeps open outside the table cache (log, manifest, lock, info log, ...). The table
-/// cache gets the rest of `max_open_files`.
-const NUM_NON_TABLE_CACHE_FILES: usize = 10;
-
-/// Clips options that would otherwise break the DB, like LevelDB's `SanitizeOptions`. Unlike
-/// LevelDB, the size options (`write_buffer_size`, `max_file_size`, `block_size`) are left
-/// untouched: small values work (tests rely on them), and tuning them is the caller's business.
-fn sanitize_options(mut opt: Options) -> Options {
-    opt.max_open_files = opt
-        .max_open_files
-        .clamp(64 + NUM_NON_TABLE_CACHE_FILES, 50_000);
-    // LevelDB requires an interval >= 1; 0 is raised rather than rejected.
-    opt.block_restart_interval = opt.block_restart_interval.max(1);
-    opt
-}
-
-/// Rejects options that cannot work, so the failure surfaces up front instead of on a later
-/// flush.
-fn validate_options(opt: &Options) -> Result<()> {
-    if let Some(id) = opt
-        .compressor
-        .filter(|&id| !opt.compressor_list.contains(id))
-    {
-        return err(
-            StatusCode::InvalidArgument,
-            &format!("compressor id {} is not registered in compressor_list", id),
-        );
-    }
-    Ok(())
-}
-
 impl DBInner {
     // RECOVERY AND INITIALIZATION //
 
     /// new initializes a new DBInner, but doesn't touch disk.
-    fn new<P: AsRef<Path>>(name: P, opt: Options, this: Weak<DBInner>) -> DBInner {
+    fn new<P: AsRef<Path>>(name: P, opt: SanitizedOptions, this: Weak<DBInner>) -> DBInner {
         let path = name.as_ref().to_owned();
-        let mut opt = sanitize_options(opt);
-        if opt.log.is_none() {
+        let opt = if opt.log.is_none() {
             let log = open_info_log(opt.env.as_ref(), &path);
-            opt.log = Some(log);
-        }
+            opt.with_log(log)
+        } else {
+            opt
+        };
 
         // The block cache capacity is a BYTE budget; pass it through directly. Blocks are charged
         // their byte size at insert time (see table_reader::read_block).
@@ -2765,7 +2737,7 @@ impl DBInner {
                         smallest: vec![],
                         largest: vec![],
                     },
-                    builder: TableBuilder::new(self.opt.clone(), BufWriter::new(f)),
+                    builder: TableBuilder::new(Options::clone(&self.opt), BufWriter::new(f)),
                 });
             }
             let out = cs.open.as_mut().expect("an output table is open");
@@ -3110,8 +3082,7 @@ pub fn destroy_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
 /// After `repair_db`, a subsequent `DB::open` should succeed and see the recovered data.
 /// Some data may be lost if files were irrecoverably corrupted.
 pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
-    validate_options(&opt)?;
-    let opt = sanitize_options(opt);
+    let opt = sanitize_options(opt)?;
     let dbname = name.as_ref().to_owned();
     let env = opt.env.clone();
 
@@ -3173,10 +3144,10 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
     // For each table file, open it, scan its entries, and build FileMetaData. As in LevelDB,
     // paranoid_checks makes the scan verify block checksums, so that a corrupt block is left out
     // of the rebuilt table.
-    let scan_opt = Options {
+    let scan_opt = sanitize_options(Options {
         verify_checksums: opt.verify_checksums || opt.paranoid_checks,
-        ..opt.clone()
-    };
+        ..Options::clone(&opt)
+    })?;
     let cache = Arc::new(TableCache::new(
         &dbname,
         scan_opt,
@@ -4059,7 +4030,12 @@ mod tests {
 
         {
             // Read table back in.
-            let tc = TableCache::new("db", opt.clone(), Arc::new(Cache::new(128)), 100);
+            let tc = TableCache::new(
+                "db",
+                sanitize_options(opt.clone()).unwrap(),
+                Arc::new(Cache::new(128)),
+                100,
+            );
             let tbl = tc.get_table(FileNum::of(123)).unwrap();
             assert_eq!(mt.len(), LdbIteratorIter::wrap(&mut tbl.iter()).count());
         }
@@ -4079,7 +4055,12 @@ mod tests {
                 .write_all(&buf)
                 .unwrap();
 
-            let tc = TableCache::new("db", opt.clone(), Arc::new(Cache::new(128)), 100);
+            let tc = TableCache::new(
+                "db",
+                sanitize_options(opt.clone()).unwrap(),
+                Arc::new(Cache::new(128)),
+                100,
+            );
             let tbl = tc.get_table(FileNum::of(123)).unwrap();
             // The last two entries are skipped due to the corruption above.
             assert_eq!(
@@ -4340,7 +4321,7 @@ mod tests {
     fn test_db_impl_memtable_compaction() {
         let mut opt = options::for_test();
         opt.write_buffer_size = 25;
-        let db = DB::new("db", opt);
+        let db = DB::new("db", sanitize_options(opt).unwrap());
 
         // Fill up memtable.
         db.core.lock().mem = build_memtable();
@@ -4422,7 +4403,7 @@ mod tests {
         let to_compact = v.files[Level::of(2)][0].clone();
         v.file_to_compact = Some((to_compact, Level::of(2)));
 
-        let db = DB::new("db", opt.clone());
+        let db = DB::new("db", sanitize_options(opt.clone()).unwrap());
         db.vset.write().add_version(v);
         db.vset.write().next_file_num = FileNum::of(10);
 
@@ -4453,7 +4434,12 @@ mod tests {
             .write_all(stuff)
             .unwrap();
         let opt = options::for_test();
-        let cache = TableCache::new(name, opt.clone(), Arc::new(Cache::new(128)), 100);
+        let cache = TableCache::new(
+            name,
+            sanitize_options(opt.clone()).unwrap(),
+            Arc::new(Cache::new(128)),
+            100,
+        );
         let version = share(Version::new(Arc::new(cache), &opt));
         let compaction = Compaction::new(
             &opt,
@@ -4528,7 +4514,7 @@ mod tests {
         let opt;
         {
             let db = build_db().0;
-            opt = db.opt.clone();
+            opt = Options::clone(&db.opt);
             db.put(b"xx1", b"111").unwrap();
             db.put(b"xx2", b"112").unwrap();
             db.put(b"xx3", b"113").unwrap();

@@ -10,6 +10,7 @@ use crate::{Status, StatusCode};
 use std::default::Default;
 use std::fmt;
 use std::num::NonZeroU8;
+use std::ops::Deref;
 use std::sync::Arc;
 
 const KB: usize = 1 << 10;
@@ -320,6 +321,54 @@ pub fn for_test() -> Options {
         log: Some(crate::infolog::stderr()),
         ..Options::default()
     }
+}
+
+/// Files the DB keeps open outside the table cache (log, manifest, lock, info log, ...). The table
+/// cache gets the rest of `max_open_files`.
+pub(crate) const NUM_NON_TABLE_CACHE_FILES: usize = 10;
+
+/// Options that [`sanitize_options`] has accepted and clipped. The database's components take
+/// only these. Clones share the options.
+#[derive(Clone, Debug)]
+pub(crate) struct SanitizedOptions(Arc<Options>);
+
+impl SanitizedOptions {
+    /// The same options, logging to `log`.
+    pub(crate) fn with_log(self, log: Logger) -> SanitizedOptions {
+        let mut opt = Arc::unwrap_or_clone(self.0);
+        opt.log = Some(log);
+        SanitizedOptions(Arc::new(opt))
+    }
+}
+
+impl Deref for SanitizedOptions {
+    type Target = Options;
+
+    fn deref(&self) -> &Options {
+        &self.0
+    }
+}
+
+/// Rejects options that cannot work, so the failure surfaces up front instead of on a later
+/// flush, and clips options that would otherwise break the DB, like LevelDB's `SanitizeOptions`.
+/// Unlike LevelDB, the size options (`write_buffer_size`, `max_file_size`, `block_size`) are left
+/// untouched: small values work (tests rely on them), and tuning them is the caller's business.
+pub(crate) fn sanitize_options(mut opt: Options) -> Result<SanitizedOptions> {
+    if let Some(id) = opt
+        .compressor
+        .filter(|&id| !opt.compressor_list.contains(id))
+    {
+        return Err(Status::new(
+            StatusCode::InvalidArgument,
+            &format!("compressor id {} is not registered in compressor_list", id),
+        ));
+    }
+    opt.max_open_files = opt
+        .max_open_files
+        .clamp(64 + NUM_NON_TABLE_CACHE_FILES, 50_000);
+    // LevelDB requires an interval >= 1; 0 is raised rather than rejected.
+    opt.block_restart_interval = opt.block_restart_interval.max(1);
+    Ok(SanitizedOptions(Arc::new(opt)))
 }
 
 #[cfg(test)]

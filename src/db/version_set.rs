@@ -6,7 +6,7 @@ use crate::db::version::{
 use crate::db::version_edit::VersionEdit;
 use crate::env::{Env, WritableFile};
 use crate::log::{LogReader, LogWriter};
-use crate::options::Options;
+use crate::options::{Options, SanitizedOptions};
 use crate::util::cmp::{Cmp, InternalKeyCmp};
 use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::key_types::{parse_internal_key, InternalKey, UserKey};
@@ -203,7 +203,7 @@ enum Manifest {
 /// contains references to the files on disk as they were at a certain point.
 pub struct VersionSet {
     dbname: PathBuf,
-    opt: Options,
+    opt: SanitizedOptions,
     cmp: InternalKeyCmp,
     cache: Arc<TableCache>,
 
@@ -242,7 +242,7 @@ pub struct VersionSet {
 impl VersionSet {
     // Note: opt.cmp should not contain an InternalKeyCmp at this point, but instead the default or
     // user-supplied one.
-    pub fn new<P: AsRef<Path>>(db: P, opt: Options, cache: Arc<TableCache>) -> VersionSet {
+    pub fn new<P: AsRef<Path>>(db: P, opt: SanitizedOptions, cache: Arc<TableCache>) -> VersionSet {
         let v = share(Version::new(cache.clone(), &opt));
         let initial = Arc::downgrade(&v);
         VersionSet {
@@ -1239,7 +1239,7 @@ mod tests {
     use crate::env::mem_env::MemEnv;
     use crate::env::{FileLock, RandomAccess};
     use crate::infolog::Logger;
-    use crate::options;
+    use crate::options::{self, sanitize_options};
     use crate::util::cache::Cache;
     use crate::util::cmp::DefaultCmp;
     use crate::util::key_types::LookupKey;
@@ -1315,11 +1315,11 @@ mod tests {
     fn version_set_with(opt: &Options, files: Vec<(usize, FileMetaHandle)>) -> VersionSet {
         let cache = Arc::new(TableCache::new(
             "db",
-            opt.clone(),
+            sanitize_options(opt.clone()).unwrap(),
             Arc::new(Cache::new(128)),
             100,
         ));
-        let mut vs = VersionSet::new("db", opt.clone(), cache.clone());
+        let mut vs = VersionSet::new("db", sanitize_options(opt.clone()).unwrap(), cache.clone());
         let mut v = Version::new(cache, opt);
         for (level, f) in files {
             v.files[Level::of(level)].push(f);
@@ -1481,7 +1481,7 @@ mod tests {
         let mut v2 = Version::new(
             Arc::new(TableCache::new(
                 "db",
-                opt.clone(),
+                sanitize_options(opt.clone()).unwrap(),
                 Arc::new(Cache::new(128)),
                 100,
             )),
@@ -1515,10 +1515,10 @@ mod tests {
         opt.reuse_manifest = true;
         let mut vs = VersionSet::new(
             "db",
-            opt.clone(),
+            sanitize_options(opt.clone()).unwrap(),
             Arc::new(TableCache::new(
                 "db",
-                opt.clone(),
+                sanitize_options(opt.clone()).unwrap(),
                 Arc::new(Cache::new(128)),
                 100,
             )),
@@ -1650,8 +1650,17 @@ mod tests {
     }
 
     fn new_version_set(opt: &Options) -> VersionSet {
-        let cache = TableCache::new("db", opt.clone(), Arc::new(Cache::new(128)), 100);
-        VersionSet::new("db", opt.clone(), Arc::new(cache))
+        let cache = TableCache::new(
+            "db",
+            sanitize_options(opt.clone()).unwrap(),
+            Arc::new(Cache::new(128)),
+            100,
+        );
+        VersionSet::new(
+            "db",
+            sanitize_options(opt.clone()).unwrap(),
+            Arc::new(cache),
+        )
     }
 
     /// failed_manifest_install returns a VersionSet whose install of a fresh MANIFEST failed in the
@@ -1708,8 +1717,13 @@ mod tests {
     fn test_version_set_recover_reports_missing_manifest_as_corruption() {
         let opt = options::for_test();
         set_current_file(opt.env.as_ref(), "db", FileNum::of(19)).unwrap();
-        let cache = TableCache::new("db", opt.clone(), Arc::new(Cache::new(128)), 100);
-        let mut vs = VersionSet::new("db", opt, Arc::new(cache));
+        let cache = TableCache::new(
+            "db",
+            sanitize_options(opt.clone()).unwrap(),
+            Arc::new(Cache::new(128)),
+            100,
+        );
+        let mut vs = VersionSet::new("db", sanitize_options(opt).unwrap(), Arc::new(cache));
 
         let e = vs.recover().expect_err("recover must fail");
         assert_eq!(StatusCode::Corruption, e.code);
@@ -1720,8 +1734,13 @@ mod tests {
         let (v, opt) = make_version();
         let mut vs = VersionSet::new(
             "db",
-            opt.clone(),
-            Arc::new(TableCache::new("db", opt, Arc::new(Cache::new(128)), 100)),
+            sanitize_options(opt.clone()).unwrap(),
+            Arc::new(TableCache::new(
+                "db",
+                sanitize_options(opt).unwrap(),
+                Arc::new(Cache::new(128)),
+                100,
+            )),
         );
         vs.add_version(v);
         // live_files()
@@ -1748,8 +1767,13 @@ mod tests {
         let (mut v, opt) = make_version();
         let mut vs = VersionSet::new(
             "db",
-            opt.clone(),
-            Arc::new(TableCache::new("db", opt, Arc::new(Cache::new(128)), 100)),
+            sanitize_options(opt.clone()).unwrap(),
+            Arc::new(TableCache::new(
+                "db",
+                sanitize_options(opt).unwrap(),
+                Arc::new(Cache::new(128)),
+                100,
+            )),
         );
 
         v.size_compaction = Some((Level::ZERO, 2.0));
@@ -1910,8 +1934,13 @@ mod tests {
         let (v, opt) = make_version();
         let mut vs = VersionSet::new(
             "db",
-            opt.clone(),
-            Arc::new(TableCache::new("db", opt, Arc::new(Cache::new(128)), 100)),
+            sanitize_options(opt.clone()).unwrap(),
+            Arc::new(TableCache::new(
+                "db",
+                sanitize_options(opt).unwrap(),
+                Arc::new(Cache::new(128)),
+                100,
+            )),
         );
         time_test!();
         vs.add_version(v);
@@ -2106,11 +2135,11 @@ mod tests {
 
             let cache = Arc::new(TableCache::new(
                 "db",
-                opt.clone(),
+                sanitize_options(opt.clone()).unwrap(),
                 Arc::new(Cache::new(128)),
                 100,
             ));
-            let vs = VersionSet::new("db", opt.clone(), cache);
+            let vs = VersionSet::new("db", sanitize_options(opt.clone()).unwrap(), cache);
 
             // L0 compaction referencing a table number that has no backing file.
             let missing = FileMetaData {
@@ -2189,10 +2218,10 @@ mod tests {
         let (_, opt) = make_version();
         let mut vs = VersionSet::new(
             "corrupt-manifest-db",
-            opt.clone(),
+            sanitize_options(opt.clone()).unwrap(),
             Arc::new(TableCache::new(
                 "corrupt-manifest-db",
-                opt.clone(),
+                sanitize_options(opt.clone()).unwrap(),
                 Arc::new(Cache::new(128)),
                 100,
             )),
