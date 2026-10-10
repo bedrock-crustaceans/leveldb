@@ -1,4 +1,4 @@
-use crate::db::infolog::{self, Logger};
+use crate::db::infolog::Logger;
 use crate::env::mem_env::MemEnv;
 use crate::env::Env;
 use crate::table::filter;
@@ -313,10 +313,11 @@ pub fn in_memory() -> Options {
     Options::in_memory()
 }
 
+#[cfg(test)]
 pub fn for_test() -> Options {
     Options {
         env: Arc::new(MemEnv::new()),
-        log: Some(infolog::stderr()),
+        log: Some(crate::infolog::stderr()),
         ..Options::default()
     }
 }

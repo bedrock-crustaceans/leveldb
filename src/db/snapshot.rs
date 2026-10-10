@@ -89,6 +89,7 @@ impl SnapshotList {
 
     /// newest returns the newest sequence number of all snapshots. If no snapshots are present, it
     /// returns 0.
+    #[cfg(test)]
     pub fn newest(&self) -> SequenceNumber {
         self.inner
             .read()

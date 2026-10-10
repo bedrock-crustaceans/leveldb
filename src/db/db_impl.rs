@@ -5147,11 +5147,9 @@ mod tests {
 
     // Static assertions: DB, Options, and the key shared types are Send + Sync.
     const _: () = {
-        fn assert_send_sync<T: Send + Sync>() {}
-        fn assertions() {
-            assert_send_sync::<DB>();
-            assert_send_sync::<Options>();
-        }
+        const fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<DB>();
+        assert_send_sync::<Options>();
     };
 
     /// Because get() is `&self` and holds no DB-wide lock across the table-cache/disk I/O, a

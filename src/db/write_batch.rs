@@ -131,6 +131,7 @@ impl WriteBatch {
         u32::decode_fixed(&self.entries[COUNT_OFFSET..COUNT_OFFSET + 4])
     }
 
+    #[cfg(test)]
     fn set_sequence(&mut self, s: SequenceNumber) {
         s.encode_fixed(&mut self.entries[SEQNUM_OFFSET..SEQNUM_OFFSET + 8]);
     }
@@ -208,6 +209,7 @@ impl WriteBatch {
         Ok(duplicates)
     }
 
+    #[cfg(test)]
     pub(crate) fn encode(mut self, seq: SequenceNumber) -> Vec<u8> {
         self.set_sequence(seq);
         self.entries

@@ -122,10 +122,6 @@ impl VersionEdit {
         }
     }
 
-    pub fn clear(&mut self) {
-        *self = VersionEdit::new();
-    }
-
     pub fn add_file(&mut self, level: Level, file: NewFile) {
         self.new_files.push((level, file))
     }

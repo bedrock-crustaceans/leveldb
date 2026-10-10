@@ -1,3 +1,4 @@
+#[cfg(test)]
 pub(crate) fn crc32(data: impl AsRef<[u8]>) -> u32 {
     crc32c::crc32c(data.as_ref())
 }

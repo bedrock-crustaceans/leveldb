@@ -7,7 +7,7 @@ use crate::env::WritableFile;
 use crate::util::crc;
 use crate::util::error::{Result, Status, StatusCode};
 
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 
 use integer_encoding::FixedInt;
 
@@ -526,7 +526,8 @@ impl<R: Read> LogReader<R> {
     }
 }
 
-impl<R: Read + Seek> LogReader<R> {
+#[cfg(test)]
+impl<R: Read + std::io::Seek> LogReader<R> {
     /// new_with_off creates a LogReader that seeks to `initial_offset` and only
     /// returns records whose physical start is at or after that offset.
     ///
@@ -543,7 +544,7 @@ impl<R: Read + Seek> LogReader<R> {
             block_start += BLOCK_SIZE;
         }
 
-        src.seek(SeekFrom::Start(block_start as u64))?;
+        src.seek(std::io::SeekFrom::Start(block_start as u64))?;
 
         Ok(LogReader {
             src,

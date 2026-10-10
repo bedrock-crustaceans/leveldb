@@ -227,6 +227,7 @@ impl Version {
     /// This is the `&mut self` convenience path (used by tests). The concurrent-read path in
     /// DBInner::do_get instead calls the free `charge_seek`, which takes no Version lock, and only
     /// escalates to `note_seek_compaction` under a write lock when a candidate actually appears.
+    #[cfg(test)]
     pub fn update_stats(&mut self, stats: GetStats) -> bool {
         if let Some((file, level)) = charge_seek(stats) {
             return self.note_seek_compaction(file, level);
@@ -249,6 +250,7 @@ impl Version {
 
     /// max_next_level_overlapping_bytes returns how many bytes of tables are overlapped in l+1 by
     /// tables in l, for the maximum case.
+    #[cfg(test)]
     fn max_next_level_overlapping_bytes(&self) -> usize {
         let mut max = 0;
         for lvl in Level::all().skip(1) {

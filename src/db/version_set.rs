@@ -12,7 +12,8 @@ use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::key_types::{parse_internal_key, InternalKey, UserKey};
 use crate::util::merging_iter::MergingIter;
 use crate::util::types::{
-    parse_file_name, share, FileMetaData, FileNum, LdbIterator, Level, ParsedName, PerLevel, Shared,
+    parse_file_name, share, FileMetaData, FileNum, LdbIterator, Level, ParsedName, PerLevel,
+    Shared, L0_COMPACTION_TRIGGER,
 };
 
 use std::cmp::Ordering;
@@ -651,7 +652,7 @@ impl VersionSet {
         // The last level is never compacted further.
         for l in Level::all().filter(|l| l.next().is_some()) {
             let score = if l == Level::ZERO {
-                v.files[l].len() as f64 / 4.0
+                v.files[l].len() as f64 / L0_COMPACTION_TRIGGER as f64
             } else {
                 let mut max_bytes = 10.0 * f64::from(1 << 20);
                 for _ in 0..l.as_usize() - 1 {

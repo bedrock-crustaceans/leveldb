@@ -80,8 +80,6 @@
 //! println!("{}", db.get_property("leveldb.stats").unwrap());
 //! ```
 
-#![allow(dead_code)]
-
 #[cfg(feature = "fs")]
 extern crate fs2;
 
@@ -129,6 +127,8 @@ struct ReadmeDoctests;
 mod db;
 mod log;
 mod options;
+// Has items that only tests use and that are not yet compiled for tests only.
+#[allow(dead_code)]
 mod table;
 mod util;
 

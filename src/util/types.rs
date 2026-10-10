@@ -124,12 +124,6 @@ pub enum Direction {
     Reverse,
 }
 
-/// Denotes a key range
-pub struct Range<'a> {
-    pub start: &'a [u8],
-    pub limit: &'a [u8],
-}
-
 /// An extension of the standard `Iterator` trait that supports some methods necessary for LevelDB.
 /// This works because the iterators used are stateful and keep the last returned element.
 ///
