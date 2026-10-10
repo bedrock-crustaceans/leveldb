@@ -19,8 +19,17 @@ use integer_encoding::FixedIntWriter;
 
 /// Reads the table footer.
 fn read_footer(f: &dyn RandomAccess, size: usize) -> Result<Footer> {
-    let mut buf = vec![0; table_builder::FULL_FOOTER_LENGTH];
-    f.read_at(size - table_builder::FULL_FOOTER_LENGTH, &mut buf)?;
+    let footer_len = table_builder::FULL_FOOTER_LENGTH;
+    if size < footer_len {
+        return err(
+            error::StatusCode::Corruption,
+            "file is too short to be an sstable",
+        );
+    }
+    let mut buf = vec![0; footer_len];
+    if f.read_at(size - footer_len, &mut buf)? != footer_len {
+        return err(error::StatusCode::Corruption, "truncated table footer");
+    }
     match Footer::decode(&buf) {
         Some(ok) => Ok(ok),
         None => err(
@@ -646,6 +655,19 @@ mod tests {
         table.indexblock = corrupt_index;
 
         assert!(table.get(b"abc").is_err());
+    }
+
+    #[test]
+    fn test_table_open_file_shorter_than_footer() {
+        use crate::util::error::StatusCode;
+
+        for len in [0, 1, 10, table_builder::FULL_FOOTER_LENGTH - 1] {
+            let bc = share(Cache::new(128));
+            match Table::new_raw(options::for_test(), bc, wrap_buffer(vec![0; len]), len) {
+                Err(e) => assert_eq!(e.code, StatusCode::Corruption, "len {}", len),
+                Ok(_) => panic!("opened a {}-byte table", len),
+            }
+        }
     }
 
     #[test]
