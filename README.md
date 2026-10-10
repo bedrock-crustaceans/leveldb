@@ -26,17 +26,13 @@ A LevelDB implementation in pure Rust, built for Minecraft Bedrock worlds.
 [license_url]: LICENSE
 <!-- BADGES -->
 
-leveldb reads and writes the on-disk format of [Google's LevelDB](https://github.com/google/leveldb), the key/value store Minecraft Bedrock Edition keeps its worlds in. It is a fork of Lewin Bormann's [leveldb-rs](https://github.com/dermesser/leveldb-rs) (`rusty-leveldb`), taken over to serve the [bedrock-crustaceans](https://github.com/bedrock-crustaceans) ecosystem: the port has been audited against the C++ implementation, its public API reworked, and it is actively developed. Upstream's crate name is kept for now.
+leveldb reads and writes the on-disk format of [Google's LevelDB](https://github.com/google/leveldb), the key/value store Minecraft Bedrock Edition keeps its worlds in. It is a fork of [leveldb-rs](https://github.com/dermesser/leveldb-rs). Part of the [bedrock-crustaceans](https://github.com/bedrock-crustaceans) ecosystem.
 
 ### Features
 
-- **LevelDB's files, byte for byte** - the table, log and manifest formats match the reference implementation, so a world written by the game opens here and vice versa. The encoders are pinned by golden-byte tests.
-- **Bedrock's compression** - compressors are pluggable and keyed by LevelDB's type byte, so the zlib ids Bedrock uses (`2` and `4`) register next to Snappy and zstd. See [`mcpe`](examples/mcpe).
-- **you choose when to compact** - a background thread by default, the writing thread (`Inline`), or the caller (`Manual`): catch up fully, spend a bounded `Duration` per call, or compact a key range.
-- **concurrent and durable** - reads and writes take `&self` and run from any thread, writes are group-committed, snapshots and iterators pin the files they read; tables are synced before the manifest references them, and a sync write fsyncs the write-ahead log before it returns.
-- **errors, never panics** - a corrupt block, a torn log or a damaged manifest surfaces as a typed `Status`; it is never read as data, and a lookup never hides corruption behind "not found".
-- **in memory or on disk** - `Options::in_memory()` runs the whole database in RAM; the `Env` trait lets you plug in your own storage.
-- **async wrappers** - `AsyncDB` for tokio, async-std or any executor, behind Cargo features.
+- **Drop-in compatible** - reads and writes the same files as Google's LevelDB, including the zlib-compressed worlds Minecraft Bedrock Edition produces.
+- **Compaction on your terms** - let a background thread handle it, or drive it yourself with a time budget so it never stalls your game loop.
+- **Safe to depend on** - concurrent reads and writes, atomic batches, snapshots, and corruption reported as an error instead of a crash or lost data.
 
 ### Installation
 
