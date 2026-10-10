@@ -30,11 +30,13 @@ use crate::util::types::{
     L0_SLOWDOWN_WRITES_TRIGGER, L0_STOP_WRITES_TRIGGER, MAX_SEQUENCE_NUMBER, NUM_LEVELS,
 };
 
+use std::any::Any;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::io::{self, BufWriter};
 use std::mem;
 use std::ops::{Deref, Drop};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
@@ -1659,6 +1661,14 @@ impl DBInner {
     /// for scheduled work, performs ONE compaction round (releasing the core lock for all file I/O),
     /// then re-checks for more work (cascading compactions) and signals waiters. It exits when
     /// `shutting_down` is set.
+    ///
+    /// A panicking round is latched as a background error rather than ending the thread: writers
+    /// and `flush`/`compact_range` waiters would otherwise wait forever for a round that never
+    /// finishes. With the error latched the DB only serves reads, and the round is not cleaned up:
+    /// its output file numbers deliberately stay registered as pending outputs, so
+    /// `delete_obsolete_files` keeps away from the half-written tables. A panic inside
+    /// `log_and_apply` may also leave the VersionSet half updated (parking_lot locks do not
+    /// poison), so reads after such a panic are best effort.
     fn background_loop(&self) {
         let mut core = self.core.lock();
         loop {
@@ -1669,7 +1679,19 @@ impl DBInner {
                 return;
             }
             // Do one round with the core lock released across file I/O.
-            core = self.background_compaction(core);
+            core = match panic::catch_unwind(AssertUnwindSafe(|| self.background_compaction(core)))
+            {
+                Ok(core) => core,
+                Err(payload) => {
+                    let mut core = self.core.lock();
+                    let e = Status::new(
+                        StatusCode::Unknown,
+                        &format!("compaction thread panicked: {}", panic_message(&*payload)),
+                    );
+                    self.record_background_error(&mut core, e);
+                    core
+                }
+            };
             // Clear the scheduled flag, then re-evaluate: a writer may have queued more work while
             // we ran with the lock released, and a finished compaction may have cascaded into
             // another.
@@ -2814,6 +2836,18 @@ pub fn build_table<I: LdbIterator, P: AsRef<Path>>(
         }
     }
     Ok(md)
+}
+
+/// panic_message extracts the message of a caught panic (`panic!` payloads are a `&str` or a
+/// `String`).
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s
+    } else {
+        "unknown panic payload"
+    }
 }
 
 fn log_file_name(db: &Path, num: FileNum) -> PathBuf {
