@@ -152,6 +152,10 @@ struct DbCore {
     /// the request-identity check the original uses on its single manual-compaction slot), so a
     /// caller only ever observes/clears its own request and never clobbers a concurrent one.
     next_manual_id: u64,
+    /// A compaction `compact_step` paused when its time budget ran out (Inline/Manual mode only,
+    /// so only ever touched under the driver lease). Every other compaction driver finishes it
+    /// before picking new work, so it never overlaps another compaction.
+    parked: Option<Box<SteppedCompaction>>,
 }
 
 impl DbCore {
@@ -335,9 +339,6 @@ pub struct DBInner {
     /// Every state change that could satisfy any waiter's predicate is made under `core` and
     /// followed by `notify_all`, so there are no missed wakeups.
     bg_cv: Condvar,
-    /// A compaction `compact_step` paused when its time budget ran out. Every other compaction
-    /// driver finishes it before picking new work, so it never overlaps another compaction.
-    stepped: Mutex<Option<SteppedCompaction>>,
     /// Handed to iterators so their read sampling can schedule compactions. Weak because an
     /// iterator may outlive the DB, and must not keep it open.
     this: Weak<DBInner>,
@@ -549,10 +550,10 @@ impl DBInner {
                 bg_error: None,
                 manual: None,
                 next_manual_id: 0,
+                parked: None,
             }),
             write_cv: Condvar::new(),
             bg_cv: Condvar::new(),
-            stepped: Mutex::new(None),
             this,
         }
     }
@@ -1905,7 +1906,10 @@ impl DBInner {
     /// background_compaction performs ONE unit of background work: flush the immutable memtable if
     /// present (highest priority), else service a pending manual range compaction, else pick and run
     /// an automatic compaction. Takes and returns the core guard; releases it internally for I/O.
-    fn background_compaction<'a>(&'a self, core: MutexGuard<'a, DbCore>) -> MutexGuard<'a, DbCore> {
+    fn background_compaction<'a>(
+        &'a self,
+        mut core: MutexGuard<'a, DbCore>,
+    ) -> MutexGuard<'a, DbCore> {
         if core.bg_error.is_some() {
             return core;
         }
@@ -1914,9 +1918,8 @@ impl DBInner {
             return self.bg_compact_memtable(core);
         }
         // A compaction paused by `compact_step` must finish before anything else is picked.
-        let stepped = self.stepped.lock().take();
-        if let Some(stepped) = stepped {
-            return self.run_stepped_compaction(core, stepped, None);
+        if let Some(parked) = core.parked.take() {
+            return self.run_stepped_compaction(core, parked, None);
         }
         // Manual (compact_range) has priority over automatic size/seek compactions.
         if core.manual_pending() {
@@ -2357,9 +2360,8 @@ impl DBInner {
         let mut more = false;
         core = self.with_driver_lease(core, |mut core| {
             while core.bg_error.is_none() && !core.shutting_down {
-                let stepped = self.stepped.lock().take();
-                if let Some(stepped) = stepped {
-                    core = self.run_stepped_compaction(core, stepped, Some(deadline));
+                if let Some(parked) = core.parked.take() {
+                    core = self.run_stepped_compaction(core, parked, Some(deadline));
                 } else if core.imm.is_some() || core.manual_pending() {
                     core = self.background_compaction(core);
                 } else if self.vset.read().needs_compaction() {
@@ -2387,7 +2389,7 @@ impl DBInner {
     fn compaction_pending(&self, core: &DbCore) -> bool {
         core.imm.is_some()
             || core.manual_pending()
-            || self.stepped.lock().is_some()
+            || core.parked.is_some()
             || self.vset.read().needs_compaction()
     }
 
@@ -2419,7 +2421,7 @@ impl DBInner {
         match cursor {
             Ok(cursor) => self.run_stepped_compaction(
                 core,
-                SteppedCompaction { state, cursor },
+                Box::new(SteppedCompaction { state, cursor }),
                 Some(deadline),
             ),
             Err(e) => self.complete_compaction(core, state, level, Err(e)),
@@ -2431,7 +2433,7 @@ impl DBInner {
     fn run_stepped_compaction<'a>(
         &'a self,
         core: MutexGuard<'a, DbCore>,
-        mut stepped: SteppedCompaction,
+        mut stepped: Box<SteppedCompaction>,
         deadline: Option<Instant>,
     ) -> MutexGuard<'a, DbCore> {
         let level = stepped.state.compaction.level();
@@ -2443,8 +2445,10 @@ impl DBInner {
             deadline,
         ) {
             Ok(false) => {
-                *self.stepped.lock() = Some(stepped);
-                return self.core.lock();
+                debug_assert!(self.opt.compaction_mode != CompactionMode::Background);
+                let mut core = self.core.lock();
+                core.parked = Some(stepped);
+                return core;
             }
             Ok(true) => self.finish_compaction_work(&mut stepped.state, &stepped.cursor),
             Err(e) => Err(e),
@@ -5896,7 +5900,7 @@ mod tests {
             "a zero budget should have split the merge, took {} steps",
             steps
         );
-        assert!(db.stepped.lock().is_none());
+        assert!(db.core.lock().parked.is_none());
         assert!(!db.vset.read().needs_compaction());
         assert!(db.current().read().num_level_files(0) < l0_before);
         assert!(!db.compact_step(Duration::ZERO).unwrap());
@@ -5917,12 +5921,12 @@ mod tests {
 
         assert!(db.compact_step(Duration::ZERO).unwrap());
         assert!(
-            db.stepped.lock().is_some(),
+            db.core.lock().parked.is_some(),
             "a zero budget should leave the merge paused"
         );
 
         db.maybe_compact().unwrap();
-        assert!(db.stepped.lock().is_none());
+        assert!(db.core.lock().parked.is_none());
         assert!(!db.vset.read().needs_compaction());
         for (key, value) in &expected {
             assert_eq!(db.get(key).as_deref(), Some(value.as_slice()));
