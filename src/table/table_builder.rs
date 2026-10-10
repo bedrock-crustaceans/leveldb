@@ -7,7 +7,7 @@ use crate::table::blockhandle::BlockHandle;
 use crate::table::filter::{InternalFilterPolicy, NoFilterPolicy};
 use crate::table::filter_block::FilterBlockBuilder;
 use crate::util::cmp::InternalKeyCmp;
-use crate::util::compressor::{self, Compressor, CompressorId};
+use crate::util::compressor::{self, Compressor, NO_COMPRESSION};
 use crate::util::crc;
 use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::key_types::InternalKey;
@@ -15,6 +15,7 @@ use crate::util::key_types::InternalKey;
 use std::cmp::Ordering;
 use std::io::Write;
 use std::mem;
+use std::num::NonZeroU8;
 use std::sync::Arc;
 
 use integer_encoding::FixedIntWriter;
@@ -135,7 +136,7 @@ impl<Dst: Write> BlockWriter<Dst> {
         let (ctype, data) = if compressed.len() < raw_len - raw_len / 8 {
             (ctype, compressed)
         } else {
-            (compressor::NoneCompressor::ID, raw)
+            (NO_COMPRESSION, raw)
         };
 
         let mut digest = crc::digest();
@@ -255,10 +256,9 @@ impl<Dst: Write> TableBuilder<Dst> {
         self.prev_block_last_key = Vec::from(block.last_key());
         let contents = block.finish();
 
-        let compressor = self.opt.compressor_list.get(self.opt.compressor)?;
         let handle = self
             .file
-            .write_block(contents, (self.opt.compressor, compressor))?;
+            .write_block(contents, block_compressor(&self.opt)?)?;
 
         let mut handle_enc = [0_u8; BlockHandle::MAX_ENCODED_LEN];
         let enc_len = handle.encode_to(&mut handle_enc);
@@ -294,14 +294,14 @@ impl<Dst: Write> TableBuilder<Dst> {
             filter_block,
             ..
         } = self;
-        let compressor_id_pair = (opt.compressor, opt.compressor_list.get(opt.compressor)?);
+        let compressor_id_pair = block_compressor(&opt)?;
 
         // Write the filter block and add it to the metaindex block.
         let mut meta_ix_block = BlockBuilder::new(opt.clone());
         let filter_key = format!("filter.{}", filter_block.filter_name());
         let fblock_handle = file.write_block(
             filter_block.finish().into(),
-            (compressor::NoneCompressor::ID, &compressor::NoneCompressor),
+            (NO_COMPRESSION, &compressor::NoneCompressor),
         )?;
 
         let mut handle_enc = [0_u8; BlockHandle::MAX_ENCODED_LEN];
@@ -326,6 +326,12 @@ impl<Dst: Write> TableBuilder<Dst> {
     }
 }
 
+/// The compression type and compressor that `opt` writes table blocks with.
+fn block_compressor(opt: &Options) -> Result<(u8, &(dyn Compressor + Send + Sync))> {
+    let id = opt.compressor.map_or(NO_COMPRESSION, NonZeroU8::get);
+    Ok((id, opt.compressor_list.get(id)?))
+}
+
 impl<Dst: WritableFile> TableBuilder<Dst> {
     /// Like [`finish`](Self::finish), but also syncs the table to durable storage, as required
     /// before a version edit may reference it.
@@ -341,6 +347,7 @@ mod tests {
     use super::*;
     use crate::options;
     use crate::table::blockhandle::BlockHandle;
+    use crate::util::compressor::CompressorId;
 
     #[test]
     fn test_footer() {
@@ -375,7 +382,7 @@ mod tests {
         let mut d = Vec::with_capacity(512);
         let mut opt = options::for_test();
         opt.block_restart_interval = 3;
-        opt.compressor = compressor::SnappyCompressor::ID;
+        opt.compressor = Some(compressor::SnappyCompressor::ID);
         let mut b = TableBuilder::new_raw(opt, &mut d);
 
         let data = [
@@ -415,7 +422,7 @@ mod tests {
     #[test]
     fn test_table_builder_flushes_at_block_size() {
         let mut opt = options::for_test();
-        opt.compressor = compressor::NoneCompressor::ID;
+        opt.compressor = None;
         // A block holding the single entry "a" -> "" is 12 bytes: a 4-byte entry, one 4-byte
         // restart point and the 4-byte restart count.
         opt.block_size = 12;
@@ -515,7 +522,7 @@ mod tests {
         let mut opt = options::for_test();
         opt.block_size = 64;
         opt.block_restart_interval = 2;
-        opt.compressor = compressor::SnappyCompressor::ID;
+        opt.compressor = Some(compressor::SnappyCompressor::ID);
         let mut d = Vec::new();
         let mut b = TableBuilder::new_raw(opt, &mut d);
         // A fixed LCG, so the incompressible values are the same on every run.

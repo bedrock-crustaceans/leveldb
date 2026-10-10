@@ -2,7 +2,6 @@
 
 use super::*;
 
-use crate::compressor::{CompressorId, NoneCompressor};
 use crate::env::mem_env::MemEnv;
 use crate::env::{Logger, RandomAccess};
 use crate::options;
@@ -850,7 +849,7 @@ fn test_overlap_in_level0() {
 fn test_sparse_merge() {
     const MAX_FILE_SIZE: usize = 40 * 1024;
     let mut opt = cpp_options();
-    opt.compressor = NoneCompressor::ID;
+    opt.compressor = None;
     opt.max_file_size = MAX_FILE_SIZE;
     let db = DB::open("sparse_merge", opt).unwrap();
 
@@ -891,7 +890,7 @@ fn test_approximate_sizes() {
     const S2: u64 = 105000; // Allow some expansion from metadata.
     let mut opt = cpp_options();
     opt.write_buffer_size = 100_000_000; // Large write buffer.
-    opt.compressor = NoneCompressor::ID;
+    opt.compressor = None;
     let between = |db: &DB, start: &[u8], limit: &[u8], lo: u64, hi: u64| {
         let size = approximate_size(db, start, limit);
         assert!(

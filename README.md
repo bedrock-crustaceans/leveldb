@@ -37,6 +37,10 @@ db.close().unwrap();
   default, as in LevelDB), the writing thread (`Inline`), or the caller
   (`Manual`, via `maybe_compact`, the time-bounded `compact_step` and
   `compact_range`).
+* New table blocks are stored uncompressed unless `Options::compressor` names a
+  compressor registered in `Options::compressor_list`;
+  `Options::default().with_compressor::<SnappyCompressor>()` compresses with
+  Snappy, as LevelDB does by default.
 * `get_property` reports LevelDB's `leveldb.num-files-at-level<N>`,
   `leveldb.stats`, `leveldb.sstables` and `leveldb.approximate-memory-usage`.
 

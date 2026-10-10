@@ -49,7 +49,7 @@ fn main() {
 
     for i in 0..m {
         let opt = Options {
-            compressor: compressor::SnappyCompressor::ID,
+            compressor: Some(compressor::SnappyCompressor::ID),
             ..Default::default()
         };
         let mut db = DB::open(path, opt).unwrap();

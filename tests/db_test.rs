@@ -36,11 +36,12 @@
 mod support;
 
 use std::io::Write;
+use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::Arc;
 
-use rusty_leveldb::compressor::{NoneCompressor, SnappyCompressor};
+use rusty_leveldb::compressor::SnappyCompressor;
 use rusty_leveldb::env::Env;
 use rusty_leveldb::{
     BloomPolicy, Cmp, CompactionMode, CompressorId, CompressorList, DBIterator, FilterPolicy,
@@ -1059,7 +1060,7 @@ fn db_open_options() {
 fn reopen_with_different_compressor_reads_existing_tables() {
     let env = Arc::new(MemEnv::new());
     let name = "dbt_reopen_compressor";
-    let opts_with = |compressor: u8, list: CompressorList| Options {
+    let opts_with = |compressor: Option<NonZeroU8>, list: CompressorList| Options {
         env: env.clone(),
         compressor,
         compressor_list: Arc::new(list),
@@ -1070,7 +1071,7 @@ fn reopen_with_different_compressor_reads_existing_tables() {
 
     let db = DB::open(
         name,
-        opts_with(SnappyCompressor::ID, CompressorList::default()),
+        opts_with(Some(SnappyCompressor::ID), CompressorList::default()),
     )
     .unwrap();
     db.put(b"key", &value).unwrap();
@@ -1078,9 +1079,7 @@ fn reopen_with_different_compressor_reads_existing_tables() {
     drop(db);
 
     // Without snappy registered the table cannot be read, so the block really is compressed.
-    let mut none_only = CompressorList::new();
-    none_only.set(NoneCompressor);
-    let db = DB::open(name, opts_with(NoneCompressor::ID, none_only)).unwrap();
+    let db = DB::open(name, opts_with(None, CompressorList::new())).unwrap();
     let mut buf = b"stale".to_vec();
     assert!(db.get_into(b"key", &mut buf).is_err());
     assert!(buf.is_empty());
@@ -1088,11 +1087,7 @@ fn reopen_with_different_compressor_reads_existing_tables() {
     assert_eq!(db.get(b"key"), None);
     drop(db);
 
-    let db = DB::open(
-        name,
-        opts_with(NoneCompressor::ID, CompressorList::default()),
-    )
-    .unwrap();
+    let db = DB::open(name, opts_with(None, CompressorList::default())).unwrap();
     assert_eq!(db.get(b"key"), Some(value));
 }
 

@@ -29,7 +29,7 @@ fn fill_db(db: &mut DB, entries: usize) -> Result<(), Box<dyn Error>> {
 
 fn main() {
     let opt = Options {
-        compressor: compressor::SnappyCompressor::ID,
+        compressor: Some(compressor::SnappyCompressor::ID),
         ..Default::default()
     };
     let mut db = DB::open("test1", opt).unwrap();

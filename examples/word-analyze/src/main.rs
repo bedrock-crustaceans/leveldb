@@ -1,4 +1,3 @@
-use leveldb::CompressorId;
 use rusty_leveldb as leveldb;
 
 use std::fs::OpenOptions;
@@ -36,7 +35,7 @@ fn run(mut db: leveldb::DB) -> io::Result<()> {
 
 fn main() {
     let opts = leveldb::Options {
-        compressor: leveldb::compressor::NoneCompressor::ID,
+        compressor: None,
         ..Default::default()
     };
     let db = leveldb::DB::open("wordsdb", opts).unwrap();

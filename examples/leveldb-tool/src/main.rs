@@ -63,7 +63,7 @@ fn main() {
     let opt = Options {
         reuse_logs: false,
         reuse_manifest: false,
-        compressor: compressor::SnappyCompressor::ID,
+        compressor: Some(compressor::SnappyCompressor::ID),
         ..Default::default()
     };
     let mut db = DB::open("tooldb", opt).unwrap();

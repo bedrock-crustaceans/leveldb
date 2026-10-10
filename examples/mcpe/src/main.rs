@@ -1,6 +1,7 @@
 use miniz_oxide::deflate::{compress_to_vec, compress_to_vec_zlib, CompressionLevel};
 use miniz_oxide::inflate::{decompress_to_vec, decompress_to_vec_zlib};
 use rusty_leveldb::{Compressor, CompressorList, Options, DB};
+use std::num::NonZeroU8;
 use std::sync::Arc;
 
 /// A zlib compressor that with zlib wrapper
@@ -59,6 +60,11 @@ impl Compressor for RawZlibCompressor {
     }
 }
 
+/// Mojang's on-disk id for [`ZlibCompressor`].
+const ZLIB_ID: NonZeroU8 = NonZeroU8::new(2).unwrap();
+/// Mojang's on-disk id for [`RawZlibCompressor`].
+const RAW_ZLIB_ID: NonZeroU8 = NonZeroU8::new(4).unwrap();
+
 pub fn mcpe_options(compression_level: u8) -> Options {
     let mut opt = Options::default();
 
@@ -70,8 +76,8 @@ pub fn mcpe_options(compression_level: u8) -> Options {
     //
     // Compression id will be use in [here](https://github.com/reedacartwright/rbedrock/blob/fb32a899da4e15c1aaa0d6de2b459e914e183516/src/leveldb-mcpe/table/format.cc#L125-L150)
     let mut list = CompressorList::new();
-    list.set_with_id(2, ZlibCompressor::new(compression_level));
-    list.set_with_id(4, RawZlibCompressor::new(compression_level));
+    list.set_with_id(ZLIB_ID, ZlibCompressor::new(compression_level));
+    list.set_with_id(RAW_ZLIB_ID, RawZlibCompressor::new(compression_level));
     opt.compressor_list = Arc::new(list);
 
     // Set compressor
@@ -79,9 +85,10 @@ pub fn mcpe_options(compression_level: u8) -> Options {
     //
     // `opt.compressor` only selects how new blocks are written. Each block is read with the
     // compressor its stored id names, so every id a world may contain must stay registered above.
-    // That includes id 0: unless compression shrinks a block by at least 1/8
-    // (`compressed < raw - raw/8`), both Mojang and this library store it raw. [Mojang's implementation](https://github.com/reedacartwright/rbedrock/blob/fb32a899da4e15c1aaa0d6de2b459e914e183516/src/leveldb-mcpe/table/table_builder.cc#L155-L165)
-    opt.compressor = 4;
+    // Id 0 needs no registration: unless compression shrinks a block by at least 1/8
+    // (`compressed < raw - raw/8`), both Mojang and this library store it raw, and the library
+    // always reads id 0 as uncompressed. [Mojang's implementation](https://github.com/reedacartwright/rbedrock/blob/fb32a899da4e15c1aaa0d6de2b459e914e183516/src/leveldb-mcpe/table/table_builder.cc#L155-L165)
+    opt.compressor = Some(RAW_ZLIB_ID);
 
     opt
 }

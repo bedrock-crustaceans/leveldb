@@ -3,12 +3,13 @@ use crate::env::mem_env::MemEnv;
 use crate::env::Env;
 use crate::table::filter;
 use crate::util::cmp::{Cmp, DefaultCmp};
-use crate::util::compressor::{self, Compressor, CompressorId};
+use crate::util::compressor::{self, Compressor, CompressorId, NO_COMPRESSION};
 use crate::Result;
 use crate::{Status, StatusCode};
 
 use std::default::Default;
 use std::fmt;
+use std::num::NonZeroU8;
 use std::sync::Arc;
 
 const KB: usize = 1 << 10;
@@ -97,13 +98,15 @@ pub struct Options {
     pub block_size: usize,
     /// 0 is treated as 1.
     pub block_restart_interval: usize,
-    /// Id in `compressor_list` of the compressor used for newly written table blocks. Blocks are
-    /// read with whichever compressor their stored id names, regardless of this setting.
+    /// Id in `compressor_list` of the compressor used for newly written table blocks, or `None` to
+    /// store them uncompressed. Blocks are read with whichever compressor their stored id names,
+    /// regardless of this setting. [`DB::open`](crate::DB::open) rejects an id that
+    /// `compressor_list` does not contain.
     ///
-    /// Defaults to 0 ([`compressor::NoneCompressor`]), whereas LevelDB compresses with Snappy by
-    /// default. The default is kept for existing users; set it to
-    /// [`compressor::SnappyCompressor::ID`] to match LevelDB.
-    pub compressor: u8,
+    /// Defaults to `None`, whereas LevelDB compresses with Snappy by default. The default is kept
+    /// for existing users; use [`Options::with_compressor`] with
+    /// [`compressor::SnappyCompressor`] to match LevelDB.
+    pub compressor: Option<NonZeroU8>,
 
     pub compressor_list: Arc<CompressorList>,
     pub reuse_logs: bool,
@@ -142,7 +145,7 @@ impl Default for Options {
             block_restart_interval: 16,
             reuse_logs: false,
             reuse_manifest: false,
-            compressor: 0,
+            compressor: None,
             compressor_list: Arc::new(CompressorList::default()),
             filter_policy: Arc::new(filter::BloomPolicy::new(DEFAULT_BITS_PER_KEY)),
             compaction_mode: CompactionMode::Background,
@@ -159,6 +162,25 @@ impl Options {
             env: Arc::new(MemEnv::new()),
             ..Options::default()
         }
+    }
+
+    /// Writes new table blocks with compressor `C`, registering `C::default()` under `C::ID` unless
+    /// `compressor_list` already holds a compressor with that id.
+    ///
+    /// ```
+    /// # use rusty_leveldb::{compressor::SnappyCompressor, CompressorId, Options};
+    /// let opt = Options::default().with_compressor::<SnappyCompressor>();
+    /// assert_eq!(opt.compressor, Some(SnappyCompressor::ID));
+    /// ```
+    pub fn with_compressor<C>(mut self) -> Options
+    where
+        C: Compressor + CompressorId + Default + Send + Sync + 'static,
+    {
+        if !self.compressor_list.contains(C::ID) {
+            Arc::make_mut(&mut self.compressor_list).set(C::default());
+        }
+        self.compressor = Some(C::ID);
+        self
     }
 }
 
@@ -191,60 +213,67 @@ impl fmt::Debug for Options {
     }
 }
 
-/// Customize compressor method for leveldb
+/// The compressors a database can read and write table blocks with, by on-disk id.
 ///
-/// Id 0 is reserved for uncompressed blocks and always resolves to
-/// [`compressor::NoneCompressor`]; anything registered there is ignored.
+/// Id 0 marks uncompressed blocks: it is part of the table format, always resolves to
+/// [`compressor::NoneCompressor`] and cannot be registered.
 ///
-/// `Default` value is like the code below
+/// `Default` registers [`compressor::SnappyCompressor`] (id 1) and, with the `zstd` feature,
+/// `compressor::ZstdCompressor` (id 2), like the code below
 /// ```
 /// # use rusty_leveldb::{compressor, CompressorList};
 /// let mut list = CompressorList::new();
 /// list.set(compressor::SnappyCompressor);
+/// # #[cfg(feature = "zstd")]
+/// list.set(compressor::ZstdCompressor);
 /// ```
-pub struct CompressorList([Option<Box<dyn Compressor + Send + Sync>>; 256]);
+#[derive(Clone)]
+pub struct CompressorList([Option<Arc<dyn Compressor + Send + Sync>>; 256]);
 
 impl CompressorList {
     /// Create a **Empty** compressor list
     pub fn new() -> Self {
-        const INIT: Option<Box<dyn Compressor + Send + Sync>> = None;
+        const INIT: Option<Arc<dyn Compressor + Send + Sync>> = None;
         Self([INIT; 256])
     }
 
-    /// Set compressor with the id in `CompressorId` trait
-    pub fn set<T>(&mut self, compressor: T)
+    /// Registers `compressor` under its [`CompressorId::ID`], returning the compressor previously
+    /// registered there, if any.
+    pub fn set<T>(&mut self, compressor: T) -> Option<Arc<dyn Compressor + Send + Sync>>
     where
         T: Compressor + CompressorId + Send + Sync + 'static,
     {
         self.set_with_id(T::ID, compressor)
     }
 
-    /// Set compressor with id. Id 0 is reserved for uncompressed blocks, so a compressor
-    /// registered under it is ignored.
-    pub fn set_with_id(&mut self, id: u8, compressor: impl Compressor + Send + Sync + 'static) {
-        self.0[id as usize] = Some(Box::new(compressor));
+    /// Registers `compressor` under `id`, returning the compressor previously registered there, if
+    /// any. Blocks already stored with `id` are then decoded by `compressor`.
+    pub fn set_with_id(
+        &mut self,
+        id: NonZeroU8,
+        compressor: impl Compressor + Send + Sync + 'static,
+    ) -> Option<Arc<dyn Compressor + Send + Sync>> {
+        self.0[id.get() as usize].replace(Arc::new(compressor))
     }
 
-    pub fn is_set(&self, id: u8) -> bool {
-        id == compressor::NoneCompressor::ID || self.0[id as usize].is_some()
+    /// Whether a compressor is registered under `id`.
+    pub fn contains(&self, id: NonZeroU8) -> bool {
+        self.0[id.get() as usize].is_some()
     }
 
-    /// Returns the compressor for `id`. Id 0 always resolves to [`compressor::NoneCompressor`]: as
-    /// in LevelDB, it marks uncompressed blocks, which every table may contain (its filter block
-    /// and any block that doesn't compress well).
+    /// Returns the compressor for the compression type `id` stored with a block. Id 0 always
+    /// resolves to [`compressor::NoneCompressor`]: as in LevelDB, it marks uncompressed blocks,
+    /// which every table may contain (its filter block and any block that doesn't compress well).
     pub fn get(&self, id: u8) -> Result<&(dyn Compressor + Send + Sync)> {
-        if id == compressor::NoneCompressor::ID {
+        if id == NO_COMPRESSION {
             return Ok(&compressor::NoneCompressor);
         }
-        self.0[id as usize]
-            .as_ref()
-            .map(AsRef::as_ref)
-            .ok_or_else(|| {
-                Status::new(
-                    StatusCode::NotSupported,
-                    &format!("invalid compression id `{}`", id),
-                )
-            })
+        self.0[id as usize].as_deref().ok_or_else(|| {
+            Status::new(
+                StatusCode::NotSupported,
+                &format!("invalid compression id `{}`", id),
+            )
+        })
     }
 }
 
@@ -258,13 +287,14 @@ impl Default for CompressorList {
     }
 }
 
-/// Lists the ids that have a compressor, 0 included.
+/// Lists the ids that have a compressor registered.
 impl fmt::Debug for CompressorList {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("CompressorList")
             .field(
-                &(0..=u8::MAX)
-                    .filter(|&id| self.is_set(id))
+                &(1..=u8::MAX)
+                    .filter_map(NonZeroU8::new)
+                    .filter(|&id| self.contains(id))
                     .collect::<Vec<_>>(),
             )
             .finish()
@@ -303,7 +333,7 @@ mod tests {
             "{debug}"
         );
         assert!(
-            debug.contains("compressor_list: CompressorList([0, 1"),
+            debug.contains("compressor_list: CompressorList([1"),
             "{debug}"
         );
         assert!(debug.contains("compaction_mode: Background"), "{debug}");

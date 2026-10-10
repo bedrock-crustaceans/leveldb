@@ -540,7 +540,7 @@ mod tests {
         let mut opt = options::for_test();
         opt.block_restart_interval = 2;
         opt.block_size = 32;
-        opt.compressor = compressor::SnappyCompressor::ID;
+        opt.compressor = Some(compressor::SnappyCompressor::ID);
 
         {
             // Uses the standard comparator in opt.
@@ -618,7 +618,7 @@ mod tests {
         let mut d = Vec::new();
         let mut opt = options::for_test();
         opt.block_size = 1024;
-        opt.compressor = compressor::NoneCompressor::ID;
+        opt.compressor = None;
 
         let data: Vec<(&[u8], Vec<u8>)> = vec![
             (&b"k01"[..], b"hello".to_vec()),
@@ -1107,7 +1107,7 @@ mod tests {
         let mut opt = options::for_test();
         opt.block_restart_interval = 2;
         opt.block_size = 32;
-        opt.compressor = compressor::NoneCompressor::ID;
+        opt.compressor = None;
         opt.verify_checksums = false;
         let mut src = Vec::new();
         {
@@ -1250,7 +1250,7 @@ mod tests {
         // With verify_checksums = true (the default), the corruption is detected.
         let mut opt_verify = options::for_test();
         assert!(opt_verify.verify_checksums);
-        opt_verify.compressor = compressor::SnappyCompressor::ID;
+        opt_verify.compressor = Some(compressor::SnappyCompressor::ID);
         let res = table_block::read_table_block(
             opt_verify,
             &src as &dyn RandomAccess,
@@ -1265,7 +1265,7 @@ mod tests {
         // With verify_checksums = false, the CRC check is skipped and the block is returned.
         let mut opt_noverify = options::for_test();
         opt_noverify.verify_checksums = false;
-        opt_noverify.compressor = compressor::SnappyCompressor::ID;
+        opt_noverify.compressor = Some(compressor::SnappyCompressor::ID);
         let res = table_block::read_table_block(
             opt_noverify,
             &src as &dyn RandomAccess,
@@ -1315,7 +1315,7 @@ mod tests {
         let mut opt = options::for_test();
         opt.block_size = 100;
         opt.block_restart_interval = 16;
-        opt.compressor = compressor::NoneCompressor::ID;
+        opt.compressor = None;
         let mut d = Vec::new();
         {
             let mut b = TableBuilder::new_raw(opt.clone(), &mut d);
@@ -1384,7 +1384,7 @@ mod tests {
 
         let mut d = Vec::new();
         let mut opt = options::for_test();
-        opt.compressor = compressor::SnappyCompressor::ID;
+        opt.compressor = Some(compressor::SnappyCompressor::ID);
         opt.block_size = 1 << 20; // one big data block
         {
             let mut b = TableBuilder::new_raw(opt.clone(), &mut d);
@@ -1397,7 +1397,7 @@ mod tests {
         // Fallback kicked in: the first data block's trailer type is NoCompression.
         assert_eq!(
             first_data_block_type(&d),
-            compressor::NoneCompressor::ID,
+            crate::util::compressor::NO_COMPRESSION,
             "incompressible block should be stored uncompressed"
         );
 
@@ -1423,7 +1423,7 @@ mod tests {
 
         let mut d = Vec::new();
         let mut opt = options::for_test();
-        opt.compressor = compressor::SnappyCompressor::ID;
+        opt.compressor = Some(compressor::SnappyCompressor::ID);
         opt.block_size = 1 << 20;
         {
             let mut b = TableBuilder::new_raw(opt.clone(), &mut d);
@@ -1436,10 +1436,10 @@ mod tests {
         let ty = first_data_block_type(&d);
         assert_eq!(
             ty,
-            compressor::SnappyCompressor::ID,
+            compressor::SnappyCompressor::ID.get(),
             "compressible block should stay snappy-compressed"
         );
-        assert_ne!(ty, compressor::NoneCompressor::ID);
+        assert_ne!(ty, crate::util::compressor::NO_COMPRESSION);
 
         let size = d.len();
         let bc = share(Cache::new(128));
@@ -1479,7 +1479,7 @@ mod tests {
 
                 let mut opt = options::for_test();
                 opt.block_size = block_size;
-                opt.compressor = compressor::NoneCompressor::ID;
+                opt.compressor = None;
 
                 let mut d = Vec::new();
                 {

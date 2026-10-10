@@ -654,13 +654,13 @@ fn sanitize_options(mut opt: Options) -> Options {
 /// Rejects options that cannot work, so the failure surfaces up front instead of on a later
 /// flush.
 fn validate_options(opt: &Options) -> Result<()> {
-    if !opt.compressor_list.is_set(opt.compressor) {
+    if let Some(id) = opt
+        .compressor
+        .filter(|&id| !opt.compressor_list.contains(id))
+    {
         return err(
             StatusCode::InvalidArgument,
-            &format!(
-                "compressor id {} is not registered in compressor_list",
-                opt.compressor
-            ),
+            &format!("compressor id {} is not registered in compressor_list", id),
         );
     }
     Ok(())

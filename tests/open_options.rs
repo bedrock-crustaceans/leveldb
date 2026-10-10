@@ -1,6 +1,7 @@
 //! `DB::open` and `repair_db` must accept or cleanly reject any `Options` value: none may panic
 //! or leave a database that only fails later.
 
+use std::num::NonZeroU8;
 use std::sync::Arc;
 
 use rusty_leveldb::compressor::SnappyCompressor;
@@ -88,10 +89,10 @@ fn open_with_zero_byte_block_cache() {
 #[test]
 fn open_rejects_unregistered_compressor() {
     let opt = Options {
-        compressor: 99,
+        compressor: NonZeroU8::new(99),
         ..inline_opts()
     };
-    assert!(!opt.compressor_list.is_set(99));
+    assert!(!opt.compressor_list.contains(NonZeroU8::new(99).unwrap()));
     match DB::open("db", opt) {
         Err(e) => assert_eq!(e.code, StatusCode::InvalidArgument),
         Ok(_) => panic!("open accepted a compressor id missing from compressor_list"),
@@ -104,7 +105,7 @@ fn open_with_compressor_list_without_none() {
     let mut list = CompressorList::new();
     list.set(SnappyCompressor);
     assert_usable(Options {
-        compressor: SnappyCompressor::ID,
+        compressor: Some(SnappyCompressor::ID),
         compressor_list: Arc::new(list),
         ..inline_opts()
     });
@@ -118,7 +119,7 @@ fn repair_rejects_unregistered_compressor_and_keeps_log() {
     drop(db);
 
     let bad = Options {
-        compressor: 99,
+        compressor: NonZeroU8::new(99),
         ..opt.clone()
     };
     let e = rusty_leveldb::repair_db("db", bad).unwrap_err();

@@ -1,14 +1,21 @@
+use std::num::NonZeroU8;
+
+/// The on-disk compression type of a block stored uncompressed. It is part of the table format, so
+/// no compressor can be registered under it.
+pub(crate) const NO_COMPRESSION: u8 = 0;
+
 /// Custom compression method
 ///
 /// ```
+/// # use std::num::NonZeroU8;
 /// # use rusty_leveldb::{Compressor, CompressorId};
 ///
 /// #[derive(Debug, Clone, Copy, Default)]
 /// pub struct CustomCompressor;
 ///
 /// impl CompressorId for CustomCompressor {
-///     // a unique id to identify what compressor should DB use
-///     const ID: u8 = 42;
+///     // The compression type stored with each block this compressor writes.
+///     const ID: NonZeroU8 = NonZeroU8::new(42).unwrap();
 /// }
 ///
 /// impl Compressor for CustomCompressor {
@@ -31,20 +38,17 @@ pub trait Compressor {
     fn decode(&self, block: Vec<u8>) -> crate::Result<Vec<u8>>;
 }
 
-/// Set default compressor id
+/// The id a compressor is registered under by [`CompressorList::set`](crate::CompressorList::set)
+/// and stored with every block it compresses. Id 0 marks uncompressed blocks, so it is not
+/// available.
 pub trait CompressorId {
-    const ID: u8;
+    const ID: NonZeroU8;
 }
 
-/// A compressor that do **Nothing**
-///
-/// It default id is `0`
+/// A compressor that does **nothing**. Blocks stored uncompressed have the reserved id 0, which
+/// [`CompressorList::get`](crate::CompressorList::get) always resolves to this compressor.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoneCompressor;
-
-impl CompressorId for NoneCompressor {
-    const ID: u8 = 0;
-}
 
 impl Compressor for NoneCompressor {
     fn encode(&self, block: Vec<u8>) -> crate::Result<Vec<u8>> {
@@ -58,12 +62,12 @@ impl Compressor for NoneCompressor {
 
 /// A compressor that compress data with Google's Snappy
 ///
-/// It default id is `1`
+/// Its id is `1`, as in LevelDB.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SnappyCompressor;
 
 impl CompressorId for SnappyCompressor {
-    const ID: u8 = 1;
+    const ID: NonZeroU8 = NonZeroU8::MIN;
 }
 
 impl Compressor for SnappyCompressor {
@@ -85,7 +89,7 @@ impl Compressor for SnappyCompressor {
 
 /// A compressor that compresses data with Zstandard (zstd).
 ///
-/// Its default id is `2`, matching the on-disk compression type used by
+/// Its id is `2`, matching the on-disk compression type used by
 /// canonical LevelDB for zstd. Only available when the `zstd` feature is enabled.
 #[cfg(feature = "zstd")]
 #[derive(Debug, Clone, Copy, Default)]
@@ -93,7 +97,7 @@ pub struct ZstdCompressor;
 
 #[cfg(feature = "zstd")]
 impl CompressorId for ZstdCompressor {
-    const ID: u8 = 2;
+    const ID: NonZeroU8 = NonZeroU8::new(2).unwrap();
 }
 
 #[cfg(feature = "zstd")]
@@ -127,7 +131,7 @@ mod tests {
     #[cfg(feature = "zstd")]
     #[test]
     fn test_zstd_compressor_id() {
-        assert_eq!(ZstdCompressor::ID, 2);
+        assert_eq!(ZstdCompressor::ID.get(), 2);
     }
 
     #[cfg(feature = "zstd")]
@@ -158,9 +162,14 @@ mod tests {
     #[test]
     fn test_zstd_registered_in_default_compressor_list() {
         let list = crate::options::CompressorList::default();
-        assert!(list.is_set(0), "NoneCompressor should be at id 0");
-        assert!(list.is_set(1), "SnappyCompressor should be at id 1");
-        assert!(list.is_set(2), "ZstdCompressor should be at id 2");
+        assert!(
+            list.contains(SnappyCompressor::ID),
+            "SnappyCompressor should be at id 1"
+        );
+        assert!(
+            list.contains(ZstdCompressor::ID),
+            "ZstdCompressor should be at id 2"
+        );
         // Verify decode dispatch resolves for id 2.
         let compressor = list.get(2).unwrap();
         let data = b"test data for compressor list dispatch".to_vec();
