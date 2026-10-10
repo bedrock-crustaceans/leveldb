@@ -13,7 +13,8 @@ use crate::db::table_cache::{sst_table_file_name, table_file_name, TableCache};
 use crate::db::version::Version;
 use crate::db::version_edit::VersionEdit;
 use crate::db::version_set::{
-    manifest_file_name, read_current_file, set_current_file, Compaction, VersionSet,
+    make_input_iterator, manifest_file_name, read_current_file, set_current_file, Compaction,
+    VersionSet,
 };
 use crate::db::write_batch::WriteBatch;
 use crate::env::{Env, FileLock, WritableFile};
@@ -1349,17 +1350,17 @@ impl DBInner {
     /// corresponding user data size. Also, the sizes only reflect on-disk SSTable data; keys
     /// that exist solely in the memtable will not contribute to the returned sizes.
     pub fn get_approximate_sizes(&self, ranges: &[(&[u8], &[u8])]) -> Vec<u64> {
-        let vset = self.vset.read();
-        let current = vset.current();
+        // Tables are opened without the VersionSet or Version lock; `current` keeps their files
+        // alive meanwhile.
+        let current = self.current();
+        let tables = current.read().tables();
         ranges
             .iter()
             .map(|(start, limit)| {
                 let start_ikey = LookupKey::new(start, MAX_SEQUENCE_NUMBER);
                 let limit_ikey = LookupKey::new(limit, MAX_SEQUENCE_NUMBER);
-                let start_offset =
-                    vset.approximate_offset(&current, start_ikey.internal_key()) as u64;
-                let limit_offset =
-                    vset.approximate_offset(&current, limit_ikey.internal_key()) as u64;
+                let start_offset = tables.approximate_offset(start_ikey.internal_key()) as u64;
+                let limit_offset = tables.approximate_offset(limit_ikey.internal_key()) as u64;
                 limit_offset.saturating_sub(start_offset)
             })
             .collect()
@@ -2625,7 +2626,7 @@ impl DBInner {
             cs.compaction.level() + 1
         );
 
-        let mut input = self.vset.read().make_input_iterator(&cs.compaction)?;
+        let mut input = make_input_iterator(&cs.compaction, &self.cache, &self.opt)?;
         input.seek_to_first();
 
         Ok(MergeCursor {

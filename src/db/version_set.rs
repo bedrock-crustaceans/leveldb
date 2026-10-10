@@ -323,35 +323,6 @@ impl VersionSet {
         v.compaction_score.unwrap_or(0.0) >= 1.0 || v.file_to_compact.is_some()
     }
 
-    pub(crate) fn approximate_offset(&self, v: &Shared<Version>, key: InternalKey<'_>) -> usize {
-        let mut offset = 0;
-        let vg = v.read();
-        for level in 0..NUM_LEVELS {
-            for f in &vg.files[level] {
-                let fg = f.read();
-                // fg.largest/smallest and `key` are INTERNAL keys; they must be compared with the
-                // internal-key comparator. Comparing them with the raw user comparator (self.opt.cmp)
-                // would treat the 8-byte tag as ordinary key bytes: for a range limit at the file's
-                // largest user key the MAX_SEQUENCE lookup tag compares *greater* bytewise, so the
-                // whole file size would be added instead of the in-table offset of that key's block.
-                if self.cmp.cmp(&fg.largest, key) <= Ordering::Equal {
-                    offset += fg.size;
-                } else if self.cmp.cmp(&fg.smallest, key) == Ordering::Greater {
-                    if level > 0 {
-                        break;
-                    }
-                } else {
-                    let f_num = fg.num;
-                    drop(fg);
-                    if let Ok(tbl) = self.cache.get_table(f_num) {
-                        offset += tbl.approx_offset_of(key);
-                    }
-                }
-            }
-        }
-        offset
-    }
-
     pub fn pick_compaction(&mut self) -> Option<Compaction> {
         assert!(self.current.is_some());
 
@@ -872,60 +843,61 @@ impl VersionSet {
         }
         false
     }
+}
 
-    /// make_input_iterator returns an iterator over the inputs of a compaction.
-    ///
-    /// If one of the input tables cannot be opened at all (missing file / unreadable header), the
-    /// error is propagated unconditionally so the compaction aborts, regardless of
-    /// `paranoid_checks`. Silently dropping an input here would delete the input file on commit
-    /// with zero/partial output -> data loss. Read errors later on stop the iterator, which reports
-    /// them through `status()`.
-    ///
-    /// As in LevelDB, `paranoid_checks` makes the iterator verify block checksums even if
-    /// `verify_checksums` is off.
-    pub fn make_input_iterator(&self, c: &Compaction) -> Result<Box<dyn LdbIterator + Send>> {
-        let cap = if c.level == 0 { c.num_inputs(0) + 1 } else { 2 };
-        let paranoid = self.opt.paranoid_checks;
-        let mut iters: Vec<Box<dyn LdbIterator + Send>> = Vec::with_capacity(cap);
-        for i in 0..2 {
-            if c.num_inputs(i) == 0 {
-                continue;
-            }
-            if c.level + i == 0 {
-                // Add individual iterators for L0 tables.
-                for fi in 0..c.num_inputs(i) {
-                    let f = &c.inputs[i][fi];
-                    let f_num = f.read().num;
-                    let s = self.cache.get_table(f_num);
-                    match s {
-                        Ok(tbl) if paranoid => iters.push(Box::new(tbl.verifying_iter())),
-                        Ok(tbl) => iters.push(Box::new(tbl.iter())),
-                        Err(e) => {
-                            return Err(e.annotate(format!(
-                                "error opening compaction input table {}",
-                                f_num
-                            )));
-                        }
+/// make_input_iterator returns an iterator over the inputs of a compaction, reading the tables
+/// through `cache`. It needs no VersionSet, so the level-0 inputs it opens are not opened under the
+/// VersionSet's lock.
+///
+/// If one of the input tables cannot be opened at all (missing file / unreadable header), the
+/// error is propagated unconditionally so the compaction aborts, regardless of
+/// `paranoid_checks`. Silently dropping an input here would delete the input file on commit
+/// with zero/partial output -> data loss. Read errors later on stop the iterator, which reports
+/// them through `status()`.
+///
+/// As in LevelDB, `paranoid_checks` makes the iterator verify block checksums even if
+/// `verify_checksums` is off.
+pub fn make_input_iterator(
+    c: &Compaction,
+    cache: &Arc<TableCache>,
+    opt: &Options,
+) -> Result<Box<dyn LdbIterator + Send>> {
+    let cap = if c.level == 0 { c.num_inputs(0) + 1 } else { 2 };
+    let paranoid = opt.paranoid_checks;
+    let mut iters: Vec<Box<dyn LdbIterator + Send>> = Vec::with_capacity(cap);
+    for i in 0..2 {
+        if c.num_inputs(i) == 0 {
+            continue;
+        }
+        if c.level + i == 0 {
+            // Add individual iterators for L0 tables.
+            for fi in 0..c.num_inputs(i) {
+                let f = &c.inputs[i][fi];
+                let f_num = f.read().num;
+                let s = cache.get_table(f_num);
+                match s {
+                    Ok(tbl) if paranoid => iters.push(Box::new(tbl.verifying_iter())),
+                    Ok(tbl) => iters.push(Box::new(tbl.iter())),
+                    Err(e) => {
+                        return Err(
+                            e.annotate(format!("error opening compaction input table {}", f_num))
+                        );
                     }
                 }
+            }
+        } else {
+            // Create concatenating iterator higher levels.
+            let iter = new_version_iter(c.inputs[i].clone(), cache.clone(), opt.cmp.clone());
+            if paranoid {
+                iters.push(Box::new(iter.verifying_checksums()));
             } else {
-                // Create concatenating iterator higher levels.
-                let iter = new_version_iter(
-                    c.inputs[i].clone(),
-                    self.cache.clone(),
-                    self.opt.cmp.clone(),
-                );
-                if paranoid {
-                    iters.push(Box::new(iter.verifying_checksums()));
-                } else {
-                    iters.push(Box::new(iter));
-                }
+                iters.push(Box::new(iter));
             }
         }
-        assert!(iters.len() <= cap);
-        let cmp: Arc<dyn Cmp + Send + Sync> = Arc::new(self.cmp.clone());
-        Ok(Box::new(MergingIter::new(cmp, iters)))
     }
+    assert!(iters.len() <= cap);
+    let cmp: Arc<dyn Cmp + Send + Sync> = Arc::new(InternalKeyCmp(opt.cmp.clone()));
+    Ok(Box::new(MergingIter::new(cmp, iters)))
 }
 
 struct Builder {
@@ -1941,11 +1913,15 @@ mod tests {
             let v = vs.current();
             assert_eq!(
                 0,
-                vs.approximate_offset(&v, LookupKey::new(b"aaa", 9000).internal_key())
+                v.read()
+                    .tables()
+                    .approximate_offset(LookupKey::new(b"aaa", 9000).internal_key())
             );
             assert_eq!(
                 232,
-                vs.approximate_offset(&v, LookupKey::new(b"bab", 9000).internal_key())
+                v.read()
+                    .tables()
+                    .approximate_offset(LookupKey::new(b"bab", 9000).internal_key())
             );
             // 917, not 1134: approximate_offset compares internal keys with the internal-key
             // comparator. The lookup "fab"@9000 sorts BEFORE the stored "fab"@<lower-seq> entry,
@@ -1953,7 +1929,9 @@ mod tests {
             // key's block, not its full file size.
             assert_eq!(
                 917,
-                vs.approximate_offset(&v, LookupKey::new(b"fab", 9000).internal_key())
+                v.read()
+                    .tables()
+                    .approximate_offset(LookupKey::new(b"fab", 9000).internal_key())
             );
         }
         // The following tests reuse the same version set and verify that various compactions work
@@ -1980,7 +1958,7 @@ mod tests {
             assert_eq!(1, c.inputs[1].len());
             assert_eq!(1, c.grandparents.as_ref().unwrap().len());
             iterator_properties(
-                vs.make_input_iterator(&c).unwrap(),
+                make_input_iterator(&c, &vs.cache, &vs.opt).unwrap(),
                 12,
                 Arc::new(vs.cmp.clone()),
             );
@@ -1995,7 +1973,7 @@ mod tests {
             assert_eq!(1, c.inputs[1].len());
             assert_eq!(0, c.grandparents.as_ref().unwrap().len());
             iterator_properties(
-                vs.make_input_iterator(&c).unwrap(),
+                make_input_iterator(&c, &vs.cache, &vs.opt).unwrap(),
                 12,
                 Arc::new(vs.cmp.clone()),
             );
@@ -2104,7 +2082,7 @@ mod tests {
 
             // The open failure must surface as an error rather than a partial (silently truncated)
             // iterator, independent of paranoid_checks.
-            let res = vs.make_input_iterator(&c);
+            let res = make_input_iterator(&c, &vs.cache, &vs.opt);
             assert!(
                 res.is_err(),
                 "expected make_input_iterator to propagate the table-open error \

@@ -250,12 +250,11 @@ fn slow_read_does_not_block_seek_compaction() {
     assert!(done.is_some(), "seek charging waited for a table read");
 }
 
-/// new_iter opens every level-0 table up front; that must not hold up snapshots or writes.
-#[test]
-fn slow_table_open_in_new_iter_does_not_block_writes() {
-    let (env, gate) = gated_env();
+/// Leaves the database with a table in level 0 that overlaps the deeper levels, then reopens it so
+/// that no table is in the table cache.
+fn reopen_with_level0_table(env: &Arc<GatedEnv>) -> Arc<DB> {
     {
-        let db = open(&env);
+        let db = open(env);
         // A flush goes below level 0 unless it overlaps a table there, so repeating the same key
         // eventually leaves a table in level 0.
         while db.get_property("leveldb.num-files-at-level0").as_deref() == Some("0") {
@@ -263,8 +262,14 @@ fn slow_table_open_in_new_iter_does_not_block_writes() {
             db.flush().unwrap();
         }
     }
-    // Reopen so that new_iter has to open the level-0 table rather than find it cached.
-    let db = open(&env);
+    open(env)
+}
+
+/// new_iter opens every level-0 table up front; that must not hold up snapshots or writes.
+#[test]
+fn slow_table_open_in_new_iter_does_not_block_writes() {
+    let (env, gate) = gated_env();
+    let db = reopen_with_level0_table(&env);
 
     let (slow_db, other_db) = (db.clone(), db.clone());
     let wrote = while_slow_read_blocked(
@@ -278,6 +283,54 @@ fn slow_table_open_in_new_iter_does_not_block_writes() {
     assert!(
         wrote.is_some(),
         "a write waited for new_iter to open a table"
+    );
+    wrote.unwrap().unwrap();
+}
+
+/// A compaction opens its level-0 inputs up front; a write (which bumps the last sequence number
+/// under the version-set lock) must not wait for that.
+#[test]
+fn slow_compaction_input_open_does_not_block_writes() {
+    let (env, gate) = gated_env();
+    let db = reopen_with_level0_table(&env);
+
+    let (slow_db, other_db) = (db.clone(), db.clone());
+    let wrote = while_slow_read_blocked(
+        &gate,
+        move || slow_db.compact_range(None, None).unwrap(),
+        move || other_db.put(b"x", b"y"),
+    );
+    assert!(
+        wrote.is_some(),
+        "a write waited for a compaction to open its inputs"
+    );
+    wrote.unwrap().unwrap();
+}
+
+/// get_approximate_sizes opens the tables a range boundary falls into; a write must not wait for
+/// that.
+#[test]
+fn slow_table_open_in_approximate_sizes_does_not_block_writes() {
+    let (env, gate) = gated_env();
+    {
+        let db = open(&env);
+        db.put(b"aaa", b"1").unwrap();
+        db.put(b"zzz", b"2").unwrap();
+        db.flush().unwrap();
+    }
+    // Reopen so that the table is not cached.
+    let db = open(&env);
+
+    let (slow_db, other_db) = (db.clone(), db.clone());
+    let wrote = while_slow_read_blocked(
+        &gate,
+        // "mmm" falls inside the table, so its offset has to be looked up in the table's index.
+        move || drop(slow_db.get_approximate_sizes(&[(b"mmm", b"zzz")])),
+        move || other_db.put(b"x", b"y"),
+    );
+    assert!(
+        wrote.is_some(),
+        "a write waited for get_approximate_sizes to open a table"
     );
     wrote.unwrap().unwrap();
 }

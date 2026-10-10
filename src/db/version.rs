@@ -424,6 +424,38 @@ pub struct VersionTables {
 }
 
 impl VersionTables {
+    /// approximate_offset returns the approximate byte offset of `key` in the captured tables, as
+    /// if they were laid end to end, level by level. Tables that `key` falls inside are opened to
+    /// look up its offset.
+    pub fn approximate_offset(&self, key: InternalKey<'_>) -> usize {
+        let cmp = InternalKeyCmp(self.user_cmp.clone());
+        let mut offset = 0;
+        for (level, files) in self.files.iter().enumerate() {
+            for f in files {
+                let fg = f.read();
+                // fg.largest/smallest and `key` are INTERNAL keys; they must be compared with the
+                // internal-key comparator. Comparing them with the raw user comparator would treat
+                // the 8-byte tag as ordinary key bytes: for a range limit at the file's largest
+                // user key the MAX_SEQUENCE lookup tag compares *greater* bytewise, so the whole
+                // file size would be added instead of the in-table offset of that key's block.
+                if cmp.cmp(&fg.largest, key) <= Ordering::Equal {
+                    offset += fg.size;
+                } else if cmp.cmp(&fg.smallest, key) == Ordering::Greater {
+                    if level > 0 {
+                        break;
+                    }
+                } else {
+                    let f_num = fg.num;
+                    drop(fg);
+                    if let Ok(tbl) = self.table_cache.get_table(f_num) {
+                        offset += tbl.approx_offset_of(key);
+                    }
+                }
+            }
+        }
+        offset
+    }
+
     /// new_iters returns a set of iterators that can be merged to yield all entries in the
     /// captured tables. Level-0 tables are opened here; the other levels open theirs as they are
     /// iterated.
