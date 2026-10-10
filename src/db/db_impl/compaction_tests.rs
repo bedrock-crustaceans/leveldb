@@ -258,7 +258,7 @@ fn check_against_model(mode: CompactionMode, seed: u64) {
     check_snapshots(&db, &snapshots);
     let mut it = db.new_iter().unwrap();
     let mut contents = Model::new();
-    while let Some((k, v)) = it.next() {
+    while let Some((k, v)) = it.try_next().unwrap() {
         contents.insert(k, v);
     }
     assert_eq!(contents, model);

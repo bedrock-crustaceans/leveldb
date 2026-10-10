@@ -3,7 +3,7 @@
 //! and should be easy to use.
 //!
 //! ```
-//! use rusty_leveldb::{LdbIterator, Options, WriteBatch, DB};
+//! use rusty_leveldb::{Options, WriteBatch, DB};
 //!
 //! let opt = Options::in_memory();
 //! let db = DB::open("mydatabase", opt).unwrap();
@@ -24,11 +24,12 @@
 //!     assert_eq!((&key[..], &value[..]), (&b"Goodbye"[..], &b"World"[..]));
 //! }
 //!
-//! // The `LdbIterator` methods can also seek and move backwards.
+//! // An iterator is also a cursor that can seek and move backwards.
 //! let mut iter = db.new_iter().unwrap();
 //! iter.seek(b"Goodbye");
-//! assert_eq!(iter.current(), Some((b"Goodbye".to_vec(), b"World".to_vec())));
-//! assert!(!iter.advance());
+//! assert_eq!(iter.key(), Some(&b"Goodbye"[..]));
+//! assert_eq!(iter.value(), Some(&b"World"[..]));
+//! assert!(!iter.next());
 //! // The iteration may also end at a read error: check for one.
 //! iter.status().unwrap();
 //!
@@ -41,7 +42,7 @@
 //! block). [`DB::try_get`], [`DB::get_into`] and [`DB::get_at`] return a `Result` that tells the
 //! two apart.
 //! Likewise, a [`DBIterator`] that hits a read error stops as if at the end: check
-//! [`LdbIterator::status`], or iterate with [`DBIterator::try_next`] or
+//! [`DBIterator::status`], or iterate with [`DBIterator::try_next`] or
 //! [`DBIterator::entries`].
 //!
 //! # Closing
@@ -150,5 +151,10 @@ pub use options::{in_memory, CompactionMode, CompressorList, Options};
 pub use table::filter::{BloomPolicy, FilterPolicy, SharedFilterPolicy};
 pub use util::cmp::{Cmp, DefaultCmp};
 pub use util::error::{Result, Status, StatusCode};
-pub use util::skipmap::SkipMap;
-pub use util::types::{LdbIterator, SequenceNumber};
+pub use util::types::SequenceNumber;
+
+/// Internals exposed for the crate's benchmarks; not part of the API.
+#[doc(hidden)]
+pub mod __internal {
+    pub use crate::util::skipmap::SkipMap;
+}

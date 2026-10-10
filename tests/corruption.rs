@@ -29,7 +29,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use rusty_leveldb::env::Env;
-use rusty_leveldb::{CompactionMode, LdbIterator, MemEnv, Options, StatusCode, WriteBatch, DB};
+use rusty_leveldb::{CompactionMode, MemEnv, Options, StatusCode, WriteBatch, DB};
 use support::SpecialEnv;
 
 const VALUE_SIZE: usize = 1000;
@@ -133,7 +133,7 @@ impl Corrupter {
         iter.seek_to_first();
         while iter.valid() {
             let (k, v) = iter.current().unwrap();
-            iter.advance();
+            iter.next();
             if k.is_empty() || k == b"~" {
                 continue;
             }
@@ -437,7 +437,7 @@ fn count_entries(iter: &mut rusty_leveldb::DBIterator, forward: bool) -> u64 {
     while iter.valid() {
         n += 1;
         if forward {
-            iter.advance();
+            iter.next();
         } else {
             iter.prev();
         }
@@ -507,7 +507,7 @@ fn iteration_never_yields_stale_versions() {
             let (k, v) = iter.current().unwrap();
             assert_eq!(v[0], b'n', "stale value of {k:?} (forward: {forward})");
             if forward {
-                iter.advance();
+                iter.next();
             } else {
                 iter.prev();
             }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rusty_leveldb::env::Env;
-use rusty_leveldb::{CompactionMode, LdbIterator, MemEnv, Options, DB};
+use rusty_leveldb::{CompactionMode, DBIterator, MemEnv, Options, DB};
 
 const MODES: [CompactionMode; 2] = [CompactionMode::Inline, CompactionMode::Background];
 
@@ -26,21 +26,21 @@ fn open(name: &str, mode: CompactionMode) -> DB {
     DB::open(name, opts(Arc::new(MemEnv::new()), mode)).unwrap()
 }
 
-fn current_key(it: &impl LdbIterator) -> Option<Vec<u8>> {
+fn current_key(it: &DBIterator) -> Option<Vec<u8>> {
     it.current().map(|(k, _)| k)
 }
 
-fn entries_forward(it: &mut impl LdbIterator) -> Entries {
+fn entries_forward(it: &mut DBIterator) -> Entries {
     let mut out = vec![];
     it.seek_to_first();
     while let Some(entry) = it.current() {
         out.push(entry);
-        it.advance();
+        it.next();
     }
     out
 }
 
-fn entries_backward(it: &mut impl LdbIterator) -> Entries {
+fn entries_backward(it: &mut DBIterator) -> Entries {
     let mut out = vec![];
     it.seek_to_last();
     while let Some(entry) = it.current() {
@@ -85,7 +85,7 @@ fn fill_table_and_memtable(db: &DB) {
     }
 }
 
-fn assert_full_scans(mut it: impl LdbIterator) {
+fn assert_full_scans(mut it: DBIterator) {
     assert_eq!(entries_forward(&mut it).len(), 200);
     assert_eq!(entries_backward(&mut it).len(), 200);
 }
@@ -182,7 +182,7 @@ fn read_sampling_schedules_seek_compaction() {
         let mut it = db.new_iter().unwrap();
         it.seek_to_first();
         while it.valid() {
-            it.advance();
+            it.next();
         }
     }
 
@@ -367,7 +367,7 @@ type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
 /// Drives `iter` with random seek/seek_to_first/seek_to_last/advance/prev steps and checks every
 /// position against `model`.
-fn check_iterator_against_model(iter: &mut impl LdbIterator, model: &Model, rng: &mut Rng) {
+fn check_iterator_against_model(iter: &mut DBIterator, model: &Model, rng: &mut Rng) {
     let keys: Vec<&Vec<u8>> = model.keys().collect();
     // `None` before the first entry, `Some(None)` once exhausted.
     let mut pos: Option<Option<usize>> = None;
@@ -375,7 +375,7 @@ fn check_iterator_against_model(iter: &mut impl LdbIterator, model: &Model, rng:
     for _ in 0..300 {
         match rng.below(5) {
             0 => {
-                iter.advance();
+                iter.next();
                 // Advancing a fresh iterator starts at the first entry; an exhausted one stays so.
                 pos = Some(match pos {
                     None => (!keys.is_empty()).then_some(0),

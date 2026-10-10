@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use proptest::prelude::*;
-use rusty_leveldb::{CompactionMode, LdbIterator, MemEnv, Options, DB};
+use rusty_leveldb::{CompactionMode, MemEnv, Options, DB};
 
 /// Small, fixed key pool so that overwrites, deletes, and compaction merges
 /// actually exercise the same keys repeatedly -- this is what surfaces
@@ -137,7 +137,8 @@ fn run_model(ops: &[Op], dbname: &str, mode: CompactionMode) -> Result<(), TestC
     let mut db_keys: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     {
         let mut iter = db.new_iter().unwrap();
-        while let Some((k, v)) = iter.next() {
+        while iter.next() {
+            let (k, v) = iter.current().unwrap();
             db_keys.insert(k.to_vec(), v.to_vec());
         }
     }
@@ -229,7 +230,8 @@ proptest! {
         let mut db_keys: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         {
             let mut iter = db.new_iter().unwrap();
-            while let Some((k, v)) = iter.next() {
+            while iter.next() {
+                let (k, v) = iter.current().unwrap();
                 db_keys.insert(k.to_vec(), v.to_vec());
             }
         }
@@ -368,7 +370,8 @@ fn regression_version_get_deletion_key_mismatch() {
     // Iterator must agree.
     let mut iter = db.new_iter().unwrap();
     let mut found = false;
-    while let Some((k, _)) = iter.next() {
+    while iter.next() {
+        let (k, _) = iter.current().unwrap();
         if &*k == b"l" {
             found = true;
         }

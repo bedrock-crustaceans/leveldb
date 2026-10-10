@@ -31,15 +31,42 @@ enum State {
     Stopped(Status),
 }
 
-/// DBIterator is an iterator over the contents of a database.
+/// A cursor over the contents of a database, as of the snapshot it was created at.
+///
+/// A new iterator is before the first entry: [`next`](DBIterator::next) moves it to the first
+/// entry, and each further call to the next one. [`seek`](DBIterator::seek),
+/// [`seek_to_first`](DBIterator::seek_to_first) and [`seek_to_last`](DBIterator::seek_to_last)
+/// position it directly, and [`prev`](DBIterator::prev) moves it backward. While it is
+/// [`valid`](DBIterator::valid), [`key`](DBIterator::key) and [`value`](DBIterator::value) borrow
+/// the entry it is on. Once it moves past either end, it stays invalid until it is positioned
+/// again by a seek.
+///
+/// ```
+/// # let db = rusty_leveldb::DB::open("cursor", rusty_leveldb::in_memory()).unwrap();
+/// # db.put(b"a", b"1").unwrap();
+/// # db.put(b"b", b"2").unwrap();
+/// let mut iter = db.new_iter().unwrap();
+/// while iter.next() {
+///     println!("{:?} => {:?}", iter.key().unwrap(), iter.value().unwrap());
+/// }
+/// iter.status().unwrap();
+///
+/// iter.seek_to_last();
+/// assert_eq!(iter.key(), Some(&b"b"[..]));
+/// assert!(iter.prev());
+/// assert_eq!(iter.key(), Some(&b"a"[..]));
+/// ```
+///
+/// [`try_next`](DBIterator::try_next) and [`entries`](DBIterator::entries) iterate with owned
+/// entries instead.
 ///
 /// # Read errors
 ///
 /// If part of the database cannot be read (e.g. a table block fails its checksum), the iterator
-/// stops there: it becomes invalid as if it had reached the end, and [`LdbIterator::status`]
+/// stops there: it becomes invalid as if it had reached the end, and [`DBIterator::status`]
 /// returns the error. `status()` is `Err` exactly when the iterator stopped at an error, so check
 /// it once iteration ends, or use [`DBIterator::try_next`], which returns the error itself.
-/// [`LdbIterator::next`] returning `None` does not by itself mean the data was exhausted.
+/// [`DBIterator::next`] returning `false` does not by itself mean the data was exhausted.
 ///
 /// Everything the iterator yielded before stopping is correct: the entries form a prefix of the
 /// complete scan (a suffix when iterating backwards). The cut-off can come earlier than the damaged
@@ -95,9 +122,66 @@ impl DBIterator {
         }
     }
 
-    /// Like [`LdbIterator::next`], but reports a read error instead of ending the iteration:
-    /// `Ok(None)` means every entry has been returned, and once the iterator has stopped at an
-    /// error (see [`DBIterator`]) every call returns that error.
+    /// Returns whether the iterator is on an entry.
+    pub fn valid(&self) -> bool {
+        LdbIterator::valid(self)
+    }
+
+    /// Moves to the next entry, or to the first one if the iterator is new. Returns whether the
+    /// iterator is on an entry afterwards: `false` once it has moved past the last entry, where it
+    /// stays until a seek, or when it stopped at a read error (see [`DBIterator::status`]).
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> bool {
+        self.advance()
+    }
+
+    /// Moves to the previous entry. Returns whether the iterator is on an entry afterwards:
+    /// `false` once it has moved before the first entry, where it stays until a seek, or when it
+    /// is not on an entry.
+    pub fn prev(&mut self) -> bool {
+        LdbIterator::prev(self)
+    }
+
+    /// Moves to the first entry whose key is at or after `key`; the iterator is invalid if there
+    /// is none.
+    pub fn seek(&mut self, key: &[u8]) {
+        LdbIterator::seek(self, key)
+    }
+
+    /// Moves to the first entry; the iterator is invalid if the database is empty.
+    pub fn seek_to_first(&mut self) {
+        LdbIterator::seek_to_first(self)
+    }
+
+    /// Moves to the last entry; the iterator is invalid if the database is empty.
+    pub fn seek_to_last(&mut self) {
+        LdbIterator::seek_to_last(self)
+    }
+
+    /// Returns the key of the entry the iterator is on.
+    pub fn key(&self) -> Option<&[u8]> {
+        LdbIterator::key(self)
+    }
+
+    /// Returns the value of the entry the iterator is on.
+    pub fn value(&self) -> Option<&[u8]> {
+        LdbIterator::value(self)
+    }
+
+    /// Returns a copy of the entry the iterator is on.
+    pub fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        LdbIterator::current(self)
+    }
+
+    /// Returns the error that stopped the iteration, if any; see [`DBIterator`].
+    pub fn status(&self) -> Result<()> {
+        LdbIterator::status(self)
+    }
+
+    /// Moves to the next entry (see [`next`](DBIterator::next)) and returns a copy of it, but
+    /// reports a read error instead of ending the iteration: `Ok(None)` means every entry has been
+    /// returned, and once the iterator has stopped at an error (see [`DBIterator`]) every call
+    /// returns that error.
     pub fn try_next(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         match LdbIterator::next(self) {
             Some(kv) => Ok(Some(kv)),
@@ -107,7 +191,7 @@ impl DBIterator {
 
     /// Turns the iterator into a standard [`Iterator`] over `(key, value)` entries in key order.
     ///
-    /// If the iterator is positioned on an entry (e.g. after a [`seek`](LdbIterator::seek)), that
+    /// If the iterator is positioned on an entry (e.g. after a [`seek`](DBIterator::seek)), that
     /// entry is yielded first, followed by the ones after it. Otherwise (a fresh iterator, or one
     /// that ran past either end) iteration starts from the first entry. A read error ends the
     /// iteration: it is yielded once as the last item, and `None` follows.
@@ -371,7 +455,7 @@ impl LdbIterator for DBIterator {
         let key = mem::take(&mut self.skip);
         self.find_prev_user_entry(key, Vec::new());
     }
-    /// Moves the iterator before the first entry, unless it is stopped (see [`DBIterator`]).
+    /// Moves the iterator before the first entry, unless it is stopped (see `DBIterator`).
     fn reset(&mut self) {
         if let State::Stopped(_) = self.state {
             return;
@@ -380,7 +464,6 @@ impl LdbIterator for DBIterator {
         self.state = State::BeforeFirst;
     }
 
-    /// Returns the error that stopped the iteration, if any; see [`DBIterator`].
     fn status(&self) -> Result<()> {
         match &self.state {
             State::Stopped(e) => Err(e.clone()),
@@ -712,8 +795,9 @@ mod tests {
         ];
 
         let mut iter = iter_over(entries.clone());
-        assert_eq!(iter.next(), Some((b"a".to_vec(), b"a".to_vec())));
-        assert_eq!(iter.next(), None);
+        assert!(iter.next());
+        assert_eq!(iter.current(), Some((b"a".to_vec(), b"a".to_vec())));
+        assert!(!iter.next());
         assert_eq!(iter.status().unwrap_err().code, StatusCode::Corruption);
         // The error is sticky, across reset() too.
         iter.reset();
@@ -775,7 +859,8 @@ mod tests {
         iter.seek(b"z");
         assert!(!iter.advance());
         iter.reset();
-        assert_eq!(iter.next(), Some((b"a".to_vec(), b"a".to_vec())));
+        assert!(iter.next());
+        assert_eq!(iter.current(), Some((b"a".to_vec(), b"a".to_vec())));
     }
 
     // Stepping back onto a deleted key that is the first one used to return true while leaving the
@@ -801,8 +886,8 @@ mod tests {
     fn db_iter_allow_empty_key() {
         let opt = options::for_test();
         let db = DB::open("db", opt).unwrap();
-        assert!(db.new_iter().unwrap().next().is_none());
+        assert!(!db.new_iter().unwrap().next());
         db.put(&[], &[]).unwrap();
-        assert!(db.new_iter().unwrap().next().is_some());
+        assert!(db.new_iter().unwrap().next());
     }
 }

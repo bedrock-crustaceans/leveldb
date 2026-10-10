@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use rusty_leveldb::{LdbIterator, MemEnv, Options, DB};
+use rusty_leveldb::{MemEnv, Options, DB};
 
 fn opts_with_env(env: Arc<MemEnv>) -> Options {
     Options {
@@ -80,7 +80,8 @@ fn regression_memtable_flush_below_older_l0_version() {
     // The full scan must agree with get().
     let mut iter = db.new_iter().unwrap();
     let mut found = false;
-    while let Some((k, v)) = iter.next() {
+    while iter.next() {
+        let (k, v) = iter.current().unwrap();
         if &*k == b"j" {
             assert_eq!(&*v, &[2u8; 30][..], "iterator sees a stale version of j");
             found = true;

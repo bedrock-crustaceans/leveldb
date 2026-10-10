@@ -19,7 +19,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use rusty_leveldb::env::Env;
-use rusty_leveldb::{LdbIterator, MemEnv, Options, PosixDiskEnv, StatusCode, DB};
+use rusty_leveldb::{MemEnv, Options, PosixDiskEnv, StatusCode, DB};
 
 /// Runs `f` against a fresh `MemEnv` and a `PosixDiskEnv`, each with an empty directory to work
 /// in. `f` gets a label for assertion messages.
@@ -274,7 +274,7 @@ fn memenv_db_test() {
     for (k, v) in keys.iter().zip(vals) {
         assert!(iter.valid());
         assert_eq!(iter.current(), Some((k.to_vec(), v.to_vec())));
-        iter.advance();
+        iter.next();
     }
     assert!(!iter.valid());
     drop(iter);

@@ -189,7 +189,7 @@ pub fn share<T>(t: T) -> Arc<RwLock<T>> {
 ///
 /// `advance()` and `prev()` return what `valid()` returns afterwards.
 /// `test_util::test_iterator_properties()` checks these properties.
-pub trait LdbIterator {
+pub(crate) trait LdbIterator {
     /// Moves to the next entry, or to the first one if the iterator is before the first entry.
     /// Returns whether the iterator is on an entry afterwards.
     fn advance(&mut self) -> bool;

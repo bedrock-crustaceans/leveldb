@@ -30,7 +30,7 @@ use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 
-use rusty_leveldb::{in_memory, LdbIterator, WriteBatch, DB};
+use rusty_leveldb::{in_memory, WriteBatch, DB};
 
 /// Number of keys used for the write benchmarks (fillseq/fillrandom/fillbatch/overwrite/delete*).
 /// Small enough to keep `cargo bench` runtime sane (criterion repeats each benchmark ~100 times by
@@ -232,10 +232,8 @@ fn readseq(c: &mut Criterion) {
         b.iter(|| {
             let mut it = db.new_iter().expect("new_iter");
             let mut bytes = 0usize;
-            while it.advance() {
-                if let Some((k, v)) = it.current() {
-                    bytes += k.len() + v.len();
-                }
+            while it.next() {
+                bytes += it.key().unwrap().len() + it.value().unwrap().len();
             }
             criterion::black_box(bytes);
         })
@@ -249,13 +247,9 @@ fn readreverse(c: &mut Criterion) {
             let mut it = db.new_iter().expect("new_iter");
             let mut bytes = 0usize;
             it.seek_to_last();
-            while it.valid() {
-                if let Some((k, v)) = it.current() {
-                    bytes += k.len() + v.len();
-                }
-                if !it.prev() {
-                    break;
-                }
+            while let (Some(k), Some(v)) = (it.key(), it.value()) {
+                bytes += k.len() + v.len();
+                it.prev();
             }
             criterion::black_box(bytes);
         })
@@ -316,7 +310,7 @@ fn seekrandom(c: &mut Criterion) {
             |key| {
                 let mut it = db.new_iter().expect("new_iter");
                 it.seek(&key);
-                let found = it.valid() && it.current().map(|(k, _)| k == key).unwrap_or(false);
+                let found = it.key() == Some(key.as_slice());
                 criterion::black_box(found);
             },
             BatchSize::SmallInput,

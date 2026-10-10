@@ -3,7 +3,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use rusty_leveldb::{in_memory, LdbIterator, Options, DB};
+use rusty_leveldb::{in_memory, Options, DB};
 
 /// Counts each thread's allocations in its `ALLOCATIONS`, so that tests running in parallel do not
 /// see each other's.
@@ -68,14 +68,13 @@ fn scan(db: &DB) -> (usize, usize) {
     let mut iter = db.new_iter().unwrap();
     let mut bytes = 0;
     let forward = allocations(|| {
-        while iter.advance() {
-            let (key, value) = iter.current_entry().unwrap();
-            bytes += key.len() + value.len();
+        while iter.next() {
+            bytes += iter.key().unwrap().len() + iter.value().unwrap().len();
         }
     });
     let backward = allocations(|| {
         iter.seek_to_last();
-        while let Some((key, value)) = iter.current_entry() {
+        while let (Some(key), Some(value)) = (iter.key(), iter.value()) {
             bytes += key.len() + value.len();
             iter.prev();
         }

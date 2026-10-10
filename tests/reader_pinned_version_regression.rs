@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use rusty_leveldb::{CompactionMode, LdbIterator, Options, DB};
+use rusty_leveldb::{CompactionMode, Options, DB};
 
 fn key_for(k: usize) -> Vec<u8> {
     format!("key{:012}", k).into_bytes()
@@ -79,7 +79,7 @@ fn iterator_pinned_version_survives_compaction() {
     let mut iter = db.new_iter().expect("new_iter");
     let mut collected: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     for _ in 0..(num / 4) {
-        if !iter.advance() {
+        if !iter.next() {
             break;
         }
         let (k, v) = iter.current().expect("current");
@@ -104,7 +104,7 @@ fn iterator_pinned_version_survives_compaction() {
 
     // Drain the rest of the iterator. Without the fix, advance()/current() reads a now-deleted
     // sstable and the iteration ends early or errors; with the fix every original entry is intact.
-    while iter.advance() {
+    while iter.next() {
         let (k, v) = iter.current().expect("current after compaction");
         collected.insert(k, v);
     }

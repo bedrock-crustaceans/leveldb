@@ -1,6 +1,6 @@
 extern crate rusty_leveldb;
 
-use rusty_leveldb::{compressor, CompressorId, LdbIterator, Options, DB};
+use rusty_leveldb::{compressor, CompressorId, Options, DB};
 
 use std::env::args;
 use std::io::{self, Write};
@@ -32,13 +32,11 @@ fn delete(db: &mut DB, k: &str) {
 fn iter(db: &mut DB) {
     let mut it = db.new_iter().unwrap();
     let mut out = io::BufWriter::new(io::stdout());
-    while it.advance() {
-        if let Some((k, v)) = it.current() {
-            out.write_all(&k).unwrap();
-            out.write_all(b" => ").unwrap();
-            out.write_all(&v).unwrap();
-            out.write_all(b"\n").unwrap();
-        }
+    while it.next() {
+        out.write_all(it.key().unwrap()).unwrap();
+        out.write_all(b" => ").unwrap();
+        out.write_all(it.value().unwrap()).unwrap();
+        out.write_all(b"\n").unwrap();
     }
 }
 

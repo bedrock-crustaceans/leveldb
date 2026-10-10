@@ -20,7 +20,7 @@
 
 use std::sync::Arc;
 
-use rusty_leveldb::{CompactionMode, LdbIterator, MemEnv, Options, Snapshot, WriteBatch, DB};
+use rusty_leveldb::{CompactionMode, MemEnv, Options, Snapshot, WriteBatch, DB};
 
 fn mem_options() -> (Arc<MemEnv>, Options) {
     let env = Arc::new(MemEnv::new());
@@ -97,7 +97,7 @@ fn issue178_manual_compaction_keeps_deletes() {
     iter.seek_to_first();
     while iter.valid() {
         num_keys += 1;
-        iter.advance();
+        iter.next();
     }
     assert_eq!(NUM_KEYS, num_keys, "Bad number of keys");
 }
@@ -131,9 +131,9 @@ fn issue200_iterator_direction_switch() {
     assert_eq!(cur_key(&iter), b"4");
     iter.prev();
     assert_eq!(cur_key(&iter), b"3");
-    iter.advance();
+    iter.next();
     assert_eq!(cur_key(&iter), b"4");
-    iter.advance();
+    iter.next();
     assert_eq!(cur_key(&iter), b"5");
 }
 

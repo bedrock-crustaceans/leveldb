@@ -9,8 +9,8 @@ use std::sync::Arc;
 use criterion::{criterion_group, criterion_main, Criterion};
 use rand::Rng;
 
+use rusty_leveldb::__internal::SkipMap;
 use rusty_leveldb::DefaultCmp;
-use rusty_leveldb::SkipMap;
 
 fn gen_key_val<R: Rng>(gen: &mut R, keylen: usize, vallen: usize) -> (Vec<u8>, Vec<u8>) {
     let mut key = Vec::with_capacity(keylen);
@@ -53,7 +53,7 @@ fn bench_skipmap_insert(c: &mut Criterion) {
             let (k, v) = gen_key_val(&mut gen, 10, 10);
             insert_10(
                 |k, v| {
-                    skm.insert(k, v);
+                    let _ = skm.insert(k, v);
                 },
                 k,
                 v,
@@ -110,7 +110,7 @@ fn bench_lookup(c: &mut Criterion) {
 
     for _ in 0..N {
         let (k, v) = gen_key_val(&mut gen, 10, 10);
-        skm.insert(k.clone(), v.clone());
+        let _ = skm.insert(k.clone(), v.clone());
         hm.insert(k.clone(), v.clone());
         btm.insert(k.clone(), v.clone());
         keys.push(k);

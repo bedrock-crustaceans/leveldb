@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use rusty_leveldb::env::{Env, FileLock, RandomAccess, WritableFile};
 use rusty_leveldb::Logger;
-use rusty_leveldb::{CompactionMode, LdbIterator, MemEnv, Options, Result, DB};
+use rusty_leveldb::{CompactionMode, MemEnv, Options, Result, DB};
 
 #[derive(Default)]
 struct FileState {
@@ -339,7 +339,8 @@ fn fault_injection_test(reuse: bool) {
         for drop_unsynced in [true, false] {
             let mut keys = vec![];
             let mut it = db.new_iter().unwrap();
-            while let Some((k, _)) = it.next() {
+            while it.next() {
+                let (k, _) = it.current().unwrap();
                 keys.push(k);
             }
             drop(it);

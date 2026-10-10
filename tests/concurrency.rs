@@ -13,9 +13,7 @@ use std::time::{Duration, Instant};
 
 use rusty_leveldb::env::{Env, FileLock, RandomAccess, WritableFile};
 use rusty_leveldb::Logger;
-use rusty_leveldb::{
-    in_memory, CompactionMode, LdbIterator, MemEnv, Options, Result, WriteBatch, DB,
-};
+use rusty_leveldb::{in_memory, CompactionMode, MemEnv, Options, Result, WriteBatch, DB};
 
 /// Runs `f` on its own thread and returns its result, failing the test if it takes longer than
 /// `limit`. A hung `f` is abandoned rather than joined.
@@ -60,7 +58,7 @@ fn read_sampling_vs_memtable_flush(mode: CompactionMode) {
                 thread::spawn(move || {
                     while !stop.load(Ordering::Relaxed) {
                         let mut it = db.new_iter().unwrap();
-                        while it.advance() {}
+                        while it.next() {}
                     }
                 })
             })
@@ -353,7 +351,8 @@ fn stress(mode: CompactionMode) {
                     } else {
                         let mut it = db.new_iter().unwrap();
                         let mut prev: Option<Vec<u8>> = None;
-                        while let Some((k, _)) = it.next() {
+                        while it.next() {
+                            let (k, _) = it.current().unwrap();
                             assert!(prev.as_ref().map_or(true, |p| *p < k), "unsorted at {k:?}");
                             prev = Some(k);
                         }
@@ -458,7 +457,8 @@ fn visibility(mode: CompactionMode) {
                     if r % 2 == 0 {
                         let mut it = db.new_iter_at(&snapshot).unwrap();
                         let (mut x, mut y) = (vec![None; WRITERS], vec![None; WRITERS]);
-                        while let Some((k, v)) = it.next() {
+                        while it.next() {
+                            let (k, v) = it.current().unwrap();
                             if let Some(rest) = k.strip_prefix(b"pair") {
                                 let w = (rest[0] - b'0') as usize;
                                 match rest[1] {

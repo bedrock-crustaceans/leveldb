@@ -20,7 +20,7 @@
 
 use std::sync::Arc;
 
-use rusty_leveldb::{CompactionMode, LdbIterator, MemEnv, Options, DB};
+use rusty_leveldb::{CompactionMode, MemEnv, Options, DB};
 
 const VALUE_SIZE: usize = 10 * 1024;
 const TOTAL_SIZE: usize = 10 * 1024 * 1024;
@@ -90,7 +90,7 @@ fn do_reads(db: &DB, n: usize) {
             if k >= limit_key {
                 break;
             }
-            iter.advance();
+            iter.next();
         }
         drop(iter);
 

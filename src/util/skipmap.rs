@@ -1,6 +1,6 @@
 use crate::rand::rngs::StdRng;
 use crate::rand::{RngCore, SeedableRng};
-use crate::util::cmp::{Cmp, MemtableKeyCmp};
+use crate::util::cmp::Cmp;
 use crate::util::types::LdbIterator;
 
 use std::cmp::Ordering;
@@ -136,11 +136,6 @@ pub struct SkipMap {
 }
 
 impl SkipMap {
-    /// Returns a SkipMap that wraps the comparator inside a MemtableKeyCmp.
-    pub fn new_memtable_map(cmp: Arc<dyn Cmp + Send + Sync>) -> SkipMap {
-        SkipMap::new(Arc::new(MemtableKeyCmp(cmp)))
-    }
-
     /// Returns a SkipMap that uses the specified comparator.
     pub fn new(cmp: Arc<dyn Cmp + Send + Sync>) -> SkipMap {
         // Sentinel head node with the maximum number of levels, all initially null.
@@ -181,13 +176,13 @@ impl SkipMap {
         self.map.contains(key)
     }
 
-    /// inserts a key into the table. key may not be empty. Returns false, leaving the table
-    /// unchanged, if a key comparing equal to `key` is already present.
+    /// Inserts a key into the table. Returns false, leaving the table unchanged, if a key
+    /// comparing equal to `key` is already present.
     ///
     /// Takes `&self`: writes are serialized by an internal mutex, so a `SkipMap` can be shared
     /// (e.g. via `Clone`) and written from one thread while others read concurrently.
+    #[must_use]
     pub fn insert(&self, key: Vec<u8>, val: Vec<u8>) -> bool {
-        assert!(!key.is_empty());
         self.map.insert(key, val)
     }
 
@@ -324,8 +319,6 @@ impl InnerSkipMap {
     /// Inserts a new key/value, or returns false if a key equal to `key` is already present.
     /// Single-writer: serialized by `writer`.
     fn insert(&self, key: Vec<u8>, val: Vec<u8>) -> bool {
-        assert!(!key.is_empty());
-
         // Acquire the single-writer lock; also gives us the RNG.
         let mut rand = self.writer.lock();
 
@@ -492,7 +485,7 @@ pub mod tests {
         ];
 
         for k in keys {
-            skm.insert(k.as_bytes().to_vec(), "def".as_bytes().to_vec());
+            assert!(skm.insert(k.as_bytes().to_vec(), "def".as_bytes().to_vec()));
         }
         skm
     }
@@ -502,6 +495,29 @@ pub mod tests {
         let skm = make_skipmap();
         assert_eq!(skm.len(), 26);
         skm.map.dbg_print();
+    }
+
+    // The empty key is a key like any other (the head sentinel's empty key is never compared).
+    #[test]
+    fn test_empty_key() {
+        let skm = SkipMap::new(options::for_test().cmp);
+        assert!(skm.insert(b"a".to_vec(), b"1".to_vec()));
+        assert!(skm.insert(vec![], b"0".to_vec()));
+        assert!(!skm.insert(vec![], b"again".to_vec()));
+        assert!(skm.contains(b""));
+        assert_eq!(skm.len(), 2);
+
+        let mut it = skm.iter();
+        assert!(it.advance());
+        assert_eq!(it.current(), Some((vec![], b"0".to_vec())));
+        assert!(it.advance());
+        assert!(it.prev());
+        assert_eq!(it.key(), Some(&b""[..]));
+        assert!(!it.prev());
+        it.seek(b"");
+        assert_eq!(it.key(), Some(&b""[..]));
+        it.seek_to_last();
+        assert_eq!(it.key(), Some(&b"a"[..]));
     }
 
     #[test]
@@ -536,7 +552,7 @@ pub mod tests {
         }
 
         let skm = SkipMap::new(Arc::new(CaseInsensitiveCmp));
-        skm.insert(b"abc".to_vec(), b"def".to_vec());
+        assert!(skm.insert(b"abc".to_vec(), b"def".to_vec()));
         assert!(skm.contains(b"ABC"));
         assert!(!skm.contains(b"ABD"));
     }
@@ -653,7 +669,7 @@ pub mod tests {
         let skm = SkipMap::new(options::for_test().cmp);
         let keys = vec!["aba", "abb", "abc", "abd"];
         for k in keys {
-            skm.insert(k.as_bytes().to_vec(), "def".as_bytes().to_vec());
+            assert!(skm.insert(k.as_bytes().to_vec(), "def".as_bytes().to_vec()));
         }
         test_iterator_properties(skm.iter());
     }
@@ -683,7 +699,7 @@ pub mod tests {
         let mut iter = skm.iter();
 
         assert!(iter.advance());
-        skm.insert("abccc".as_bytes().to_vec(), "defff".as_bytes().to_vec());
+        assert!(skm.insert("abccc".as_bytes().to_vec(), "defff".as_bytes().to_vec()));
         // Assert that value inserted after obtaining iterator is present.
         for (k, _) in LdbIteratorIter::wrap(&mut iter) {
             if k == "abccc".as_bytes() {
@@ -751,7 +767,7 @@ pub mod tests {
 
         // Single writer thread of control: insert 0..n in ascending order.
         for i in 0..n {
-            skm.insert(format!("{:08}", i).into_bytes(), b"val".to_vec());
+            assert!(skm.insert(format!("{:08}", i).into_bytes(), b"val".to_vec()));
         }
         done.store(true, O::Relaxed);
 
@@ -801,7 +817,7 @@ pub mod tests {
         for _ in 0..N {
             let key = rnd.next_u32() % R;
             if keys.insert(key) {
-                skm.insert(enc(key), b"v".to_vec());
+                assert!(skm.insert(enc(key), b"v".to_vec()));
             }
         }
 
@@ -974,7 +990,7 @@ pub mod tests {
                 let k = rnd.next_u32() % K;
                 let g = self.current.get(k) as u64 + 1;
                 let key = make_key(k as u64, g);
-                self.list.insert(enc(key), vec![]);
+                assert!(self.list.insert(enc(key), vec![]));
                 self.current.set(k, g as u32);
             }
 
@@ -1107,7 +1123,7 @@ pub mod tests {
             writer_handles.push(thread::spawn(move || {
                 for i in 0..per_writer {
                     let key = w * per_writer + i;
-                    skm.insert(key.to_be_bytes().to_vec(), b"val".to_vec());
+                    assert!(skm.insert(key.to_be_bytes().to_vec(), b"val".to_vec()));
                 }
             }));
         }
@@ -1234,7 +1250,7 @@ pub mod tests {
 
         // Visit 0..N in a scattered order: 7919 is coprime with N.
         for i in 0..N {
-            skm.insert(encode((i * 7919 % N) * 3), b"v".to_vec());
+            assert!(skm.insert(encode((i * 7919 % N) * 3), b"v".to_vec()));
         }
         done.store(true, O::Release);
         for r in readers {

@@ -45,7 +45,7 @@ use rusty_leveldb::compressor::SnappyCompressor;
 use rusty_leveldb::env::Env;
 use rusty_leveldb::{
     BloomPolicy, Cmp, CompactionMode, CompressorId, CompressorList, DBIterator, FilterPolicy,
-    LdbIterator, MemEnv, Options, PosixDiskEnv, StatusCode, WriteBatch, DB,
+    MemEnv, Options, PosixDiskEnv, StatusCode, WriteBatch, DB,
 };
 use std::cmp::Ordering;
 use support::SpecialEnv;
@@ -215,7 +215,7 @@ impl Harness {
         iter.seek_to_first();
         while iter.valid() {
             forward.push(iter_status(&iter));
-            iter.advance();
+            iter.next();
         }
         let mut backward = vec![];
         iter.seek_to_last();
@@ -562,7 +562,7 @@ fn iter_single() {
 
     iter.seek_to_first();
     assert_eq!(iter_status(&iter), "a->va");
-    iter.advance();
+    iter.next();
     assert_eq!(iter_status(&iter), "(invalid)");
     iter.seek_to_first();
     assert_eq!(iter_status(&iter), "a->va");
@@ -571,7 +571,7 @@ fn iter_single() {
 
     iter.seek_to_last();
     assert_eq!(iter_status(&iter), "a->va");
-    iter.advance();
+    iter.next();
     assert_eq!(iter_status(&iter), "(invalid)");
     iter.seek_to_last();
     assert_eq!(iter_status(&iter), "a->va");
@@ -580,12 +580,12 @@ fn iter_single() {
 
     iter.seek(b"");
     assert_eq!(iter_status(&iter), "a->va");
-    iter.advance();
+    iter.next();
     assert_eq!(iter_status(&iter), "(invalid)");
 
     iter.seek(b"a");
     assert_eq!(iter_status(&iter), "a->va");
-    iter.advance();
+    iter.next();
     assert_eq!(iter_status(&iter), "(invalid)");
 
     iter.seek(b"b");
@@ -602,11 +602,11 @@ fn iter_multi() {
 
     iter.seek_to_first();
     assert_eq!(iter_status(&iter), "a->va");
-    iter.advance();
+    iter.next();
     assert_eq!(iter_status(&iter), "b->vb");
-    iter.advance();
+    iter.next();
     assert_eq!(iter_status(&iter), "c->vc");
-    iter.advance();
+    iter.next();
     assert_eq!(iter_status(&iter), "(invalid)");
     iter.seek_to_first();
     assert_eq!(iter_status(&iter), "a->va");
@@ -623,7 +623,7 @@ fn iter_multi() {
     assert_eq!(iter_status(&iter), "(invalid)");
     iter.seek_to_last();
     assert_eq!(iter_status(&iter), "c->vc");
-    iter.advance();
+    iter.next();
     assert_eq!(iter_status(&iter), "(invalid)");
 
     iter.seek(b"");
@@ -641,13 +641,13 @@ fn iter_multi() {
     iter.seek_to_last();
     iter.prev();
     iter.prev();
-    iter.advance();
+    iter.next();
     assert_eq!(iter_status(&iter), "b->vb");
 
     // Switch from forward to reverse.
     iter.seek_to_first();
-    iter.advance();
-    iter.advance();
+    iter.next();
+    iter.next();
     iter.prev();
     assert_eq!(iter_status(&iter), "b->vb");
 
@@ -659,11 +659,11 @@ fn iter_multi() {
     h.delete(b"b");
     iter.seek_to_first();
     assert_eq!(iter_status(&iter), "a->va");
-    iter.advance();
+    iter.next();
     assert_eq!(iter_status(&iter), "b->vb");
-    iter.advance();
+    iter.next();
     assert_eq!(iter_status(&iter), "c->vc");
-    iter.advance();
+    iter.next();
     assert_eq!(iter_status(&iter), "(invalid)");
     iter.seek_to_last();
     assert_eq!(iter_status(&iter), "c->vc");
@@ -730,12 +730,12 @@ fn iter_with_tiny_block_size() {
     assert_eq!(iter_status(&iter), "f->vf");
     iter.prev();
     assert_eq!(iter_status(&iter), "c->vc");
-    iter.advance();
+    iter.next();
     assert_eq!(iter_status(&iter), "f->vf");
 
     iter.seek_to_first();
     assert_eq!(iter_status(&iter), "b->vb");
-    iter.advance();
+    iter.next();
     assert_eq!(iter_status(&iter), "c->vc");
     iter.prev();
     assert_eq!(iter_status(&iter), "b->vb");
@@ -759,7 +759,7 @@ fn read_after_flush_with_tiny_block_sizes() {
         }
         let mut iter = h.db().new_iter().unwrap();
         let mut scanned = 0;
-        while iter.advance() {
+        while iter.next() {
             scanned += 1;
         }
         assert_eq!(scanned, N, "block_size {}", block_size);
@@ -793,15 +793,15 @@ fn iter_small_and_large_mix() {
     let mut iter = h.db().new_iter().unwrap();
     iter.seek_to_first();
     assert_eq!(iter_status(&iter), "a->va");
-    iter.advance();
+    iter.next();
     assert_eq!(iter_status(&iter), big(b'b'));
-    iter.advance();
+    iter.next();
     assert_eq!(iter_status(&iter), "c->vc");
-    iter.advance();
+    iter.next();
     assert_eq!(iter_status(&iter), big(b'd'));
-    iter.advance();
+    iter.next();
     assert_eq!(iter_status(&iter), big(b'e'));
-    iter.advance();
+    iter.next();
     assert_eq!(iter_status(&iter), "(invalid)");
 
     iter.seek_to_last();
@@ -885,7 +885,7 @@ fn iterator_pins_ref() {
     let (k, v) = iter.current().unwrap();
     assert_eq!(k, b"foo");
     assert_eq!(v, b"hello");
-    iter.advance();
+    iter.next();
     assert!(!iter.valid());
 }
 
