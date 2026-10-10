@@ -2,7 +2,7 @@ use crate::util::error::{err, Result, StatusCode};
 use crate::util::key_types::InternalKey;
 use crate::util::types::{FileMetaData, FileNum, SequenceNumber, NUM_LEVELS};
 
-use integer_encoding::{VarIntReader, VarIntWriter};
+use integer_encoding::{VarInt, VarIntReader, VarIntWriter};
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -39,12 +39,21 @@ fn tag_to_enum(t: u32) -> Option<EditTag> {
     }
 }
 
-fn read_length_prefixed(reader: &mut &[u8]) -> Result<Vec<u8>> {
-    let Ok(len) = reader.read_varint::<usize>() else {
-        return err(StatusCode::IOError, "Couldn't read key length");
-    };
+/// Reports a malformed VersionEdit record, mirroring C++ `Status::Corruption("VersionEdit", ..)`.
+fn corruption<T>(msg: &str) -> Result<T> {
+    err(StatusCode::Corruption, &format!("VersionEdit: {}", msg))
+}
+
+fn read_varint<VI: VarInt>(reader: &mut &[u8], field: &str) -> Result<VI> {
+    reader
+        .read_varint()
+        .or_else(|_| corruption(&format!("Couldn't read {}", field)))
+}
+
+fn read_length_prefixed(reader: &mut &[u8], field: &str) -> Result<Vec<u8>> {
+    let len: usize = read_varint(reader, field)?;
     if len > reader.len() {
-        return err(StatusCode::Corruption, "Length prefix exceeds input");
+        return corruption(&format!("Length of {} exceeds input", field));
     }
     let (data, rest) = reader.split_at(len);
     *reader = rest;
@@ -52,23 +61,18 @@ fn read_length_prefixed(reader: &mut &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Reads a length-prefixed internal key, which must at least hold its 8-byte sequence/type tag.
-fn read_internal_key(reader: &mut &[u8]) -> Result<Vec<u8>> {
-    let key = read_length_prefixed(reader)?;
+fn read_internal_key(reader: &mut &[u8], field: &str) -> Result<Vec<u8>> {
+    let key = read_length_prefixed(reader, field)?;
     if key.len() < 8 {
-        return err(StatusCode::Corruption, "Internal key too short");
+        return corruption(&format!("Internal key {} too short", field));
     }
     Ok(key)
 }
 
 fn read_level(reader: &mut &[u8]) -> Result<usize> {
-    let Ok(level) = reader.read_varint::<usize>() else {
-        return err(StatusCode::IOError, "Couldn't read level");
-    };
+    let level = read_varint(reader, "level")?;
     if level >= NUM_LEVELS {
-        return err(
-            StatusCode::Corruption,
-            &format!("Level {} out of range", level),
-        );
+        return corruption(&format!("Level {} out of range", level));
     }
     Ok(level)
 }
@@ -211,96 +215,57 @@ impl VersionEdit {
         let mut ve = VersionEdit::new();
 
         while !reader.is_empty() {
-            let Ok(tag) = reader.read_varint::<u32>() else {
-                return err(StatusCode::Corruption, "Invalid tag");
+            let tag = read_varint(&mut reader, "tag")?;
+            let Some(tag) = tag_to_enum(tag) else {
+                return corruption(&format!("Invalid tag number {}", tag));
             };
-            if let Some(tag) = tag_to_enum(tag) {
-                match tag {
-                    EditTag::Comparator => {
-                        let buf = read_length_prefixed(&mut reader)?;
-                        if let Ok(c) = String::from_utf8(buf) {
-                            ve.comparator = Some(c);
-                        } else {
-                            return err(StatusCode::Corruption, "Bad comparator encoding");
-                        }
-                    }
-
-                    EditTag::LogNumber => {
-                        if let Ok(ln) = reader.read_varint() {
-                            ve.log_number = Some(ln);
-                        } else {
-                            return err(StatusCode::IOError, "Couldn't read lognumber");
-                        }
-                    }
-
-                    EditTag::PrevLogNumber => {
-                        if let Ok(ln) = reader.read_varint() {
-                            ve.prev_log_number = Some(ln);
-                        } else {
-                            return err(StatusCode::IOError, "Couldn't read prevlognumber");
-                        }
-                    }
-
-                    EditTag::NextFileNumber => {
-                        if let Ok(nfn) = reader.read_varint() {
-                            ve.next_file_number = Some(nfn);
-                        } else {
-                            return err(StatusCode::IOError, "Couldn't read next_file_number");
-                        }
-                    }
-
-                    EditTag::LastSequence => {
-                        if let Ok(ls) = reader.read_varint() {
-                            ve.last_seq = Some(ls);
-                        } else {
-                            return err(StatusCode::IOError, "Couldn't read last_sequence");
-                        }
-                    }
-
-                    EditTag::CompactPointer => {
-                        let level = read_level(&mut reader)?;
-                        let key = read_internal_key(&mut reader)?;
-                        ve.compaction_ptrs.push(CompactionPointer { level, key });
-                    }
-
-                    EditTag::DeletedFile => {
-                        let lvl = read_level(&mut reader)?;
-                        if let Ok(num) = reader.read_varint() {
-                            ve.deleted.insert((lvl, num));
-                        } else {
-                            return err(StatusCode::IOError, "Couldn't read file num");
-                        }
-                    }
-
-                    EditTag::NewFile => {
-                        let lvl = read_level(&mut reader)?;
-                        if let Ok(num) = reader.read_varint() {
-                            if let Ok(size) = reader.read_varint() {
-                                let smallest = read_internal_key(&mut reader)?;
-                                let largest = read_internal_key(&mut reader)?;
-                                ve.new_files.push((
-                                    lvl,
-                                    FileMetaData {
-                                        num,
-                                        size,
-                                        smallest,
-                                        largest,
-                                        allowed_seeks: std::sync::atomic::AtomicUsize::new(0),
-                                    },
-                                ))
-                            } else {
-                                return err(StatusCode::IOError, "Couldn't read file size");
-                            }
-                        } else {
-                            return err(StatusCode::IOError, "Couldn't read file num");
-                        }
-                    }
+            match tag {
+                EditTag::Comparator => {
+                    let buf = read_length_prefixed(&mut reader, "comparator")?;
+                    let Ok(c) = String::from_utf8(buf) else {
+                        return corruption("Bad comparator encoding");
+                    };
+                    ve.comparator = Some(c);
                 }
-            } else {
-                return err(
-                    StatusCode::Corruption,
-                    &format!("Invalid tag number {}", tag),
-                );
+                EditTag::LogNumber => {
+                    ve.log_number = Some(read_varint(&mut reader, "log number")?);
+                }
+                EditTag::PrevLogNumber => {
+                    ve.prev_log_number = Some(read_varint(&mut reader, "prev log number")?);
+                }
+                EditTag::NextFileNumber => {
+                    ve.next_file_number = Some(read_varint(&mut reader, "next file number")?);
+                }
+                EditTag::LastSequence => {
+                    ve.last_seq = Some(read_varint(&mut reader, "last sequence")?);
+                }
+                EditTag::CompactPointer => {
+                    let level = read_level(&mut reader)?;
+                    let key = read_internal_key(&mut reader, "compaction pointer")?;
+                    ve.compaction_ptrs.push(CompactionPointer { level, key });
+                }
+                EditTag::DeletedFile => {
+                    let level = read_level(&mut reader)?;
+                    let num = read_varint(&mut reader, "deleted file number")?;
+                    ve.deleted.insert((level, num));
+                }
+                EditTag::NewFile => {
+                    let level = read_level(&mut reader)?;
+                    let num = read_varint(&mut reader, "new file number")?;
+                    let size = read_varint(&mut reader, "new file size")?;
+                    let smallest = read_internal_key(&mut reader, "smallest")?;
+                    let largest = read_internal_key(&mut reader, "largest")?;
+                    ve.new_files.push((
+                        level,
+                        FileMetaData {
+                            num,
+                            size,
+                            smallest,
+                            largest,
+                            allowed_seeks: std::sync::atomic::AtomicUsize::new(0),
+                        },
+                    ));
+                }
             }
         }
 
@@ -480,6 +445,29 @@ mod tests {
             .err()
             .expect("decode must fail");
         assert_eq!(e.code, StatusCode::Corruption);
+    }
+
+    #[test]
+    fn test_version_edit_decode_reports_truncated_fields_as_corruption() {
+        // Each record ends in a varint continuation byte (0x80) where a field should be.
+        let records: [&[u8]; 10] = [
+            &[1, 0x80],       // comparator length
+            &[2, 0x80],       // log number
+            &[9, 0x80],       // prev log number
+            &[3, 0x80],       // next file number
+            &[4, 0x80],       // last sequence
+            &[5, 0x80],       // compact pointer level
+            &[5, 0, 0x80],    // compact pointer key length
+            &[6, 0, 0x80],    // deleted file number
+            &[7, 0, 0x80],    // new file number
+            &[7, 0, 1, 0x80], // new file size
+        ];
+        for record in records {
+            let e = VersionEdit::decode_from(record)
+                .err()
+                .expect("decode must fail");
+            assert_eq!(e.code, StatusCode::Corruption, "record {:?}", record);
+        }
     }
 
     #[test]
