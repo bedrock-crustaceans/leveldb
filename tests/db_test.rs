@@ -21,15 +21,16 @@
 //!     OverlapInLevel0) are not ported here -- see the report. Total table-file
 //!     count is obtained by listing `.ldb` children through the Env.
 
-use std::io::Write;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 use rusty_leveldb::compressor::{NoneCompressor, SnappyCompressor};
-use rusty_leveldb::env::Env;
+use rusty_leveldb::env::{Env, FileLock, Logger, RandomAccess, WritableFile};
 use rusty_leveldb::{
     Cmp, CompactionMode, CompressorId, CompressorList, DBIterator, FilterPolicy, LdbIterator,
-    MemEnv, Options, StatusCode, DB,
+    MemEnv, Options, PosixDiskEnv, Result, Status, StatusCode, DB,
 };
 use std::cmp::Ordering;
 
@@ -954,6 +955,307 @@ fn destroy_open_db() {
     // Should succeed destroying a closed DB.
     rusty_leveldb::destroy_db(name, opts).unwrap();
     assert!(!env.exists(Path::new(name)).unwrap_or(false));
+}
+
+#[test]
+fn destroy_empty_dir() {
+    let dir = std::env::temp_dir().join(format!(
+        "rusty-leveldb-destroy-empty-dir-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let opts = Options {
+        env: Arc::new(PosixDiskEnv::new()),
+        ..Options::default()
+    };
+    rusty_leveldb::destroy_db(&dir, opts.clone()).unwrap();
+    assert!(!dir.exists());
+    // Destroying a database that does not exist succeeds as well.
+    rusty_leveldb::destroy_db(&dir, opts).unwrap();
+}
+
+// --- locking / obsolete files -------------------------------------------------
+
+#[test]
+fn locking() {
+    let env = Arc::new(MemEnv::new());
+    let name = "dbt_locking";
+    let db = DB::open(name, default_opts(env.clone())).unwrap();
+    // A second open fails; repeating it checks the failed open did not release the first
+    // handle's lock.
+    for _ in 0..2 {
+        let e = DB::open(name, default_opts(env.clone())).err().unwrap();
+        assert_eq!(e.code, StatusCode::LockError, "{e:?}");
+    }
+    drop(db);
+    DB::open(name, default_opts(env)).unwrap();
+}
+
+#[test]
+fn failed_open_releases_lock() {
+    let env = Arc::new(MemEnv::new());
+    let name = "dbt_failed_open_lock";
+    drop(DB::open(name, default_opts(env.clone())).unwrap());
+    let opts = Options {
+        error_if_exists: true,
+        ..default_opts(env.clone())
+    };
+    assert!(DB::open(name, opts).is_err());
+    DB::open(name, default_opts(env)).unwrap();
+}
+
+fn create_file(env: &MemEnv, name: &str, file: &str) {
+    let mut f = env.open_writable_file(&Path::new(name).join(file)).unwrap();
+    f.write_all(b"junk").unwrap();
+    f.flush().unwrap();
+}
+
+#[test]
+fn open_deletes_obsolete_files_only() {
+    let env = Arc::new(MemEnv::new());
+    let name = "dbt_obsolete_files";
+    {
+        let db = DB::open(name, default_opts(env.clone())).unwrap();
+        db.put(b"a", b"b").unwrap();
+    }
+    // default_opts sets reuse_manifest = false, so the live MANIFEST is newer than 000001.
+    let obsolete = ["000098.ldb", "000099.dbtmp", "MANIFEST-000001"];
+    // Not DB files: a file number must be an unsigned run of digits.
+    let foreign = ["notes.txt", "+5.ldb", "+7.log"];
+    for f in obsolete.iter().chain(&foreign) {
+        create_file(&env, name, f);
+    }
+
+    let db = DB::open(name, default_opts(env.clone())).unwrap();
+    let children: Vec<String> = env
+        .children(Path::new(name))
+        .unwrap()
+        .iter()
+        .map(|c| c.to_string_lossy().into_owned())
+        .collect();
+    for f in obsolete {
+        assert!(!children.iter().any(|c| c == f), "{f} kept: {children:?}");
+    }
+    for f in foreign.iter().chain(&["LOCK", "LOG"]) {
+        assert!(children.iter().any(|c| c == f), "{f} deleted: {children:?}");
+    }
+    assert_eq!(db.get(b"a").unwrap(), b"b");
+}
+
+#[test]
+fn missing_sst_file() {
+    for paranoid_checks in [true, false] {
+        let env = Arc::new(MemEnv::new());
+        let name = "dbt_missing_sst";
+        let opts = Options {
+            paranoid_checks,
+            ..default_opts(env.clone())
+        };
+        {
+            let db = DB::open(name, opts.clone()).unwrap();
+            db.put(b"foo", b"bar").unwrap();
+            db.flush().unwrap();
+            db.maybe_compact().unwrap();
+        }
+        let tables: Vec<PathBuf> = env
+            .children(Path::new(name))
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.extension().is_some_and(|e| e == "ldb"))
+            .collect();
+        assert!(!tables.is_empty());
+        for t in tables {
+            env.delete(&Path::new(name).join(t)).unwrap();
+        }
+
+        let e = DB::open(name, opts).err().expect("open must fail");
+        assert!(e.to_string().contains("issing"), "{e:?}");
+    }
+}
+
+// --- fault injection ------------------------------------------------------------
+
+#[derive(Default)]
+struct Faults {
+    /// Fail creating log, table and MANIFEST files.
+    new_file: AtomicBool,
+    manifest_write: AtomicBool,
+    manifest_sync: AtomicBool,
+}
+
+struct FaultFile {
+    inner: Box<dyn WritableFile + Send + Sync>,
+    is_manifest: bool,
+    faults: Arc<Faults>,
+}
+
+impl FaultFile {
+    fn write_fails(&self) -> bool {
+        self.is_manifest && self.faults.manifest_write.load(AtomicOrdering::SeqCst)
+    }
+}
+
+impl Write for FaultFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.write_fails() {
+            return Err(std::io::Error::other("injected write error"));
+        }
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.write_fails() {
+            return Err(std::io::Error::other("injected flush error"));
+        }
+        self.inner.flush()
+    }
+}
+
+impl WritableFile for FaultFile {
+    fn sync(&mut self) -> Result<()> {
+        if self.is_manifest && self.faults.manifest_sync.load(AtomicOrdering::SeqCst) {
+            return Err(Status::new(StatusCode::IOError, "injected sync error"));
+        }
+        self.inner.sync()
+    }
+}
+
+/// A `MemEnv` wrapper that injects write errors, like the C++ `SpecialEnv`.
+struct FaultEnv {
+    inner: MemEnv,
+    faults: Arc<Faults>,
+}
+
+impl FaultEnv {
+    fn wrap(
+        &self,
+        p: &Path,
+        inner: Box<dyn WritableFile + Send + Sync>,
+    ) -> Box<dyn WritableFile + Send + Sync> {
+        let is_manifest = p
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("MANIFEST"));
+        Box::new(FaultFile {
+            inner,
+            is_manifest,
+            faults: self.faults.clone(),
+        })
+    }
+}
+
+impl Env for FaultEnv {
+    fn open_sequential_file(&self, p: &Path) -> Result<Box<dyn Read + Send>> {
+        self.inner.open_sequential_file(p)
+    }
+    fn open_random_access_file(&self, p: &Path) -> Result<Box<dyn RandomAccess + Send + Sync>> {
+        self.inner.open_random_access_file(p)
+    }
+    fn open_writable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
+        let name = p.file_name().unwrap().to_string_lossy();
+        let is_db_file =
+            name.ends_with(".log") || name.ends_with(".ldb") || name.starts_with("MANIFEST");
+        if is_db_file && self.faults.new_file.load(AtomicOrdering::SeqCst) {
+            return Err(Status::new(StatusCode::IOError, "injected open error"));
+        }
+        let f = self.inner.open_writable_file(p)?;
+        Ok(self.wrap(p, f))
+    }
+    fn open_appendable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
+        let f = self.inner.open_appendable_file(p)?;
+        Ok(self.wrap(p, f))
+    }
+    fn exists(&self, p: &Path) -> Result<bool> {
+        self.inner.exists(p)
+    }
+    fn children(&self, p: &Path) -> Result<Vec<PathBuf>> {
+        self.inner.children(p)
+    }
+    fn size_of(&self, p: &Path) -> Result<usize> {
+        self.inner.size_of(p)
+    }
+    fn delete(&self, p: &Path) -> Result<()> {
+        self.inner.delete(p)
+    }
+    fn mkdir(&self, p: &Path) -> Result<()> {
+        self.inner.mkdir(p)
+    }
+    fn rmdir(&self, p: &Path) -> Result<()> {
+        self.inner.rmdir(p)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn lock(&self, p: &Path) -> Result<FileLock> {
+        self.inner.lock(p)
+    }
+    fn unlock(&self, l: FileLock) -> Result<()> {
+        self.inner.unlock(l)
+    }
+    fn new_logger(&self, p: &Path) -> Result<Logger> {
+        self.inner.new_logger(p)
+    }
+    fn micros(&self) -> u64 {
+        self.inner.micros()
+    }
+    fn sleep_for(&self, micros: u32) {
+        self.inner.sleep_for(micros)
+    }
+}
+
+fn fault_opts() -> (Arc<Faults>, Options) {
+    let faults = Arc::new(Faults::default());
+    let env = FaultEnv {
+        inner: MemEnv::new(),
+        faults: faults.clone(),
+    };
+    let opts = Options {
+        env: Arc::new(env),
+        create_if_missing: true,
+        compaction_mode: CompactionMode::Inline,
+        ..Options::default()
+    };
+    (faults, opts)
+}
+
+#[test]
+fn manifest_write_error() {
+    // Iteration 0 fails the MANIFEST sync, iteration 1 the MANIFEST write.
+    for iter in 0..2 {
+        let (faults, opts) = fault_opts();
+        let name = "dbt_manifest_write_error";
+        let db = DB::open(name, opts.clone()).unwrap();
+        db.put(b"foo", b"bar").unwrap();
+        assert_eq!(db.get(b"foo").unwrap(), b"bar");
+        db.flush().unwrap();
+        db.maybe_compact().unwrap();
+        assert_eq!(db.get(b"foo").unwrap(), b"bar");
+
+        let fault = if iter == 0 {
+            &faults.manifest_sync
+        } else {
+            &faults.manifest_write
+        };
+        // Recording the compaction in the MANIFEST fails; the data must survive it.
+        fault.store(true, AtomicOrdering::SeqCst);
+        assert!(db.compact_range(b"a", b"z").is_err(), "iter {iter}");
+        assert_eq!(db.get(b"foo").unwrap(), b"bar");
+        drop(db);
+
+        fault.store(false, AtomicOrdering::SeqCst);
+        let db = DB::open(name, opts).unwrap();
+        assert_eq!(db.get(b"foo").unwrap(), b"bar", "iter {iter}");
+    }
+}
+
+#[test]
+fn recover_write_error() {
+    let (faults, opts) = fault_opts();
+    let name = "dbt_recover_write_error";
+    drop(DB::open(name, opts.clone()).unwrap());
+    faults.new_file.store(true, AtomicOrdering::SeqCst);
+    assert!(DB::open(name, opts.clone()).is_err());
+    faults.new_file.store(false, AtomicOrdering::SeqCst);
+    DB::open(name, opts).unwrap();
 }
 
 // --- comparators ------------------------------------------------------------

@@ -5,9 +5,9 @@
 //!
 //! Adaptation notes:
 //!   * The C++ fixture uses `test::ErrorEnv` (fault injection on writable
-//!     files). We have no such env, so the write-error cases (RecoverWriteError,
-//!     NewFileErrorDuringWrite, CompactionInputErrorParanoid) are NOT ported --
-//!     see the report.
+//!     files). RecoverWriteError is ported in `tests/db_test.rs` alongside its
+//!     fault-injecting env; NewFileErrorDuringWrite and
+//!     CompactionInputErrorParanoid are NOT ported -- see the report.
 //!   * `GetProperty("leveldb.num-files-at-level N")` is not exposed by our
 //!     public API, so CompactionInputError's file-count assertion is dropped.
 //!   * Survivor-count bounds: our port lands exactly where C++ does -- the

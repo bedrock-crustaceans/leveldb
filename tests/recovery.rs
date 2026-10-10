@@ -9,10 +9,8 @@
 //!
 //! Adaptation notes:
 //!   * `DBImpl::TEST_CompactMemTable()` -> `flush()` + `maybe_compact()`.
-//!   * `MakeLogFile` (fabricating a raw WAL with the internal `log::Writer`) is
-//!     not reachable through the public API, so `MultipleLogFiles` is not ported
-//!     here (its multi-WAL recovery path is covered indirectly by the reopen
-//!     cases and the db_model oracle). See the report.
+//!   * `MakeLogFile` uses the internal `log::Writer`, which is not public, so
+//!     `write_log_file` encodes the log records by hand.
 //!   * `CanAppend()` is always true for `MemEnv` (it implements
 //!     `open_appendable_file`), so the C++ "skip if !CanAppend" guards are
 //!     dropped.
@@ -333,6 +331,51 @@ fn log_not_reused_after_corrupt_batch() {
     h.open();
     assert_eq!(h.get(b"a"), b"1");
     assert_eq!(h.get(b"c"), b"3");
+}
+
+#[test]
+fn multiple_log_files() {
+    let mut h = Harness::new();
+    h.put(b"foo", b"bar");
+    h.close();
+    assert_eq!(1, num_logs(&h.env));
+
+    // Make a bunch of uncompacted log files.
+    let old_log = first_log_file(&h.env);
+    write_log_file(&h.env, old_log + 1, &[put_batch(1000, b"hello", b"world")]);
+    write_log_file(&h.env, old_log + 2, &[put_batch(1001, b"hi", b"there")]);
+    write_log_file(&h.env, old_log + 3, &[put_batch(1002, b"foo", b"bar2")]);
+
+    // Recover and check that all log files were processed.
+    h.open();
+    assert!(1 <= num_tables(&h.env));
+    let new_log = first_log_file(&h.env);
+    assert!(old_log + 3 <= new_log);
+    assert_eq!(h.get(b"foo"), b"bar2");
+    assert_eq!(h.get(b"hello"), b"world");
+    assert_eq!(h.get(b"hi"), b"there");
+
+    // Test that previous recovery produced recoverable state.
+    h.open();
+    assert!(1 <= num_tables(&h.env));
+    assert_eq!(new_log, first_log_file(&h.env));
+    assert_eq!(h.get(b"foo"), b"bar2");
+    assert_eq!(h.get(b"hello"), b"world");
+    assert_eq!(h.get(b"hi"), b"there");
+
+    // Check that introducing an older log file does not cause it to be re-read.
+    h.close();
+    write_log_file(
+        &h.env,
+        old_log + 1,
+        &[put_batch(2000, b"hello", b"stale write")],
+    );
+    h.open();
+    assert!(1 <= num_tables(&h.env));
+    assert_eq!(new_log, first_log_file(&h.env));
+    assert_eq!(h.get(b"foo"), b"bar2");
+    assert_eq!(h.get(b"hello"), b"world");
+    assert_eq!(h.get(b"hi"), b"there");
 }
 
 #[test]
