@@ -175,6 +175,20 @@ impl Compaction {
     }
 }
 
+type ManifestWriter = LogWriter<Box<dyn WritableFile + Send + Sync>>;
+
+/// The MANIFEST that `log_and_apply` appends edits to.
+enum Manifest {
+    /// None is open: the next `log_and_apply` creates one, starting with a snapshot of the current
+    /// state, and names it in CURRENT.
+    Unopened,
+    Open(ManifestWriter),
+    /// A failed install left behind a new MANIFEST that CURRENT may name although its edit was
+    /// never applied. Creating that MANIFEST again would truncate it, so `log_and_apply` fails
+    /// with this error until the database is reopened.
+    Poisoned(Status),
+}
+
 /// VersionSet managed the various versions that are live within a database. A single version
 /// contains references to the files on disk as they were at a certain point.
 pub struct VersionSet {
@@ -189,7 +203,7 @@ pub struct VersionSet {
     pub log_num: u64,
     pub prev_log_num: u64,
 
-    current: Option<Shared<Version>>,
+    current: Shared<Version>,
     /// Per level, the largest key of the last compaction there; the next one starts after it.
     compaction_ptrs: PerLevel<Option<Vec<u8>>>,
 
@@ -209,11 +223,7 @@ pub struct VersionSet {
     /// concurrent `delete_obsolete_files` would delete a table that is still being written.
     pending_outputs: HashSet<FileNum>,
 
-    descriptor_log: Option<LogWriter<Box<dyn WritableFile + Send + Sync>>>,
-    /// Set when a failed install left behind a new MANIFEST that CURRENT may name although its
-    /// edit was never applied. Creating that MANIFEST again would truncate it, so log_and_apply
-    /// fails with this error until the database is reopened.
-    manifest_install_error: Option<Status>,
+    manifest: Manifest,
 }
 
 impl VersionSet {
@@ -234,12 +244,11 @@ impl VersionSet {
             log_num: 0,
             prev_log_num: 0,
 
-            current: Some(v),
+            current: v,
             compaction_ptrs: Default::default(),
             live_versions: vec![initial],
             pending_outputs: HashSet::new(),
-            descriptor_log: None,
-            manifest_install_error: None,
+            manifest: Manifest::Unopened,
         }
     }
 
@@ -256,7 +265,7 @@ impl VersionSet {
     }
 
     pub fn current_summary(&self) -> String {
-        self.current.as_ref().unwrap().read().level_summary()
+        self.current.read().level_summary()
     }
 
     /// live_files returns the file numbers of every table referenced by any live version, plus the
@@ -290,11 +299,9 @@ impl VersionSet {
         files
     }
 
-    /// current returns a reference to the current version. It panics if there is no current
-    /// version.
+    /// current returns a reference to the current version.
     pub fn current(&self) -> Shared<Version> {
-        assert!(self.current.is_some());
-        self.current.as_ref().unwrap().clone()
+        self.current.clone()
     }
 
     pub fn add_version(&mut self, v: Version) {
@@ -304,7 +311,7 @@ impl VersionSet {
         self.live_versions.retain(|w| w.strong_count() > 0);
         let shared = share(v);
         self.live_versions.push(Arc::downgrade(&shared));
-        self.current = Some(shared);
+        self.current = shared;
     }
 
     pub fn new_file_number(&mut self) -> FileNum {
@@ -326,16 +333,12 @@ impl VersionSet {
 
     /// needs_compaction returns true if a compaction makes sense at this point.
     pub fn needs_compaction(&self) -> bool {
-        assert!(self.current.is_some());
-        let v = self.current.as_ref().unwrap();
-        let v = v.read();
+        let v = self.current.read();
         v.size_compaction.is_some_and(|(_, score)| score >= 1.0) || v.file_to_compact.is_some()
     }
 
     pub fn pick_compaction(&mut self) -> Option<Compaction> {
-        assert!(self.current.is_some());
-
-        let mut c = Compaction::new(&self.opt, Level::ZERO, self.current.clone());
+        let mut c = Compaction::new(&self.opt, Level::ZERO, Some(self.current.clone()));
         let level;
 
         {
@@ -369,7 +372,7 @@ impl VersionSet {
             }
 
             c.level = level;
-            c.input_version.clone_from(&self.current);
+            c.input_version = Some(self.current.clone());
 
             if level == Level::ZERO {
                 let (smallest, largest) = get_range(&self.cmp, c.inputs[0].iter());
@@ -391,13 +394,7 @@ impl VersionSet {
         from: Option<InternalKey<'_>>,
         to: Option<InternalKey<'_>>,
     ) -> Option<Compaction> {
-        assert!(self.current.is_some());
-        let mut inputs = self
-            .current
-            .as_ref()
-            .unwrap()
-            .read()
-            .overlapping_inputs(level, from, to);
+        let mut inputs = self.current.read().overlapping_inputs(level, from, to);
         if inputs.is_empty() {
             return None;
         }
@@ -413,7 +410,7 @@ impl VersionSet {
             }
         }
 
-        let mut c = Compaction::new(&self.opt, level, self.current.clone());
+        let mut c = Compaction::new(&self.opt, level, Some(self.current.clone()));
         c.inputs[0] = inputs;
         c.manual = true;
         self.setup_other_inputs(&mut c);
@@ -421,9 +418,7 @@ impl VersionSet {
     }
 
     fn setup_other_inputs(&mut self, compaction: &mut Compaction) {
-        assert!(self.current.is_some());
-        let current = self.current.as_ref().unwrap();
-        let current = current.read();
+        let current = self.current.read();
 
         let level = compaction.level;
         let output_level = compaction.output_level();
@@ -516,10 +511,8 @@ impl VersionSet {
         self.compaction_ptrs[level] = Some(largest);
     }
 
-    /// write_snapshot writes the current version, with all files, to the manifest.
-    fn write_snapshot(&mut self) -> Result<usize> {
-        assert!(self.descriptor_log.is_some());
-
+    /// write_snapshot writes the current version, with all files, to a MANIFEST.
+    fn write_snapshot(&self, log: &mut ManifestWriter) -> Result<usize> {
         let mut edit = VersionEdit::new();
         edit.set_comparator_name(self.opt.cmp.id());
 
@@ -530,24 +523,20 @@ impl VersionSet {
             }
         }
 
-        let current = self.current.as_ref().unwrap().read();
+        let current = self.current.read();
         // Save files.
         for (level, fs) in current.files.iter_levels() {
             for f in fs {
                 edit.add_file(level, FileMetaData::clone(f));
             }
         }
-        self.descriptor_log
-            .as_mut()
-            .unwrap()
-            .add_record(&edit.encode())
+        log.add_record(&edit.encode())
     }
 
     /// log_and_apply merges the given edit with the current state and generates a new version. It
     /// writes the VersionEdit to the manifest.
     pub fn log_and_apply(&mut self, mut edit: VersionEdit) -> Result<()> {
-        assert!(self.current.is_some());
-        if let Some(e) = &self.manifest_install_error {
+        if let Manifest::Poisoned(e) = &self.manifest {
             return Err(e.clone());
         }
 
@@ -567,50 +556,51 @@ impl VersionSet {
         {
             let mut builder = Builder::new();
             builder.apply(&edit, &mut self.compaction_ptrs);
-            builder.save_to(&self.cmp, &self.current.as_ref().unwrap().read(), &mut v)?;
+            builder.save_to(&self.cmp, &self.current.read(), &mut v)?;
         }
         self.finalize(&mut v);
 
-        // If a fresh descriptor (MANIFEST) file is created during this call, remember its path so
-        // that it can be removed again should the write below fail. `new_manifest_file` is only
-        // non-empty when this invocation created the manifest; a reused, still-valid manifest must
-        // never be deleted.
-        let mut new_manifest_file: Option<PathBuf> = None;
-        if self.descriptor_log.is_none() {
+        // A MANIFEST created by this call stays local, with its path, until CURRENT names it, so
+        // that a failure below leaves no MANIFEST open. A reused, still-valid MANIFEST is never
+        // deleted.
+        let mut new_manifest: Option<(ManifestWriter, PathBuf)> = None;
+        if let Manifest::Unopened = self.manifest {
             let descname = manifest_file_name(&self.dbname, self.manifest_num);
             edit.set_next_file(self.next_file_num);
-            // Wrap the create-and-snapshot sequence so a failure can be rolled back below instead
-            // of leaving a half-initialized descriptor_log behind.
-            let mut create = || -> Result<()> {
-                self.descriptor_log = Some(LogWriter::new(
-                    self.opt.env.open_writable_file(Path::new(&descname))?,
-                ));
-                self.write_snapshot()?;
-                Ok(())
+            let create = || -> Result<ManifestWriter> {
+                let mut log =
+                    LogWriter::new(self.opt.env.open_writable_file(Path::new(&descname))?);
+                self.write_snapshot(&mut log)?;
+                Ok(log)
             };
-            if let Err(e) = create() {
-                // We may have opened the file and/or installed a descriptor_log. Tear both down and
-                // remove the file before propagating, so recovery state stays consistent.
-                self.descriptor_log = None;
-                let _ = self.opt.env.delete(Path::new(&descname));
-                return Err(e);
+            match create() {
+                Ok(log) => new_manifest = Some((log, descname)),
+                Err(e) => {
+                    // Remove the file, if it was created, before propagating, so recovery state
+                    // stays consistent.
+                    let _ = self.opt.env.delete(Path::new(&descname));
+                    return Err(e);
+                }
             }
-            new_manifest_file = Some(descname);
         }
 
         // Write the new record to the MANIFEST log and persist it. On any failure here (or in the
         // CURRENT-file update below) we must roll back the state that this call created.
         let encoded = edit.encode();
         let mut write = || -> Result<()> {
-            if let Some(ref mut lw) = self.descriptor_log {
-                lw.add_record(&encoded)?;
-                lw.flush()?;
-                // Make the MANIFEST record durable before CURRENT can reference it.
-                lw.sync()?;
-            }
+            let log = match (&mut new_manifest, &mut self.manifest) {
+                (Some((log, _)), _) | (None, Manifest::Open(log)) => log,
+                (None, Manifest::Unopened | Manifest::Poisoned(_)) => {
+                    unreachable!("an unopened MANIFEST was created above, a poisoned one refused")
+                }
+            };
+            log.add_record(&encoded)?;
+            log.flush()?;
+            // Make the MANIFEST record durable before CURRENT can reference it.
+            log.sync()?;
             // If we just created a new descriptor file, install it by writing a new CURRENT file
             // that points to it.
-            if new_manifest_file.is_some() {
+            if new_manifest.is_some() {
                 set_current_file(self.opt.env.as_ref(), &self.dbname, self.manifest_num)?;
             }
             Ok(())
@@ -618,6 +608,9 @@ impl VersionSet {
 
         match write() {
             Ok(()) => {
+                if let Some((log, _)) = new_manifest {
+                    self.manifest = Manifest::Open(log);
+                }
                 self.add_version(v);
                 // log_number was set above.
                 self.log_num = edit.log_number.unwrap();
@@ -626,18 +619,17 @@ impl VersionSet {
             Err(e) => {
                 // Roll back:
                 //  - drop the staged version `v` (never installed into the version set),
-                //  - only if THIS call created the manifest, tear down the descriptor log/file
-                //    handles and remove the freshly created manifest file -- unless CURRENT may
-                //    already name it: set_current_file syncs the directory only after renaming.
-                // `v` is dropped at the end of this scope. `next_file_num` was not advanced in this
-                // function (the manifest file number was reserved during recovery), so there is
-                // nothing to restore there.
+                //  - only if THIS call created the manifest, close it and remove the file --
+                //    unless CURRENT may already name it: set_current_file syncs the directory only
+                //    after renaming.
+                // `next_file_num` was not advanced in this function (the manifest file number was
+                // reserved during recovery), so there is nothing to restore there.
                 drop(v);
-                if let Some(descname) = new_manifest_file {
-                    self.descriptor_log = None;
+                if let Some((log, descname)) = new_manifest {
+                    drop(log);
                     let env = self.opt.env.as_ref();
                     if current_may_name_manifest(env, &self.dbname, self.manifest_num) {
-                        self.manifest_install_error = Some(e.clone());
+                        self.manifest = Manifest::Poisoned(e.clone());
                     } else {
                         let _ = env.delete(Path::new(&descname));
                     }
@@ -671,8 +663,6 @@ impl VersionSet {
     /// recover recovers the state of a LevelDB instance from the files on disk. If recover()
     /// returns true, the a manifest needs to be written eventually (using log_and_apply()).
     pub fn recover(&mut self) -> Result<bool> {
-        assert!(self.current.is_some());
-
         let mut current = read_current_file(self.opt.env.as_ref(), &self.dbname)?;
         let len = current.len();
         current.truncate(len - 1);
@@ -782,7 +772,7 @@ impl VersionSet {
         }
 
         let mut v = Version::new(self.cache.clone(), &self.opt);
-        builder.save_to(&self.cmp, &self.current.as_ref().unwrap().read(), &mut v)?;
+        builder.save_to(&self.cmp, &self.current.read(), &mut v)?;
         self.finalize(&mut v);
         self.add_version(v);
         self.manifest_num = self.next_file_num - 1;
@@ -826,14 +816,14 @@ impl VersionSet {
                     return false;
                 }
 
-                assert!(self.descriptor_log.is_none());
+                assert!(matches!(self.manifest, Manifest::Unopened));
                 let s = self
                     .opt
                     .env
                     .open_appendable_file(Path::new(current_manifest_path));
                 if let Ok(f) = s {
                     log!(self.opt.log, "reusing manifest {:?}", current_manifest_path);
-                    self.descriptor_log = Some(LogWriter::new_with_off(f, size));
+                    self.manifest = Manifest::Open(LogWriter::new_with_off(f, size));
                     self.manifest_num = num;
                     return true;
                 } else {
@@ -1485,11 +1475,22 @@ mod tests {
         assert_eq!(21, v2.files[Level::of(1)][3].num);
     }
 
+    /// write_snapshot appends a snapshot of `vs` to its open MANIFEST.
+    fn write_snapshot(vs: &mut VersionSet) -> Result<usize> {
+        let Manifest::Open(mut log) = std::mem::replace(&mut vs.manifest, Manifest::Unopened)
+        else {
+            panic!("no MANIFEST is open");
+        };
+        let written = vs.write_snapshot(&mut log);
+        vs.manifest = Manifest::Open(log);
+        written
+    }
+
     #[test]
     fn test_version_set_log_and_apply() {
         let (_, mut opt) = make_version();
         // This test exercises write_snapshot() directly after recover(), which requires the
-        // manifest to be reused (so that descriptor_log is set by recover). Opt in explicitly.
+        // manifest to be reused (so that recover opens it). Opt in explicitly.
         opt.reuse_manifest = true;
         let mut vs = VersionSet::new(
             "db",
@@ -1526,15 +1527,9 @@ mod tests {
             assert_eq!(10, vs.log_num);
             assert_eq!(21, vs.next_file_num);
             assert_eq!(30, vs.last_seq);
-            assert_eq!(
-                0,
-                vs.current.as_ref().unwrap().read().files[Level::ZERO].len()
-            );
-            assert_eq!(
-                0,
-                vs.current.as_ref().unwrap().read().files[Level::of(1)].len()
-            );
-            assert_eq!(35, vs.write_snapshot().unwrap());
+            assert_eq!(0, vs.current.read().files[Level::ZERO].len());
+            assert_eq!(0, vs.current.read().files[Level::of(1)].len());
+            assert_eq!(35, write_snapshot(&mut vs).unwrap());
         }
 
         // Simulate compaction by adding a file.
@@ -1565,15 +1560,9 @@ mod tests {
 
             // The previous "compaction" should have added one file to the first level in the
             // current version.
-            assert_eq!(
-                0,
-                vs.current.as_ref().unwrap().read().files[Level::ZERO].len()
-            );
-            assert_eq!(
-                1,
-                vs.current.as_ref().unwrap().read().files[Level::of(1)].len()
-            );
-            assert_eq!(63, vs.write_snapshot().unwrap());
+            assert_eq!(0, vs.current.read().files[Level::ZERO].len());
+            assert_eq!(1, vs.current.read().files[Level::of(1)].len());
+            assert_eq!(63, write_snapshot(&mut vs).unwrap());
         }
     }
 
