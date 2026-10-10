@@ -48,6 +48,7 @@ impl BlockBuilder {
     pub fn reset(&mut self) {
         self.buffer.clear();
         self.restarts.clear();
+        self.restarts.push(0);
         self.last_key.clear();
         self.restart_counter = 0;
         self.counter = 0;
@@ -128,6 +129,8 @@ impl BlockBuilder {
 mod tests {
     use super::*;
     use crate::options;
+    use crate::table::block::Block;
+    use crate::util::types::LdbIterator;
 
     fn get_data() -> Vec<(&'static [u8], &'static [u8])> {
         vec![
@@ -179,7 +182,26 @@ mod tests {
         assert_eq!(d.len(), builder.entries());
         builder.reset();
         assert_eq!(0, builder.entries());
-        assert_eq!(4, builder.size_estimate());
+        // An empty builder holds restart point 0 plus the restart count.
+        assert_eq!(8, builder.size_estimate());
+    }
+
+    #[test]
+    fn test_block_builder_reuse_after_reset() {
+        let o = options::for_test();
+        let mut builder = BlockBuilder::new(o.clone());
+        builder.add(b"a", b"1");
+        builder.reset();
+        builder.add(b"x", b"1");
+        builder.add(b"y", b"2");
+
+        // Without restart point 0 the block's restart array is wrong and the block unreadable.
+        let block = Block::new(o, builder.finish());
+        let mut it = block.iter();
+        it.seek(b"y");
+        assert_eq!(it.current(), Some((b"y".to_vec(), b"2".to_vec())));
+        it.seek_to_last();
+        assert_eq!(it.current(), Some((b"y".to_vec(), b"2".to_vec())));
     }
 
     #[test]
