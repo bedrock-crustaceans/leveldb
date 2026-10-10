@@ -207,7 +207,6 @@ fn basics() {
 
 /// The end of memenv_test.cc Basics: removing the directory it created and emptied.
 #[test]
-#[ignore = "bug: MemEnv::rmdir returns NotFound for a directory made by mkdir"]
 fn rmdir_after_mkdir() {
     for_each_env("rmdir_after_mkdir", |label, env, dir| {
         let _ = env.mkdir(dir);

@@ -308,12 +308,9 @@ impl Env for MemEnv {
             Ok(())
         }
     }
-    fn rmdir(&self, p: &Path) -> Result<()> {
-        if !self.exists(p)? {
-            err(StatusCode::NotFound, "")
-        } else {
-            Ok(())
-        }
+    // Directories are not modelled, so like C++ memenv's RemoveDir this always succeeds.
+    fn rmdir(&self, _p: &Path) -> Result<()> {
+        Ok(())
     }
     fn rename(&self, old: &Path, new: &Path) -> Result<()> {
         self.0.rename_(old, new)
@@ -606,7 +603,6 @@ mod tests {
         assert!(me.mkdir(p3).is_err());
         me.mkdir(p1).unwrap();
         me.rmdir(p3).unwrap();
-        assert!(me.rmdir(nonexist).is_err());
 
         me.open_writable_file(p1).unwrap();
         me.rename(p1, p3).unwrap();
@@ -644,7 +640,6 @@ mod tests {
         assert!(me.mkdir(p3).is_err());
         me.mkdir(p1).unwrap();
         me.rmdir(p3).unwrap();
-        assert!(me.rmdir(nonexist).is_err());
 
         me.open_writable_file(p1).unwrap();
         me.rename(p1, p3).unwrap();
