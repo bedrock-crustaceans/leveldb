@@ -24,7 +24,7 @@ parking_lot = "0.12"
 rand = "0.10"
 snap = "1.0"
 
-zstd = { optional = true, version = "0.13" }
+zstd = { optional = true, version = "0.14" }
 
 tokio = { optional = true, features = ["rt", "sync"], version = "1.39.3" }
 async-std = { optional = true, version = "1.12.0" }
