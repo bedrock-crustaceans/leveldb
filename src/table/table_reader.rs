@@ -75,7 +75,7 @@ impl Table {
         let metaindexblock =
             table_block::read_table_block(metaopt, &*file, &footer.meta_index, size)?;
 
-        let filter_block_reader = Table::read_filter_block(&metaindexblock, &*file, &opt)?;
+        let filter_block_reader = Table::read_filter_block(&metaindexblock, &*file, size, &opt);
         let cache_id = block_cache.write().new_cache_id();
 
         Ok(Table {
@@ -90,43 +90,43 @@ impl Table {
         })
     }
 
+    /// Reads the filter block of the configured filter policy, if the table has one.
+    ///
+    /// A filter only lets reads skip data blocks, so, as in LevelDB, a filter block that cannot be
+    /// read is logged and ignored instead of failing the whole table. Its checksum is still
+    /// verified (per `verify_checksums`), so a corrupt filter cannot hide existing keys.
     fn read_filter_block(
         metaix: &Block,
         file: &dyn RandomAccess,
+        file_size: usize,
         options: &Options,
-    ) -> Result<Option<FilterBlockReader>> {
-        // Open filter block for reading
-        let filter_name = format!("filter.{}", options.filter_policy.name())
-            .as_bytes()
-            .to_vec();
+    ) -> Option<FilterBlockReader> {
+        let filter_name = format!("filter.{}", options.filter_policy.name()).into_bytes();
 
         let mut metaindexiter = metaix.iter();
         metaindexiter.seek(&filter_name);
 
         // A table written with another filter policy has no entry for this one; the seek then
         // lands on some other meta block, which must not be used.
-        if let Some((_key, val)) =
-            current_key_val(&metaindexiter).filter(|(key, _)| *key == filter_name)
-        {
-            let fbl = BlockHandle::decode(&val);
-            let filter_block_location = match fbl {
-                None => {
-                    return err(
-                        error::StatusCode::Corruption,
-                        &format!("Couldn't decode corrupt blockhandle {:?}", &val),
-                    )
-                }
-                Some(ok) => ok.0,
-            };
-            if filter_block_location.size() > 0 {
-                return Ok(Some(table_block::read_filter_block(
-                    file,
-                    &filter_block_location,
-                    options.filter_policy.clone(),
-                )?));
+        let (_, val) = current_key_val(&metaindexiter).filter(|(key, _)| *key == filter_name)?;
+        let reader = match BlockHandle::decode(&val) {
+            Some((location, _)) if location.size() == 0 => return None,
+            Some((location, _)) => {
+                table_block::read_filter_block(options, file, &location, file_size)
             }
-        }
-        Ok(None)
+            None => err(
+                error::StatusCode::Corruption,
+                "couldn't decode the filter block handle",
+            ),
+        };
+        reader
+            .map_err(|e| {
+                if let Some(log) = &options.log {
+                    log.write()
+                        .log(&format!("Ignoring unreadable filter block: {}", e));
+                }
+            })
+            .ok()
     }
 
     /// Creates a new table reader operating on internal keys (i.e., InternalKey). This means that
@@ -1110,6 +1110,33 @@ mod tests {
             "with verify_checksums disabled the corrupted block must still be read: {:?}",
             res.err()
         );
+    }
+
+    // The filter block is checksummed like every other block. A corrupt one is ignored rather than
+    // failing the table, since the filter is only an optimisation.
+    #[test]
+    fn test_table_filter_block_checksum_verified() {
+        let (mut src, size) = build_table(build_data());
+        // The filter block is written right before the metaindex block; its last byte (base_lg)
+        // precedes the 5-byte block trailer.
+        let footer = read_footer(&src as &dyn RandomAccess, size).unwrap();
+        let base_lg_off = footer.meta_index.offset()
+            - table_builder::TABLE_BLOCK_COMPRESS_LEN
+            - table_builder::TABLE_BLOCK_CKSUM_LEN
+            - 1;
+        src[base_lg_off] = 0xff;
+
+        let bc = share(Cache::new(128));
+        let opt = options::for_test();
+        assert!(opt.verify_checksums);
+        let table = Table::new_raw(opt, bc.clone(), wrap_buffer(src.clone()), size).unwrap();
+        assert!(table.filters.is_none());
+        assert!(table.get(b"abc").unwrap().is_some());
+
+        let mut opt = options::for_test();
+        opt.verify_checksums = false;
+        let table = Table::new_raw(opt, bc, wrap_buffer(src), size).unwrap();
+        assert!(table.get(b"abc").unwrap().is_some());
     }
 
     /// Returns the compression-type byte (the trailer type id) of the FIRST data block in a

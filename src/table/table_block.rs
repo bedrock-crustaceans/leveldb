@@ -3,7 +3,6 @@ use crate::log::unmask_crc;
 use crate::options::Options;
 use crate::table::block::Block;
 use crate::table::blockhandle::BlockHandle;
-use crate::table::filter;
 use crate::table::filter_block::FilterBlockReader;
 use crate::table::table_builder;
 use crate::util::crc;
@@ -12,24 +11,13 @@ use crate::util::error::{err, Result, StatusCode};
 use integer_encoding::FixedInt;
 use std::sync::Arc;
 
-/// Reads the data for the specified block handle from a file.
-fn read_bytes_from_file(f: &dyn RandomAccess, offset: usize, size: usize) -> Result<Vec<u8>> {
-    let mut buf = vec![0; size];
-    let bytes_read = f.read_at(offset, &mut buf)?;
-    if bytes_read != size {
-        return err(
-            StatusCode::IOError,
-            "Failed to read complete data from file",
-        );
-    }
-    Ok(buf)
-}
-
-/// Reads a serialized filter block from a file and returns a FilterBlockReader.
+/// Reads a serialized filter block from a file and returns a FilterBlockReader using
+/// `opt.filter_policy`. The block is checked and decoded like any other table block.
 pub fn read_filter_block(
+    opt: &Options,
     src: &dyn RandomAccess,
     location: &BlockHandle,
-    policy: filter::BoxedFilterPolicy,
+    source_size: usize,
 ) -> Result<FilterBlockReader> {
     if location.size() == 0 {
         return err(
@@ -37,8 +25,11 @@ pub fn read_filter_block(
             "no filter block in empty location",
         );
     }
-    let buf = read_bytes_from_file(src, location.offset(), location.size())?;
-    Ok(FilterBlockReader::new_owned(policy, buf))
+    let contents = read_block_contents(opt, src, location, source_size)?;
+    Ok(FilterBlockReader::new_owned(
+        opt.filter_policy.clone(),
+        contents,
+    ))
 }
 
 /// Reads a table block from a random-access source.
@@ -54,6 +45,18 @@ pub fn read_table_block(
     location: &BlockHandle,
     source_size: usize,
 ) -> Result<Block> {
+    let contents = read_block_contents(&opt, f, location, source_size)?;
+    Ok(Block::new(opt, Arc::new(contents)))
+}
+
+/// Reads the block at `location`, verifies its checksum (if `opt.verify_checksums`) and returns
+/// its decompressed contents.
+fn read_block_contents(
+    opt: &Options,
+    f: &dyn RandomAccess,
+    location: &BlockHandle,
+    source_size: usize,
+) -> Result<Vec<u8>> {
     let data_size = location.size();
     let trailer_size =
         table_builder::TABLE_BLOCK_COMPRESS_LEN + table_builder::TABLE_BLOCK_CKSUM_LEN;
@@ -110,15 +113,11 @@ pub fn read_table_block(
             );
         }
     }
-    let compressor_list = opt.compressor_list.clone();
-
     // The compressor's decode method expects a Vec<u8>.
     // If block_data_slice is empty, to_vec() is fine.
-    let decoded_data = compressor_list
+    opt.compressor_list
         .get(compress_type)?
-        .decode(block_data_slice.to_vec())?;
-
-    Ok(Block::new(opt, Arc::new(decoded_data)))
+        .decode(block_data_slice.to_vec())
 }
 
 /// Verify checksum of block

@@ -141,14 +141,15 @@ impl FilterBlockReader {
         let fbase = data[n - 1] as u32;
         let last_word = u32::decode_fixed(&data[n - 5..n - 1]) as usize;
 
-        // The offset array must start within the data region (before its own footer).
-        if last_word > n - 5 {
+        // The offset array must start within the data region (before its own footer), and block
+        // offsets must be shiftable by the base.
+        if last_word > n - 5 || fbase >= usize::BITS {
             return FilterBlockReader {
                 policy: pol,
                 block: data,
                 offsets_offset: 0,
                 num: 0,
-                filter_base_lg2: fbase,
+                filter_base_lg2: 0,
             };
         }
 
@@ -316,6 +317,18 @@ mod tests {
             }
             assert!(reader.key_may_match(off, b"somerandomkey"));
         }
+    }
+
+    #[test]
+    fn test_filter_block_reader_corrupt_base_lg() {
+        // A base_lg too large to shift a block offset by is corrupt; reader degrades to
+        // "no filters" -> may-match, without panicking.
+        let mut data = produce_filter_block();
+        *data.last_mut().unwrap() = 0xff;
+
+        let reader = FilterBlockReader::new_owned(Arc::new(BloomPolicy::new(32)), data);
+        assert_eq!(reader.num(), 0);
+        assert!(reader.key_may_match(5000, b"somerandomkey"));
     }
 
     // Tests below use a `TestHashFilter` filter policy (one fixed32 hash value per key) to
