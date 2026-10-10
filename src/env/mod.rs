@@ -26,6 +26,11 @@ pub trait RandomAccess: Send + Sync {
     /// Unlike `pread(2)`, a short read means end of file: an implementation returns fewer than
     /// `dst.len()` bytes only when the file ends before `off + dst.len()`, and `Ok(0)` when `off`
     /// is at or past the end. Callers treat a short read as a truncated file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying read fails; reading at or past the end is not an
+    /// error.
     fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<usize>;
 }
 
@@ -82,10 +87,14 @@ impl FileLock {
         }
     }
 
+    /// The path this lock was taken on.
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
+    /// The token that tells this lock apart from every other `FileLock` in the process.
+    #[must_use]
     pub fn token(&self) -> u64 {
         self.token
     }
@@ -105,6 +114,11 @@ impl FileLock {
 pub trait WritableFile: Write + Send + Sync {
     /// Flush buffered data and fsync the underlying file so that previously
     /// written data is durable across a crash/power loss.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if flushing or syncing fails, in which case the data written so far may
+    /// not be durable.
     fn sync(&mut self) -> Result<()>;
 }
 
@@ -137,24 +151,94 @@ impl<W: WritableFile> WritableFile for std::io::BufWriter<W> {
 /// with `Path`'s `==`, which ignores repeated separators, a trailing separator and interior `.`
 /// components (`a//b`, `a/./b` and `a/b/` all equal `a/b`) but not a leading `.` (`./a/b` is
 /// another file than `a/b`, and `children(".")` differs from `children("")`).
+///
+/// # Errors
+///
+/// Every fallible method reports failures as a [`Status`](crate::Status). A failure of the
+/// underlying file system keeps its [`io::ErrorKind`] as the status code (see the conversion
+/// from `io::Error` on [`Status`](crate::Status)), so, for example, a missing file is
+/// [`StatusCode::NotFound`](crate::StatusCode::NotFound) on both built-in Envs. The `# Errors`
+/// section of each method lists the failures callers rely on.
 pub trait Env: Send + Sync {
+    /// Opens an existing file for reading from the start.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `NotFound` error if the file does not exist, or another error if it cannot be
+    /// opened.
     fn open_sequential_file(&self, _: &Path) -> Result<Box<dyn Read + Send>>;
+    /// Opens an existing file for reading at arbitrary offsets.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `NotFound` error if the file does not exist, or another error if it cannot be
+    /// opened.
     fn open_random_access_file(&self, _: &Path) -> Result<Box<dyn RandomAccess + Send + Sync>>;
+    /// Opens the file for writing, creating it if necessary and truncating it if it exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be created or opened, e.g. because its directory does
+    /// not exist on disk.
     fn open_writable_file(&self, _: &Path) -> Result<Box<dyn WritableFile + Send + Sync>>;
+    /// Opens the file for appending, creating it if necessary.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be created or opened, e.g. because its directory does
+    /// not exist on disk.
     fn open_appendable_file(&self, _: &Path) -> Result<Box<dyn WritableFile + Send + Sync>>;
 
+    /// Whether a file (or, on disk, a directory) exists at the path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if existence cannot be determined, e.g. a `PermissionDenied` error when
+    /// a parent directory cannot be searched. A missing file is `Ok(false)`, not an error.
     fn exists(&self, _: &Path) -> Result<bool>;
     /// The names (not full paths) of the entries directly in the directory, in unspecified order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the directory cannot be read, e.g. a `NotFound` error on disk if it
+    /// does not exist.
     fn children(&self, _: &Path) -> Result<Vec<PathBuf>>;
-    /// The size of the file in bytes. Fails if it does not fit in a `usize`.
+    /// The size of the file in bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `NotFound` error if the file does not exist, and a `NotSupported` error if its
+    /// size does not fit in a `usize`.
     fn size_of(&self, _: &Path) -> Result<usize>;
 
+    /// Deletes the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `NotFound` error if the file does not exist, or another error if it cannot be
+    /// deleted.
     fn delete(&self, _: &Path) -> Result<()>;
     /// Creates the directory and any missing parents. Succeeds if it already exists as a
     /// directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `AlreadyExists` error if a file is in the way, or another error if the
+    /// directory cannot be created.
     fn mkdir(&self, _: &Path) -> Result<()>;
     /// Removes the directory if it is empty; never deletes its contents.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the directory cannot be removed, e.g. on disk because it is not empty
+    /// or does not exist.
     fn rmdir(&self, _: &Path) -> Result<()>;
+    /// Renames the file at the first path to the second, replacing any file already there.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `NotFound` error if the source does not exist, or another error if it cannot be
+    /// renamed.
     fn rename(&self, _: &Path, _: &Path) -> Result<()>;
 
     /// fsync the given directory so that prior `rename`/create operations within
@@ -164,18 +248,36 @@ pub trait Env: Send + Sync {
     ///
     /// This has no default so that an Env wrapping another one cannot silently
     /// turn it into a no-op by forgetting to forward it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the directory cannot be opened or synced, in which case prior renames
+    /// and creations in it may not be durable.
     fn sync_directory(&self, _: &Path) -> Result<()>;
 
-    /// Takes an exclusive lock on the file, creating it if necessary. Fails with `LockError` if
-    /// the file is already locked.
+    /// Takes an exclusive lock on the file, creating it if necessary.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `LockError` error if the file is already locked, whether by this process or
+    /// another, or another error if the lock file cannot be created.
     fn lock(&self, _: &Path) -> Result<FileLock>;
-    /// Releases a lock this Env handed out. Fails with `LockError`, releasing nothing, for any
-    /// other `FileLock`.
+    /// Releases a lock this Env handed out.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `LockError` error, releasing nothing, for any `FileLock` this Env did not hand
+    /// out or has already released, and a `LockError` error if the OS lock cannot be released.
     fn unlock(&self, l: FileLock) -> Result<()>;
 
     /// Opens the file for appending, creating it if necessary, and returns a logger that writes
     /// timestamped lines to it. A database opens its `LOG` file with this unless
     /// [`Options::log`](crate::Options::log) is set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be opened, as
+    /// [`open_appendable_file`](Env::open_appendable_file) does.
     fn new_logger(&self, _: &Path) -> Result<Logger>;
 
     /// Microseconds since the Unix epoch. The built-in Envs read the system clock and saturate
@@ -283,7 +385,7 @@ mod tests {
             self.0.micros()
         }
         fn sleep_for(&self, d: std::time::Duration) {
-            self.0.sleep_for(d)
+            self.0.sleep_for(d);
         }
     }
 

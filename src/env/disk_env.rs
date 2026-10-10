@@ -47,7 +47,7 @@ fn held_by_this_process() -> Status {
     )
 }
 
-/// DiskWritableFile wraps a std::fs::File so that `sync()` can issue a real
+/// `DiskWritableFile` wraps a `std::fs::File` so that `sync()` can issue a real
 /// `fsync` (via `File::sync_all`) on the underlying handle. `sync_all` syncs
 /// both data and metadata.
 struct DiskWritableFile {
@@ -138,6 +138,8 @@ impl Default for PosixDiskEnv {
 }
 
 impl PosixDiskEnv {
+    /// Creates an Env on the local file system, holding no locks.
+    #[must_use]
     pub fn new() -> PosixDiskEnv {
         PosixDiskEnv {
             locks: share(HeldLocks(HashMap::new())),
@@ -145,7 +147,7 @@ impl PosixDiskEnv {
     }
 }
 
-/// map_err_with_name annotates an io::Error with information about the operation and the file.
+/// `map_err_with_name` annotates an `io::Error` with information about the operation and the file.
 fn map_err_with_name(method: &'static str, f: &Path, e: io::Error) -> Status {
     let mut s = Status::from(e);
     s.err = format!("{}: {}: {}", method, s.err, f.display());
@@ -299,7 +301,7 @@ impl Env for PosixDiskEnv {
                     ));
                 }
                 _ => (),
-            };
+            }
 
             // Remember the exact global key so unlock() removes precisely what
             // was inserted, without re-deriving it via canonicalize().
@@ -349,7 +351,7 @@ impl Env for PosixDiskEnv {
         crate::env::env_common::micros()
     }
     fn sleep_for(&self, d: std::time::Duration) {
-        crate::env::env_common::sleep_for(d)
+        crate::env::env_common::sleep_for(d);
     }
 }
 
