@@ -74,9 +74,11 @@ impl Compressor for SnappyCompressor {
     fn decode(&self, block: Vec<u8>) -> crate::Result<Vec<u8>> {
         snap::raw::Decoder::new()
             .decompress_vec(&block)
-            .map_err(|e| crate::Status {
-                code: crate::StatusCode::Corruption,
-                err: format!("corrupted compressed block contents: {}", e),
+            .map_err(|e| {
+                crate::Status::new(
+                    crate::StatusCode::Corruption,
+                    &format!("corrupted compressed block contents: {}", e),
+                )
             })
     }
 }
@@ -97,19 +99,15 @@ impl CompressorId for ZstdCompressor {
 #[cfg(feature = "zstd")]
 impl Compressor for ZstdCompressor {
     fn encode(&self, block: Vec<u8>) -> crate::Result<Vec<u8>> {
-        zstd::bulk::compress(&block, 3).map_err(|e| crate::Status {
-            code: crate::StatusCode::CompressionError,
-            err: e.to_string(),
-        })
+        zstd::bulk::compress(&block, 3)
+            .map_err(|e| crate::Status::new(crate::StatusCode::CompressionError, &e.to_string()))
     }
 
     fn decode(&self, block: Vec<u8>) -> crate::Result<Vec<u8>> {
         // Use a generous capacity limit; zstd embeds the original size in the
         // frame header so the decompressor knows the exact output length.
-        zstd::bulk::decompress(&block, 128 * 1024 * 1024).map_err(|e| crate::Status {
-            code: crate::StatusCode::Corruption,
-            err: e.to_string(),
-        })
+        zstd::bulk::decompress(&block, 128 * 1024 * 1024)
+            .map_err(|e| crate::Status::new(crate::StatusCode::Corruption, &e.to_string()))
     }
 }
 

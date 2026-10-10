@@ -195,9 +195,11 @@ impl CompressorList {
         self.0[id as usize]
             .as_ref()
             .map(AsRef::as_ref)
-            .ok_or_else(|| Status {
-                code: StatusCode::NotSupported,
-                err: format!("invalid compression id `{}`", id),
+            .ok_or_else(|| {
+                Status::new(
+                    StatusCode::NotSupported,
+                    &format!("invalid compression id `{}`", id),
+                )
             })
     }
 }

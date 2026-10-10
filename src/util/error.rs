@@ -5,11 +5,11 @@ use std::io;
 use std::result;
 
 /// StatusCode describes various failure modes of database operations.
+///
+/// It displays as its variant name, e.g. `NotFound`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum StatusCode {
-    OK,
-
     AlreadyExists,
     Corruption,
     CompressionError,
@@ -24,47 +24,63 @@ pub enum StatusCode {
     Unknown,
 }
 
-/// Status encapsulates a `StatusCode` and an error message. It can be displayed, and also
-/// implements `Error`.
-#[derive(Clone, Debug, PartialEq)]
+impl Display for StatusCode {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+/// Status is the error type of this crate: a [`StatusCode`] plus a human-readable message.
+///
+/// The message does not repeat the code; `Display` renders `"{code}: {message}"`, or just the
+/// code if the message is empty. A `Status` built with [`Status::new`] and one built as a struct
+/// literal from the same parts are equal and render identically.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
     pub code: StatusCode,
+    /// The message, without the code.
     pub err: String,
 }
 
-impl Default for Status {
-    fn default() -> Status {
-        Status {
-            code: StatusCode::OK,
-            err: String::new(),
+impl Display for Status {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        if self.err.is_empty() {
+            write!(f, "{}", self.code)
+        } else {
+            write!(f, "{}: {}", self.code, self.err)
         }
     }
 }
 
-impl Display for Status {
-    fn fmt(&self, fmt: &mut Formatter) -> result::Result<(), fmt::Error> {
-        fmt.write_str(&self.err)
-    }
-}
-
-impl Error for Status {
-    fn description(&self) -> &str {
-        &self.err
-    }
-}
+impl Error for Status {}
 
 impl Status {
     pub fn new(code: StatusCode, msg: &str) -> Status {
-        let err = match msg.is_empty() {
-            true => format!("{:?}", code),
-            false => format!("{:?}: {}", code, msg),
-        };
-        Status { code, err }
+        Status {
+            code,
+            err: msg.to_owned(),
+        }
     }
+
+    pub fn code(&self) -> StatusCode {
+        self.code
+    }
+
+    /// The message, without the code.
+    pub fn message(&self) -> &str {
+        &self.err
+    }
+
+    /// Prepends `msg` to the message, keeping the code.
     pub fn annotate<S: AsRef<str>>(self, msg: S) -> Status {
+        let err = if self.err.is_empty() {
+            msg.as_ref().to_owned()
+        } else {
+            format!("{}: {}", msg.as_ref(), self.err)
+        };
         Status {
             code: self.code,
-            err: format!("{}: {}", msg.as_ref(), self.err),
+            err,
         }
     }
 }
@@ -109,10 +125,7 @@ impl From<io::Error> for Status {
 
 impl From<snap::Error> for Status {
     fn from(e: snap::Error) -> Status {
-        Status {
-            code: StatusCode::CompressionError,
-            err: e.to_string(),
-        }
+        Status::new(StatusCode::CompressionError, &e.to_string())
     }
 }
 
@@ -123,5 +136,35 @@ mod tests {
     fn test_status_to_string() {
         let s = Status::new(StatusCode::InvalidData, "Invalid data!");
         assert_eq!("InvalidData: Invalid data!", s.to_string());
+        assert_eq!("Invalid data!", s.message());
+        assert_eq!(StatusCode::InvalidData, s.code());
+        assert_eq!(
+            "NotFound",
+            Status::new(StatusCode::NotFound, "").to_string()
+        );
+    }
+
+    #[test]
+    fn test_literal_and_new_statuses_agree() {
+        let literal = Status {
+            code: StatusCode::NotFound,
+            err: "x".into(),
+        };
+        assert_eq!(Status::new(StatusCode::NotFound, "x"), literal);
+        assert_eq!("NotFound: x", literal.to_string());
+    }
+
+    #[test]
+    fn test_annotate_prepends_to_message() {
+        let s = Status::new(StatusCode::Corruption, "bad block").annotate("table 5");
+        assert_eq!(StatusCode::Corruption, s.code);
+        assert_eq!("table 5: bad block", s.message());
+        assert_eq!("Corruption: table 5: bad block", s.to_string());
+        assert_eq!(
+            "Corruption: table 5",
+            Status::new(StatusCode::Corruption, "")
+                .annotate("table 5")
+                .to_string()
+        );
     }
 }

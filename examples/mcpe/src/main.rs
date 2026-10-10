@@ -22,9 +22,8 @@ impl Compressor for ZlibCompressor {
     }
 
     fn decode(&self, block: Vec<u8>) -> rusty_leveldb::Result<Vec<u8>> {
-        decompress_to_vec_zlib(&block).map_err(|e| rusty_leveldb::Status {
-            code: rusty_leveldb::StatusCode::CompressionError,
-            err: e.to_string(),
+        decompress_to_vec_zlib(&block).map_err(|e| {
+            rusty_leveldb::Status::new(rusty_leveldb::StatusCode::CompressionError, &e.to_string())
         })
     }
 }
@@ -54,9 +53,8 @@ impl Compressor for RawZlibCompressor {
     }
 
     fn decode(&self, block: Vec<u8>) -> rusty_leveldb::Result<Vec<u8>> {
-        decompress_to_vec(&block).map_err(|e| rusty_leveldb::Status {
-            code: rusty_leveldb::StatusCode::CompressionError,
-            err: e.to_string(),
+        decompress_to_vec(&block).map_err(|e| {
+            rusty_leveldb::Status::new(rusty_leveldb::StatusCode::CompressionError, &e.to_string())
         })
     }
 }
