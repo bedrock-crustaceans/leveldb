@@ -38,7 +38,7 @@ use std::mem;
 use std::ops::{Deref, Drop};
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -219,6 +219,9 @@ pub struct DBInner {
     /// A compaction `compact_step` paused when its time budget ran out. Every other compaction
     /// driver finishes it before picking new work, so it never overlaps another compaction.
     stepped: Mutex<Option<SteppedCompaction>>,
+    /// Handed to iterators so their read sampling can schedule compactions. Weak because an
+    /// iterator may outlive the DB, and must not keep it open.
+    this: Weak<DBInner>,
 }
 
 /// DB is the public database handle. It owns the shared [`DBInner`] plus the join handle of the
@@ -249,7 +252,7 @@ impl DB {
     /// that drive compaction synchronously via `maybe_do_compaction`.
     fn new<P: AsRef<Path>>(name: P, opt: Options) -> DB {
         DB {
-            inner: Arc::new(DBInner::new(name, opt)),
+            inner: Arc::new_cyclic(|this| DBInner::new(name, opt, this.clone())),
             bg_thread: None,
         }
     }
@@ -345,7 +348,7 @@ impl DBInner {
     // RECOVERY AND INITIALIZATION //
 
     /// new initializes a new DBInner, but doesn't touch disk.
-    fn new<P: AsRef<Path>>(name: P, opt: Options) -> DBInner {
+    fn new<P: AsRef<Path>>(name: P, opt: Options, this: Weak<DBInner>) -> DBInner {
         let name = name.as_ref();
         let mut opt = sanitize_options(opt);
         if opt.log.is_none() {
@@ -398,6 +401,7 @@ impl DBInner {
             write_cv: Condvar::new(),
             bg_cv: Condvar::new(),
             stepped: Mutex::new(None),
+            this,
         }
     }
 
@@ -1223,7 +1227,7 @@ impl DBInner {
         };
         Ok(DBIterator::new(
             self.opt.cmp.clone(),
-            self.vset.clone(),
+            self.this.clone(),
             merge,
             ss,
             version,
@@ -1281,8 +1285,8 @@ impl DBInner {
     }
 
     /// record_read_sample charges a read sample for `k` and, if that marks a seek-compaction
-    /// candidate, SCHEDULES a background compaction. The detached DBIterator uses the same
-    /// underlying VersionSet::record_read_sample, and schedules through this same path.
+    /// candidate, schedules a background compaction. In Inline/Manual mode the candidate is left
+    /// marked for the next foreground compaction driver.
     pub fn record_read_sample(&self, k: InternalKey<'_>) {
         if self.vset.read().record_read_sample(k) {
             let mut core = self.core.lock();

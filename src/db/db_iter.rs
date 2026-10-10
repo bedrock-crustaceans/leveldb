@@ -1,6 +1,6 @@
+use crate::db::db_impl::DBInner;
 use crate::db::snapshot::Snapshot;
 use crate::db::version::Version;
-use crate::db::version_set::VersionSet;
 use crate::util::cmp::Cmp;
 use crate::util::key_types::{parse_internal_key, truncate_to_userkey, LookupKey, ValueType};
 use crate::util::merging_iter::MergingIter;
@@ -8,7 +8,7 @@ use crate::util::types::{Direction, LdbIterator, Shared};
 
 use std::cmp::Ordering;
 use std::mem;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 const READ_BYTES_PERIOD: isize = 1048576;
 
@@ -16,7 +16,8 @@ const READ_BYTES_PERIOD: isize = 1048576;
 pub struct DBIterator {
     // A user comparator.
     cmp: Arc<dyn Cmp + Send + Sync>,
-    vset: Shared<VersionSet>,
+    // Read samples are charged through the DB, which may already be dropped.
+    db: Weak<DBInner>,
     iter: MergingIter,
     // By holding onto a snapshot, we make sure that the iterator iterates over the state at the
     // point of its creation.
@@ -42,14 +43,14 @@ pub struct DBIterator {
 impl DBIterator {
     pub fn new(
         cmp: Arc<dyn Cmp + Send + Sync>,
-        vset: Shared<VersionSet>,
+        db: Weak<DBInner>,
         iter: MergingIter,
         ss: Snapshot,
         version: Shared<Version>,
     ) -> DBIterator {
         DBIterator {
             cmp,
-            vset,
+            db,
             iter,
             ss,
             _version: version,
@@ -65,21 +66,14 @@ impl DBIterator {
     }
 
     /// record_read_sample records a read sample using the current contents of self.keybuf, which
-    /// should be an InternalKey.
-    ///
-    /// The sample is charged against the current version: when a key overlaps more than one file,
-    /// record_read_sample marks the first file as a seek-compaction candidate (via update_stats)
-    /// directly on the shared current version. In a background-threaded model the DB could
-    /// schedule a compaction immediately; in this synchronous, uniquely-owned model the iterator
-    /// cannot drive a compaction (it does not hold a &mut DB), so the marked candidate is left for
-    /// the next DB write/compaction cycle, where needs_compaction() (which reads the version's
-    /// file_to_compact) reports true and picks it up.
+    /// should be an InternalKey. Samples are taken once per READ_BYTES_PERIOD bytes on average and
+    /// may schedule a seek compaction (see DBInner::record_read_sample).
     fn record_read_sample(&mut self, len: usize) {
         self.byte_count -= len as isize;
         if self.byte_count < 0 {
-            // The candidate (if any) is marked on the shared current version by this call; see the
-            // method docs for why the bool return cannot drive a compaction from here.
-            self.vset.read().record_read_sample(&self.keybuf);
+            if let Some(db) = self.db.upgrade() {
+                db.record_read_sample(&self.keybuf);
+            }
             while self.byte_count < 0 {
                 self.byte_count += random_period();
             }

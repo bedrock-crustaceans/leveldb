@@ -14,20 +14,9 @@
 //!   * `DBImpl::TEST_CompactMemTable()` -> `flush()` + `maybe_compact()` (flush
 //!     alone only syncs the WAL; we force the memtable to L0 and let compaction
 //!     settle).
-//!   * DIVERGENCE (compaction-driver model): C++ relies on read-sampling to
-//!     *selectively* seek-compact only the files overlapping the keys actually
-//!     read, so the untouched range is left alone. Our port's detached
-//!     `DBIterator` cannot drive a compaction itself -- it only *marks* a
-//!     seek-compaction candidate on the current version (see the comment in
-//!     `db_iter.rs::record_read_sample`), deferring the actual work. The only
-//!     public trigger, `maybe_compact()`, drives ALL pending compactions to
-//!     quiescence, which would also compact the untouched range and drop its
-//!     tombstones (making the "other range unchanged" assertion impossible).
-//!     So after scanning the read range we make the read-triggered compaction
-//!     explicit and *scoped* to exactly that range via `compact_range` -- which
-//!     is precisely the effect read-sampling of that range would have. This
-//!     preserves both the "read range shrinks" and "untouched range unchanged"
-//!     assertions and the test's intent (reading a sub-range compacts it).
+//!   * The scans are the only trigger: nothing is written while reading, so
+//!     the read range shrinks only if the iterator's read samples schedule a
+//!     seek compaction on the background thread.
 
 use std::sync::Arc;
 
@@ -55,8 +44,7 @@ fn options() -> (Arc<MemEnv>, Options) {
         // like the C++ test's 2MB files over 200KB values.
         write_buffer_size: 200 * 1024,
         max_file_size: 200 * 1024,
-        // Background mode: the seek-compaction candidate marked by iterator read
-        // samples is drained by maybe_compact()'s quiescence wait.
+        // Background mode: only there do read samples schedule a compaction.
         compaction_mode: CompactionMode::Background,
         ..Options::default()
     };
@@ -94,8 +82,7 @@ fn do_reads(db: &DB, n: usize) {
     loop {
         assert!(read < 100, "Taking too long to compact");
 
-        // Scan the first n keys; the detached iterator charges read samples
-        // that mark seek-compaction candidates.
+        // Scan the first n keys, charging read samples.
         let mut iter = db.new_iter().unwrap();
         iter.seek_to_first();
         while iter.valid() {
@@ -106,11 +93,6 @@ fn do_reads(db: &DB, n: usize) {
             iter.advance();
         }
         drop(iter);
-
-        // Compact the read range (see DIVERGENCE note above). This is the
-        // scoped stand-in for the seek-compaction the reads marked as a
-        // candidate; it drops the tombstones covering the read keys.
-        db.compact_range(&key(0), &limit_key).unwrap();
 
         let sz = size(db, &key(0), &key(n)) as i64;
         eprintln!(
@@ -136,18 +118,13 @@ fn do_reads(db: &DB, n: usize) {
     );
 
     // DIVERGENCE: the C++ test additionally asserts the untouched range stays
-    // >= initial/5 (i.e. reads compact ONLY the read range). Our port cannot
-    // uphold that: seek-compaction is not driven per-file by the detached
-    // iterator, and the only public trigger, compact_range, cascades through
-    // the shared level-0 tombstone set, so compacting the read range also
-    // compacts the untouched range's tombstones. We therefore assert only the
-    // portable, primary invariant -- that the READ range shrank to <=
-    // initial/10 (checked by the loop's break condition above) and that the
-    // untouched range did not grow. The lower-bound preservation is omitted as
-    // a documented compaction-driver-model divergence, not a data-correctness
-    // bug (all values were already deleted, so any surviving size is tombstone
-    // overhead scheduled for eventual collection).
-    let _ = final_other_size;
+    // >= initial/5 (i.e. reads compact ONLY the read range). Here the deletions
+    // end up in a single L1 table spanning the whole key space, so the seek
+    // compaction the reads trigger picks that table and merges it with every
+    // L2 table, collapsing the untouched range too. We therefore assert only
+    // that the READ range shrank to <= initial/10 (the loop's break condition)
+    // and that the untouched range did not grow. All values were deleted, so
+    // this is a difference in compaction scope, not in data.
 }
 
 #[test]
