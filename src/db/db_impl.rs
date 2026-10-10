@@ -5250,46 +5250,47 @@ mod tests {
         }
     }
 
-    // Group-commit smoke test. Many threads are released simultaneously (via a Barrier) so
-    // that several writers pile into the queue at once, which is exactly the condition under which
-    // the front writer merges followers' batches via build_batch_group. This asserts every write
-    // landed AND that at least one commit actually grouped >1 writer (the `grouped_commits` stat),
-    // proving the group-commit path is exercised, not just the single-writer fast path.
+    // A barrier at the front of the writer queue holds every writer back until all of them have
+    // queued; once it leaves, the first writer leads and must merge every batch behind it into a
+    // single group commit.
     #[test]
     fn test_db_impl_group_commit_merges() {
-        use std::sync::Barrier;
         use std::thread;
+        use std::time::{Duration, Instant};
 
         let db = Arc::new(DB::open("group_commit", options::for_test()).unwrap());
-        let threads = 8u64;
-        let per_thread = 250u64;
-        let barrier = Arc::new(Barrier::new(threads as usize));
+        let writers = 8;
 
-        let mut handles = Vec::new();
-        for t in 0..threads {
-            let db = Arc::clone(&db);
-            let barrier = Arc::clone(&barrier);
-            handles.push(thread::spawn(move || {
-                barrier.wait();
-                for i in 0..per_thread {
-                    let k = format!("g{}-{:05}", t, i);
-                    db.put(k.as_bytes(), b"x").unwrap();
-                }
-            }));
+        let (core, barrier) = db.enter_barrier();
+        drop(core);
+        let handles: Vec<_> = (0..writers)
+            .map(|t| {
+                let db = Arc::clone(&db);
+                thread::spawn(move || db.put(format!("g{}", t).as_bytes(), b"x").unwrap())
+            })
+            .collect();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut core = db.core.lock();
+        while core.writers.len() < writers + 1 {
+            assert!(Instant::now() < deadline, "writers did not queue up");
+            drop(core);
+            thread::sleep(Duration::from_millis(1));
+            core = db.core.lock();
         }
+        db.leave_barrier(core, &barrier);
         for h in handles {
             h.join().expect("writer thread panicked");
         }
 
-        // All entries accounted for.
-        assert_eq!(db.vset.read().last_seq, threads * per_thread);
-        // Grouping actually happened under contention.
-        let grouped = db.core.lock().grouped_commits;
-        assert!(
-            grouped > 0,
-            "expected at least one grouped commit, got {}",
-            grouped
-        );
+        assert_eq!(db.core.lock().grouped_commits, 1);
+        assert_eq!(db.vset.read().last_seq, writers as u64);
+        for t in 0..writers {
+            assert_eq!(
+                db.get(format!("g{}", t).as_bytes()).as_deref(),
+                Some(&b"x"[..])
+            );
+        }
     }
 
     // A sync write interleaved with concurrent non-sync writes must still succeed and be
