@@ -623,9 +623,28 @@ fn iter_seek_between_blocks() {
     h.put(b"zzz", b"v3");
     h.compact_mem();
 
+    // The separator after "abz" is the shorter "b".
     let mut iter = h.db().new_iter().unwrap();
-    iter.seek(b"abcd");
-    assert_eq!(iter_status(&iter), "abz->v2");
+    iter.seek(b"abzz");
+    assert_eq!(iter_status(&iter), "zzz->v3");
+}
+
+/// Like LevelDB, an index separator replaces a block's last key only if it shortens the user key.
+/// Between "b" and "f" the separator stays "b" rather than becoming "c", so "c" is located in
+/// the second block.
+#[test]
+fn approximate_offset_past_unshortened_separator() {
+    let h = Harness::with_opts("dbt_approx_offset_unshortened_sep", |o| Options {
+        block_size: 1, // one entry per data block
+        ..o
+    });
+    let mut rnd = Rnd::new(301);
+    h.put(b"b", &rnd.string(1000));
+    h.put(b"f", &rnd.string(1000));
+    h.compact_mem();
+
+    let size = h.size(b"", b"c");
+    assert!(between(size, 1000, 1100), "{}", size);
 }
 
 #[test]

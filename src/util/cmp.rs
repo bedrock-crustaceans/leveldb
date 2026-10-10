@@ -127,32 +127,17 @@ impl Cmp for InternalKeyCmp {
     }
 
     fn find_shortest_sep(&self, a: &[u8], b: &[u8]) -> Vec<u8> {
-        if a == b {
-            return a.to_vec();
-        }
-
-        let (_, seqa, keya) = key_types::parse_internal_key(a);
+        let (_, _, keya) = key_types::parse_internal_key(a);
         let (_, _, keyb) = key_types::parse_internal_key(b);
-
         let sep: Vec<u8> = self.0.find_shortest_sep(keya, keyb);
 
+        // Like LevelDB, only a strictly shorter user key replaces `a`; any other result (an
+        // equal-length or widened key) is discarded. It is tagged with the maximum sequence
+        // number so that it sorts before every entry of its user key.
         if sep.len() < keya.len() && self.0.cmp(keya, &sep) == Ordering::Less {
             return LookupKey::new(&sep, types::MAX_SEQUENCE_NUMBER)
                 .internal_key()
                 .to_vec();
-        }
-
-        // `sep` may come from the user comparator's "backup" separator search (widening rather
-        // than shortening `keya`, e.g. "abcd"/"abce" -> "abcd\0"). NOTE: callers are expected to
-        // always pass keya <= keyb; if that contract is violated, the backup search can produce a
-        // `sep` that isn't actually between `keya` and `keyb` (e.g. keya="foo" > keyb="bar" gives
-        // sep="foo\0", which is > "bar", not < it). Only use `sep` once it is verified to actually
-        // be a valid separator (keya < sep < keyb); otherwise leave `a` completely unchanged.
-        if sep != keya
-            && self.0.cmp(keya, &sep) == Ordering::Less
-            && self.0.cmp(&sep, keyb) == Ordering::Less
-        {
-            return LookupKey::new(&sep, seqa).internal_key().to_vec();
         }
         a.to_vec()
     }
@@ -278,55 +263,27 @@ mod tests {
     #[test]
     fn test_cmp_internalkeycmp_shortest_sep() {
         let cmp = InternalKeyCmp(Arc::new(DefaultCmp));
+        let ikey = |k: &str, seq| LookupKey::new(k.as_bytes(), seq).internal_key().to_vec();
+
+        // A strictly shorter user key replaces the start key and sorts before every entry for
+        // that user key.
         assert_eq!(
-            cmp.find_shortest_sep(
-                LookupKey::new("abcd".as_bytes(), 1).internal_key(),
-                LookupKey::new("abcf".as_bytes(), 2).internal_key()
-            ),
-            LookupKey::new("abce".as_bytes(), 1).internal_key()
+            cmp.find_shortest_sep(&ikey("abc", 1), &ikey("zzz", 2)),
+            ikey("b", types::MAX_SEQUENCE_NUMBER)
         );
-        assert_eq!(
-            cmp.find_shortest_sep(
-                LookupKey::new("abcd".as_bytes(), 1).internal_key(),
-                LookupKey::new("abce".as_bytes(), 2).internal_key()
-            ),
-            LookupKey::new("abcd\0".as_bytes(), 1).internal_key()
-        );
-        assert_eq!(
-            cmp.find_shortest_sep(
-                LookupKey::new("abc".as_bytes(), 1).internal_key(),
-                LookupKey::new("zzz".as_bytes(), 2).internal_key()
-            ),
-            LookupKey::new("b".as_bytes(), types::MAX_SEQUENCE_NUMBER).internal_key()
-        );
-        assert_eq!(
-            cmp.find_shortest_sep(
-                LookupKey::new("abc".as_bytes(), 1).internal_key(),
-                LookupKey::new("acd".as_bytes(), 2).internal_key()
-            ),
-            LookupKey::new("abd".as_bytes(), 1).internal_key()
-        );
-        assert_eq!(
-            cmp.find_shortest_sep(
-                LookupKey::new("abc".as_bytes(), 1).internal_key(),
-                LookupKey::new("abe".as_bytes(), 2).internal_key()
-            ),
-            LookupKey::new("abd".as_bytes(), 1).internal_key()
-        );
-        assert_eq!(
-            cmp.find_shortest_sep(
-                LookupKey::new("".as_bytes(), 1).internal_key(),
-                LookupKey::new("".as_bytes(), 2).internal_key()
-            ),
-            LookupKey::new("".as_bytes(), 1).internal_key()
-        );
-        assert_eq!(
-            cmp.find_shortest_sep(
-                LookupKey::new("abc".as_bytes(), 2).internal_key(),
-                LookupKey::new("abc".as_bytes(), 2).internal_key()
-            ),
-            LookupKey::new("abc".as_bytes(), 2).internal_key()
-        );
+
+        // Otherwise the start key is kept unchanged, sequence number included.
+        for (a, b) in [
+            ("abcd", "abcf"),
+            ("abcd", "abce"),
+            ("abc", "acd"),
+            ("abc", "abe"),
+            ("b", "f"),
+            ("", ""),
+            ("abc", "abc"),
+        ] {
+            assert_eq!(cmp.find_shortest_sep(&ikey(a, 5), &ikey(b, 2)), ikey(a, 5));
+        }
     }
 
     #[test]
@@ -420,13 +377,9 @@ mod tests {
             )
         );
 
-        // When start user key is a prefix of the limit user key: `find_shortest_sep`
-        // still tries a "widen and append a 0 byte" backup search even in the
-        // prefix case, and that backup result ("foo\0") IS a valid separator
-        // (keya="foo" < "foo\0" < keyb="foobar"), so it gets used, tagged with the
-        // original sequence number.
+        // When the start user key is a prefix of the limit user key.
         assert_eq!(
-            ikey("foo\0", 100, ValueType::TypeValue),
+            ikey("foo", 100, ValueType::TypeValue),
             cmp.find_shortest_sep(
                 &ikey("foo", 100, ValueType::TypeValue),
                 &ikey("foobar", 200, ValueType::TypeValue)
