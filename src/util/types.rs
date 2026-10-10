@@ -195,7 +195,9 @@ pub enum FileType {
 }
 
 pub fn parse_file_name<P: AsRef<Path>>(ff: P) -> Result<(FileNum, FileType)> {
-    let f = ff.as_ref().to_str().unwrap();
+    let Some(f) = ff.as_ref().to_str() else {
+        return err(StatusCode::InvalidArgument, "file name is not valid UTF-8");
+    };
     if f == "CURRENT" {
         return Ok((0, FileType::Current));
     } else if f == "LOCK" {
@@ -324,5 +326,15 @@ mod tests {
         for f in errors {
             assert!(parse_file_name(f).is_err(), "expected error for {f:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_types_parse_file_name_non_utf8() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        assert!(parse_file_name(OsStr::from_bytes(b"caf\xe9.txt")).is_err());
+        assert!(parse_file_name(OsStr::from_bytes(b"00012\xff.log")).is_err());
     }
 }
