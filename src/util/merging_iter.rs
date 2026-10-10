@@ -46,6 +46,7 @@ impl MergingIter {
             }
         }
         self.find_smallest();
+        self.direction = Direction::Forward;
     }
 
     /// Adjusts the direction of the iterator depending on whether the last
@@ -164,6 +165,7 @@ impl LdbIterator for MergingIter {
             self.iters[i].seek(key);
         }
         self.find_smallest();
+        self.direction = Direction::Forward;
     }
     fn reset(&mut self) {
         for i in 0..self.iters.len() {
@@ -357,5 +359,51 @@ mod tests {
             current_key_val(&iter),
             Some((b("aba").to_vec(), val.to_vec()))
         );
+    }
+
+    fn a_c_and_b() -> MergingIter {
+        let val = b"def";
+        let it1 = TestLdbIter::new(vec![(b("a"), val), (b("c"), val)]);
+        let it2 = TestLdbIter::new(vec![(b("b"), val)]);
+        MergingIter::new(Arc::new(DefaultCmp), vec![Box::new(it1), Box::new(it2)])
+    }
+
+    fn current_key(iter: &MergingIter) -> Option<Vec<u8>> {
+        current_key_val(iter).map(|(k, _)| k)
+    }
+
+    #[test]
+    fn test_merging_seek_to_last_then_seek_then_prev() {
+        let mut iter = a_c_and_b();
+        iter.seek_to_last();
+        assert_eq!(current_key(&iter), Some(b"c".to_vec()));
+        iter.seek(b"c");
+        assert_eq!(current_key(&iter), Some(b"c".to_vec()));
+        assert!(iter.prev());
+        assert_eq!(current_key(&iter), Some(b"b".to_vec()));
+    }
+
+    #[test]
+    fn test_merging_prev_then_seek_then_prev() {
+        let mut iter = a_c_and_b();
+        iter.seek(b"c");
+        assert!(iter.prev());
+        assert_eq!(current_key(&iter), Some(b"b".to_vec()));
+        iter.seek(b"c");
+        assert!(iter.prev());
+        assert_eq!(current_key(&iter), Some(b"b".to_vec()));
+    }
+
+    #[test]
+    fn test_merging_seek_to_last_then_seek_to_first_then_prev() {
+        let val = b"def";
+        let it1 = TestLdbIter::new(vec![(b("a"), val), (b("c"), val)]);
+        let it2 = TestLdbIter::new(vec![(b("b"), val), (b("d"), val)]);
+        let mut iter = MergingIter::new(Arc::new(DefaultCmp), vec![Box::new(it1), Box::new(it2)]);
+        iter.seek_to_last();
+        iter.seek_to_first();
+        assert_eq!(current_key(&iter), Some(b"a".to_vec()));
+        assert!(!iter.prev());
+        assert!(!iter.valid());
     }
 }
