@@ -1,5 +1,7 @@
 use crate::db::table_cache::TableCache;
-use crate::db::version::{new_version_iter, total_size, FileMetaHandle, Version};
+use crate::db::version::{
+    max_grandparent_overlap_bytes, new_version_iter, total_size, FileMetaHandle, Version,
+};
 use crate::db::version_edit::VersionEdit;
 use crate::env::{Env, WritableFile};
 use crate::log::{LogReader, LogWriter};
@@ -132,7 +134,9 @@ impl Compaction {
         } else {
             inputs_size = 0;
         }
-        self.num_inputs(0) == 1 && self.num_inputs(1) == 0 && inputs_size <= 10 * self.max_file_size
+        self.num_inputs(0) == 1
+            && self.num_inputs(1) == 0
+            && inputs_size <= max_grandparent_overlap_bytes(self.max_file_size)
     }
 
     pub fn should_stop_before(&mut self, k: InternalKey<'_>) -> bool {
@@ -154,7 +158,7 @@ impl Compaction {
         }
         self.seen_key = true;
 
-        if self.overlapped_bytes > 10 * self.max_file_size {
+        if self.overlapped_bytes > max_grandparent_overlap_bytes(self.max_file_size) {
             self.overlapped_bytes = 0;
             true
         } else {
@@ -203,7 +207,7 @@ impl VersionSet {
     // Note: opt.cmp should not contain an InternalKeyCmp at this point, but instead the default or
     // user-supplied one.
     pub fn new<P: AsRef<Path>>(db: P, opt: Options, cache: Shared<TableCache>) -> VersionSet {
-        let v = share(Version::new(cache.clone(), opt.cmp.clone()));
+        let v = share(Version::new(cache.clone(), &opt));
         let initial = Arc::downgrade(&v);
         VersionSet {
             dbname: db.as_ref().to_owned(),
@@ -575,7 +579,7 @@ impl VersionSet {
         edit.set_next_file(self.next_file_num);
         edit.set_last_seq(self.last_seq);
 
-        let mut v = Version::new(self.cache.clone(), self.opt.cmp.clone());
+        let mut v = Version::new(self.cache.clone(), &self.opt);
         {
             let mut builder = Builder::new();
             builder.apply(&edit, &mut self.compaction_ptrs);
@@ -789,7 +793,7 @@ impl VersionSet {
             }
         }
 
-        let mut v = Version::new(self.cache.clone(), self.opt.cmp.clone());
+        let mut v = Version::new(self.cache.clone(), &self.opt);
         builder.save_to(&self.cmp, self.current.as_ref().unwrap(), &mut v)?;
         self.finalize(&mut v);
         self.add_version(v);
@@ -1408,7 +1412,7 @@ mod tests {
                 share(Cache::new(128)),
                 100,
             )),
-            opt.cmp.clone(),
+            &opt,
         );
         b.save_to(&InternalKeyCmp(opt.cmp.clone()), &v, &mut v2)
             .unwrap();

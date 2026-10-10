@@ -1,4 +1,5 @@
 use crate::db::table_cache::TableCache;
+use crate::options::Options;
 use crate::table::table_reader::TableIterator;
 use crate::util::cmp::{Cmp, InternalKeyCmp};
 use crate::util::error::Result;
@@ -26,6 +27,7 @@ pub struct GetStats {
 pub struct Version {
     table_cache: Shared<TableCache>,
     user_cmp: Arc<dyn Cmp + Send + Sync>,
+    max_file_size: usize,
     pub files: [Vec<FileMetaHandle>; NUM_LEVELS],
 
     pub file_to_compact: Option<FileMetaHandle>,
@@ -37,10 +39,11 @@ pub struct Version {
 struct DoSearchResult(Option<(Vec<u8>, Vec<u8>)>, Vec<FileMetaHandle>);
 
 impl Version {
-    pub fn new(cache: Shared<TableCache>, ucmp: Arc<dyn Cmp + Send + Sync>) -> Version {
+    pub fn new(cache: Shared<TableCache>, opt: &Options) -> Version {
         Version {
             table_cache: cache,
-            user_cmp: ucmp,
+            user_cmp: opt.cmp.clone(),
+            max_file_size: opt.max_file_size,
             files: Default::default(),
             file_to_compact: None,
             file_to_compact_lvl: 0,
@@ -202,7 +205,7 @@ impl Version {
                         limit.internal_key(),
                     );
                     let size = total_size(overlaps.iter());
-                    if size > 10 * (2 << 20) {
+                    if size > max_grandparent_overlap_bytes(self.max_file_size) {
                         break;
                     }
                 }
@@ -576,6 +579,12 @@ impl LdbIterator for VersionIter {
     }
 }
 
+/// max_grandparent_overlap_bytes returns how many bytes of level+2 files a single level+1 output
+/// file may overlap.
+pub fn max_grandparent_overlap_bytes(max_file_size: usize) -> usize {
+    10 * max_file_size
+}
+
 /// total_size returns the sum of sizes of the given files.
 pub fn total_size<'a, I: Iterator<Item = &'a FileMetaHandle>>(files: I) -> usize {
     files.fold(0, |a, f| a + f.read().size)
@@ -659,7 +668,6 @@ pub mod testutil {
     use crate::options::{self, Options};
     use crate::table::table_builder::TableBuilder;
     use crate::util::cache::Cache;
-    use crate::util::cmp::DefaultCmp;
     use crate::util::key_types::ValueType;
     use crate::util::types::{share, FileMetaData, FileNum};
 
@@ -791,7 +799,7 @@ pub mod testutil {
         let t9 = write_table(env.as_ref(), f9, 1, 9);
 
         let cache = TableCache::new("db", opts.clone(), share(Cache::new(128)), 100);
-        let mut v = Version::new(share(cache), Arc::new(DefaultCmp));
+        let mut v = Version::new(share(cache), &opts);
         v.files[0] = vec![t1, t2];
         v.files[1] = vec![t3, t4, t5];
         v.files[2] = vec![t6, t7];
@@ -981,6 +989,24 @@ mod tests {
         {
             assert_eq!(c.2, v.pick_memtable_output_level(c.0, c.1));
         }
+    }
+
+    #[test]
+    fn test_version_pick_memtable_output_level_honours_max_file_size() {
+        let (v, mut opt) = make_version();
+        // A 3 MiB L2 file overlapping the memtable's range; L0 and L1 are empty.
+        let grandparent = new_file(10, b"b", 1, b"y", 1);
+        grandparent.write().size = 3 << 20;
+        let mut pick = |max_file_size| {
+            opt.max_file_size = max_file_size;
+            let mut v = Version::new(v.table_cache.clone(), &opt);
+            v.files[2] = vec![grandparent.clone()];
+            v.pick_memtable_output_level(b"c", b"d")
+        };
+
+        // Grandparent overlap is limited to 10 * max_file_size.
+        assert_eq!(1, pick(1 << 20));
+        assert_eq!(0, pick(100 << 10));
     }
 
     #[test]
