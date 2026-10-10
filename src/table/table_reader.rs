@@ -6,16 +6,14 @@ use crate::table::filter;
 use crate::table::filter_block::FilterBlockReader;
 use crate::table::table_block;
 use crate::table::table_builder::{self, Footer};
-use crate::util::cache::{self, Cache};
+use crate::util::cache::{Cache, CacheId};
 use crate::util::cmp::{DefaultCmp, InternalKeyCmp};
 use crate::util::error::{self, err, Result, Status};
 use crate::util::key_types::InternalKey;
-use crate::util::types::{current_key_val, LdbIterator, Shared};
+use crate::util::types::{current_key_val, LdbIterator};
 
 use std::cmp::Ordering;
 use std::sync::Arc;
-
-use integer_encoding::FixedIntWriter;
 
 /// Reads the table footer.
 fn read_footer(f: &dyn RandomAccess, size: usize) -> Result<Footer> {
@@ -51,14 +49,18 @@ pub struct TableReadOptions {
     pub skip_unreadable_blocks: bool,
 }
 
+/// The block cache, shared by all tables of a database: blocks keyed by their table's id in the
+/// cache and their offset in the table file.
+pub type BlockCache = Cache<(CacheId, u64), Block>;
+
 /// A table reader. It is shared (`Arc`) by the table cache and by every iterator over it.
 pub struct Table {
     file: Arc<dyn RandomAccess + Send + Sync>,
     file_size: usize,
-    cache_id: cache::CacheID,
+    cache_id: CacheId,
 
     opt: Options,
-    block_cache: Shared<Cache<Block>>,
+    block_cache: Arc<BlockCache>,
 
     footer: Footer,
     indexblock: Block,
@@ -69,7 +71,7 @@ impl Table {
     /// Creates a new table reader operating on unformatted keys (i.e., UserKey).
     fn new_raw(
         opt: Options,
-        block_cache: Shared<Cache<Block>>,
+        block_cache: Arc<BlockCache>,
         file: Arc<dyn RandomAccess + Send + Sync>,
         size: usize,
     ) -> Result<Arc<Table>> {
@@ -100,7 +102,7 @@ impl Table {
         let filter_block_reader = Block::new(Arc::new(DefaultCmp), Arc::new(metaindex))
             .ok()
             .and_then(|metaindex| Table::read_filter_block(&metaindex, &*file, size, &opt));
-        let cache_id = block_cache.write().new_cache_id();
+        let cache_id = block_cache.new_id();
 
         Ok(Arc::new(Table {
             file,
@@ -164,7 +166,7 @@ impl Table {
     /// (InternalFilterPolicy) are used.
     pub fn new(
         mut opt: Options,
-        block_cache: Shared<Cache<Block>>,
+        block_cache: Arc<BlockCache>,
         file: Arc<dyn RandomAccess + Send + Sync>,
         size: usize,
     ) -> Result<Arc<Table>> {
@@ -177,25 +179,12 @@ impl Table {
         Table::new_raw(opt, block_cache, file, size)
     }
 
-    /// block_cache_handle creates a CacheKey for a block with a given offset to be used in the
-    /// block cache.
-    fn block_cache_handle(&self, block_off: u64) -> cache::CacheKey {
-        let mut dst = [0; 2 * 8];
-        (&mut dst[..8])
-            .write_fixedint(self.cache_id)
-            .expect("error writing to vec");
-        (&mut dst[8..])
-            .write_fixedint(block_off)
-            .expect("error writing to vec");
-        dst
-    }
-
-    /// Read a block from the current table at `location`, and cache it in the options' block
-    /// cache. `verify_checksums` applies only if the block is not cached yet.
+    /// Reads the block at `location` through the shared block cache. `verify_checksums` applies
+    /// only if the block is not cached yet.
     fn read_block(&self, location: &BlockHandle, verify_checksums: bool) -> Result<Block> {
-        let cachekey = self.block_cache_handle(location.offset());
-        if let Some(block) = self.block_cache.write().get(&cachekey) {
-            return Ok(block.clone());
+        let cachekey = (self.cache_id, location.offset());
+        if let Some(block) = self.block_cache.get(&cachekey) {
+            return Ok(block);
         }
 
         let b = table_block::read_table_block(
@@ -207,11 +196,9 @@ impl Table {
             self.file_size,
         )?;
 
-        // insert a cheap copy (Rc). Charge the block its byte size.
+        // The cached copy shares the block's contents. Charge the block its byte size.
         let charge = b.len();
-        self.block_cache
-            .write()
-            .insert(&cachekey, b.clone(), charge);
+        self.block_cache.insert(&cachekey, b.clone(), charge);
 
         Ok(b)
     }
@@ -560,7 +547,7 @@ mod tests {
     use crate::util::compressor::CompressorId;
     use crate::util::key_types::LookupKey;
     use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
-    use crate::util::types::{current_key_val, share, LdbIterator};
+    use crate::util::types::{current_key_val, LdbIterator};
     use crate::{compressor, options};
 
     use super::*;
@@ -651,7 +638,7 @@ mod tests {
         let (mut src, size) = build_table(build_data());
         let table = Table::new_raw(
             options::for_test(),
-            share(Cache::new(128)),
+            Arc::new(Cache::new(128)),
             wrap_buffer(src.clone()),
             size,
         )
@@ -689,7 +676,7 @@ mod tests {
             b.finish().unwrap();
         }
         let size = d.len();
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
         let table = Table::new_raw(opt, bc, wrap_buffer(d), size).unwrap();
 
         fn between(off: usize, low: usize, high: usize) {
@@ -719,7 +706,7 @@ mod tests {
     fn test_table_approximate_offset() {
         let (src, size) = build_table(build_data());
         let mut opt = options::for_test();
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
         opt.block_size = 32;
         let table = Table::new_raw(opt, bc, wrap_buffer(src), size).unwrap();
         let mut iter = table.iter();
@@ -743,7 +730,7 @@ mod tests {
         // Build a valid table, then replace its index block with one whose only entry has a value
         // that is NOT a decodable BlockHandle (a lone 0xff is an unterminated varint).
         let (src, size) = build_table(build_data());
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
         let mut opt = options::for_test();
         opt.block_size = 32;
         let mut table = Table::new_raw(opt.clone(), bc, wrap_buffer(src), size).unwrap();
@@ -767,7 +754,7 @@ mod tests {
         use crate::table::block_builder::BlockBuilder;
 
         let (src, size) = build_table(build_data());
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
         let mut opt = options::for_test();
         opt.block_size = 32;
         let mut table = Table::new_raw(opt.clone(), bc, wrap_buffer(src), size).unwrap();
@@ -787,7 +774,7 @@ mod tests {
         use crate::util::error::StatusCode;
 
         for len in [0, 1, 10, table_builder::FULL_FOOTER_LENGTH - 1] {
-            let bc = share(Cache::new(128));
+            let bc = Arc::new(Cache::new(128));
             match Table::new_raw(options::for_test(), bc, wrap_buffer(vec![0; len]), len) {
                 Err(e) => assert_eq!(e.code, StatusCode::Corruption, "len {}", len),
                 Ok(_) => panic!("opened a {}-byte table", len),
@@ -798,7 +785,7 @@ mod tests {
     #[test]
     fn test_table_block_cache_use() {
         let (src, size) = build_table(build_data());
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
         let mut opt = options::for_test();
         opt.block_size = 32;
 
@@ -807,21 +794,21 @@ mod tests {
             let mut iter = table.iter();
 
             // index/metaindex blocks are not cached. That'd be a waste of memory.
-            assert_eq!(bc.read().count(), 0);
+            assert_eq!(bc.count(), 0);
             iter.next();
-            assert_eq!(bc.read().count(), 1);
+            assert_eq!(bc.count(), 1);
             // This may fail if block parameters or data change. In that case, adapt it.
             iter.next();
             iter.next();
             iter.next();
             iter.next();
-            assert_eq!(bc.read().count(), 2);
+            assert_eq!(bc.count(), 2);
         }
 
         println!(
             "weak = {}, strong = {}",
-            Arc::<parking_lot::RwLock<cache::Cache<block::Block>>>::weak_count(&bc),
-            Arc::<parking_lot::RwLock<cache::Cache<block::Block>>>::strong_count(&bc)
+            Arc::weak_count(&bc),
+            Arc::strong_count(&bc)
         );
     }
 
@@ -829,7 +816,7 @@ mod tests {
     fn test_table_iterator_fwd_bwd() {
         let (src, size) = build_table(build_data());
         let data = build_data();
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
 
         let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
         let mut iter = table.iter();
@@ -906,7 +893,7 @@ mod tests {
 
         let table = Table::new_raw(
             options::for_test(),
-            share(Cache::new(128)),
+            Arc::new(Cache::new(128)),
             wrap_buffer(src),
             size,
         )
@@ -918,7 +905,7 @@ mod tests {
         }
 
         let (src, size) = build_table(build_data());
-        let table = Table::new_raw(opt, share(Cache::new(128)), wrap_buffer(src), size).unwrap();
+        let table = Table::new_raw(opt, Arc::new(Cache::new(128)), wrap_buffer(src), size).unwrap();
         assert!(table.filters.is_none());
         assert!(next_entry(&table, b"abc").unwrap().is_some());
     }
@@ -928,8 +915,13 @@ mod tests {
     fn test_table_iterators_share_the_table() {
         let (src, size) = build_table(build_data());
         let opt = options::for_test();
-        let table =
-            Table::new_raw(opt.clone(), share(Cache::new(128)), wrap_buffer(src), size).unwrap();
+        let table = Table::new_raw(
+            opt.clone(),
+            Arc::new(Cache::new(128)),
+            wrap_buffer(src),
+            size,
+        )
+        .unwrap();
         let envs = Arc::strong_count(&opt.env);
         let iters = [table.iter(), table.verifying_iter(), table.salvage_iter()];
         assert_eq!(Arc::strong_count(&table), 1 + iters.len());
@@ -939,7 +931,7 @@ mod tests {
     #[test]
     fn test_table_iterator_filter() {
         let (src, size) = build_table(build_data());
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
 
         let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
         assert!(table.filters.is_some());
@@ -970,7 +962,7 @@ mod tests {
         let (src, size) = build_table(build_data());
         let mut opt = options::for_test();
         opt.filter_policy = Some(Arc::new(RejectAll));
-        let table = Table::new_raw(opt, share(Cache::new(128)), wrap_buffer(src), size).unwrap();
+        let table = Table::new_raw(opt, Arc::new(Cache::new(128)), wrap_buffer(src), size).unwrap();
 
         assert!(table.filters.is_none());
         assert_eq!(
@@ -982,7 +974,7 @@ mod tests {
     #[test]
     fn test_table_iterator_state_behavior() {
         let (src, size) = build_table(build_data());
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
 
         let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
         let mut iter = table.iter();
@@ -1014,7 +1006,7 @@ mod tests {
         let mut data = build_data();
         data.truncate(4);
         let (src, size) = build_table(data);
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
         let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
         test_iterator_properties(table.iter());
     }
@@ -1023,7 +1015,7 @@ mod tests {
     fn test_table_iterator_values() {
         let (src, size) = build_table(build_data());
         let data = build_data();
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
 
         let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
         let mut iter = table.iter();
@@ -1059,7 +1051,7 @@ mod tests {
     #[test]
     fn test_table_iterator_seek() {
         let (src, size) = build_table(build_data());
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
 
         let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
         let mut iter = table.iter();
@@ -1089,7 +1081,7 @@ mod tests {
     #[test]
     fn test_table_iterator_seek_past_block_end() {
         let (src, size) = build_table(build_data());
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
         let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
         let mut iter = table.iter();
 
@@ -1124,7 +1116,7 @@ mod tests {
     fn test_table_iterator_stops_at_unreadable_block() {
         // build_data() makes three data blocks; the second one holds "bsr".."xzz".
         let (src, size) = build_table_with_corrupt_block(1);
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
         let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
 
         let mut iter = table.iter();
@@ -1155,7 +1147,7 @@ mod tests {
     #[test]
     fn test_table_iterator_backward_stops_at_unreadable_block() {
         let (src, size) = build_table_with_corrupt_block(1);
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
         let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
 
         let mut iter = table.iter();
@@ -1166,7 +1158,7 @@ mod tests {
 
         // The last data block holds only "zzz".
         let (src, size) = build_table_with_corrupt_block(2);
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
         let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
 
         let mut iter = table.iter();
@@ -1179,7 +1171,7 @@ mod tests {
         let (src, size) = build_table_with_corrupt_block(1);
         let mut opt = options::for_test();
         opt.verify_checksums = false;
-        let table = Table::new_raw(opt, share(Cache::new(128)), wrap_buffer(src), size).unwrap();
+        let table = Table::new_raw(opt, Arc::new(Cache::new(128)), wrap_buffer(src), size).unwrap();
 
         let mut iter = table.verifying_iter();
         while iter.advance() {}
@@ -1191,7 +1183,7 @@ mod tests {
     #[test]
     fn test_table_salvage_iter_skips_unreadable_block() {
         let (src, size) = build_table_with_corrupt_block(1);
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
         let table = Table::new_raw(options::for_test(), bc, wrap_buffer(src), size).unwrap();
 
         let mut iter = table.salvage_iter();
@@ -1229,7 +1221,7 @@ mod tests {
         let size = src.len();
         let table = Table::new_raw(
             opt.clone(),
-            share(Cache::new(128)),
+            Arc::new(Cache::new(128)),
             wrap_buffer(src.clone()),
             size,
         )
@@ -1238,7 +1230,7 @@ mod tests {
         // The first entry's key length now runs past the block's data region.
         src[handle.offset() as usize + 1] = 0x7f;
 
-        let table = Table::new_raw(opt, share(Cache::new(128)), wrap_buffer(src), size).unwrap();
+        let table = Table::new_raw(opt, Arc::new(Cache::new(128)), wrap_buffer(src), size).unwrap();
         let mut iter = table.iter();
         assert!(!iter.advance());
         let e = iter.status().unwrap_err();
@@ -1253,7 +1245,7 @@ mod tests {
         opt.block_size = 32;
         opt.verify_checksums = false;
         let (mut src, size) = build_table(build_data());
-        let bc = share(Cache::new(1 << 20));
+        let bc = Arc::new(Cache::new(1 << 20));
         let table =
             Table::new_raw(opt.clone(), bc.clone(), wrap_buffer(src.clone()), size).unwrap();
         let (handle, _) = BlockHandle::decode(&table.indexblock.iter().next().unwrap().1).unwrap();
@@ -1263,20 +1255,20 @@ mod tests {
         src[count_off..count_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
 
         let table = Table::new_raw(opt, bc.clone(), wrap_buffer(src), size).unwrap();
-        let cached = bc.read().count();
+        let cached = bc.count();
         let mut iter = table.iter();
         assert!(!iter.advance());
         let e = iter.status().unwrap_err();
         assert_eq!(e.code, error::StatusCode::Corruption);
         assert!(e.err.contains("bad block contents"), "{e}");
         assert!(next_entry(&table, b"abc").is_err());
-        assert_eq!(bc.read().count(), cached);
+        assert_eq!(bc.count(), cached);
     }
 
     #[test]
     fn test_table_get() {
         let (src, size) = build_table(build_data());
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
 
         let table =
             Table::new_raw(options::for_test(), bc.clone(), wrap_buffer(src), size).unwrap();
@@ -1289,7 +1281,7 @@ mod tests {
             assert_eq!(Ok(Some((k, v))), r);
         }
 
-        assert_eq!(bc.read().count(), 3);
+        assert_eq!(bc.count(), 3);
 
         // test that filters work and don't return anything at all.
         assert!(next_entry(&table, b"aaa").unwrap().is_none());
@@ -1313,7 +1305,7 @@ mod tests {
 
         let (src, size) = build_internal_table();
 
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
         let table = Table::new(options::for_test(), bc, wrap_buffer(src), size).unwrap();
         let filter_reader = table.filters.clone().unwrap();
 
@@ -1347,7 +1339,7 @@ mod tests {
 
     #[test]
     fn test_table_reader_checksum() {
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
         let (mut src, size) = build_table(build_data());
 
         src[10] += 1;
@@ -1434,7 +1426,7 @@ mod tests {
             - 1;
         src[base_lg_off] = 0xff;
 
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
         let opt = options::for_test();
         assert!(opt.verify_checksums);
         let table = Table::new_raw(opt, bc.clone(), wrap_buffer(src.clone()), size).unwrap();
@@ -1467,7 +1459,7 @@ mod tests {
             b.finish().unwrap();
         }
         let size = d.len();
-        let table = Table::new_raw(opt, share(Cache::new(128)), wrap_buffer(d), size).unwrap();
+        let table = Table::new_raw(opt, Arc::new(Cache::new(128)), wrap_buffer(d), size).unwrap();
 
         let index = table.indexblock.contents();
         let num_restarts = u32::decode_fixed(&index[index.len() - 4..]) as usize;
@@ -1550,7 +1542,7 @@ mod tests {
 
         // Reads back correctly through the full reader.
         let size = d.len();
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
         let table = Table::new_raw(opt, bc, wrap_buffer(d), size).unwrap();
         for (k, v) in &entries {
             let got = next_entry(&table, k).unwrap();
@@ -1589,7 +1581,7 @@ mod tests {
         assert_ne!(ty, crate::util::compressor::NO_COMPRESSION);
 
         let size = d.len();
-        let bc = share(Cache::new(128));
+        let bc = Arc::new(Cache::new(128));
         let table = Table::new_raw(opt, bc, wrap_buffer(d), size).unwrap();
         for (k, v) in &entries {
             let got = next_entry(&table, k).unwrap();
@@ -1637,7 +1629,7 @@ mod tests {
                     b.finish().unwrap();
                 }
                 let size = d.len();
-                let bc = share(Cache::new(128));
+                let bc = Arc::new(Cache::new(128));
                 let table = Table::new_raw(opt, bc, wrap_buffer(d), size).unwrap();
 
                 test_iterator_matches_model(&model, || table.iter(), &mut rnd);

@@ -1290,7 +1290,7 @@ mod tests {
         let cache = Arc::new(TableCache::new(
             "db",
             opt.clone(),
-            share(Cache::new(128)),
+            Arc::new(Cache::new(128)),
             100,
         ));
         let mut vs = VersionSet::new("db", opt.clone(), cache.clone());
@@ -1456,7 +1456,7 @@ mod tests {
             Arc::new(TableCache::new(
                 "db",
                 opt.clone(),
-                share(Cache::new(128)),
+                Arc::new(Cache::new(128)),
                 100,
             )),
             &opt,
@@ -1493,7 +1493,7 @@ mod tests {
             Arc::new(TableCache::new(
                 "db",
                 opt.clone(),
-                share(Cache::new(128)),
+                Arc::new(Cache::new(128)),
                 100,
             )),
         );
@@ -1624,7 +1624,7 @@ mod tests {
     }
 
     fn new_version_set(opt: &Options) -> VersionSet {
-        let cache = TableCache::new("db", opt.clone(), share(Cache::new(128)), 100);
+        let cache = TableCache::new("db", opt.clone(), Arc::new(Cache::new(128)), 100);
         VersionSet::new("db", opt.clone(), Arc::new(cache))
     }
 
@@ -1682,7 +1682,7 @@ mod tests {
     fn test_version_set_recover_reports_missing_manifest_as_corruption() {
         let opt = options::for_test();
         set_current_file(opt.env.as_ref(), "db", 19).unwrap();
-        let cache = TableCache::new("db", opt.clone(), share(Cache::new(128)), 100);
+        let cache = TableCache::new("db", opt.clone(), Arc::new(Cache::new(128)), 100);
         let mut vs = VersionSet::new("db", opt, Arc::new(cache));
 
         let e = vs.recover().expect_err("recover must fail");
@@ -1695,7 +1695,7 @@ mod tests {
         let mut vs = VersionSet::new(
             "db",
             opt.clone(),
-            Arc::new(TableCache::new("db", opt, share(Cache::new(128)), 100)),
+            Arc::new(TableCache::new("db", opt, Arc::new(Cache::new(128)), 100)),
         );
         vs.add_version(v);
         // live_files()
@@ -1723,7 +1723,7 @@ mod tests {
         let mut vs = VersionSet::new(
             "db",
             opt.clone(),
-            Arc::new(TableCache::new("db", opt, share(Cache::new(128)), 100)),
+            Arc::new(TableCache::new("db", opt, Arc::new(Cache::new(128)), 100)),
         );
 
         v.size_compaction = Some((Level::ZERO, 2.0));
@@ -1885,7 +1885,7 @@ mod tests {
         let mut vs = VersionSet::new(
             "db",
             opt.clone(),
-            Arc::new(TableCache::new("db", opt, share(Cache::new(128)), 100)),
+            Arc::new(TableCache::new("db", opt, Arc::new(Cache::new(128)), 100)),
         );
         time_test!();
         vs.add_version(v);
@@ -2081,7 +2081,7 @@ mod tests {
             let cache = Arc::new(TableCache::new(
                 "db",
                 opt.clone(),
-                share(Cache::new(128)),
+                Arc::new(Cache::new(128)),
                 100,
             ));
             let vs = VersionSet::new("db", opt.clone(), cache);
@@ -2170,7 +2170,7 @@ mod tests {
             Arc::new(TableCache::new(
                 "corrupt-manifest-db",
                 opt.clone(),
-                share(Cache::new(128)),
+                Arc::new(Cache::new(128)),
                 100,
             )),
         );

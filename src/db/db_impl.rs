@@ -20,9 +20,8 @@ use crate::db::write_batch::WriteBatch;
 use crate::env::{Env, FileLock, WritableFile};
 use crate::log::{LogReader, LogWriter};
 use crate::options::{CompactionMode, Options};
-use crate::table::block::Block;
 use crate::table::table_builder::TableBuilder;
-use crate::table::table_reader::Table;
+use crate::table::table_reader::{BlockCache, Table};
 use crate::util::cmp::{Cmp, InternalKeyCmp};
 use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::key_types::{parse_internal_key, InternalKey, LookupKey, ValueType};
@@ -337,7 +336,7 @@ pub struct DBInner {
     log: Mutex<LogState>,
     cache: Arc<TableCache>,
     /// The table cache's block cache, kept here so reading its usage never waits on a table open.
-    block_cache: Shared<Cache<Block>>,
+    block_cache: Arc<BlockCache>,
     vset: Shared<VersionSet>,
 
     /// The serialized mutable core; paired with `write_cv` for the writer queue.
@@ -678,7 +677,7 @@ impl DBInner {
 
         // The block cache capacity is a BYTE budget; pass it through directly. Blocks are charged
         // their byte size at insert time (see table_reader::read_block).
-        let block_cache = share(Cache::new(opt.block_cache_capacity_bytes));
+        let block_cache = Arc::new(Cache::new(opt.block_cache_capacity_bytes));
         let cache = Arc::new(TableCache::new(
             &path,
             opt.clone(),
@@ -1590,7 +1589,7 @@ impl DBInner {
                     core.mem.approx_mem_usage()
                         + core.imm.as_ref().map_or(0, MemTable::approx_mem_usage)
                 };
-                let block_cache = self.block_cache.read().usage();
+                let block_cache = self.block_cache.usage();
                 Some((memtables + block_cache).to_string())
             }
             _ => None,
@@ -3197,7 +3196,7 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
     let cache = Arc::new(TableCache::new(
         &dbname,
         scan_opt,
-        share(Cache::new(opt.block_cache_capacity_bytes)),
+        Arc::new(Cache::new(opt.block_cache_capacity_bytes)),
         10, // Small cache since we open each table once.
     ));
 
@@ -4056,7 +4055,7 @@ mod tests {
 
         {
             // Read table back in.
-            let tc = TableCache::new("db", opt.clone(), share(Cache::new(128)), 100);
+            let tc = TableCache::new("db", opt.clone(), Arc::new(Cache::new(128)), 100);
             let tbl = tc.get_table(123).unwrap();
             assert_eq!(mt.len(), LdbIteratorIter::wrap(&mut tbl.iter()).count());
         }
@@ -4076,7 +4075,7 @@ mod tests {
                 .write_all(&buf)
                 .unwrap();
 
-            let tc = TableCache::new("db", opt.clone(), share(Cache::new(128)), 100);
+            let tc = TableCache::new("db", opt.clone(), Arc::new(Cache::new(128)), 100);
             let tbl = tc.get_table(123).unwrap();
             // The last two entries are skipped due to the corruption above.
             assert_eq!(
@@ -4437,7 +4436,7 @@ mod tests {
             .write_all(stuff)
             .unwrap();
         let opt = options::for_test();
-        let cache = TableCache::new(name, opt.clone(), share(Cache::new(128)), 100);
+        let cache = TableCache::new(name, opt.clone(), Arc::new(Cache::new(128)), 100);
         let version = share(Version::new(Arc::new(cache), &opt));
         let compaction = Compaction::new(
             &opt,

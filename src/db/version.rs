@@ -838,7 +838,7 @@ pub mod testutil {
     use crate::table::table_builder::TableBuilder;
     use crate::util::cache::Cache;
     use crate::util::key_types::ValueType;
-    use crate::util::types::{share, FileMetaData, FileNum};
+    use crate::util::types::{FileMetaData, FileNum};
 
     use std::path::Path;
     use std::sync::atomic::AtomicUsize;
@@ -978,7 +978,7 @@ pub mod testutil {
         ];
         let t9 = write_table(env.as_ref(), f9, 1, 9);
 
-        let cache = TableCache::new("db", opts.clone(), share(Cache::new(128)), 100);
+        let cache = TableCache::new("db", opts.clone(), Arc::new(Cache::new(128)), 100);
         let mut v = Version::new(Arc::new(cache), &opts);
         v.files[Level::ZERO] = vec![t1, t2];
         v.files[Level::of(1)] = vec![t3, t4, t5];
