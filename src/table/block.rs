@@ -302,6 +302,7 @@ impl LdbIterator for BlockIter {
 
     fn reset(&mut self) {
         self.offset = 0;
+        self.current_entry_offset = 0;
         self.val_offset = 0;
         self.current_restart_ix = 0;
         self.key.clear();
@@ -311,7 +312,7 @@ impl LdbIterator for BlockIter {
         // Seek to the last restart point, then scan forward looking for the key.
         let orig_offset = self.current_entry_offset;
 
-        // At the beginning, can't go further back
+        // On the first entry, or not on any entry (reset() zeroes the offset): nothing to go back to.
         if orig_offset == 0 {
             self.reset();
             return false;
@@ -722,16 +723,32 @@ mod tests {
         block.prev();
         assert!(!block.valid());
 
-        // Verify that prev() from the last entry goes to the prev-to-last entry
-        // (essentially, that next() returning None doesn't advance anything)
-        while block.next().is_some() {}
-
-        block.prev();
-        assert!(block.valid());
+        block.seek_to_last();
+        assert!(block.prev());
         assert_eq!(
             current_key_val(&block),
             Some((b"prefix_key2".to_vec(), b"value".to_vec()))
         );
+    }
+
+    #[test]
+    fn test_block_prev_after_reset_or_exhaustion() {
+        let o = options::for_test();
+        let mut builder = BlockBuilder::new(o.clone());
+        builder.add(b"a", b"1");
+        builder.add(b"b", b"2");
+        builder.add(b"c", b"3");
+        let block = Block::new(o, builder.finish());
+        let mut it = block.iter();
+
+        while it.advance() {}
+        assert!(!it.prev());
+        assert!(!it.valid());
+
+        it.seek(b"c");
+        it.reset();
+        assert!(!it.prev());
+        assert!(!it.valid());
     }
 
     #[test]
