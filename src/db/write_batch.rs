@@ -625,7 +625,7 @@ mod tests {
     /// than the header count claims (the latter can't actually happen given
     /// insert_into_memtable's own count check).
     fn print_contents(b: &WriteBatch) -> String {
-        use crate::util::key_types::parse_internal_key;
+        use crate::util::key_types::{parse_internal_key, InternalKey};
         use crate::util::types::LdbIterator;
 
         let mt = memtable_for_test();
@@ -637,11 +637,11 @@ mod tests {
         it.seek_to_first();
         while it.valid() {
             let (ikey, val) = it.current().unwrap();
-            let (typ, seq, ukey) = parse_internal_key(&ikey);
+            let (typ, seq, ukey) = parse_internal_key(InternalKey::from_bytes(&ikey));
             match typ {
                 ValueType::TypeValue => {
                     state.push_str("Put(");
-                    state.push_str(&String::from_utf8_lossy(ukey));
+                    state.push_str(&String::from_utf8_lossy(ukey.as_bytes()));
                     state.push_str(", ");
                     state.push_str(&String::from_utf8_lossy(&val));
                     state.push(')');
@@ -649,7 +649,7 @@ mod tests {
                 }
                 ValueType::TypeDeletion => {
                     state.push_str("Delete(");
-                    state.push_str(&String::from_utf8_lossy(ukey));
+                    state.push_str(&String::from_utf8_lossy(ukey.as_bytes()));
                     state.push(')');
                     count += 1;
                 }

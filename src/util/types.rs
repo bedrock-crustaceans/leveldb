@@ -1,6 +1,7 @@
 //! A collection of fundamental and/or simple types used by other modules
 
 use crate::util::error::{err, Result, StatusCode};
+use crate::util::key_types::InternalKeyBuf;
 
 use std::num::NonZeroU64;
 use std::path::Path;
@@ -284,9 +285,8 @@ impl std::fmt::Debug for FileNum {
 pub struct NewFile {
     pub num: FileNum,
     pub size: usize,
-    // these are in InternalKey format:
-    pub smallest: Vec<u8>,
-    pub largest: Vec<u8>,
+    pub smallest: InternalKeyBuf,
+    pub largest: InternalKeyBuf,
 }
 
 /// Describes a table file of a Version.
@@ -300,9 +300,8 @@ pub struct FileMetaData {
     pub allowed_seeks: AtomicUsize,
     pub num: FileNum,
     pub size: usize,
-    // these are in InternalKey format:
-    pub smallest: Vec<u8>,
-    pub largest: Vec<u8>,
+    pub smallest: InternalKeyBuf,
+    pub largest: InternalKeyBuf,
 }
 
 impl FileMetaData {

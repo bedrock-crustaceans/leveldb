@@ -1,5 +1,5 @@
 use crate::util::error::{err, Result, StatusCode};
-use crate::util::key_types::InternalKey;
+use crate::util::key_types::{InternalKey, InternalKeyBuf};
 use crate::util::types::{FileNum, Level, NewFile, SequenceNumber};
 
 use integer_encoding::{VarInt, VarIntReader, VarIntWriter};
@@ -10,8 +10,7 @@ use std::io::Write;
 #[derive(PartialEq, Debug, Clone)]
 pub struct CompactionPointer {
     pub level: Level,
-    // This key is in InternalKey format.
-    pub key: Vec<u8>,
+    pub key: InternalKeyBuf,
 }
 
 enum EditTag {
@@ -74,12 +73,12 @@ fn read_length_prefixed(reader: &mut &[u8], field: &str) -> Result<Vec<u8>> {
 }
 
 /// Reads a length-prefixed internal key, which must at least hold its 8-byte sequence/type tag.
-fn read_internal_key(reader: &mut &[u8], field: &str) -> Result<Vec<u8>> {
+fn read_internal_key(reader: &mut &[u8], field: &str) -> Result<InternalKeyBuf> {
     let key = read_length_prefixed(reader, field)?;
     if key.len() < 8 {
         return corruption(&format!("Internal key {} too short", field));
     }
-    Ok(key)
+    Ok(InternalKeyBuf::from_vec(key))
 }
 
 impl Level {
@@ -157,10 +156,10 @@ impl VersionEdit {
         self.next_file_number = Some(num)
     }
 
-    pub fn set_compact_pointer(&mut self, level: Level, key: InternalKey) {
+    pub fn set_compact_pointer(&mut self, level: Level, key: &InternalKey) {
         self.compaction_ptrs.push(CompactionPointer {
             level,
-            key: key.to_vec(),
+            key: key.to_owned(),
         })
     }
 
@@ -201,7 +200,7 @@ impl VersionEdit {
             buf.write_varint(EditTag::CompactPointer as u32).unwrap();
             buf.write_varint(cptr.level.as_usize()).unwrap();
             buf.write_varint(cptr.key.len()).unwrap();
-            buf.write_all(cptr.key.as_ref()).unwrap();
+            buf.write_all(cptr.key.as_bytes()).unwrap();
         }
 
         for df in self.deleted.iter() {
@@ -217,9 +216,9 @@ impl VersionEdit {
             buf.write_varint(nf.1.size).unwrap();
 
             buf.write_varint(nf.1.smallest.len()).unwrap();
-            buf.write_all(nf.1.smallest.as_ref()).unwrap();
+            buf.write_all(nf.1.smallest.as_bytes()).unwrap();
             buf.write_varint(nf.1.largest.len()).unwrap();
-            buf.write_all(nf.1.largest.as_ref()).unwrap();
+            buf.write_all(nf.1.largest.as_bytes()).unwrap();
         }
 
         buf
@@ -300,7 +299,7 @@ mod tests {
 
     use crate::util::cmp::{Cmp, DefaultCmp};
     use crate::util::error::StatusCode;
-    use crate::util::key_types::LookupKey;
+    use crate::util::key_types::{InternalKey, InternalKeyBuf, LookupKey};
     use crate::util::types::{FileNum, Level, NewFile, NUM_LEVELS};
 
     use integer_encoding::VarIntWriter;
@@ -312,16 +311,25 @@ mod tests {
         ve.set_comparator_name(DefaultCmp.id());
         ve.set_log_num(FileNum::new(123));
         ve.set_next_file(FileNum::of(456));
-        ve.set_compact_pointer(Level::ZERO, &[0, 1, 2, 3, 4, 5, 6, 7]);
-        ve.set_compact_pointer(Level::of(1), &[3, 4, 5, 6, 7, 8, 9, 10]);
-        ve.set_compact_pointer(Level::of(2), &[6, 7, 8, 9, 10, 11, 12, 13]);
+        ve.set_compact_pointer(
+            Level::ZERO,
+            InternalKey::from_bytes(&[0, 1, 2, 3, 4, 5, 6, 7]),
+        );
+        ve.set_compact_pointer(
+            Level::of(1),
+            InternalKey::from_bytes(&[3, 4, 5, 6, 7, 8, 9, 10]),
+        );
+        ve.set_compact_pointer(
+            Level::of(2),
+            InternalKey::from_bytes(&[6, 7, 8, 9, 10, 11, 12, 13]),
+        );
         ve.add_file(
             Level::ZERO,
             NewFile {
                 num: FileNum::of(901),
                 size: 234,
-                smallest: vec![5, 6, 7, 8, 9, 10, 11, 12],
-                largest: vec![8, 9, 0, 1, 2, 3, 4, 5],
+                smallest: InternalKeyBuf::from_vec(vec![5, 6, 7, 8, 9, 10, 11, 12]),
+                largest: InternalKeyBuf::from_vec(vec![8, 9, 0, 1, 2, 3, 4, 5]),
             },
         );
         ve.delete_file(Level::of(1), FileNum::of(132));
@@ -338,21 +346,21 @@ mod tests {
             decoded.compaction_ptrs[0],
             CompactionPointer {
                 level: Level::ZERO,
-                key: vec![0, 1, 2, 3, 4, 5, 6, 7],
+                key: InternalKeyBuf::from_vec(vec![0, 1, 2, 3, 4, 5, 6, 7]),
             }
         );
         assert_eq!(
             decoded.compaction_ptrs[1],
             CompactionPointer {
                 level: Level::of(1),
-                key: vec![3, 4, 5, 6, 7, 8, 9, 10],
+                key: InternalKeyBuf::from_vec(vec![3, 4, 5, 6, 7, 8, 9, 10]),
             }
         );
         assert_eq!(
             decoded.compaction_ptrs[2],
             CompactionPointer {
                 level: Level::of(2),
-                key: vec![6, 7, 8, 9, 10, 11, 12, 13],
+                key: InternalKeyBuf::from_vec(vec![6, 7, 8, 9, 10, 11, 12, 13]),
             }
         );
         assert_eq!(decoded.new_files.len(), 1);
@@ -363,8 +371,8 @@ mod tests {
                 NewFile {
                     num: FileNum::of(901),
                     size: 234,
-                    smallest: vec![5, 6, 7, 8, 9, 10, 11, 12],
-                    largest: vec![8, 9, 0, 1, 2, 3, 4, 5],
+                    smallest: InternalKeyBuf::from_vec(vec![5, 6, 7, 8, 9, 10, 11, 12]),
+                    largest: InternalKeyBuf::from_vec(vec![8, 9, 0, 1, 2, 3, 4, 5]),
                 }
             )
         );
@@ -398,15 +406,12 @@ mod tests {
 
     #[test]
     fn test_cpp_port_version_edit_encode_decode() {
-        use crate::util::key_types::LookupKey;
         use crate::util::key_types::ValueType;
 
         const K_BIG: u64 = 1u64 << 50;
 
-        fn ikey(k: &str, seq: u64, vt: ValueType) -> Vec<u8> {
-            LookupKey::new_full(k.as_bytes(), seq, vt)
-                .internal_key()
-                .to_vec()
+        fn ikey(k: &str, seq: u64, vt: ValueType) -> InternalKeyBuf {
+            InternalKeyBuf::new(k, seq, vt)
         }
 
         let mut edit = VersionEdit::new();
@@ -454,8 +459,8 @@ mod tests {
             NewFile {
                 num: FileNum::of(21),
                 size: 4096,
-                smallest: LookupKey::new(b"a", 5).internal_key().to_vec(),
-                largest: LookupKey::new(b"m", 6).internal_key().to_vec(),
+                smallest: LookupKey::new(b"a", 5).internal_key().to_owned(),
+                largest: LookupKey::new(b"m", 6).internal_key().to_owned(),
             },
         );
         ve.add_file(
@@ -463,8 +468,8 @@ mod tests {
             NewFile {
                 num: FileNum::of(200),
                 size: 70000,
-                smallest: LookupKey::new(b"n", 1).internal_key().to_vec(),
-                largest: LookupKey::new(b"zz", 2).internal_key().to_vec(),
+                smallest: LookupKey::new(b"n", 1).internal_key().to_owned(),
+                largest: LookupKey::new(b"zz", 2).internal_key().to_owned(),
             },
         );
 
@@ -553,8 +558,8 @@ mod tests {
         NewFile {
             num: FileNum::of(1),
             size: 1,
-            smallest: smallest.to_vec(),
-            largest: largest.to_vec(),
+            smallest: InternalKeyBuf::from_vec(smallest.to_vec()),
+            largest: InternalKeyBuf::from_vec(largest.to_vec()),
         }
     }
 
@@ -580,10 +585,10 @@ mod tests {
 
     #[test]
     fn test_version_edit_decode_rejects_out_of_range_level() {
-        let key = LookupKey::new(b"k", 1).internal_key().to_vec();
+        let key = LookupKey::new(b"k", 1).internal_key().as_bytes().to_vec();
 
         let mut ve = VersionEdit::new();
-        ve.set_compact_pointer(Level::ZERO, &key);
+        ve.set_compact_pointer(Level::ZERO, InternalKey::from_bytes(&key));
         assert_bytes_decode_corruption(&encode_out_of_range_level(&ve));
 
         let mut ve = VersionEdit::new();
@@ -597,12 +602,12 @@ mod tests {
 
     #[test]
     fn test_version_edit_decode_rejects_short_internal_keys() {
-        let key = LookupKey::new(b"k", 1).internal_key().to_vec();
+        let key = LookupKey::new(b"k", 1).internal_key().as_bytes().to_vec();
         // Shorter than the 8-byte sequence/type tag every internal key ends with.
         let short = b"short";
 
         let mut ve = VersionEdit::new();
-        ve.set_compact_pointer(Level::ZERO, short);
+        ve.set_compact_pointer(Level::ZERO, InternalKey::from_bytes(short));
         assert_decode_corruption(&ve);
 
         let mut ve = VersionEdit::new();

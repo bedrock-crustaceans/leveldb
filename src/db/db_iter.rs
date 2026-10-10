@@ -3,7 +3,9 @@ use crate::db::snapshot::Snapshot;
 use crate::db::version::Version;
 use crate::util::cmp::Cmp;
 use crate::util::error::Result;
-use crate::util::key_types::{parse_internal_key, truncate_to_userkey, LookupKey, ValueType};
+use crate::util::key_types::{
+    parse_internal_key, InternalKey, InternalKeyBuf, LookupKey, UserKeyBuf, ValueType,
+};
 use crate::util::merging_iter::MergingIter;
 use crate::util::types::{Direction, LdbIterator, Shared};
 
@@ -56,7 +58,7 @@ pub struct DBIterator {
 
     valid: bool,
     // temporarily stored user key.
-    savedkey: Vec<u8>,
+    savedkey: UserKeyBuf,
     // buffer for reading internal keys
     keybuf: Vec<u8>,
     savedval: Vec<u8>,
@@ -81,7 +83,7 @@ impl DBIterator {
             byte_count: random_period(),
 
             valid: false,
-            savedkey: vec![],
+            savedkey: UserKeyBuf::default(),
             keybuf: vec![],
             savedval: vec![],
             valbuf: vec![],
@@ -138,7 +140,7 @@ impl DBIterator {
         self.byte_count -= len as isize;
         if self.byte_count < 0 {
             if let Some(db) = self.db.upgrade() {
-                db.record_read_sample(&self.keybuf);
+                db.record_read_sample(InternalKey::from_bytes(&self.keybuf));
             }
             while self.byte_count < 0 {
                 self.byte_count += random_period();
@@ -157,17 +159,19 @@ impl DBIterator {
                 self.savedval = val_bytes;
                 let len = self.keybuf.len() + self.savedval.len();
                 self.record_read_sample(len);
-                let (typ, seq, ukey) = parse_internal_key(&self.keybuf);
+                let (typ, seq, ukey) = parse_internal_key(InternalKey::from_bytes(&self.keybuf));
 
                 // Skip keys with a sequence number after our snapshot.
                 if seq <= self.ss.sequence() {
                     if typ == ValueType::TypeDeletion {
                         // Mark current (deleted) key to be skipped.
-                        self.savedkey.clear();
-                        self.savedkey.extend_from_slice(ukey);
+                        self.savedkey.assign(ukey);
                         skipping = true;
                     } else if typ == ValueType::TypeValue {
-                        if skipping && self.cmp.cmp(ukey, &self.savedkey) <= Ordering::Equal {
+                        if skipping
+                            && self.cmp.cmp(ukey.as_bytes(), self.savedkey.as_bytes())
+                                <= Ordering::Equal
+                        {
                             // Entry hidden, because it's smaller than the key to be skipped.
                         } else {
                             self.valid = true;
@@ -208,11 +212,11 @@ impl DBIterator {
                 self.valbuf = val_bytes;
                 let len = self.keybuf.len() + self.valbuf.len();
                 self.record_read_sample(len);
-                let (typ, seq, ukey) = parse_internal_key(&self.keybuf);
+                let (typ, seq, ukey) = parse_internal_key(InternalKey::from_bytes(&self.keybuf));
 
                 if seq > 0 && seq <= self.ss.sequence() {
                     if value_type != ValueType::TypeDeletion
-                        && self.cmp.cmp(ukey, &self.savedkey) == Ordering::Less
+                        && self.cmp.cmp(ukey.as_bytes(), self.savedkey.as_bytes()) == Ordering::Less
                     {
                         // We found a non-deleted entry for a previous key (in the previous iteration)
                         break;
@@ -222,8 +226,7 @@ impl DBIterator {
                         self.savedkey.clear();
                         self.savedval.clear();
                     } else {
-                        self.savedkey.clear();
-                        self.savedkey.extend_from_slice(ukey);
+                        self.savedkey.assign(ukey);
 
                         mem::swap(&mut self.savedval, &mut self.valbuf);
                     }
@@ -267,9 +270,8 @@ impl LdbIterator for DBIterator {
         } else {
             // Save current user key.
             if let Some((key_bytes, val_bytes)) = self.iter.current() {
-                self.savedkey = key_bytes;
+                self.savedkey = InternalKeyBuf::from_vec(key_bytes).into_user_key();
                 self.savedval = val_bytes;
-                truncate_to_userkey(&mut self.savedkey);
             } else {
                 panic!("Iterator should be valid here");
             }
@@ -286,14 +288,13 @@ impl LdbIterator for DBIterator {
         // If direction is forward, savedkey and savedval are not used.
         if self.dir == Direction::Forward {
             if let Some((key_bytes, val_bytes)) = self.iter.current() {
-                let mut key = key_bytes;
-                truncate_to_userkey(&mut key);
-                Some((key, val_bytes))
+                let key = InternalKeyBuf::from_vec(key_bytes).into_user_key();
+                Some((key.into_vec(), val_bytes))
             } else {
                 None
             }
         } else {
-            Some((self.savedkey.clone(), self.savedval.clone()))
+            Some((self.savedkey.as_bytes().to_vec(), self.savedval.clone()))
         }
     }
     fn prev(&mut self) -> bool {
@@ -307,9 +308,8 @@ impl LdbIterator for DBIterator {
             // be left in savedkey/savedval, which is why we have to go to the previous entry before
             // calling it.
             if let Some((key_bytes, val_bytes)) = self.iter.current() {
-                self.savedkey = key_bytes;
+                self.savedkey = InternalKeyBuf::from_vec(key_bytes).into_user_key();
                 self.savedval = val_bytes;
-                truncate_to_userkey(&mut self.savedkey);
             }
             loop {
                 self.iter.prev();
@@ -322,9 +322,9 @@ impl LdbIterator for DBIterator {
                 // Scan until we hit the next-smaller key.
                 if let Some((key_bytes, _val_bytes)) = self.iter.current() {
                     self.keybuf = key_bytes;
-                    truncate_to_userkey(&mut self.keybuf);
                 }
-                if self.cmp.cmp(&self.keybuf, &self.savedkey) == Ordering::Less {
+                let ukey = InternalKey::from_bytes(&self.keybuf).user_key();
+                if self.cmp.cmp(ukey.as_bytes(), self.savedkey.as_bytes()) == Ordering::Less {
                     break;
                 }
             }
@@ -339,9 +339,11 @@ impl LdbIterator for DBIterator {
         self.dir = Direction::Forward;
         self.savedkey.clear();
         self.savedval.clear();
-        self.savedkey
-            .extend_from_slice(LookupKey::new(to, self.ss.sequence()).internal_key());
-        self.iter.seek(&self.savedkey);
+        self.iter.seek(
+            LookupKey::new(to, self.ss.sequence())
+                .internal_key()
+                .as_bytes(),
+        );
         if self.iter.valid() {
             self.find_next_user_entry(
                 // skipping=

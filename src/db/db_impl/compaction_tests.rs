@@ -590,16 +590,8 @@ fn cpp_options() -> Options {
 fn compact_level(db: &DB, level: usize, begin: Option<&[u8]>, end: Option<&[u8]>) -> Result<()> {
     assert!(level + 1 < NUM_LEVELS);
     assert_ne!(db.opt.compaction_mode, CompactionMode::Background);
-    let begin = begin.map(|k| {
-        LookupKey::new(k, MAX_SEQUENCE_NUMBER)
-            .internal_key()
-            .to_vec()
-    });
-    let end = end.map(|k| {
-        LookupKey::new_full(k, 0, ValueType::TypeDeletion)
-            .internal_key()
-            .to_vec()
-    });
+    let begin = begin.map(|k| InternalKeyBuf::new(k, MAX_SEQUENCE_NUMBER, ValueType::TypeValue));
+    let end = end.map(|k| InternalKeyBuf::new(k, 0, ValueType::TypeDeletion));
     let mut result = Ok(());
     let core = db.core.lock();
     let _core = db.with_driver_lease(core, |mut core| {
@@ -625,11 +617,15 @@ fn compact_level(db: &DB, level: usize, begin: Option<&[u8]>, end: Option<&[u8]>
 /// C++ `AllEntriesFor`: every version of `user_key` in the memtable and tables, newest first.
 fn all_entries_for(db: &DB, user_key: &[u8]) -> String {
     let (mut iter, _version) = db.merge_iterators().unwrap();
-    iter.seek(LookupKey::new(user_key, MAX_SEQUENCE_NUMBER).internal_key());
+    iter.seek(
+        LookupKey::new(user_key, MAX_SEQUENCE_NUMBER)
+            .internal_key()
+            .as_bytes(),
+    );
     let mut entries = vec![];
     while let Some((ikey, value)) = iter.current() {
-        let (typ, _, ukey) = parse_internal_key(&ikey);
-        if ukey != user_key {
+        let (typ, _, ukey) = parse_internal_key(InternalKey::from_bytes(&ikey));
+        if ukey.as_bytes() != user_key {
             break;
         }
         entries.push(match typ {

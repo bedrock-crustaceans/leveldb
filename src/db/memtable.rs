@@ -1,14 +1,11 @@
 use crate::util::cmp::{Cmp, MemtableKeyCmp};
 use crate::util::key_types::{
-    build_memtable_key, parse_internal_key, parse_memtable_key, ValueType,
+    build_memtable_key, parse_internal_key, InternalKey, LookupKey, MemtableKey, UserKey, ValueType,
 };
-use crate::util::key_types::{LookupKey, UserKey};
 use crate::util::skipmap::{SkipMap, SkipMapIter};
 use crate::util::types::{current_key_val, LdbIterator, SequenceNumber};
 
 use std::sync::Arc;
-
-use integer_encoding::FixedInt;
 
 /// The outcome of looking a key up in a [`MemTable`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,28 +55,35 @@ impl MemTable {
     /// Adds an entry. Returns false, leaving the memtable unchanged, if an entry with the same
     /// key, sequence number and type is already present.
     #[must_use]
-    pub fn add(&self, seq: SequenceNumber, t: ValueType, key: UserKey<'_>, value: &[u8]) -> bool {
+    pub fn add(
+        &self,
+        seq: SequenceNumber,
+        t: ValueType,
+        key: &(impl AsRef<UserKey> + ?Sized),
+        value: &[u8],
+    ) -> bool {
         self.map
-            .insert(build_memtable_key(key, value, t, seq), Vec::new())
+            .insert(build_memtable_key(key.as_ref(), value, t, seq), Vec::new())
     }
 
     /// Looks up the newest entry for `key`'s user key at or below its sequence number.
     pub fn get(&self, key: &LookupKey) -> LookupResult {
         let mut iter = self.map.iter();
-        iter.seek(key.memtable_key());
+        iter.seek(key.memtable_key().as_bytes());
 
         if let Some((foundkey, _)) = current_key_val(&iter) {
-            let (fkeylen, fkeyoff, tag, vallen, valoff) = parse_memtable_key(&foundkey);
+            let foundkey = MemtableKey::from_bytes(&foundkey);
+            let ikey = foundkey.internal_key();
 
             // Compare user key with the USER comparator -- if equal, proceed. Byte equality is
             // wrong for custom comparators where distinct encodings compare equal.
             if self
                 .user_cmp
-                .cmp(key.user_key(), &foundkey[fkeyoff..fkeyoff + fkeylen])
+                .cmp(key.user_key().as_bytes(), ikey.user_key().as_bytes())
                 == std::cmp::Ordering::Equal
             {
-                if tag & 0xff == ValueType::TypeValue as u64 {
-                    return LookupResult::Value(foundkey[valoff..valoff + vallen].to_vec());
+                if ikey.tag().unwrap_or(0) & 0xff == ValueType::TypeValue as u64 {
+                    return LookupResult::Value(foundkey.value().to_vec());
                 } else {
                     return LookupResult::Deleted;
                 }
@@ -138,10 +142,11 @@ impl LdbIterator for MemtableIterator {
         }
 
         if let Some((key_bytes, _val_bytes)) = self.skipmapiter.current() {
-            let (keylen, keyoff, _, vallen, valoff) = parse_memtable_key(&key_bytes);
-            let internal_key = key_bytes[keyoff..keyoff + keylen + u64::required_space()].to_vec();
-            let value = key_bytes[valoff..valoff + vallen].to_vec();
-            Some((internal_key, value))
+            let mkey = MemtableKey::from_bytes(&key_bytes);
+            Some((
+                mkey.internal_key().as_bytes().to_vec(),
+                mkey.value().to_vec(),
+            ))
         } else {
             None
         }
@@ -149,9 +154,9 @@ impl LdbIterator for MemtableIterator {
     /// seek takes an InternalKey.
     fn seek(&mut self, to: &[u8]) {
         // Assemble the correct memtable key from the supplied InternalKey.
-        let (_, seq, ukey) = parse_internal_key(to);
+        let (_, seq, ukey) = parse_internal_key(InternalKey::from_bytes(to));
         self.skipmapiter
-            .seek(LookupKey::new(ukey, seq).memtable_key());
+            .seek(LookupKey::new(ukey, seq).memtable_key().as_bytes());
     }
 }
 
@@ -160,8 +165,10 @@ impl LdbIterator for MemtableIterator {
 mod tests {
     use super::*;
     use crate::options;
-    use crate::util::key_types::{parse_tag, truncate_to_userkey};
+    use crate::util::key_types::{parse_memtable_key, parse_tag, InternalKeyBuf};
+
     use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
+    use integer_encoding::FixedInt;
 
     fn get_memtable() -> MemTable {
         let mt = MemTable::new(options::for_test().cmp);
@@ -265,20 +272,32 @@ mod tests {
 
         assert!(!iter.valid());
 
-        iter.seek(LookupKey::new("abc".as_bytes(), 400).internal_key());
-        let (mut gotkey, gotval) = current_key_val(&iter).unwrap();
-        truncate_to_userkey(&mut gotkey);
+        iter.seek(
+            LookupKey::new("abc".as_bytes(), 400)
+                .internal_key()
+                .as_bytes(),
+        );
+        let (gotkey, gotval) = current_key_val(&iter).unwrap();
+        let gotkey = InternalKeyBuf::from_vec(gotkey).into_user_key().into_vec();
         assert_eq!(
             ("abc".as_bytes(), "123".as_bytes()),
             (gotkey.as_slice(), gotval.as_slice())
         );
 
-        iter.seek(LookupKey::new("xxx".as_bytes(), 400).internal_key());
+        iter.seek(
+            LookupKey::new("xxx".as_bytes(), 400)
+                .internal_key()
+                .as_bytes(),
+        );
         assert!(!iter.valid());
 
-        iter.seek(LookupKey::new("abd".as_bytes(), 400).internal_key());
-        let (mut gotkey, gotval) = current_key_val(&iter).unwrap();
-        truncate_to_userkey(&mut gotkey);
+        iter.seek(
+            LookupKey::new("abd".as_bytes(), 400)
+                .internal_key()
+                .as_bytes(),
+        );
+        let (gotkey, gotval) = current_key_val(&iter).unwrap();
+        let gotkey = InternalKeyBuf::from_vec(gotkey).into_user_key().into_vec();
         assert_eq!(
             ("abd".as_bytes(), "124".as_bytes()),
             (gotkey.as_slice(), gotval.as_slice())
@@ -352,7 +371,8 @@ mod tests {
     #[test]
     fn test_memtable_parse_key() {
         let key = vec![11, 1, 2, 3, 1, 123, 0, 0, 0, 0, 0, 0, 3, 4, 5, 6];
-        let (keylen, keyoff, tag, vallen, valoff) = parse_memtable_key(&key);
+        let (keylen, keyoff, tag, vallen, valoff) =
+            parse_memtable_key(MemtableKey::from_bytes(&key));
         assert_eq!(keylen, 3);
         assert_eq!(&key[keyoff..keyoff + keylen], vec![1, 2, 3].as_slice());
         assert_eq!(tag, (123 << 8) | 1);
@@ -467,7 +487,7 @@ mod tests {
         assert_eq!(mt.get(&LookupKey::new(b"", 4)), LookupResult::NotFound);
 
         let mut iter = mt.iter();
-        iter.seek(LookupKey::new(b"", 100).internal_key());
+        iter.seek(LookupKey::new(b"", 100).internal_key().as_bytes());
         let (ikey, _) = iter.current().unwrap();
         assert_eq!(split_internal_key(&ikey), (&b""[..], 6));
     }

@@ -1,4 +1,4 @@
-use crate::util::key_types::{self, LookupKey};
+use crate::util::key_types::{self, InternalKey, LookupKey, MemtableKey, UserKey};
 use crate::util::types;
 
 use std::cmp::Ordering;
@@ -112,13 +112,14 @@ impl Cmp for DefaultCmp {
     }
 }
 
-/// Same as memtable_key_cmp, but for InternalKeys.
+/// Orders internal keys: by user key (using the wrapped user comparator), then by descending
+/// sequence number. As a `Cmp`, it is the comparator of tables holding internal keys.
 #[derive(Clone)]
 pub struct InternalKeyCmp(pub Arc<dyn Cmp + Send + Sync>);
 
 impl Cmp for InternalKeyCmp {
     fn cmp(&self, a: &[u8], b: &[u8]) -> Ordering {
-        key_types::cmp_internal_key(self.0.as_ref(), a, b)
+        self.compare(InternalKey::from_bytes(a), InternalKey::from_bytes(b))
     }
 
     /// Not the name recorded in the MANIFEST: that is the user comparator's id (`self.0.id()`).
@@ -127,8 +128,9 @@ impl Cmp for InternalKeyCmp {
     }
 
     fn find_shortest_sep(&self, a: &[u8], b: &[u8]) -> Vec<u8> {
-        let (_, _, keya) = key_types::parse_internal_key(a);
-        let (_, _, keyb) = key_types::parse_internal_key(b);
+        let (_, _, keya) = key_types::parse_internal_key(InternalKey::from_bytes(a));
+        let (_, _, keyb) = key_types::parse_internal_key(InternalKey::from_bytes(b));
+        let (keya, keyb) = (keya.as_bytes(), keyb.as_bytes());
         let sep: Vec<u8> = self.0.find_shortest_sep(keya, keyb);
 
         // Like LevelDB, only a strictly shorter user key replaces `a`; any other result (an
@@ -137,6 +139,7 @@ impl Cmp for InternalKeyCmp {
         if sep.len() < keya.len() && self.0.cmp(keya, &sep) == Ordering::Less {
             return LookupKey::new(&sep, types::MAX_SEQUENCE_NUMBER)
                 .internal_key()
+                .as_bytes()
                 .to_vec();
         }
         a.to_vec()
@@ -148,11 +151,13 @@ impl Cmp for InternalKeyCmp {
         // find_shortest_sep's analogous guard above). Otherwise (e.g. the all-0xff case, where the
         // key can't be shortened and comes back unchanged), leave the original internal key
         // completely unchanged.
-        let (_, _, key) = key_types::parse_internal_key(a);
+        let (_, _, key) = key_types::parse_internal_key(InternalKey::from_bytes(a));
+        let key = key.as_bytes();
         let succ: Vec<u8> = self.0.find_short_succ(key);
         if succ.len() < key.len() && self.0.cmp(key, &succ) == Ordering::Less {
             return LookupKey::new(&succ, types::MAX_SEQUENCE_NUMBER)
                 .internal_key()
+                .as_bytes()
                 .to_vec();
         }
         a.to_vec()
@@ -160,9 +165,14 @@ impl Cmp for InternalKeyCmp {
 }
 
 impl InternalKeyCmp {
-    /// cmp_inner compares a and b using the underlying comparator (the "user comparator").
-    pub fn cmp_inner(&self, a: &[u8], b: &[u8]) -> Ordering {
-        self.0.cmp(a, b)
+    /// Compares two internal keys.
+    pub fn compare(&self, a: &InternalKey, b: &InternalKey) -> Ordering {
+        key_types::cmp_internal_key(self.0.as_ref(), a, b)
+    }
+
+    /// Compares two user keys with the wrapped user comparator.
+    pub fn user_compare(&self, a: &UserKey, b: &UserKey) -> Ordering {
+        self.0.cmp(a.as_bytes(), b.as_bytes())
     }
 }
 
@@ -174,9 +184,16 @@ impl InternalKeyCmp {
 #[derive(Clone)]
 pub struct MemtableKeyCmp(pub Arc<dyn Cmp + Send + Sync>);
 
+impl MemtableKeyCmp {
+    /// Compares two memtable keys.
+    pub fn compare(&self, a: &MemtableKey, b: &MemtableKey) -> Ordering {
+        key_types::cmp_memtable_key(self.0.as_ref(), a, b)
+    }
+}
+
 impl Cmp for MemtableKeyCmp {
     fn cmp(&self, a: &[u8], b: &[u8]) -> Ordering {
-        key_types::cmp_memtable_key(self.0.as_ref(), a, b)
+        self.compare(MemtableKey::from_bytes(a), MemtableKey::from_bytes(b))
     }
 
     fn id(&self) -> &'static str {
@@ -263,7 +280,12 @@ mod tests {
     #[test]
     fn test_cmp_internalkeycmp_shortest_sep() {
         let cmp = InternalKeyCmp(Arc::new(DefaultCmp));
-        let ikey = |k: &str, seq| LookupKey::new(k.as_bytes(), seq).internal_key().to_vec();
+        let ikey = |k: &str, seq| {
+            LookupKey::new(k.as_bytes(), seq)
+                .internal_key()
+                .as_bytes()
+                .to_vec()
+        };
 
         // A strictly shorter user key replaces the start key and sorts before every entry for
         // that user key.
@@ -298,9 +320,18 @@ mod tests {
     fn test_cmp_internalkeycmp() {
         let cmp = InternalKeyCmp(Arc::new(DefaultCmp));
         // a < b < c
-        let a = LookupKey::new("abc".as_bytes(), 2).internal_key().to_vec();
-        let b = LookupKey::new("abc".as_bytes(), 1).internal_key().to_vec();
-        let c = LookupKey::new("abd".as_bytes(), 3).internal_key().to_vec();
+        let a = LookupKey::new("abc".as_bytes(), 2)
+            .internal_key()
+            .as_bytes()
+            .to_vec();
+        let b = LookupKey::new("abc".as_bytes(), 1)
+            .internal_key()
+            .as_bytes()
+            .to_vec();
+        let c = LookupKey::new("abd".as_bytes(), 3)
+            .internal_key()
+            .as_bytes()
+            .to_vec();
         let d = "xyy".as_bytes();
         let e = "xyz".as_bytes();
 
@@ -308,13 +339,16 @@ mod tests {
         assert_eq!(Ordering::Equal, cmp.cmp(&a, &a));
         assert_eq!(Ordering::Greater, cmp.cmp(&b, &a));
         assert_eq!(Ordering::Less, cmp.cmp(&a, &c));
-        assert_eq!(Ordering::Less, cmp.cmp_inner(d, e));
-        assert_eq!(Ordering::Greater, cmp.cmp_inner(e, d));
+        assert_eq!(
+            Ordering::Less,
+            cmp.user_compare(UserKey::from_bytes(d), UserKey::from_bytes(e))
+        );
+        assert_eq!(
+            Ordering::Greater,
+            cmp.user_compare(UserKey::from_bytes(e), UserKey::from_bytes(d))
+        );
     }
 
-    // Internal keys here are plain byte slices built via LookupKey rather than a
-    // dedicated InternalKey type, so a key/seq/type triple is constructed via
-    // LookupKey::new_full(...).internal_key().
     #[test]
     fn test_cpp_port_internal_key_short_separator() {
         use crate::util::key_types::ValueType;
@@ -322,6 +356,7 @@ mod tests {
         fn ikey(key: &str, seq: u64, vt: ValueType) -> Vec<u8> {
             LookupKey::new_full(key.as_bytes(), seq, vt)
                 .internal_key()
+                .as_bytes()
                 .to_vec()
         }
 
@@ -403,6 +438,7 @@ mod tests {
         fn ikey(key: &str, seq: u64, vt: ValueType) -> Vec<u8> {
             LookupKey::new_full(key.as_bytes(), seq, vt)
                 .internal_key()
+                .as_bytes()
                 .to_vec()
         }
 
@@ -416,14 +452,10 @@ mod tests {
         // `&str`-based `ikey` helper.
         let ff_ff = LookupKey::new_full(&[0xffu8, 0xff], 100, ValueType::TypeValue)
             .internal_key()
+            .as_bytes()
             .to_vec();
         assert_eq!(ff_ff, cmp.find_short_succ(&ff_ff));
     }
-
-    // Internal keys are plain byte slices/Vec<u8> built via LookupKey and
-    // manipulated with free functions (parse_internal_key, cmp_internal_key)
-    // rather than a dedicated struct with a debug-string method, so there is
-    // nothing to test here beyond what the other cases already cover.
 
     // Encode/decode round-tripping is covered in key_types.rs
     // (memtable_key_roundtrip proptest for encode/decode across many seq values

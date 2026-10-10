@@ -26,7 +26,9 @@ use crate::table::table_builder::TableBuilder;
 use crate::table::table_reader::{BlockCache, Table};
 use crate::util::cmp::{Cmp, InternalKeyCmp};
 use crate::util::error::{err, Result, Status, StatusCode};
-use crate::util::key_types::{parse_internal_key, InternalKey, LookupKey, ValueType};
+use crate::util::key_types::{
+    parse_internal_key, InternalKey, InternalKeyBuf, LookupKey, UserKey, ValueType,
+};
 use crate::util::merging_iter::MergingIter;
 use crate::util::types::{
     parse_file_name, share, FileNum, LdbIterator, Level, NewFile, ParsedName, PerLevel,
@@ -207,8 +209,8 @@ struct ManualCompaction {
     id: u64,
     last_level: Level,
     /// Start of the requested range; every level pass restarts from here.
-    range_begin: Option<Vec<u8>>,
-    end: Option<Vec<u8>>,
+    range_begin: Option<InternalKeyBuf>,
+    end: Option<InternalKeyBuf>,
     progress: ManualProgress,
 }
 
@@ -225,7 +227,7 @@ enum ManualProgress {
 enum ManualResume {
     FromRangeStart,
     /// At the largest key of the piece compacted last.
-    After(Vec<u8>),
+    After(InternalKeyBuf),
 }
 
 impl ManualCompaction {
@@ -233,8 +235,8 @@ impl ManualCompaction {
         id: u64,
         first_level: Level,
         last_level: Level,
-        range_begin: Option<Vec<u8>>,
-        end: Option<Vec<u8>>,
+        range_begin: Option<InternalKeyBuf>,
+        end: Option<InternalKeyBuf>,
     ) -> ManualCompaction {
         ManualCompaction {
             id,
@@ -253,12 +255,12 @@ impl ManualCompaction {
     }
 
     /// The level and start key of the next piece, or `None` once every level is done.
-    fn next_piece(&self) -> Option<(Level, Option<&[u8]>)> {
+    fn next_piece(&self) -> Option<(Level, Option<&InternalKey>)> {
         match &self.progress {
             ManualProgress::Level { level, resume } => {
                 let begin = match resume {
                     ManualResume::FromRangeStart => self.range_begin.as_deref(),
-                    ManualResume::After(key) => Some(key.as_slice()),
+                    ManualResume::After(key) => Some(&**key),
                 };
                 Some((*level, begin))
             }
@@ -1670,7 +1672,7 @@ impl DBInner {
     /// record_read_sample charges a read sample for `k` and, if that marks a seek-compaction
     /// candidate, schedules a background compaction. In Inline/Manual mode the candidate is left
     /// marked for the next foreground compaction driver.
-    pub(crate) fn record_read_sample(&self, k: InternalKey<'_>) {
+    pub(crate) fn record_read_sample(&self, k: &InternalKey) {
         let current = self.current();
         let candidate = current.read().sample_read(k);
         if let Some((file, level)) = candidate {
@@ -2250,7 +2252,11 @@ impl DBInner {
             let v = self.vset.read().current();
             let v = v.read();
             for (above, l) in Level::all().zip(Level::all().skip(1)) {
-                if v.overlap_in_level(l, from, to) {
+                if v.overlap_in_level(
+                    l,
+                    from.map(UserKey::from_bytes),
+                    to.map(UserKey::from_bytes),
+                ) {
                     last_level = above;
                 }
             }
@@ -2263,16 +2269,8 @@ impl DBInner {
         // in a consistent order.
         self.force_memtable_compaction()?;
 
-        let ifrom = from.map(|k| {
-            LookupKey::new(k, MAX_SEQUENCE_NUMBER)
-                .internal_key()
-                .to_vec()
-        });
-        let iend = to.map(|k| {
-            LookupKey::new_full(k, 0, ValueType::TypeDeletion)
-                .internal_key()
-                .to_vec()
-        });
+        let ifrom = from.map(|k| InternalKeyBuf::new(k, MAX_SEQUENCE_NUMBER, ValueType::TypeValue));
+        let iend = to.map(|k| InternalKeyBuf::new(k, 0, ValueType::TypeDeletion));
 
         if self.opt.compaction_mode != CompactionMode::Background {
             // Inline/Manual: drive the manual compaction on this thread. Take the driver lease
@@ -2566,10 +2564,8 @@ impl DBInner {
         };
 
         let level = base.map_or(Level::ZERO, |b| {
-            b.read().pick_memtable_output_level(
-                parse_internal_key(&fmd.smallest).2,
-                parse_internal_key(&fmd.largest).2,
-            )
+            b.read()
+                .pick_memtable_output_level(fmd.smallest.user_key(), fmd.largest.user_key())
         });
 
         ve.add_file(level, fmd);
@@ -2671,18 +2667,15 @@ impl DBInner {
                 drop(core);
             }
             let (key_bytes, val_bytes) = input.current().expect("Iterator should be valid here");
+            let key = InternalKey::from_bytes(&key_bytes);
 
-            if cs
-                .output_cursor
-                .should_stop_before(&cs.compaction, &key_bytes)
-                && cs.open.is_some()
-            {
+            if cs.output_cursor.should_stop_before(&cs.compaction, key) && cs.open.is_some() {
                 self.finish_compaction_output(cs)?;
             }
-            let (ktyp, seq, ukey) = parse_internal_key(&key_bytes);
+            let (ktyp, seq, ukey) = parse_internal_key(key);
             if seq == 0 {
                 // Parsing failed.
-                log!(self.opt.log, "Encountered seq=0 in key: {:?}", &key_bytes);
+                log!(self.opt.log, "Encountered seq=0 in key: {:?}", key);
                 *last_seq_for_key = MAX_SEQUENCE_NUMBER;
                 *have_ukey = false;
                 current_ukey.clear();
@@ -2690,10 +2683,10 @@ impl DBInner {
                 continue;
             }
 
-            if !*have_ukey || self.opt.cmp.cmp(ukey, current_ukey) != Ordering::Equal {
+            if !*have_ukey || self.opt.cmp.cmp(ukey.as_bytes(), current_ukey) != Ordering::Equal {
                 // First occurrence of this key.
                 current_ukey.clear();
-                current_ukey.extend_from_slice(ukey);
+                current_ukey.extend_from_slice(ukey.as_bytes());
                 *have_ukey = true;
                 *last_seq_for_key = MAX_SEQUENCE_NUMBER;
             }
@@ -2737,18 +2730,15 @@ impl DBInner {
                     meta: NewFile {
                         num: fnum,
                         size: 0,
-                        smallest: vec![],
-                        largest: vec![],
+                        smallest: key.to_owned(),
+                        largest: key.to_owned(),
                     },
                     builder: TableBuilder::new(Options::clone(&self.opt), BufWriter::new(f)),
                 });
             }
             let out = cs.open.as_mut().expect("an output table is open");
-            if out.builder.entries() == 0 {
-                out.meta.smallest.clone_from(&key_bytes);
-            }
-            out.meta.largest.clone_from(&key_bytes);
-            out.builder.add(&key_bytes, &val_bytes)?;
+            out.meta.largest.assign(key);
+            out.builder.add(key.as_bytes(), &val_bytes)?;
             // NOTE: Adjust max file size based on level.
             if out.builder.size_estimate() > self.opt.max_file_size {
                 self.finish_compaction_output(cs)?;
@@ -2982,8 +2972,8 @@ pub fn build_table<I: LdbIterator, P: AsRef<Path>>(
         Some(key) => Ok(Some(NewFile {
             num,
             size: opt.env.size_of(Path::new(&filename))?,
-            smallest: key,
-            largest: kbuf,
+            smallest: InternalKeyBuf::from_vec(key),
+            largest: InternalKeyBuf::from_vec(kbuf),
         })),
     }
 }
@@ -3337,12 +3327,13 @@ fn scan_table(
     let mut iter = tbl.salvage_iter();
 
     let mut entries: usize = 0;
-    let mut smallest: Option<Vec<u8>> = None;
-    let mut largest: Option<Vec<u8>> = None;
+    let mut smallest: Option<InternalKeyBuf> = None;
+    let mut largest: Option<InternalKeyBuf> = None;
     let mut max_sequence: SequenceNumber = 0;
 
     while iter.advance() {
         if let Some((key, _val)) = iter.current() {
+            let key = InternalKeyBuf::from_vec(key);
             let (_, seq, _) = parse_internal_key(&key);
 
             entries += 1;
@@ -4026,8 +4017,8 @@ mod tests {
             .unwrap();
         let path = &Path::new("db").join("000123.ldb");
 
-        assert_eq!(LookupKey::new(b"aabc", 6).internal_key(), &f.smallest);
-        assert_eq!(LookupKey::new(b"test123", 7).internal_key(), &f.largest);
+        assert_eq!(LookupKey::new(b"aabc", 6).internal_key(), &*f.smallest);
+        assert_eq!(LookupKey::new(b"test123", 7).internal_key(), &*f.largest);
         assert_eq!(383, f.size);
         assert_eq!(123, f.num.get());
         assert!(opt.env.exists(path).unwrap());

@@ -4,7 +4,7 @@ use crate::table::table_reader::TableIterator;
 use crate::util::cmp::{Cmp, InternalKeyCmp};
 use crate::util::error::{Result, Status};
 use crate::util::key_types::{
-    debug_internal_key, parse_internal_key, InternalKey, LookupKey, UserKey, ValueType,
+    debug_internal_key, parse_internal_key, InternalKey, LookupKey, UserKey, UserKeyBuf, ValueType,
 };
 use crate::util::types::{
     FileMetaData, FileNum, LdbIterator, Level, PerLevel, MAX_SEQUENCE_NUMBER,
@@ -39,7 +39,7 @@ pub struct Version {
 }
 
 /// A user-key range whose `None` bounds are unbounded.
-type UserRange = (Option<Vec<u8>>, Option<Vec<u8>>);
+type UserRange = (Option<UserKeyBuf>, Option<UserKeyBuf>);
 
 /// An overlapping_inputs search result: either a widened range to search again, or the
 /// overlapping files.
@@ -68,14 +68,14 @@ impl Version {
     /// get returns the value for the specified key using the persistent tables contained in this
     /// Version; see `TableLookup::get`.
     #[cfg(test)]
-    pub fn get(&self, key: InternalKey<'_>) -> Result<(Option<Vec<u8>>, GetStats)> {
+    pub fn get(&self, key: &InternalKey) -> Result<(Option<Vec<u8>>, GetStats)> {
         self.lookup(key).get(key)
     }
 
     /// lookup captures the tables that may hold `key`, so that they can be searched without
     /// borrowing (or locking) this Version. The caller must keep the Version alive until the
     /// search is done, or its files may be deleted as obsolete.
-    pub fn lookup(&self, key: InternalKey<'_>) -> TableLookup {
+    pub fn lookup(&self, key: &InternalKey) -> TableLookup {
         TableLookup {
             levels: self.get_overlapping(key),
             table_cache: self.table_cache.clone(),
@@ -84,20 +84,18 @@ impl Version {
     }
 
     /// get_overlapping returns the files overlapping key in each level.
-    fn get_overlapping(&self, key: InternalKey<'_>) -> PerLevel<Vec<FileMetaHandle>> {
+    fn get_overlapping(&self, key: &InternalKey) -> PerLevel<Vec<FileMetaHandle>> {
         let mut levels: PerLevel<Vec<FileMetaHandle>> = Default::default();
         let ikey = key;
-        let ukey = parse_internal_key(key).2;
+        let ukey = key.user_key();
+        let icmp = InternalKeyCmp(self.user_cmp.clone());
 
         let files = &self.files[Level::ZERO];
         levels[Level::ZERO].reserve(files.len());
         for f in files {
-            let (fsmallest, flargest) = (
-                parse_internal_key(&f.smallest).2,
-                parse_internal_key(&f.largest).2,
-            );
-            if self.user_cmp.cmp(ukey, fsmallest) >= Ordering::Equal
-                && self.user_cmp.cmp(ukey, flargest) <= Ordering::Equal
+            let (fsmallest, flargest) = (f.smallest.user_key(), f.largest.user_key());
+            if icmp.user_compare(ukey, fsmallest) >= Ordering::Equal
+                && icmp.user_compare(ukey, flargest) <= Ordering::Equal
             {
                 levels[Level::ZERO].push(f.clone());
             }
@@ -105,12 +103,11 @@ impl Version {
         // Sort by newest first.
         levels[Level::ZERO].sort_by_key(|f| std::cmp::Reverse(f.num));
 
-        let icmp = InternalKeyCmp(self.user_cmp.clone());
         Level::all().skip(1).for_each(|level| {
             let files = &self.files[level];
             if let Some(ix) = find_file(&icmp, files, ikey) {
-                let fsmallest = parse_internal_key(&files[ix].smallest).2;
-                if self.user_cmp.cmp(ukey, fsmallest) >= Ordering::Equal {
+                let fsmallest = files[ix].smallest.user_key();
+                if icmp.user_compare(ukey, fsmallest) >= Ordering::Equal {
                     levels[level].push(files[ix].clone());
                 }
             }
@@ -158,7 +155,12 @@ impl Version {
         acc
     }
 
-    pub fn pick_memtable_output_level(&self, min: UserKey<'_>, max: UserKey<'_>) -> Level {
+    pub fn pick_memtable_output_level(
+        &self,
+        min: &(impl AsRef<UserKey> + ?Sized),
+        max: &(impl AsRef<UserKey> + ?Sized),
+    ) -> Level {
+        let (min, max) = (min.as_ref(), max.as_ref());
         let mut level = Level::ZERO;
         if !self.overlap_in_level(level, Some(min), Some(max)) {
             // Go to next level as long as there is no overlap in that level and a limited overlap
@@ -194,7 +196,7 @@ impl Version {
     /// record_read_sample returns true if there is a new file to be compacted. It is the `&mut self`
     /// convenience form of `sample_read` + `note_seek_compaction`.
     #[cfg(test)]
-    pub fn record_read_sample(&mut self, key: InternalKey<'_>) -> bool {
+    pub fn record_read_sample(&mut self, key: &InternalKey) -> bool {
         match self.sample_read(key) {
             Some((file, level)) => self.note_seek_compaction(file, level),
             None => false,
@@ -204,7 +206,7 @@ impl Version {
     /// sample_read charges a seek to the first file overlapping `key` if more than one file
     /// overlaps it, and returns that file and its level once its seek budget is exhausted. The
     /// charge is atomic, so this needs only a read lock on the Version.
-    pub fn sample_read(&self, key: InternalKey<'_>) -> Option<(FileMetaHandle, Level)> {
+    pub fn sample_read(&self, key: &InternalKey) -> Option<(FileMetaHandle, Level)> {
         let mut contained_in = 0;
         let mut first_file = None;
         for (level, files) in self.get_overlapping(key).iter_levels() {
@@ -273,8 +275,8 @@ impl Version {
     pub fn overlap_in_level<'a>(
         &self,
         level: Level,
-        smallest: Option<UserKey<'a>>,
-        largest: Option<UserKey<'a>>,
+        smallest: Option<&'a UserKey>,
+        largest: Option<&'a UserKey>,
     ) -> bool {
         // Level-0 files may overlap each other and are not sorted by key, so EVERY file must be
         // checked; the binary-search variant is only valid for the disjoint, sorted levels > 0.
@@ -303,12 +305,12 @@ impl Version {
     pub fn overlapping_inputs(
         &self,
         level: Level,
-        begin: Option<InternalKey<'_>>,
-        end: Option<InternalKey<'_>>,
+        begin: Option<&InternalKey>,
+        end: Option<&InternalKey>,
     ) -> Vec<FileMetaHandle> {
         let (mut ubegin, mut uend) = (
-            begin.map(|k| parse_internal_key(k).2.to_vec()),
-            end.map(|k| parse_internal_key(k).2.to_vec()),
+            begin.map(|k| k.user_key().to_owned()),
+            end.map(|k| k.user_key().to_owned()),
         );
 
         loop {
@@ -327,22 +329,19 @@ impl Version {
         fn do_search(
             myself: &Version,
             level: Level,
-            ubegin: Option<Vec<u8>>,
-            uend: Option<Vec<u8>>,
+            ubegin: Option<UserKeyBuf>,
+            uend: Option<UserKeyBuf>,
         ) -> DoSearchResult {
             let mut inputs = vec![];
             for f in myself.files[level].iter() {
-                let (fsmallest, flargest) = (
-                    parse_internal_key(&f.smallest).2,
-                    parse_internal_key(&f.largest).2,
-                );
+                let (fsmallest, flargest) = (f.smallest.user_key(), f.largest.user_key());
                 // Skip files that are not overlapping.
-                let block_before_current = ubegin
-                    .as_ref()
-                    .is_some_and(|b| myself.user_cmp.cmp(flargest, b) == Ordering::Less);
-                let block_after_current = uend
-                    .as_ref()
-                    .is_some_and(|e| myself.user_cmp.cmp(fsmallest, e) == Ordering::Greater);
+                let block_before_current = ubegin.as_ref().is_some_and(|b| {
+                    myself.user_cmp.cmp(flargest.as_bytes(), b.as_bytes()) == Ordering::Less
+                });
+                let block_after_current = uend.as_ref().is_some_and(|e| {
+                    myself.user_cmp.cmp(fsmallest.as_bytes(), e.as_bytes()) == Ordering::Greater
+                });
                 let is_overlapping = !(block_before_current || block_after_current);
                 if is_overlapping {
                     inputs.push(f.clone());
@@ -350,16 +349,22 @@ impl Version {
                     // before ubegin or ends after uend, and expand the range, if so. Then, restart
                     // the search.
                     if level == Level::ZERO {
-                        if ubegin
-                            .as_ref()
-                            .is_some_and(|b| myself.user_cmp.cmp(fsmallest, b) == Ordering::Less)
-                        {
-                            return DoSearchResult(Some((Some(fsmallest.to_vec()), uend)), inputs);
-                        } else if uend
-                            .as_ref()
-                            .is_some_and(|e| myself.user_cmp.cmp(flargest, e) == Ordering::Greater)
-                        {
-                            return DoSearchResult(Some((ubegin, Some(flargest.to_vec()))), inputs);
+                        if ubegin.as_ref().is_some_and(|b| {
+                            myself.user_cmp.cmp(fsmallest.as_bytes(), b.as_bytes())
+                                == Ordering::Less
+                        }) {
+                            return DoSearchResult(
+                                Some((Some(fsmallest.to_owned()), uend)),
+                                inputs,
+                            );
+                        } else if uend.as_ref().is_some_and(|e| {
+                            myself.user_cmp.cmp(flargest.as_bytes(), e.as_bytes())
+                                == Ordering::Greater
+                        }) {
+                            return DoSearchResult(
+                                Some((ubegin, Some(flargest.to_owned()))),
+                                inputs,
+                            );
                         }
                     }
                 } else {
@@ -411,7 +416,7 @@ impl VersionTables {
     /// approximate_offset returns the approximate byte offset of `key` in the captured tables, as
     /// if they were laid end to end, level by level. Tables that `key` falls inside are opened to
     /// look up its offset.
-    pub fn approximate_offset(&self, key: InternalKey<'_>) -> usize {
+    pub fn approximate_offset(&self, key: &InternalKey) -> usize {
         let cmp = InternalKeyCmp(self.user_cmp.clone());
         let mut offset = 0;
         for (level, files) in self.files.iter_levels() {
@@ -421,15 +426,15 @@ impl VersionTables {
                 // the 8-byte tag as ordinary key bytes: for a range limit at the file's largest
                 // user key the MAX_SEQUENCE lookup tag compares *greater* bytewise, so the whole
                 // file size would be added instead of the in-table offset of that key's block.
-                if cmp.cmp(&f.largest, key) <= Ordering::Equal {
+                if cmp.compare(&f.largest, key) <= Ordering::Equal {
                     offset += f.size;
-                } else if cmp.cmp(&f.smallest, key) == Ordering::Greater {
+                } else if cmp.compare(&f.smallest, key) == Ordering::Greater {
                     if level > Level::ZERO {
                         break;
                     }
                 } else {
                     if let Ok(tbl) = self.table_cache.get_table(f.num) {
-                        offset += tbl.approx_offset_of(key);
+                        offset += tbl.approx_offset_of(key.as_bytes());
                     }
                 }
             }
@@ -475,9 +480,9 @@ impl TableLookup {
     /// The returned GetStats records the first file that was read if at least two files were
     /// consulted, whether the key was found, deleted or missing. DBImpl::do_get charges that file
     /// a seek, which is what drives seek-compaction.
-    pub fn get(&self, key: InternalKey<'_>) -> Result<(Option<Vec<u8>>, GetStats)> {
+    pub fn get(&self, key: &InternalKey) -> Result<(Option<Vec<u8>>, GetStats)> {
         let ikey = key;
-        let ukey = parse_internal_key(ikey).2;
+        let ukey = ikey.user_key();
 
         let mut stats = GetStats { file: None };
         let mut first_file: Option<(FileMetaHandle, Level)> = None;
@@ -499,23 +504,25 @@ impl TableLookup {
                 // A read error (corrupt block, checksum mismatch, failed decompression) must
                 // propagate; only a genuine miss (`Ok(None)`) continues the search, otherwise
                 // undecodable data would masquerade as an absent key.
-                let found = self.table_cache.get_table(f_num)?.get_with(ikey, |k, v| {
-                    // No need to check the sequence number; get_with() will not return an entry
-                    // with a higher sequence number than the one in the supplied key.
-                    let (typ, _, foundkey) = parse_internal_key(k);
-                    if typ == ValueType::TypeValue
-                        && self.user_cmp.cmp(foundkey, ukey) == Ordering::Equal
-                    {
-                        Some(Some(v.to_vec()))
-                    } else if typ == ValueType::TypeDeletion
-                        && self.user_cmp.cmp(foundkey, ukey) == Ordering::Equal
-                    {
-                        // The key itself has been deleted; stop looking.
-                        Some(None)
-                    } else {
-                        None
-                    }
-                })?;
+                let found =
+                    self.table_cache
+                        .get_table(f_num)?
+                        .get_with(ikey.as_bytes(), |k, v| {
+                            // No need to check the sequence number; get_with() will not return an entry
+                            // with a higher sequence number than the one in the supplied key.
+                            let (typ, _, foundkey) = parse_internal_key(InternalKey::from_bytes(k));
+                            let same_user_key =
+                                self.user_cmp.cmp(foundkey.as_bytes(), ukey.as_bytes())
+                                    == Ordering::Equal;
+                            if typ == ValueType::TypeValue && same_user_key {
+                                Some(Some(v.to_vec()))
+                            } else if typ == ValueType::TypeDeletion && same_user_key {
+                                // The key itself has been deleted; stop looking.
+                                Some(None)
+                            } else {
+                                None
+                            }
+                        })?;
                 if let Some(value) = found {
                     return Ok((value, stats));
                 }
@@ -684,7 +691,7 @@ impl LdbIterator for VersionIter {
         if self.err.is_some() {
             return;
         }
-        let Some(ix) = find_file(&self.cmp, &self.files, key) else {
+        let Some(ix) = find_file(&self.cmp, &self.files, InternalKey::from_bytes(key)) else {
             self.reset();
             return;
         };
@@ -761,30 +768,24 @@ pub fn total_size<'a, I: Iterator<Item = &'a FileMetaHandle>>(files: I) -> usize
 
 /// key_is_after_file returns true if the given user key is larger than the largest key in f. An
 /// unbounded (`None`) key is never after a file.
-fn key_is_after_file(cmp: &InternalKeyCmp, key: Option<UserKey<'_>>, f: &FileMetaHandle) -> bool {
-    let ulargest = parse_internal_key(&f.largest).2;
-    key.is_some_and(|k| cmp.cmp_inner(k, ulargest) == Ordering::Greater)
+fn key_is_after_file(cmp: &InternalKeyCmp, key: Option<&UserKey>, f: &FileMetaHandle) -> bool {
+    key.is_some_and(|k| cmp.user_compare(k, f.largest.user_key()) == Ordering::Greater)
 }
 
 /// key_is_before_file returns true if the given user key is smaller than the smallest key in f. An
 /// unbounded (`None`) key is never before a file.
-fn key_is_before_file(cmp: &InternalKeyCmp, key: Option<UserKey<'_>>, f: &FileMetaHandle) -> bool {
-    let usmallest = parse_internal_key(&f.smallest).2;
-    key.is_some_and(|k| cmp.cmp_inner(k, usmallest) == Ordering::Less)
+fn key_is_before_file(cmp: &InternalKeyCmp, key: Option<&UserKey>, f: &FileMetaHandle) -> bool {
+    key.is_some_and(|k| cmp.user_compare(k, f.smallest.user_key()) == Ordering::Less)
 }
 
 /// find_file returns the index of the file in files that potentially contains the internal key
 /// key. files must not overlap and be ordered ascendingly. If no file can contain the key, None is
 /// returned.
-fn find_file(
-    cmp: &InternalKeyCmp,
-    files: &[FileMetaHandle],
-    key: InternalKey<'_>,
-) -> Option<usize> {
+fn find_file(cmp: &InternalKeyCmp, files: &[FileMetaHandle], key: &InternalKey) -> Option<usize> {
     let (mut left, mut right) = (0, files.len());
     while left < right {
         let mid = (left + right) / 2;
-        if cmp.cmp(&files[mid].largest, key) == Ordering::Less {
+        if cmp.compare(&files[mid].largest, key) == Ordering::Less {
             left = mid + 1;
         } else {
             right = mid;
@@ -802,8 +803,8 @@ fn find_file(
 fn some_file_overlaps_range_disjoint(
     cmp: &InternalKeyCmp,
     files: &[FileMetaHandle],
-    smallest: Option<UserKey<'_>>,
-    largest: Option<UserKey<'_>>,
+    smallest: Option<&UserKey>,
+    largest: Option<&UserKey>,
 ) -> bool {
     let ix = match smallest {
         Some(smallest) => {
@@ -820,8 +821,8 @@ fn some_file_overlaps_range_disjoint(
 fn some_file_overlaps_range(
     cmp: &InternalKeyCmp,
     files: &[FileMetaHandle],
-    smallest: Option<UserKey<'_>>,
-    largest: Option<UserKey<'_>>,
+    smallest: Option<&UserKey>,
+    largest: Option<&UserKey>,
 ) -> bool {
     for f in files {
         if !(key_is_after_file(cmp, smallest, f) || key_is_before_file(cmp, largest, f)) {
@@ -866,8 +867,10 @@ pub mod testutil {
             allowed_seeks: AtomicUsize::new(10),
             size: 163840,
             num: FileNum::of(num),
-            smallest: LookupKey::new(smallest, smallestix).internal_key().to_vec(),
-            largest: LookupKey::new(largest, largestix).internal_key().to_vec(),
+            smallest: LookupKey::new(smallest, smallestix)
+                .internal_key()
+                .to_owned(),
+            largest: LookupKey::new(largest, largestix).internal_key().to_owned(),
         }
     }
 
@@ -887,7 +890,10 @@ pub mod testutil {
             .iter()
             .map(|&(k, _, typ)| {
                 seq += 1;
-                LookupKey::new_full(k, seq - 1, typ).internal_key().to_vec()
+                LookupKey::new_full(k, seq - 1, typ)
+                    .internal_key()
+                    .as_bytes()
+                    .to_vec()
             })
             .collect();
 
@@ -1004,6 +1010,7 @@ mod tests {
     use crate::options;
     use crate::util::cmp::DefaultCmp;
     use crate::util::error::{Result, StatusCode};
+    use crate::util::key_types::InternalKeyBuf;
     use crate::util::merging_iter::MergingIter;
     use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
 
@@ -1021,7 +1028,7 @@ mod tests {
 
     fn user_keys(iter: &mut VersionIter) -> Vec<Vec<u8>> {
         LdbIteratorIter::wrap(iter)
-            .map(|(k, _)| parse_internal_key(&k).2.to_vec())
+            .map(|(k, _)| InternalKeyBuf::from_vec(k).into_user_key().into_vec())
             .collect()
     }
 
@@ -1043,7 +1050,11 @@ mod tests {
         assert!(iter.status().is_err());
 
         let mut iter = v.new_concat_iter(Level::of(1));
-        iter.seek(LookupKey::new(b"dab", MAX_SEQUENCE_NUMBER).internal_key());
+        iter.seek(
+            LookupKey::new(b"dab", MAX_SEQUENCE_NUMBER)
+                .internal_key()
+                .as_bytes(),
+        );
         assert!(!iter.valid());
         assert!(iter.status().is_err());
 
@@ -1109,10 +1120,13 @@ mod tests {
         // Check that all elements are in order.
         let init = LookupKey::new(b"000", MAX_SEQUENCE_NUMBER);
         let cmp = InternalKeyCmp(Arc::new(DefaultCmp));
-        LdbIteratorIter::wrap(&mut miter).fold(init.internal_key().to_vec(), |b, (k, _)| {
-            assert!(cmp.cmp(&b, &k) == Ordering::Less);
-            k
-        });
+        LdbIteratorIter::wrap(&mut miter).fold(
+            init.internal_key().as_bytes().to_vec(),
+            |b, (k, _)| {
+                assert!(cmp.cmp(&b, &k) == Ordering::Less);
+                k
+            },
+        );
     }
 
     #[test]
@@ -1246,9 +1260,13 @@ mod tests {
             (2, ("gac".as_bytes(), "gaz".as_bytes()), true),
         ] {
             if want {
-                assert!(v.overlap_in_level(Level::of(level), Some(k1), Some(k2)));
+                assert!(v.overlap_in_level(Level::of(level), Some(k1.as_ref()), Some(k2.as_ref())));
             } else {
-                assert!(!v.overlap_in_level(Level::of(level), Some(k1), Some(k2)));
+                assert!(!v.overlap_in_level(
+                    Level::of(level),
+                    Some(k1.as_ref()),
+                    Some(k2.as_ref())
+                ));
             }
         }
     }
@@ -1299,7 +1317,7 @@ mod tests {
 
         // "" is an ordinary user key that sorts before "m".
         for level in [Level::ZERO, Level::of(1)] {
-            assert!(!v.overlap_in_level(level, Some(b""), Some(b"")));
+            assert!(!v.overlap_in_level(level, Some(b"".as_ref()), Some(b"".as_ref())));
             let inputs =
                 v.overlapping_inputs(level, Some(begin.internal_key()), Some(end.internal_key()));
             assert!(inputs.is_empty());
@@ -1479,8 +1497,8 @@ mod tests {
 
         // Keys before file.
         for k in &[&[0][..], &[1], &[1, 0], &[0, 9, 9, 9]] {
-            assert!(key_is_before_file(&cmp, Some(*k), &fmh));
-            assert!(!key_is_after_file(&cmp, Some(*k), &fmh));
+            assert!(key_is_before_file(&cmp, Some(k.as_ref()), &fmh));
+            assert!(!key_is_after_file(&cmp, Some(k.as_ref()), &fmh));
         }
         // Keys in file.
         for k in &[
@@ -1490,13 +1508,13 @@ mod tests {
             &[1, 9, 9],
             &[2, 0, 0],
         ] {
-            assert!(!key_is_before_file(&cmp, Some(*k), &fmh));
-            assert!(!key_is_after_file(&cmp, Some(*k), &fmh));
+            assert!(!key_is_before_file(&cmp, Some(k.as_ref()), &fmh));
+            assert!(!key_is_after_file(&cmp, Some(k.as_ref()), &fmh));
         }
         // Keys after file.
         for k in &[&[2, 0, 1][..], &[9, 9, 9], &[9, 9, 9, 9]] {
-            assert!(!key_is_before_file(&cmp, Some(*k), &fmh));
-            assert!(key_is_after_file(&cmp, Some(*k), &fmh));
+            assert!(!key_is_before_file(&cmp, Some(k.as_ref()), &fmh));
+            assert!(key_is_after_file(&cmp, Some(k.as_ref()), &fmh));
         }
     }
 
@@ -1519,81 +1537,81 @@ mod tests {
         assert!(some_file_overlaps_range(
             &cmp,
             &files_joint,
-            Some(&[2, 5, 0]),
-            Some(&[3, 1, 0])
+            Some(UserKey::from_bytes(&[2, 5, 0])),
+            Some(UserKey::from_bytes(&[3, 1, 0]))
         ));
         assert!(some_file_overlaps_range(
             &cmp,
             &files_joint,
-            Some(&[2, 5, 0]),
-            Some(&[7, 0, 0])
+            Some(UserKey::from_bytes(&[2, 5, 0])),
+            Some(UserKey::from_bytes(&[7, 0, 0]))
         ));
         assert!(some_file_overlaps_range(
             &cmp,
             &files_joint,
-            Some(&[0, 0]),
-            Some(&[2, 0, 0])
+            Some(UserKey::from_bytes(&[0, 0])),
+            Some(UserKey::from_bytes(&[2, 0, 0]))
         ));
         assert!(some_file_overlaps_range(
             &cmp,
             &files_joint,
-            Some(&[0, 0]),
-            Some(&[7, 0, 0])
+            Some(UserKey::from_bytes(&[0, 0])),
+            Some(UserKey::from_bytes(&[7, 0, 0]))
         ));
         assert!(!some_file_overlaps_range(
             &cmp,
             &files_joint,
-            Some(&[0, 0]),
-            Some(&[0, 5])
+            Some(UserKey::from_bytes(&[0, 0])),
+            Some(UserKey::from_bytes(&[0, 5]))
         ));
         assert!(!some_file_overlaps_range(
             &cmp,
             &files_joint,
-            Some(&[6, 0]),
-            Some(&[7, 5])
+            Some(UserKey::from_bytes(&[6, 0])),
+            Some(UserKey::from_bytes(&[7, 5]))
         ));
 
         assert!(some_file_overlaps_range_disjoint(
             &cmp,
             &files_disjoint,
-            Some(&[2, 0, 1]),
-            Some(&[2, 5, 0])
+            Some(UserKey::from_bytes(&[2, 0, 1])),
+            Some(UserKey::from_bytes(&[2, 5, 0]))
         ));
         assert!(some_file_overlaps_range_disjoint(
             &cmp,
             &files_disjoint,
-            Some(&[3, 0, 1]),
-            Some(&[4, 9, 0])
+            Some(UserKey::from_bytes(&[3, 0, 1])),
+            Some(UserKey::from_bytes(&[4, 9, 0]))
         ));
         assert!(some_file_overlaps_range_disjoint(
             &cmp,
             &files_disjoint,
-            Some(&[2, 0, 1]),
-            Some(&[6, 5, 0])
+            Some(UserKey::from_bytes(&[2, 0, 1])),
+            Some(UserKey::from_bytes(&[6, 5, 0]))
         ));
         assert!(some_file_overlaps_range_disjoint(
             &cmp,
             &files_disjoint,
-            Some(&[0, 0, 1]),
-            Some(&[2, 5, 0])
+            Some(UserKey::from_bytes(&[0, 0, 1])),
+            Some(UserKey::from_bytes(&[2, 5, 0]))
         ));
         assert!(some_file_overlaps_range_disjoint(
             &cmp,
             &files_disjoint,
-            Some(&[0, 0, 1]),
-            Some(&[6, 5, 0])
+            Some(UserKey::from_bytes(&[0, 0, 1])),
+            Some(UserKey::from_bytes(&[6, 5, 0]))
         ));
         assert!(!some_file_overlaps_range_disjoint(
             &cmp,
             &files_disjoint,
-            Some(&[0, 0, 1]),
-            Some(&[0, 1])
+            Some(UserKey::from_bytes(&[0, 0, 1])),
+            Some(UserKey::from_bytes(&[0, 1]))
         ));
         assert!(!some_file_overlaps_range_disjoint(
             &cmp,
             &files_disjoint,
-            Some(&[6, 0, 1]),
-            Some(&[7, 0, 1])
+            Some(UserKey::from_bytes(&[6, 0, 1])),
+            Some(UserKey::from_bytes(&[7, 0, 1]))
         ));
     }
 
@@ -1619,8 +1637,8 @@ mod tests {
         find_file(&cmp, files, target.internal_key()).unwrap_or(files.len())
     }
 
-    fn ff_bound(key: &[u8]) -> Option<&[u8]> {
-        (!key.is_empty()).then_some(key)
+    fn ff_bound(key: &[u8]) -> Option<&UserKey> {
+        (!key.is_empty()).then_some(UserKey::from_bytes(key))
     }
 
     /// Overlaps with `disjoint_sorted_files_ = true` (the FindFileTest default).

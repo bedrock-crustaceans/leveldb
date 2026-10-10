@@ -202,7 +202,7 @@ mod tests {
             .iter()
             .map(|key| LookupKey::new(key, 123))
             .collect();
-        let ikeys: Vec<&[u8]> = ikeys.iter().map(LookupKey::internal_key).collect();
+        let ikeys: Vec<&[u8]> = ikeys.iter().map(|k| k.internal_key().as_bytes()).collect();
 
         let mut filter = vec![];
         fpol.create_filter(&ikeys, &mut filter);

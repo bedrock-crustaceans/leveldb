@@ -9,7 +9,6 @@ use crate::util::cmp::InternalKeyCmp;
 use crate::util::compressor::{self, Compressor, NO_COMPRESSION};
 use crate::util::crc;
 use crate::util::error::{err, Result, Status, StatusCode};
-use crate::util::key_types::InternalKey;
 
 use std::cmp::Ordering;
 use std::io::Write;
@@ -203,7 +202,7 @@ impl<Dst: Write> TableBuilder<Dst> {
     }
 
     /// Add a key to the table. The key as to be lexically greater or equal to the last one added.
-    pub fn add(&mut self, key: InternalKey<'_>, val: &[u8]) -> Result<()> {
+    pub fn add(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
         if let Some(ref e) = self.failed {
             return Err(e.clone());
         }
@@ -249,7 +248,7 @@ impl<Dst: Write> TableBuilder<Dst> {
 
     /// Writes the current data block and its index entry, where `next_key` is the first key of
     /// the next block, and starts a new data block.
-    fn write_data_block(&mut self, next_key: InternalKey<'_>) -> Result<()> {
+    fn write_data_block(&mut self, next_key: &[u8]) -> Result<()> {
         let block = mem::replace(&mut self.data_block, BlockBuilder::new(self.opt.clone()));
         let sep = self.opt.cmp.find_shortest_sep(block.last_key(), next_key);
         self.prev_block_last_key = Vec::from(block.last_key());

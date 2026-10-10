@@ -9,7 +9,7 @@ use crate::log::{LogReader, LogWriter};
 use crate::options::{Options, SanitizedOptions};
 use crate::util::cmp::{Cmp, InternalKeyCmp};
 use crate::util::error::{err, Result, Status, StatusCode};
-use crate::util::key_types::{parse_internal_key, InternalKey, UserKey};
+use crate::util::key_types::{InternalKey, InternalKeyBuf, UserKey};
 use crate::util::merging_iter::MergingIter;
 use crate::util::types::{
     parse_file_name, share, FileMetaData, FileNum, LdbIterator, Level, ParsedName, PerLevel,
@@ -140,7 +140,7 @@ impl OutputCursor {
     /// is_base_level_for checks whether the given key may exist in levels higher than `c`'s
     /// level plus 2. I.e., whether the levels for this compaction are the last ones to contain
     /// the key. Keys must be passed in increasing order.
-    pub fn is_base_level_for(&mut self, c: &Compaction, k: UserKey<'_>) -> bool {
+    pub fn is_base_level_for(&mut self, c: &Compaction, k: &UserKey) -> bool {
         let v = c.input_version.read();
         let Some(grandparent_level) = c.output_level.next() else {
             return true;
@@ -149,8 +149,9 @@ impl OutputCursor {
             let files = &v.files[level];
             while self.level_ixs[level] < files.len() {
                 let f = &files[self.level_ixs[level]];
-                if c.cmp.cmp(k, parse_internal_key(&f.largest).2) <= Ordering::Equal {
-                    if c.cmp.cmp(k, parse_internal_key(&f.smallest).2) >= Ordering::Equal {
+                if c.cmp.cmp(k.as_bytes(), f.largest.user_key().as_bytes()) <= Ordering::Equal {
+                    if c.cmp.cmp(k.as_bytes(), f.smallest.user_key().as_bytes()) >= Ordering::Equal
+                    {
                         return false;
                     }
                     break;
@@ -164,10 +165,12 @@ impl OutputCursor {
     /// should_stop_before returns whether `c`'s current output file should end before `k`, so
     /// that it does not overlap too many grandparent bytes. Keys must be passed in increasing
     /// order.
-    pub fn should_stop_before(&mut self, c: &Compaction, k: InternalKey<'_>) -> bool {
+    pub fn should_stop_before(&mut self, c: &Compaction, k: &InternalKey) -> bool {
         let grandparents = &c.grandparents;
         while self.grandparent_ix < grandparents.len()
-            && c.icmp.cmp(k, &grandparents[self.grandparent_ix].largest) == Ordering::Greater
+            && c.icmp
+                .compare(k, &grandparents[self.grandparent_ix].largest)
+                == Ordering::Greater
         {
             if self.seen_key {
                 self.overlapped_bytes += grandparents[self.grandparent_ix].size;
@@ -218,7 +221,7 @@ pub struct VersionSet {
 
     current: Shared<Version>,
     /// Per level, the largest key of the last compaction there; the next one starts after it.
-    compaction_ptrs: PerLevel<Option<Vec<u8>>>,
+    compaction_ptrs: PerLevel<Option<InternalKeyBuf>>,
 
     /// Registry of every version that has ever been installed as `current` and is still alive.
     /// Readers (gets, iterators, snapshots-in-use) hold `Shared<Version>` clones of OLDER
@@ -378,9 +381,9 @@ impl VersionSet {
                 if let Some((level, _)) = current.size_compaction.filter(|&(_, s)| s >= 1.0) {
                     assert!(level.next().is_some());
                     let first = current.files[level].iter().find(|f| {
-                        self.compaction_ptrs[level]
-                            .as_ref()
-                            .is_none_or(|ptr| self.cmp.cmp(&f.largest, ptr) == Ordering::Greater)
+                        self.compaction_ptrs[level].as_ref().is_none_or(|ptr| {
+                            self.cmp.compare(&f.largest, ptr) == Ordering::Greater
+                        })
                     });
                     let first = first.unwrap_or(&current.files[level][0]);
                     (level, vec![first.clone()])
@@ -410,8 +413,8 @@ impl VersionSet {
     pub fn compact_range(
         &mut self,
         level: Level,
-        from: Option<InternalKey<'_>>,
-        to: Option<InternalKey<'_>>,
+        from: Option<&InternalKey>,
+        to: Option<&InternalKey>,
     ) -> Option<Compaction> {
         let mut inputs = self.current.read().overlapping_inputs(level, from, to);
         if inputs.is_empty() {
@@ -936,7 +939,11 @@ impl Builder {
 
     /// apply applies the edits recorded in edit to the builder state. compaction pointers are
     /// copied to the supplied compaction_ptrs array.
-    fn apply(&mut self, edit: &VersionEdit, compaction_ptrs: &mut PerLevel<Option<Vec<u8>>>) {
+    fn apply(
+        &mut self,
+        edit: &VersionEdit,
+        compaction_ptrs: &mut PerLevel<Option<InternalKeyBuf>>,
+    ) {
         for c in edit.compaction_ptrs.iter() {
             compaction_ptrs[c.level] = Some(c.key.clone());
         }
@@ -973,7 +980,7 @@ impl Builder {
             let files = &v.files[level];
             if level > Level::ZERO && !files.is_empty() {
                 // File must be after last file in level.
-                if cmp.cmp(&files[files.len() - 1].largest, &f.smallest) != Ordering::Less {
+                if cmp.compare(&files[files.len() - 1].largest, &f.smallest) != Ordering::Less {
                     return err(
                         StatusCode::Corruption,
                         "corrupt MANIFEST: files at the same level are not in order or overlap",
@@ -996,12 +1003,14 @@ impl Builder {
             // Every Version's files come out of an earlier save_to, so they are already sorted.
             debug_assert!(basefiles
                 .windows(2)
-                .all(|w| { cmp.cmp(&w[0].smallest, &w[1].smallest) != Ordering::Greater }));
+                .all(|w| { cmp.compare(&w[0].smallest, &w[1].smallest) != Ordering::Greater }));
             v.files[level].reserve(basefiles.len() + self.added[level].len());
 
             let iadded = self.added[level].iter().cloned();
             let ibasefiles = basefiles.iter().cloned();
-            let merged = merge_iters(iadded, ibasefiles, |a, b| cmp.cmp(&a.smallest, &b.smallest));
+            let merged = merge_iters(iadded, ibasefiles, |a, b| {
+                cmp.compare(&a.smallest, &b.smallest)
+            });
             for m in merged {
                 self.maybe_add_file(cmp, v, level, m)?;
             }
@@ -1012,7 +1021,7 @@ impl Builder {
             }
             for i in 1..v.files[level].len() {
                 let (prev, this) = (&v.files[level][i - 1], &v.files[level][i]);
-                if cmp.cmp(&prev.largest, &this.smallest) >= Ordering::Equal {
+                if cmp.compare(&prev.largest, &this.smallest) >= Ordering::Equal {
                     return err(
                         StatusCode::Corruption,
                         "corrupt MANIFEST: overlapping files at the same level",
@@ -1093,8 +1102,8 @@ pub fn set_current_file<P: AsRef<Path>>(
 }
 
 /// sort_files_by_smallest sorts the list of files by the smallest keys of the files.
-fn sort_files_by_smallest<C: Cmp>(cmp: &C, files: &mut [FileMetaHandle]) {
-    files.sort_by(|a, b| cmp.cmp(&a.smallest, &b.smallest))
+fn sort_files_by_smallest(cmp: &InternalKeyCmp, files: &mut [FileMetaHandle]) {
+    files.sort_by(|a, b| cmp.compare(&a.smallest, &b.smallest))
 }
 
 /// merge_iters merges and collects the items from two sorted iterators.
@@ -1142,10 +1151,10 @@ fn merge_iters<
 
 /// get_range returns the indices of the files within files that have the smallest lower bound
 /// respectively the largest upper bound.
-fn get_range<'a, C: Cmp, I: Iterator<Item = &'a FileMetaHandle>>(
-    c: &C,
+fn get_range<'a, I: Iterator<Item = &'a FileMetaHandle>>(
+    c: &InternalKeyCmp,
     files: I,
-) -> (Vec<u8>, Vec<u8>) {
+) -> (InternalKeyBuf, InternalKeyBuf) {
     let mut smallest = None;
     let mut largest = None;
     for f in files {
@@ -1155,10 +1164,10 @@ fn get_range<'a, C: Cmp, I: Iterator<Item = &'a FileMetaHandle>>(
         if largest.is_none() {
             largest = Some(f.largest.clone());
         }
-        if c.cmp(&f.smallest, smallest.as_ref().unwrap()) == Ordering::Less {
+        if c.compare(&f.smallest, smallest.as_ref().unwrap()) == Ordering::Less {
             smallest = Some(f.smallest.clone());
         }
-        if c.cmp(&f.largest, largest.as_ref().unwrap()) == Ordering::Greater {
+        if c.compare(&f.largest, largest.as_ref().unwrap()) == Ordering::Greater {
             largest = Some(f.largest.clone());
         }
     }
@@ -1167,12 +1176,12 @@ fn get_range<'a, C: Cmp, I: Iterator<Item = &'a FileMetaHandle>>(
 
 /// find_largest_key returns the largest internal key (in `icmp` order) among `files`, or None if
 /// `files` is empty.
-fn find_largest_key(icmp: &InternalKeyCmp, files: &[FileMetaHandle]) -> Option<Vec<u8>> {
-    let mut largest: Option<Vec<u8>> = None;
+fn find_largest_key(icmp: &InternalKeyCmp, files: &[FileMetaHandle]) -> Option<InternalKeyBuf> {
+    let mut largest: Option<InternalKeyBuf> = None;
     for f in files {
         match largest {
             None => largest = Some(f.largest.clone()),
-            Some(ref l) if icmp.cmp(&f.largest, l) == Ordering::Greater => {
+            Some(ref l) if icmp.compare(&f.largest, l) == Ordering::Greater => {
                 largest = Some(f.largest.clone())
             }
             _ => {}
@@ -1186,18 +1195,18 @@ fn find_largest_key(icmp: &InternalKeyCmp, files: &[FileMetaHandle]) -> Option<V
 fn find_smallest_boundary_file(
     icmp: &InternalKeyCmp,
     level_files: &[FileMetaHandle],
-    largest_key: &[u8],
+    largest_key: &InternalKey,
 ) -> Option<FileMetaHandle> {
-    let largest_user_key = parse_internal_key(largest_key).2;
+    let largest_user_key = largest_key.user_key();
     let mut smallest_boundary_file: Option<FileMetaHandle> = None;
     for f in level_files {
-        let smallest = f.smallest.clone();
-        if icmp.cmp(&smallest, largest_key) == Ordering::Greater
-            && icmp.cmp_inner(parse_internal_key(&smallest).2, largest_user_key) == Ordering::Equal
+        let smallest = &f.smallest;
+        if icmp.compare(smallest, largest_key) == Ordering::Greater
+            && icmp.user_compare(smallest.user_key(), largest_user_key) == Ordering::Equal
         {
             let is_smaller = match smallest_boundary_file {
                 None => true,
-                Some(ref cur) => icmp.cmp(&smallest, &cur.smallest) == Ordering::Less,
+                Some(ref cur) => icmp.compare(smallest, &cur.smallest) == Ordering::Less,
             };
             if is_smaller {
                 smallest_boundary_file = Some(f.clone());
@@ -1256,29 +1265,29 @@ mod tests {
         let f1 = FileMetaData {
             num: FileNum::of(1),
             size: 10,
-            smallest: b"f".to_vec(),
-            largest: b"g".to_vec(),
+            smallest: InternalKeyBuf::from_vec(b"f".to_vec()),
+            largest: InternalKeyBuf::from_vec(b"g".to_vec()),
             allowed_seeks: AtomicUsize::new(0),
         };
         let f2 = FileMetaData {
             num: FileNum::of(2),
             size: 20,
-            smallest: b"e".to_vec(),
-            largest: b"f".to_vec(),
+            smallest: InternalKeyBuf::from_vec(b"e".to_vec()),
+            largest: InternalKeyBuf::from_vec(b"f".to_vec()),
             allowed_seeks: AtomicUsize::new(0),
         };
         let f3 = FileMetaData {
             num: FileNum::of(3),
             size: 30,
-            smallest: b"a".to_vec(),
-            largest: b"b".to_vec(),
+            smallest: InternalKeyBuf::from_vec(b"a".to_vec()),
+            largest: InternalKeyBuf::from_vec(b"b".to_vec()),
             allowed_seeks: AtomicUsize::new(0),
         };
         let f4 = FileMetaData {
             num: FileNum::of(4),
             size: 40,
-            smallest: b"q".to_vec(),
-            largest: b"z".to_vec(),
+            smallest: InternalKeyBuf::from_vec(b"q".to_vec()),
+            largest: InternalKeyBuf::from_vec(b"z".to_vec()),
             allowed_seeks: AtomicUsize::new(0),
         };
         vec![f1, f2, f3, f4].into_iter().map(Arc::new).collect()
@@ -1292,12 +1301,10 @@ mod tests {
             size: 0,
             smallest: LookupKey::new(smallest.0, smallest.1)
                 .internal_key()
-                .to_vec()
-                .into(),
+                .to_owned(),
             largest: LookupKey::new(largest.0, largest.1)
                 .internal_key()
-                .to_vec()
-                .into(),
+                .to_owned(),
             allowed_seeks: AtomicUsize::new(0),
         })
     }
@@ -1307,8 +1314,8 @@ mod tests {
         Arc::new(FileMetaData {
             num: FileNum::of(num),
             size,
-            smallest: LookupKey::new(smallest, 100).internal_key().to_vec(),
-            largest: LookupKey::new(largest, 100).internal_key().to_vec(),
+            smallest: LookupKey::new(smallest, 100).internal_key().to_owned(),
+            largest: LookupKey::new(largest, 100).internal_key().to_owned(),
             allowed_seeks: AtomicUsize::new(0),
         })
     }
@@ -1447,9 +1454,13 @@ mod tests {
 
     #[test]
     fn test_version_set_get_range() {
-        let cmp = DefaultCmp;
+        let cmp = InternalKeyCmp(Arc::new(DefaultCmp));
         let fs = example_files();
-        assert_eq!((b"a".to_vec(), b"z".to_vec()), get_range(&cmp, fs.iter()));
+        let (smallest, largest) = get_range(&cmp, fs.iter());
+        assert_eq!(
+            (&b"a"[..], &b"z"[..]),
+            (smallest.as_bytes(), largest.as_bytes())
+        );
     }
 
     #[test]
@@ -1459,8 +1470,8 @@ mod tests {
         let fmd = NewFile {
             num: FileNum::of(21),
             size: 123,
-            smallest: LookupKey::new(b"klm", 777).internal_key().to_vec(),
-            largest: LookupKey::new(b"kop", 700).internal_key().to_vec(),
+            smallest: LookupKey::new(b"klm", 777).internal_key().to_owned(),
+            largest: LookupKey::new(b"kop", 700).internal_key().to_owned(),
         };
 
         let mut ve = VersionEdit::new();
@@ -1471,12 +1482,12 @@ mod tests {
         ve.set_compact_pointer(Level::of(2), LookupKey::new(b"xxx", 123).internal_key());
 
         let mut b = Builder::new();
-        let mut ptrs: PerLevel<Option<Vec<u8>>> = Default::default();
+        let mut ptrs: PerLevel<Option<InternalKeyBuf>> = Default::default();
         b.apply(&ve, &mut ptrs);
 
         assert_eq!(
             &[120_u8, 120, 120, 1, 123, 0, 0, 0, 0, 0, 0],
-            ptrs[Level::of(2)].as_deref().unwrap()
+            ptrs[Level::of(2)].as_deref().unwrap().as_bytes()
         );
         assert_eq!(2, b.deleted[Level::ZERO][0].get());
         assert_eq!(1, b.added[Level::of(1)].len());
@@ -1563,8 +1574,8 @@ mod tests {
             let fmd = NewFile {
                 num: FileNum::of(21),
                 size: 123,
-                smallest: LookupKey::new(b"abc", 777).internal_key().to_vec(),
-                largest: LookupKey::new(b"def", 700).internal_key().to_vec(),
+                smallest: LookupKey::new(b"abc", 777).internal_key().to_owned(),
+                largest: LookupKey::new(b"def", 700).internal_key().to_owned(),
             };
             ve.add_file(Level::of(1), fmd);
             vs.log_and_apply(ve).unwrap();
@@ -1893,7 +1904,8 @@ mod tests {
                 (1, sized_file(2, 100, b"d", b"f")),
             ],
         );
-        vs.compaction_ptrs[Level::of(1)] = Some(LookupKey::new(b"d", 100).internal_key().to_vec());
+        vs.compaction_ptrs[Level::of(1)] =
+            Some(LookupKey::new(b"d", 100).internal_key().to_owned());
 
         let c = vs.pick_compaction().unwrap();
         assert_eq!(vec![2], file_nums(&c.inputs.level));
@@ -1921,7 +1933,7 @@ mod tests {
             false,
         );
         let mut cursor = OutputCursor::default();
-        let key = |k: &[u8]| LookupKey::new(k, 100).internal_key().to_vec();
+        let key = |k: &[u8]| LookupKey::new(k, 100).internal_key().to_owned();
 
         // The first key passes grandparent 1, which is not counted.
         assert!(!cursor.should_stop_before(&c, &key(b"c")));
@@ -2094,8 +2106,8 @@ mod tests {
                 )
                 .unwrap();
             let mut cursor = OutputCursor::default();
-            assert!(cursor.is_base_level_for(&c, b"aaa"));
-            assert!(!cursor.is_base_level_for(&c, b"hac"));
+            assert!(cursor.is_base_level_for(&c, b"aaa".as_ref()));
+            assert!(!cursor.is_base_level_for(&c, b"hac".as_ref()));
 
             // input/add_input_deletions
             let from = LookupKey::new(b"000", 1000);
@@ -2167,8 +2179,8 @@ mod tests {
             let missing = FileMetaData {
                 num: FileNum::of(424242),
                 size: 10,
-                smallest: LookupKey::new(b"aaa", 1).internal_key().to_vec(),
-                largest: LookupKey::new(b"zzz", 1).internal_key().to_vec(),
+                smallest: LookupKey::new(b"aaa", 1).internal_key().to_owned(),
+                largest: LookupKey::new(b"zzz", 1).internal_key().to_owned(),
                 allowed_seeks: AtomicUsize::new(0),
             };
             let inputs = Inputs {
@@ -2254,14 +2266,14 @@ mod tests {
         let f_a = NewFile {
             num: FileNum::of(100),
             size: 10,
-            smallest: LookupKey::new(b"a", 5).internal_key().to_vec(),
-            largest: LookupKey::new(b"m", 5).internal_key().to_vec(),
+            smallest: LookupKey::new(b"a", 5).internal_key().to_owned(),
+            largest: LookupKey::new(b"m", 5).internal_key().to_owned(),
         };
         let f_b = NewFile {
             num: FileNum::of(101),
             size: 10,
-            smallest: LookupKey::new(b"c", 5).internal_key().to_vec(),
-            largest: LookupKey::new(b"z", 5).internal_key().to_vec(),
+            smallest: LookupKey::new(b"c", 5).internal_key().to_owned(),
+            largest: LookupKey::new(b"z", 5).internal_key().to_owned(),
         };
 
         let mut ve = VersionEdit::new();

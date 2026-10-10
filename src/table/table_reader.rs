@@ -9,7 +9,6 @@ use crate::table::table_builder::{self, Footer};
 use crate::util::cache::{Cache, CacheId};
 use crate::util::cmp::{DefaultCmp, InternalKeyCmp};
 use crate::util::error::{self, err, Result, Status};
-use crate::util::key_types::InternalKey;
 use crate::util::types::{current_key_val, LdbIterator};
 
 use std::cmp::Ordering;
@@ -293,7 +292,7 @@ impl Table {
     /// Only the caller's comparator can tell whether it is acceptable, so `saver` decides.
     pub fn get_with<R>(
         &self,
-        key: InternalKey<'_>,
+        key: &[u8],
         saver: impl FnOnce(&[u8], &[u8]) -> Option<R>,
     ) -> Result<Option<R>> {
         let mut index_iter = self.indexblock.iter();
@@ -629,7 +628,13 @@ mod tests {
             .into_iter()
             .map(|(k, v)| {
                 i += 1;
-                (LookupKey::new(k.as_bytes(), i).internal_key().to_vec(), v)
+                (
+                    LookupKey::new(k.as_bytes(), i)
+                        .internal_key()
+                        .as_bytes()
+                        .to_vec(),
+                    v,
+                )
             })
             .collect();
 
@@ -1401,11 +1406,12 @@ mod tests {
             );
         }
 
-        assert!(
-            next_entry(&table, LookupKey::new(b"abc", 1000).internal_key())
-                .unwrap()
-                .is_some()
-        );
+        assert!(next_entry(
+            &table,
+            LookupKey::new(b"abc", 1000).internal_key().as_bytes()
+        )
+        .unwrap()
+        .is_some());
 
         let mut iter = table.iter();
 
@@ -1413,7 +1419,7 @@ mod tests {
             let lk = LookupKey::new(&k, 123);
             let userkey = lk.user_key();
 
-            assert!(filter_reader.key_may_match(iter.current_block_off as u64, userkey));
+            assert!(filter_reader.key_may_match(iter.current_block_off as u64, userkey.as_bytes()));
             assert!(!filter_reader.key_may_match(iter.current_block_off as u64, b"somerandomkey"));
         }
     }

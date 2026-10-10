@@ -1,16 +1,22 @@
 use crate::util::cmp::Cmp;
 use crate::util::types::{SequenceNumber, MAX_SEQUENCE_NUMBER};
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
+use std::fmt;
 use std::io::Write;
+use std::ops::Deref;
 
 use integer_encoding::{FixedInt, FixedIntWriter, VarInt, VarIntWriter};
 
-// The following typedefs are used to distinguish between the different key formats used internally
-// by different modules.
-
-// TODO: At some point, convert those into actual types with conversions between them. That's a lot
-// of boilerplate, but increases type safety.
+// LevelDB handles three key formats, which are kept apart by type:
+//
+// - `UserKey`: the key as the application supplied it.
+// - `InternalKey`: [user key, tag], the key format of tables and of the merged iterators.
+// - `MemtableKey`: [keylen, user key, tag, (vallen, value)], the entries of the memtable.
+//
+// The borrowed forms are unsized wrappers around `[u8]`, so they cost nothing at runtime; the owned
+// `*Buf` forms dereference to them.
 
 #[derive(Debug, Clone, Copy, PartialOrd, PartialEq)]
 pub enum ValueType {
@@ -18,19 +24,248 @@ pub enum ValueType {
     TypeValue = 1,
 }
 
-/// A MemtableKey consists of the following elements: [keylen, key, tag, (vallen, value)] where
-/// keylen is a varint32 encoding the length of key+tag. tag is a fixed 8 bytes segment encoding
-/// the entry type and the sequence number. vallen and value are optional components at the end.
-pub type MemtableKey<'a> = &'a [u8];
+/// Length of the tag that ends an internal key.
+const U64_SPACE: usize = 8;
 
-/// A UserKey is the actual key supplied by the calling application, without any internal
-/// decorations.
-pub type UserKey<'a> = &'a [u8];
+macro_rules! byte_key {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[repr(transparent)]
+        #[derive(PartialEq, Eq, Hash)]
+        pub struct $name([u8]);
 
-/// An InternalKey consists of [key, tag], so it's basically a MemtableKey without the initial
-/// length specification. This type is used as item type of MemtableIterator, and as the key
-/// type of tables.
-pub type InternalKey<'a> = &'a [u8];
+        impl $name {
+            /// Views `bytes` as this kind of key without checking its format.
+            pub fn from_bytes(bytes: &[u8]) -> &$name {
+                // SAFETY: `$name` is a `repr(transparent)` wrapper around `[u8]`.
+                unsafe { &*(bytes as *const [u8] as *const $name) }
+            }
+
+            pub fn as_bytes(&self) -> &[u8] {
+                &self.0
+            }
+
+            pub fn len(&self) -> usize {
+                self.0.len()
+            }
+        }
+
+        impl AsRef<[u8]> for $name {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+
+        impl AsRef<$name> for $name {
+            fn as_ref(&self) -> &$name {
+                self
+            }
+        }
+    };
+}
+
+byte_key!(
+    /// A key as supplied by the application, without any internal decoration.
+    UserKey
+);
+
+byte_key!(
+    /// A key in table format: the user key followed by an 8-byte tag holding the sequence number
+    /// and the value type. Byte order is not key order: compare with `InternalKeyCmp`.
+    InternalKey
+);
+
+byte_key!(
+    /// A memtable entry: [keylen: varint32, user key, tag: u64, vallen: varint32, value], where
+    /// keylen counts the user key and the tag. A lookup key ends after the tag.
+    MemtableKey
+);
+
+// Any byte string is a valid user key.
+impl AsRef<UserKey> for [u8] {
+    fn as_ref(&self) -> &UserKey {
+        UserKey::from_bytes(self)
+    }
+}
+
+impl<const N: usize> AsRef<UserKey> for [u8; N] {
+    fn as_ref(&self) -> &UserKey {
+        UserKey::from_bytes(self)
+    }
+}
+
+impl AsRef<UserKey> for Vec<u8> {
+    fn as_ref(&self) -> &UserKey {
+        UserKey::from_bytes(self)
+    }
+}
+
+impl AsRef<UserKey> for str {
+    fn as_ref(&self) -> &UserKey {
+        UserKey::from_bytes(self.as_bytes())
+    }
+}
+
+impl fmt::Debug for UserKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "'{}'", escape(&self.0))
+    }
+}
+
+impl fmt::Debug for InternalKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&debug_internal_key(self))
+    }
+}
+
+impl fmt::Debug for MemtableKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "MemtableKey({})", escape(&self.0))
+    }
+}
+
+impl InternalKey {
+    /// Splits the key into user key and tag, or `None` if it is too short to hold a tag.
+    fn split(&self) -> Option<(&UserKey, u64)> {
+        let ukey_len = self.0.len().checked_sub(U64_SPACE)?;
+        let (ukey, tag) = self.0.split_at(ukey_len);
+        Some((UserKey::from_bytes(ukey), u64::decode_fixed(tag)))
+    }
+
+    /// The user key; empty for a key too short to hold a tag.
+    pub fn user_key(&self) -> &UserKey {
+        self.split()
+            .map_or(UserKey::from_bytes(&[]), |(ukey, _)| ukey)
+    }
+
+    /// The tag, or `None` for a key too short to hold one.
+    pub fn tag(&self) -> Option<u64> {
+        self.split().map(|(_, tag)| tag)
+    }
+}
+
+impl ToOwned for InternalKey {
+    type Owned = InternalKeyBuf;
+
+    fn to_owned(&self) -> InternalKeyBuf {
+        InternalKeyBuf(self.0.to_vec())
+    }
+}
+
+impl ToOwned for UserKey {
+    type Owned = UserKeyBuf;
+
+    fn to_owned(&self) -> UserKeyBuf {
+        UserKeyBuf(self.0.to_vec())
+    }
+}
+
+/// An owned `InternalKey`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct InternalKeyBuf(Vec<u8>);
+
+impl InternalKeyBuf {
+    /// The internal key of `ukey` at `seq` with type `t`.
+    pub fn new(ukey: &(impl AsRef<UserKey> + ?Sized), seq: SequenceNumber, t: ValueType) -> Self {
+        LookupKey::new_full(ukey, seq, t).internal_key().to_owned()
+    }
+
+    /// Takes `bytes` as an internal key without checking its format.
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        InternalKeyBuf(bytes)
+    }
+
+    /// Replaces the contents with `key`, reusing the allocation.
+    pub fn assign(&mut self, key: &InternalKey) {
+        self.0.clear();
+        self.0.extend_from_slice(key.as_bytes());
+    }
+
+    /// Strips the tag; a key too short to hold one becomes the empty user key.
+    pub fn into_user_key(mut self) -> UserKeyBuf {
+        let ukey_len = self.user_key().len();
+        self.0.truncate(ukey_len);
+        UserKeyBuf(self.0)
+    }
+}
+
+impl Deref for InternalKeyBuf {
+    type Target = InternalKey;
+
+    fn deref(&self) -> &InternalKey {
+        InternalKey::from_bytes(&self.0)
+    }
+}
+
+impl Borrow<InternalKey> for InternalKeyBuf {
+    fn borrow(&self) -> &InternalKey {
+        self
+    }
+}
+
+impl AsRef<InternalKey> for InternalKeyBuf {
+    fn as_ref(&self) -> &InternalKey {
+        self
+    }
+}
+
+impl fmt::Debug for InternalKeyBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+/// An owned `UserKey`.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub struct UserKeyBuf(Vec<u8>);
+
+impl UserKeyBuf {
+    /// Replaces the contents with `ukey`, reusing the allocation.
+    pub fn assign(&mut self, ukey: &UserKey) {
+        self.0.clear();
+        self.0.extend_from_slice(ukey.as_bytes());
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn into_vec(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl From<Vec<u8>> for UserKeyBuf {
+    fn from(bytes: Vec<u8>) -> Self {
+        UserKeyBuf(bytes)
+    }
+}
+
+impl Deref for UserKeyBuf {
+    type Target = UserKey;
+
+    fn deref(&self) -> &UserKey {
+        UserKey::from_bytes(&self.0)
+    }
+}
+
+impl Borrow<UserKey> for UserKeyBuf {
+    fn borrow(&self) -> &UserKey {
+        self
+    }
+}
+
+impl AsRef<UserKey> for UserKeyBuf {
+    fn as_ref(&self) -> &UserKey {
+        self
+    }
+}
+
+impl fmt::Debug for UserKeyBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (**self).fmt(f)
+    }
+}
 
 /// A LookupKey is the first part of a memtable key, consisting of [keylen: varint32, key: *u8,
 /// tag: u64]
@@ -41,14 +276,17 @@ pub struct LookupKey {
     key_offset: usize,
 }
 
-const U64_SPACE: usize = 8;
-
 impl LookupKey {
-    pub fn new(k: UserKey, s: SequenceNumber) -> LookupKey {
+    pub fn new(k: &(impl AsRef<UserKey> + ?Sized), s: SequenceNumber) -> LookupKey {
         LookupKey::new_full(k, s, ValueType::TypeValue)
     }
 
-    pub fn new_full(k: UserKey, s: SequenceNumber, t: ValueType) -> LookupKey {
+    pub fn new_full(
+        k: &(impl AsRef<UserKey> + ?Sized),
+        s: SequenceNumber,
+        t: ValueType,
+    ) -> LookupKey {
+        let k = k.as_ref().as_bytes();
         // The sequence number is packed into the upper 56 bits of the tag (see
         // build_memtable_key); a value larger than MAX_SEQUENCE_NUMBER would overflow into
         // the type byte and corrupt both fields. This is an internal invariant (sequence
@@ -77,18 +315,18 @@ impl LookupKey {
     }
 
     /// Returns the full memtable-formatted key.
-    pub fn memtable_key<'a>(&'a self) -> MemtableKey<'a> {
-        self.key.as_slice()
+    pub fn memtable_key(&self) -> &MemtableKey {
+        MemtableKey::from_bytes(&self.key)
     }
 
     /// Returns only the user key portion.
-    pub fn user_key<'a>(&'a self) -> UserKey<'a> {
-        &self.key[self.key_offset..self.key.len() - 8]
+    pub fn user_key(&self) -> &UserKey {
+        UserKey::from_bytes(&self.key[self.key_offset..self.key.len() - 8])
     }
 
     /// Returns key and tag.
-    pub fn internal_key<'a>(&'a self) -> InternalKey<'a> {
-        &self.key[self.key_offset..]
+    pub fn internal_key(&self) -> &InternalKey {
+        InternalKey::from_bytes(&self.key[self.key_offset..])
     }
 }
 
@@ -113,7 +351,12 @@ pub fn parse_tag(tag: u64) -> Option<(ValueType, u64)> {
 /// concerned with keys; the value field is not used (instead, the value is encoded in the key,
 /// and for lookups we just search for the next bigger entry).
 /// keylen is the length of key + 8 (to account for the tag)
-pub fn build_memtable_key(key: &[u8], value: &[u8], t: ValueType, seq: SequenceNumber) -> Vec<u8> {
+pub fn build_memtable_key(
+    key: &(impl AsRef<UserKey> + ?Sized),
+    value: &[u8],
+    t: ValueType,
+    seq: SequenceNumber,
+) -> Vec<u8> {
     // Encodes key and value into the key that is used for insertion into the SkipMap.
     // The format is: [key_size: varint32, key_data: [u8], flags: u64, value_size: varint32,
     // value_data: [u8]]
@@ -122,6 +365,7 @@ pub fn build_memtable_key(key: &[u8], value: &[u8], t: ValueType, seq: SequenceN
     // exceeding MAX_SEQUENCE_NUMBER would overflow into the type byte. Sequence numbers are an
     // internal, DB-assigned invariant, so a debug_assert catches it here too.
     debug_assert!(seq <= MAX_SEQUENCE_NUMBER);
+    let key = key.as_ref().as_bytes();
     let keysize = key.len() + U64_SPACE;
     let valsize = value.len();
     let mut buf =
@@ -141,10 +385,27 @@ pub fn build_memtable_key(key: &[u8], value: &[u8], t: ValueType, seq: SequenceN
     buf
 }
 
+impl MemtableKey {
+    /// The internal key (user key and tag) of this entry. Of malformed input (which the memtable
+    /// never holds), it is a prefix of at most 8 bytes, or what there is after a valid length.
+    pub fn internal_key(&self) -> &InternalKey {
+        let (keylen, keyoff, _, _, _) = parse_memtable_key(self);
+        let end = (keyoff + keylen + U64_SPACE).min(self.len());
+        InternalKey::from_bytes(self.0.get(keyoff..end).unwrap_or_default())
+    }
+
+    /// The value of this entry; empty for a lookup key or malformed input.
+    pub fn value(&self) -> &[u8] {
+        let (_, _, _, vallen, valoff) = parse_memtable_key(self);
+        self.0.get(valoff..valoff + vallen).unwrap_or_default()
+    }
+}
+
 /// Parses a memtable key and returns  (keylen, key offset, tag, vallen, val offset).
 /// If the key only contains (keylen, key, tag), the vallen and val offset return values will be
 /// meaningless.
-pub fn parse_memtable_key(mkey: MemtableKey) -> (usize, usize, u64, usize, usize) {
+pub fn parse_memtable_key(mkey: &MemtableKey) -> (usize, usize, u64, usize, usize) {
+    let mkey = mkey.as_bytes();
     // A well-formed memtable key always carries an internal key of at least U64_SPACE (the tag),
     // so keylen >= 8. Truncated or corrupt input could violate this; guard against varint failure
     // and usize underflow instead of unwrapping/panicking. On corruption this returns a degenerate
@@ -193,7 +454,8 @@ fn decode_keylen(src: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// cmp_memtable_key efficiently compares two memtable keys by only parsing what's actually needed.
-pub fn cmp_memtable_key(ucmp: &dyn Cmp, a: MemtableKey<'_>, b: MemtableKey<'_>) -> Ordering {
+pub fn cmp_memtable_key(ucmp: &dyn Cmp, a: &MemtableKey, b: &MemtableKey) -> Ordering {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
     // This is invoked from the comparator (which must return an Ordering), so it cannot surface a
     // Corruption. We guard against truncated varints and usize underflow and fall back to a raw
     // byte comparison for malformed keys rather than panicking.
@@ -231,37 +493,34 @@ pub fn cmp_memtable_key(ucmp: &dyn Cmp, a: MemtableKey<'_>, b: MemtableKey<'_>) 
 }
 
 /// Parse a key in InternalKey format.
-pub fn parse_internal_key(ikey: InternalKey) -> (ValueType, SequenceNumber, UserKey) {
+pub fn parse_internal_key(ikey: &InternalKey) -> (ValueType, SequenceNumber, &UserKey) {
     // An internal key shorter than the 8-byte tag is corrupt/truncated. This infallible
     // signature can't propagate an error, so it returns an empty user key tagged as a deletion:
     // the safe behavior is to treat unparseable data as a tombstone (hidden) rather than serving
     // it as a value.
-    if ikey.len() < U64_SPACE {
-        return (ValueType::TypeDeletion, 0, &ikey[0..0]);
-    }
-    let tag = FixedInt::decode_fixed(&ikey[ikey.len() - U64_SPACE..]);
+    let Some((ukey, tag)) = ikey.split() else {
+        return (ValueType::TypeDeletion, 0, UserKey::from_bytes(&[]));
+    };
     // An unknown type byte is corruption; recover the sequence number but report the entry as a
     // deletion so it is skipped instead of surfaced as a value.
     let (typ, seq) = parse_tag(tag).unwrap_or((ValueType::TypeDeletion, tag >> 8));
-    (typ, seq, &ikey[0..ikey.len() - U64_SPACE])
+    (typ, seq, ukey)
 }
 
 /// cmp_internal_key efficiently compares keys in InternalKey format by only parsing the parts that
 /// are actually needed for a comparison.
-pub fn cmp_internal_key(ucmp: &dyn Cmp, a: InternalKey<'_>, b: InternalKey<'_>) -> Ordering {
+pub fn cmp_internal_key(ucmp: &dyn Cmp, a: &InternalKey, b: &InternalKey) -> Ordering {
     // Invoked from a comparator, so it can't surface Corruption. Guard against keys shorter than
     // the 8-byte tag (which would underflow) by falling back to a raw byte comparison.
-    if a.len() < U64_SPACE || b.len() < U64_SPACE {
-        return a.cmp(b);
-    }
-    match ucmp.cmp(&a[0..a.len() - U64_SPACE], &b[0..b.len() - U64_SPACE]) {
+    let (Some((ukey_a, atag)), Some((ukey_b, btag))) = (a.split(), b.split()) else {
+        return a.as_bytes().cmp(b.as_bytes());
+    };
+    match ucmp.cmp(ukey_a.as_bytes(), ukey_b.as_bytes()) {
         Ordering::Less => Ordering::Less,
         Ordering::Greater => Ordering::Greater,
         Ordering::Equal => {
             // Only the sequence number is needed for tie-breaking; read it directly so a corrupt
             // type byte doesn't matter.
-            let atag: u64 = FixedInt::decode_fixed(&a[a.len() - U64_SPACE..]);
-            let btag: u64 = FixedInt::decode_fixed(&b[b.len() - U64_SPACE..]);
             let seqa = atag >> 8;
             let seqb = btag >> 8;
             // reverse comparison!
@@ -272,14 +531,13 @@ pub fn cmp_internal_key(ucmp: &dyn Cmp, a: InternalKey<'_>, b: InternalKey<'_>) 
 
 /// Formats an internal key as `'<user key>' @ <seq> : <type>`, or `(bad)<key>` if it does not
 /// parse (LevelDB's `InternalKey::DebugString`).
-pub fn debug_internal_key(ikey: InternalKey<'_>) -> String {
-    if ikey.len() >= U64_SPACE {
-        let (ukey, tag) = ikey.split_at(ikey.len() - U64_SPACE);
-        if let Some((typ, seq)) = parse_tag(u64::decode_fixed(tag)) {
-            return format!("'{}' @ {} : {}", escape(ukey), seq, typ as u8);
+pub fn debug_internal_key(ikey: &InternalKey) -> String {
+    if let Some((ukey, tag)) = ikey.split() {
+        if let Some((typ, seq)) = parse_tag(tag) {
+            return format!("'{}' @ {} : {}", escape(ukey.as_bytes()), seq, typ as u8);
         }
     }
-    format!("(bad){}", escape(ikey))
+    format!("(bad){}", escape(ikey.as_bytes()))
 }
 
 /// Escapes non-printable bytes as `\xNN` (LevelDB's `EscapeString`).
@@ -295,13 +553,6 @@ fn escape(bytes: &[u8]) -> String {
     s
 }
 
-/// truncate_to_userkey performs an in-place conversion from InternalKey to UserKey format.
-pub fn truncate_to_userkey(ikey: &mut Vec<u8>) {
-    let len = ikey.len();
-    assert!(len >= 8);
-    ikey.truncate(len - 8);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,12 +564,15 @@ mod tests {
             debug_internal_key(k.internal_key()),
             "'a\\x00~\\x7f' @ 7 : 0"
         );
-        assert_eq!(debug_internal_key(b"ab\n"), "(bad)ab\\x0a");
-        let mut unknown_type = LookupKey::new(b"a", 7).internal_key().to_vec();
+        assert_eq!(
+            debug_internal_key(InternalKey::from_bytes(b"ab\n")),
+            "(bad)ab\\x0a"
+        );
+        let mut unknown_type = LookupKey::new(b"a", 7).internal_key().as_bytes().to_vec();
         let tag_type = unknown_type.len() - 8;
         unknown_type[tag_type] = 2;
         assert_eq!(
-            debug_internal_key(&unknown_type),
+            debug_internal_key(InternalKey::from_bytes(&unknown_type)),
             "(bad)a\\x02\\x07\\x00\\x00\\x00\\x00\\x00\\x00"
         );
     }
@@ -334,10 +588,13 @@ mod tests {
         assert_eq!(lk1.key.len(), 14);
         assert_eq!(lk1.key.capacity(), 14);
 
-        assert_eq!(lk1.user_key(), "abcde".as_bytes());
-        assert_eq!(u32::decode_var(lk1.memtable_key()).unwrap(), (13, 1));
+        assert_eq!(lk1.user_key().as_bytes(), "abcde".as_bytes());
         assert_eq!(
-            lk2.internal_key(),
+            u32::decode_var(lk1.memtable_key().as_bytes()).unwrap(),
+            (13, 1)
+        );
+        assert_eq!(
+            lk2.internal_key().as_bytes(),
             vec![120, 121, 97, 98, 120, 121, 1, 97, 0, 0, 0, 0, 0, 0].as_slice()
         );
     }
@@ -381,12 +638,18 @@ mod tests {
     #[test]
     fn test_parse_memtable_key_truncated() {
         // Empty buffer: varint decode fails -> degenerate, no panic.
-        assert_eq!(parse_memtable_key(&[]), (0, 0, 0, 0, 0));
+        assert_eq!(
+            parse_memtable_key(MemtableKey::from_bytes(&[])),
+            (0, 0, 0, 0, 0)
+        );
         // A claimed keylen < 8 would underflow `keylen - 8`; guarded against above.
-        assert_eq!(parse_memtable_key(&[3, 1, 2, 3]), (0, 0, 0, 0, 0));
+        assert_eq!(
+            parse_memtable_key(MemtableKey::from_bytes(&[3, 1, 2, 3])),
+            (0, 0, 0, 0, 0)
+        );
         // keylen says 8 (user key empty + tag) but the tag bytes are missing: key-only result,
         // no panic.
-        let (ulen, _, tag, vlen, _) = parse_memtable_key(&[8, 1, 2, 3]);
+        let (ulen, _, tag, vlen, _) = parse_memtable_key(MemtableKey::from_bytes(&[8, 1, 2, 3]));
         assert_eq!((ulen, tag, vlen), (0, 0, 0));
     }
 
@@ -395,7 +658,7 @@ mod tests {
         // A varint with the continuation bit set on every byte never terminates -> decode_var
         // returns None, and is handled without unwrapping/panicking.
         assert_eq!(
-            parse_memtable_key(&[0xff, 0xff, 0xff, 0xff, 0xff]),
+            parse_memtable_key(MemtableKey::from_bytes(&[0xff, 0xff, 0xff, 0xff, 0xff])),
             (0, 0, 0, 0, 0)
         );
     }
@@ -408,7 +671,7 @@ mod tests {
             ValueType::TypeValue,
             231,
         );
-        let (ulen, uoff, tag, vlen, voff) = parse_memtable_key(&mk);
+        let (ulen, uoff, tag, vlen, voff) = parse_memtable_key(MemtableKey::from_bytes(&mk));
         assert_eq!(&mk[uoff..uoff + ulen], "abc".as_bytes());
         assert_eq!(&mk[voff..voff + vlen], "123".as_bytes());
         assert_eq!(parse_tag(tag), Some((ValueType::TypeValue, 231)));
@@ -429,19 +692,19 @@ mod tests {
         // user key "ab" + tag with bogus type byte 0x42.
         let mut ikey = b"ab".to_vec();
         ikey.extend_from_slice(&((7u64 << 8) | 0x42).encode_fixed_vec());
-        let (typ, seq, ukey) = parse_internal_key(&ikey);
+        let (typ, seq, ukey) = parse_internal_key(InternalKey::from_bytes(&ikey));
         assert_eq!(typ, ValueType::TypeDeletion);
         assert_eq!(seq, 7);
-        assert_eq!(ukey, b"ab");
+        assert_eq!(ukey.as_bytes(), b"ab");
     }
 
     #[test]
     fn test_parse_internal_key_truncated() {
         // shorter than the 8-byte tag -> safe deletion, no panic.
-        let (typ, seq, ukey) = parse_internal_key(&[1, 2, 3]);
+        let (typ, seq, ukey) = parse_internal_key(InternalKey::from_bytes(&[1, 2, 3]));
         assert_eq!(typ, ValueType::TypeDeletion);
         assert_eq!(seq, 0);
-        assert!(ukey.is_empty());
+        assert!(ukey.as_bytes().is_empty());
     }
 
     // Bug C: the maximum sequence number (2^56 - 1) packs without clobbering the type byte.
@@ -453,7 +716,7 @@ mod tests {
             ValueType::TypeValue,
             MAX_SEQUENCE_NUMBER,
         );
-        let (_, _, tag, _, _) = parse_memtable_key(&mk);
+        let (_, _, tag, _, _) = parse_memtable_key(MemtableKey::from_bytes(&mk));
         // The type byte must be preserved and the sequence intact.
         assert_eq!(
             parse_tag(tag),
@@ -489,7 +752,7 @@ mod proptests {
         fn parse_memtable_key_arbitrary_no_panic(
             data in proptest::collection::vec(any::<u8>(), 0..256),
         ) {
-            let _ = parse_memtable_key(&data);
+            let _ = parse_memtable_key(MemtableKey::from_bytes(&data));
         }
 
         /// Arbitrary u64 fed to parse_tag must never panic.
@@ -504,7 +767,7 @@ mod proptests {
         fn parse_internal_key_arbitrary_no_panic(
             data in proptest::collection::vec(any::<u8>(), 0..256),
         ) {
-            let _ = parse_internal_key(&data);
+            let _ = parse_internal_key(InternalKey::from_bytes(&data));
         }
 
         /// Arbitrary bytes fed to cmp_memtable_key must never panic.
@@ -515,7 +778,7 @@ mod proptests {
         ) {
             use crate::util::cmp::DefaultCmp;
             let cmp = DefaultCmp;
-            let _ = cmp_memtable_key(&cmp, &a, &b);
+            let _ = cmp_memtable_key(&cmp, MemtableKey::from_bytes(&a), MemtableKey::from_bytes(&b));
         }
 
         /// Arbitrary bytes fed to cmp_internal_key must never panic.
@@ -526,7 +789,7 @@ mod proptests {
         ) {
             use crate::util::cmp::DefaultCmp;
             let cmp = DefaultCmp;
-            let _ = cmp_internal_key(&cmp, &a, &b);
+            let _ = cmp_internal_key(&cmp, InternalKey::from_bytes(&a), InternalKey::from_bytes(&b));
         }
 
         /// Roundtrip: build_memtable_key then parse_memtable_key must recover
@@ -540,7 +803,7 @@ mod proptests {
         ) {
             let vt = if is_value { ValueType::TypeValue } else { ValueType::TypeDeletion };
             let mk = build_memtable_key(&key, &value, vt, seq);
-            let (ulen, uoff, tag, vlen, voff) = parse_memtable_key(&mk);
+            let (ulen, uoff, tag, vlen, voff) = parse_memtable_key(MemtableKey::from_bytes(&mk));
             assert_eq!(&mk[uoff..uoff + ulen], key.as_slice());
             assert_eq!(&mk[voff..voff + vlen], value.as_slice());
             let (parsed_vt, parsed_seq) = parse_tag(tag).expect("tag must round-trip");
