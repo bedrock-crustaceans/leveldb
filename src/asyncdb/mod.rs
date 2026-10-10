@@ -64,23 +64,20 @@ fn _static_assertions() {
 pub struct SnapshotRef(pub(crate) Snapshot);
 
 impl AsyncDB {
-    /// Perform a strong flush: drain the memtable to a durable L0 table so every write acknowledged
-    /// before this call is guaranteed to survive a crash, without closing the database.
+    /// Close the database: run [`DB::close`] on the blocking pool and wait for it. Once the returned
+    /// future resolves, every write acknowledged before the call is durable and the database lock
+    /// is released, so the same path can be opened again right away, even while `AsyncDB` clones
+    /// or `AsyncIter`s of this handle are still alive. What those handles can still do, and what a
+    /// second `close()` does, is described on [`DB::close`].
     ///
-    /// Unlike the old actor, there is no queue to "drain": every op already runs to completion on a
-    /// pool thread and its future resolves independently, so `close()` need not wait for anything
-    /// but the flush itself. All `AsyncDB` clones (and any open `AsyncIter`s) remain fully usable
-    /// after `close()` returns — it does not close or invalidate the underlying database, only makes
-    /// its current contents durable. Calling `close()` again (on this handle or any clone) is a
-    /// no-op beyond repeating the flush.
+    /// Dropping the last handle without calling `close()` also closes the database, but on a
+    /// detached thread: the lock may still be held for a moment after the drop, and the teardown
+    /// may not finish at all if the process exits first.
     ///
-    /// The database is actually closed — its background compaction thread joined and its resources
-    /// released — only when the *last* `AsyncDB`/`AsyncIter` handle across all clones is dropped, and
-    /// that teardown is handed off to a detached thread rather than run here; see that `Drop` impl
-    /// (per backend) for what that means for durability at process exit.
+    /// [`DB::close`]: crate::DB::close
     pub async fn close(&self) -> Result<()> {
         let db = self.db_handle();
-        self.offload(move || db.flush()).await?
+        self.offload(move || db.close()).await?
     }
 
     pub async fn put(&self, key: Vec<u8>, val: Vec<u8>) -> Result<()> {

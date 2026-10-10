@@ -53,9 +53,9 @@ impl Drop for AsyncDB {
     // Dropping a non-last clone is just a cheap `Arc` decrement (handled below). Dropping the
     // LAST handle across all clones hands the blocking teardown (WAL buffer flush, lock release,
     // background compaction thread join) off to a detached `std::thread` so `Drop` itself never
-    // blocks the async executor. This is best-effort: if the process exits immediately afterwards,
-    // that detached teardown may not get to run to completion. Call `close()` beforehand for a
-    // durability guarantee that doesn't depend on the process staying alive long enough.
+    // blocks the async executor. This is best-effort: the lock is released only once that thread
+    // runs, and if the process exits immediately afterwards the teardown may not run to completion.
+    // Await `close()` beforehand to have the data durable and the lock released before the drop.
     fn drop(&mut self) {
         if let Some(db) = self.db.take() {
             // `Arc::try_unwrap` (rather than a `strong_count() == 1` check followed by a separate
@@ -126,6 +126,22 @@ mod tests {
                 assert_eq!(db.get(vec![i]).await.unwrap(), Some(vec![i]));
             }
             db.close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn test_reopen_after_close_and_drop() {
+        block_on(async {
+            let opt = options::in_memory();
+            for i in 0..20 {
+                let db = AsyncDB::new("reopen", opt.clone())
+                    .unwrap_or_else(|e| panic!("reopen {} failed: {:?}", i, e));
+                db.put(b"k".to_vec(), vec![i]).await.unwrap();
+                db.close().await.unwrap();
+                drop(db);
+            }
+            let db = AsyncDB::new("reopen", opt).unwrap();
+            assert_eq!(db.get(b"k".to_vec()).await.unwrap(), Some(vec![19]));
         });
     }
 
