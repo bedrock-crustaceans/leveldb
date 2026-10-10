@@ -2,7 +2,7 @@ use crate::db::table_cache::TableCache;
 use crate::options::Options;
 use crate::table::table_reader::TableIterator;
 use crate::util::cmp::{Cmp, InternalKeyCmp};
-use crate::util::error::Result;
+use crate::util::error::{Result, Status};
 use crate::util::key_types::{
     debug_internal_key, parse_internal_key, InternalKey, LookupKey, UserKey, ValueType,
 };
@@ -504,6 +504,7 @@ pub fn new_version_iter(
         cmp: InternalKeyCmp(ucmp),
         current: None,
         current_ix: 0,
+        err: None,
     }
 }
 
@@ -520,17 +521,71 @@ pub struct VersionIter {
 
     current: Option<TableIterator>,
     current_ix: usize,
+    /// The error that stopped the iterator: a table that could not be opened or read.
+    err: Option<Status>,
+}
+
+impl VersionIter {
+    /// Stops the iterator at `e`.
+    fn fail(&mut self, e: Status) {
+        self.err.get_or_insert(e);
+        self.current = None;
+    }
+
+    /// Returns an iterator over the table of file `ix`, or stops this iterator if the table cannot
+    /// be opened.
+    fn open_table(&mut self, ix: usize) -> Option<TableIterator> {
+        let file_num = self.files[ix].read().num;
+        let table = self.cache.write().get_table(file_num);
+        match table {
+            Ok(tbl) => Some(tbl.iter()),
+            Err(e) => {
+                self.fail(e);
+                None
+            }
+        }
+    }
+
+    /// Positions the iterator on `iter`, the table of file `ix`, if `iter` is valid. Otherwise
+    /// stops it if `iter` stopped at an error, or resets it. Returns whether it is valid.
+    fn settle(&mut self, ix: usize, iter: TableIterator) -> bool {
+        if iter.valid() {
+            self.current_ix = ix;
+            self.current = Some(iter);
+            return true;
+        }
+        match iter.status() {
+            Err(e) => self.fail(e),
+            Ok(()) => self.reset(),
+        }
+        false
+    }
+
+    /// Stops the iterator if the current table stopped at an error. Returns whether it did.
+    fn current_failed(&mut self) -> bool {
+        match self.current.as_ref().map(LdbIterator::status) {
+            Some(Err(e)) => {
+                self.fail(e);
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 impl LdbIterator for VersionIter {
     fn advance(&mut self) -> bool {
         assert!(!self.files.is_empty());
+        if self.err.is_some() {
+            return false;
+        }
 
         if let Some(ref mut t) = self.current {
             if t.advance() {
                 return true;
-            } else if self.current_ix >= self.files.len() - 1 {
-                // Already on last table; can't advance further.
+            }
+            if self.current_failed() || self.current_ix >= self.files.len() - 1 {
+                // Stopped by an error, or already on the last table.
                 return false;
             }
 
@@ -539,13 +594,8 @@ impl LdbIterator for VersionIter {
         }
 
         // Initialize iterator or load next table.
-        let file_num = self.files[self.current_ix].read().num;
-        if let Ok(tbl) = self.cache.write().get_table(file_num) {
-            self.current = Some(tbl.iter());
-        } else {
-            return false;
-        }
-        self.advance()
+        self.current = self.open_table(self.current_ix);
+        self.current.is_some() && self.advance()
     }
     fn current(&self) -> Option<(Vec<u8>, Vec<u8>)> {
         if let Some(ref t) = self.current {
@@ -555,19 +605,17 @@ impl LdbIterator for VersionIter {
         }
     }
     fn seek(&mut self, key: &[u8]) {
-        if let Some(ix) = find_file(&self.cmp, &self.files, key) {
-            let file_num = self.files[ix].read().num;
-            if let Ok(tbl) = self.cache.write().get_table(file_num) {
-                let mut iter = tbl.iter();
-                iter.seek(key);
-                if iter.valid() {
-                    self.current_ix = ix;
-                    self.current = Some(iter);
-                    return;
-                }
-            }
+        if self.err.is_some() {
+            return;
         }
-        self.reset();
+        let Some(ix) = find_file(&self.cmp, &self.files, key) else {
+            self.reset();
+            return;
+        };
+        if let Some(mut iter) = self.open_table(ix) {
+            iter.seek(key);
+            self.settle(ix, iter);
+        }
     }
     fn reset(&mut self) {
         self.current = None;
@@ -578,45 +626,49 @@ impl LdbIterator for VersionIter {
     }
     fn seek_to_last(&mut self) {
         // Position at the last file, then seek its table iterator to its last entry.
+        if self.err.is_some() {
+            return;
+        }
         if self.files.is_empty() {
             self.reset();
             return;
         }
         let last_ix = self.files.len() - 1;
-        let file_num = self.files[last_ix].read().num;
-        if let Ok(tbl) = self.cache.write().get_table(file_num) {
-            let mut iter = tbl.iter();
+        if let Some(mut iter) = self.open_table(last_ix) {
             iter.seek_to_last();
-            if iter.valid() {
-                self.current_ix = last_ix;
-                self.current = Some(iter);
-                return;
-            }
+            self.settle(last_ix, iter);
         }
-        self.reset();
     }
     fn prev(&mut self) -> bool {
-        if let Some(ref mut t) = self.current {
-            if t.prev() {
-                return true;
-            } else if self.current_ix > 0 {
-                let f = &self.files[self.current_ix - 1];
-                // Find previous table, seek to last entry.
-                let f_num = f.read().num;
-                let f_largest = f.read().largest.clone();
-                if let Ok(tbl) = self.cache.write().get_table(f_num) {
-                    let mut iter = tbl.iter();
-                    iter.seek(&f_largest);
-                    // The saved largest key must be in the table.
-                    assert!(iter.valid());
-                    self.current_ix -= 1;
-                    *t = iter;
-                    return true;
-                }
-            }
+        let Some(t) = self.current.as_mut() else {
+            return false;
+        };
+        if t.prev() {
+            return true;
         }
-        self.reset();
-        false
+        if self.current_failed() {
+            return false;
+        }
+        if self.current_ix == 0 {
+            self.reset();
+            return false;
+        }
+        // Continue at the last entry of the previous table.
+        let ix = self.current_ix - 1;
+        match self.open_table(ix) {
+            Some(mut iter) => {
+                iter.seek_to_last();
+                self.settle(ix, iter)
+            }
+            None => false,
+        }
+    }
+
+    fn status(&self) -> Result<()> {
+        if let Some(e) = &self.err {
+            return Err(e.clone());
+        }
+        self.current.as_ref().map_or(Ok(()), LdbIterator::status)
     }
 }
 
@@ -858,9 +910,10 @@ mod tests {
     use super::testutil::*;
     use super::*;
 
+    use crate::db::table_cache::table_file_name;
     use crate::options;
     use crate::util::cmp::DefaultCmp;
-    use crate::util::error::Result;
+    use crate::util::error::{Result, StatusCode};
     use crate::util::merging_iter::MergingIter;
     use crate::util::test_util::{test_iterator_properties, LdbIteratorIter};
 
@@ -874,6 +927,70 @@ mod tests {
             let iter = LdbIteratorIter::wrap(&mut iter);
             assert_eq!(iter.count(), expected_entries[l]);
         });
+    }
+
+    fn user_keys(iter: &mut VersionIter) -> Vec<Vec<u8>> {
+        LdbIteratorIter::wrap(iter)
+            .map(|(k, _)| parse_internal_key(&k).2.to_vec())
+            .collect()
+    }
+
+    // A level iterator stops with an error at a table it cannot open, instead of ending the level
+    // there as if it held no more entries.
+    #[test]
+    fn test_version_concat_iter_stops_at_missing_table() {
+        let (v, opt) = make_version();
+        // The middle one of L1's tables 3, 4 and 5.
+        opt.env
+            .delete(std::path::Path::new(&table_file_name("db", 4)))
+            .unwrap();
+
+        let mut iter = v.new_concat_iter(1);
+        assert_eq!(user_keys(&mut iter), vec![b"aaa", b"cab", b"cba"]);
+        assert!(iter.status().is_err());
+        iter.seek_to_first();
+        assert!(!iter.valid());
+        assert!(iter.status().is_err());
+
+        let mut iter = v.new_concat_iter(1);
+        iter.seek(LookupKey::new(b"dab", MAX_SEQUENCE_NUMBER).internal_key());
+        assert!(!iter.valid());
+        assert!(iter.status().is_err());
+
+        let mut iter = v.new_concat_iter(1);
+        iter.seek_to_last();
+        let mut keys = 0;
+        while iter.valid() {
+            keys += 1;
+            iter.prev();
+        }
+        assert_eq!(keys, 3);
+        assert!(iter.status().is_err());
+    }
+
+    #[test]
+    fn test_version_concat_iter_stops_at_corrupt_block() {
+        use std::io::{Read, Write};
+
+        let (v, opt) = make_version();
+        let path = table_file_name("db", 4);
+        let mut contents = vec![];
+        opt.env
+            .open_sequential_file(&path)
+            .unwrap()
+            .read_to_end(&mut contents)
+            .unwrap();
+        // The table's only data block starts at offset 0.
+        contents[0] ^= 0x80;
+        let mut f = opt.env.open_writable_file(&path).unwrap();
+        f.write_all(&contents).unwrap();
+        f.flush().unwrap();
+        drop(f);
+
+        let mut iter = v.new_concat_iter(1);
+        assert_eq!(user_keys(&mut iter), vec![b"aaa", b"cab", b"cba"]);
+        let e = iter.status().unwrap_err();
+        assert_eq!(e.code, StatusCode::Corruption, "{e}");
     }
 
     #[test]
