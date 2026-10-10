@@ -589,7 +589,7 @@ impl VersionSet {
             builder.apply(&edit, &mut self.compaction_ptrs);
             builder.save_to(&self.cmp, &self.current.read(), &mut v)?;
         }
-        self.finalize(&mut v);
+        finalize(&mut v);
 
         // A MANIFEST created by this call stays local, with its path, until CURRENT names it, so
         // that a failure below leaves no MANIFEST open. A reused, still-valid MANIFEST is never
@@ -670,29 +670,8 @@ impl VersionSet {
         }
     }
 
-    fn finalize(&self, v: &mut Version) {
-        let mut best: Option<(Level, f64)> = None;
-
-        // The last level is never compacted further.
-        for l in Level::all().filter(|l| l.next().is_some()) {
-            let score = if l == Level::ZERO {
-                v.files[l].len() as f64 / L0_COMPACTION_TRIGGER as f64
-            } else {
-                let mut max_bytes = 10.0 * f64::from(1 << 20);
-                for _ in 0..l.as_usize() - 1 {
-                    max_bytes *= 10.0;
-                }
-                total_size(v.files[l].iter()) as f64 / max_bytes
-            };
-            if best.is_none_or(|(_, best_score)| best_score < score) {
-                best = Some((l, score));
-            }
-        }
-        v.size_compaction = best;
-    }
-
-    /// recover recovers the state of a LevelDB instance from the files on disk. If recover()
-    /// returns true, the a manifest needs to be written eventually (using log_and_apply()).
+    /// Recovers the state of a LevelDB instance from the files on disk. If it returns true, a
+    /// manifest needs to be written eventually (using `log_and_apply`).
     pub fn recover(&mut self) -> Result<bool> {
         let mut current = read_current_file(self.opt.env.as_ref(), &self.dbname)?;
         let len = current.len();
@@ -701,110 +680,11 @@ impl VersionSet {
 
         let descfilename = self.dbname.join(current);
         let mut builder = Builder::new();
-        {
-            let mut descfile = match self.opt.env.open_sequential_file(&descfilename) {
-                Err(e) if e.code == StatusCode::NotFound => {
-                    return err(
-                        StatusCode::Corruption,
-                        &format!("CURRENT points to a non-existent file: {}", e),
-                    );
-                }
-                r => r?,
-            };
-            let mut logreader = LogReader::new(
-                &mut descfile,
-                // checksum=
-                true,
-            );
-
-            let mut log_number = None;
-            let mut prev_log_number = None;
-            let mut next_file_number = None;
-            let mut last_seq = None;
-
-            let mut buf = Vec::new();
-            loop {
-                // Every edit in the MANIFEST is needed to reconstruct the current version, so
-                // both read errors and skipped corrupt records fail recovery.
-                let read = logreader.read(&mut buf)?;
-                if let Some(dropped) = logreader.take_dropped().into_iter().next() {
-                    return Err(dropped.reason.annotate(descfilename.display().to_string()));
-                }
-                if !read {
-                    break;
-                }
-                let edit = VersionEdit::decode_from(&buf)?;
-
-                // Validate the comparator name against the one the DB is being opened with: a
-                // MANIFEST records the USER comparator's name (write_snapshot stores
-                // `self.opt.cmp.id()`), so a mismatch means the caller supplied a different
-                // comparator than the DB was created with, which would corrupt the on-disk
-                // ordering. Reject with InvalidArgument rather than open.
-                if let Some(name) = edit.comparator_name() {
-                    if name != self.opt.cmp.id() {
-                        return err(
-                            StatusCode::InvalidArgument,
-                            &format!(
-                                "comparator '{}' from MANIFEST does not match existing \
-                                 comparator '{}'",
-                                name,
-                                self.opt.cmp.id()
-                            ),
-                        );
-                    }
-                }
-
-                builder.apply(&edit, &mut self.compaction_ptrs);
-                if let Some(ln) = edit.log_number {
-                    log_number = Some(ln);
-                }
-                if let Some(nfn) = edit.next_file_number {
-                    next_file_number = Some(nfn);
-                }
-                if let Some(ls) = edit.last_seq {
-                    last_seq = Some(ls);
-                }
-                if let Some(pln) = edit.prev_log_number {
-                    prev_log_number = Some(pln);
-                }
-            }
-
-            if let Some(ln) = log_number {
-                self.log_num = ln;
-                if let Some(ln) = ln {
-                    self.mark_file_number_used(ln)?;
-                }
-            } else {
-                return err(
-                    StatusCode::Corruption,
-                    "no meta-lognumber entry in descriptor",
-                );
-            }
-            if let Some(nfn) = next_file_number {
-                self.next_file_num = nfn.next()?;
-            } else {
-                return err(
-                    StatusCode::Corruption,
-                    "no meta-next-file entry in descriptor",
-                );
-            }
-            if let Some(ls) = last_seq {
-                self.last_seq = ls;
-            } else {
-                return err(
-                    StatusCode::Corruption,
-                    "no last-sequence entry in descriptor",
-                );
-            }
-            self.prev_log_num = prev_log_number.flatten();
-            if let Some(pln) = self.prev_log_num {
-                self.mark_file_number_used(pln)?;
-            }
-        }
+        self.replay_manifest(&descfilename, &mut builder)?;
 
         let mut v = Version::new(self.cache.clone(), &self.opt);
         builder.save_to(&self.cmp, &self.current.read(), &mut v)?;
-        self.finalize(&mut v);
+        finalize(&mut v);
         self.add_version(v);
         // next_file_num is at least 2: one past a recorded next file number.
         self.manifest_num = FileNum::new(self.next_file_num.get() - 1).unwrap();
@@ -823,7 +703,113 @@ impl VersionSet {
         Ok(!self.reuse_manifest(&descfilename, current))
     }
 
-    /// reuse_manifest checks whether the current manifest can be reused.
+    /// Applies every edit of the MANIFEST at `descfilename` to `builder` and to the compaction
+    /// pointers, and restores the WAL numbers, next file number and last sequence number that the
+    /// edits record.
+    fn replay_manifest(&mut self, descfilename: &Path, builder: &mut Builder) -> Result<()> {
+        let mut descfile = match self.opt.env.open_sequential_file(descfilename) {
+            Err(e) if e.code == StatusCode::NotFound => {
+                return err(
+                    StatusCode::Corruption,
+                    &format!("CURRENT points to a non-existent file: {e}"),
+                );
+            }
+            r => r?,
+        };
+        let mut logreader = LogReader::new(
+            &mut descfile,
+            // checksum=
+            true,
+        );
+
+        let mut log_number = None;
+        let mut prev_log_number = None;
+        let mut next_file_number = None;
+        let mut last_seq = None;
+
+        let mut buf = Vec::new();
+        loop {
+            // Every edit in the MANIFEST is needed to reconstruct the current version, so both
+            // read errors and skipped corrupt records fail recovery.
+            let read = logreader.read(&mut buf)?;
+            if let Some(dropped) = logreader.take_dropped().into_iter().next() {
+                return Err(dropped.reason.annotate(descfilename.display().to_string()));
+            }
+            if !read {
+                break;
+            }
+            let edit = VersionEdit::decode_from(&buf)?;
+            self.check_comparator(&edit)?;
+
+            builder.apply(&edit, &mut self.compaction_ptrs);
+            if let Some(ln) = edit.log_number {
+                log_number = Some(ln);
+            }
+            if let Some(nfn) = edit.next_file_number {
+                next_file_number = Some(nfn);
+            }
+            if let Some(ls) = edit.last_seq {
+                last_seq = Some(ls);
+            }
+            if let Some(pln) = edit.prev_log_number {
+                prev_log_number = Some(pln);
+            }
+        }
+
+        if let Some(ln) = log_number {
+            self.log_num = ln;
+            if let Some(ln) = ln {
+                self.mark_file_number_used(ln)?;
+            }
+        } else {
+            return err(
+                StatusCode::Corruption,
+                "no meta-lognumber entry in descriptor",
+            );
+        }
+        if let Some(nfn) = next_file_number {
+            self.next_file_num = nfn.next()?;
+        } else {
+            return err(
+                StatusCode::Corruption,
+                "no meta-next-file entry in descriptor",
+            );
+        }
+        if let Some(ls) = last_seq {
+            self.last_seq = ls;
+        } else {
+            return err(
+                StatusCode::Corruption,
+                "no last-sequence entry in descriptor",
+            );
+        }
+        self.prev_log_num = prev_log_number.flatten();
+        if let Some(pln) = self.prev_log_num {
+            self.mark_file_number_used(pln)?;
+        }
+        Ok(())
+    }
+
+    /// Validates the comparator name an edit records against the one the DB is being opened with:
+    /// a MANIFEST records the USER comparator's name (`write_snapshot` stores
+    /// `self.opt.cmp.id()`), so a mismatch means the caller supplied a different comparator than
+    /// the DB was created with, which would corrupt the on-disk ordering. Rejects it with
+    /// `InvalidArgument` rather than open.
+    fn check_comparator(&self, edit: &VersionEdit) -> Result<()> {
+        match edit.comparator_name() {
+            Some(name) if name != self.opt.cmp.id() => err(
+                StatusCode::InvalidArgument,
+                &format!(
+                    "comparator '{}' from MANIFEST does not match existing comparator '{}'",
+                    name,
+                    self.opt.cmp.id()
+                ),
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// Checks whether the current manifest can be reused.
     fn reuse_manifest(
         &mut self,
         current_manifest_path: &Path,
@@ -870,9 +856,34 @@ impl VersionSet {
     }
 }
 
-/// make_input_iterator returns an iterator over the inputs of a compaction, reading the tables
-/// through `cache`. It needs no VersionSet, so the level-0 inputs it opens are not opened under the
-/// VersionSet's lock.
+/// Records in `v` the level most in need of a size compaction, and its score.
+// Scores are heuristic ratios: rounding file counts or byte sizes past 2^53 to an `f64` changes
+// them by less than one part in 2^52.
+#[allow(clippy::cast_precision_loss)]
+fn finalize(v: &mut Version) {
+    let mut best: Option<(Level, f64)> = None;
+
+    // The last level is never compacted further.
+    for l in Level::all().filter(|l| l.next().is_some()) {
+        let score = if l == Level::ZERO {
+            v.files[l].len() as f64 / L0_COMPACTION_TRIGGER as f64
+        } else {
+            let mut max_bytes = 10.0 * f64::from(1 << 20);
+            for _ in 0..l.as_usize() - 1 {
+                max_bytes *= 10.0;
+            }
+            total_size(v.files[l].iter()) as f64 / max_bytes
+        };
+        if best.is_none_or(|(_, best_score)| best_score < score) {
+            best = Some((l, score));
+        }
+    }
+    v.size_compaction = best;
+}
+
+/// Returns an iterator over the inputs of a compaction, reading the tables through `cache`. It
+/// needs no `VersionSet`, so the level-0 inputs it opens are not opened under the `VersionSet`'s
+/// lock.
 ///
 /// If one of the input tables cannot be opened at all (missing file / unreadable header), the
 /// error is propagated unconditionally so the compaction aborts, regardless of
@@ -1336,7 +1347,7 @@ mod tests {
         for (level, f) in files {
             v.files[Level::of(level)].push(f);
         }
-        vs.finalize(&mut v);
+        finalize(&mut v);
         vs.add_version(v);
         vs
     }
@@ -1965,13 +1976,9 @@ mod tests {
         assert!(!cursor.should_stop_before(&c, &key(b"g")));
     }
 
-    /// iterator_properties tests that it contains len elements and that they are ordered in
-    /// ascending order by cmp.
-    fn iterator_properties<It: LdbIterator>(
-        mut it: It,
-        len: usize,
-        cmp: Arc<dyn Cmp + Send + Sync>,
-    ) {
+    /// Tests that `it` contains `len` elements and that they are ordered in ascending order by
+    /// `cmp`.
+    fn iterator_properties<It: LdbIterator>(mut it: It, len: usize, cmp: &dyn Cmp) {
         let mut wr = LdbIteratorIter::wrap(&mut it);
         let first = wr.next().unwrap();
         let mut count = 1;
@@ -1981,6 +1988,19 @@ mod tests {
             (b, c)
         });
         assert_eq!(len, count);
+    }
+
+    /// Returns the manual compaction of `level` of `vs` between the user keys `from` (at sequence
+    /// number 1000) and `to` (at 1010).
+    fn compact_keys(vs: &mut VersionSet, level: usize, from: &[u8], to: &[u8]) -> Compaction {
+        let from = LookupKey::new(from, SequenceNumber::of(1000));
+        let to = LookupKey::new(to, SequenceNumber::of(1010));
+        vs.compact_range(
+            Level::of(level),
+            Some(from.internal_key()),
+            Some(to.internal_key()),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -2030,67 +2050,35 @@ mod tests {
         {
             time_test!("compaction tests");
             // compact level 0 with a partial range.
-            let from = LookupKey::new(b"000", SequenceNumber::of(1000));
-            let to = LookupKey::new(b"ab", SequenceNumber::of(1010));
-            let c = vs
-                .compact_range(
-                    Level::ZERO,
-                    Some(from.internal_key()),
-                    Some(to.internal_key()),
-                )
-                .unwrap();
+            let c = compact_keys(&mut vs, 0, b"000", b"ab");
             assert_eq!(2, c.inputs.level.len());
             assert_eq!(1, c.inputs.next.len());
             assert_eq!(1, c.grandparents.len());
 
             // compact level 0, but entire range of keys in version.
-            let from = LookupKey::new(b"000", SequenceNumber::of(1000));
-            let to = LookupKey::new(b"zzz", SequenceNumber::of(1010));
-            let c = vs
-                .compact_range(
-                    Level::ZERO,
-                    Some(from.internal_key()),
-                    Some(to.internal_key()),
-                )
-                .unwrap();
+            let c = compact_keys(&mut vs, 0, b"000", b"zzz");
             assert_eq!(2, c.inputs.level.len());
             assert_eq!(1, c.inputs.next.len());
             assert_eq!(1, c.grandparents.len());
             iterator_properties(
                 make_input_iterator(&c, &vs.cache, &vs.opt).unwrap(),
                 12,
-                Arc::new(vs.cmp.clone()),
+                &vs.cmp,
             );
 
             // Expand input range on higher level.
-            let from = LookupKey::new(b"dab", SequenceNumber::of(1000));
-            let to = LookupKey::new(b"eab", SequenceNumber::of(1010));
-            let c = vs
-                .compact_range(
-                    Level::of(1),
-                    Some(from.internal_key()),
-                    Some(to.internal_key()),
-                )
-                .unwrap();
+            let c = compact_keys(&mut vs, 1, b"dab", b"eab");
             assert_eq!(3, c.inputs.level.len());
             assert_eq!(1, c.inputs.next.len());
             assert_eq!(0, c.grandparents.len());
             iterator_properties(
                 make_input_iterator(&c, &vs.cache, &vs.opt).unwrap(),
                 12,
-                Arc::new(vs.cmp.clone()),
+                &vs.cmp,
             );
 
             // is_trivial_move
-            let from = LookupKey::new(b"fab", SequenceNumber::of(1000));
-            let to = LookupKey::new(b"fba", SequenceNumber::of(1010));
-            let mut c = vs
-                .compact_range(
-                    Level::of(2),
-                    Some(from.internal_key()),
-                    Some(to.internal_key()),
-                )
-                .unwrap();
+            let mut c = compact_keys(&mut vs, 2, b"fab", b"fba");
             // A manual compaction must never take the trivial-move fast path, even when
             // the inputs would otherwise qualify (single file, no overlap).
             assert!(c.manual);
@@ -2100,52 +2088,30 @@ mod tests {
             assert!(c.is_trivial_move());
 
             // should_stop_before
+            let c = compact_keys(&mut vs, 0, b"000", b"zzz");
             let from = LookupKey::new(b"000", SequenceNumber::of(1000));
-            let to = LookupKey::new(b"zzz", SequenceNumber::of(1010));
             let mid = LookupKey::new(b"abc", SequenceNumber::of(1010));
-            let c = vs
-                .compact_range(
-                    Level::ZERO,
-                    Some(from.internal_key()),
-                    Some(to.internal_key()),
-                )
-                .unwrap();
+            let to = LookupKey::new(b"zzz", SequenceNumber::of(1010));
             let mut cursor = OutputCursor::default();
             assert!(!cursor.should_stop_before(&c, from.internal_key()));
             assert!(!cursor.should_stop_before(&c, mid.internal_key()));
             assert!(!cursor.should_stop_before(&c, to.internal_key()));
 
             // is_base_level_for
-            let from = LookupKey::new(b"000", SequenceNumber::of(1000));
-            let to = LookupKey::new(b"zzz", SequenceNumber::of(1010));
-            let c = vs
-                .compact_range(
-                    Level::ZERO,
-                    Some(from.internal_key()),
-                    Some(to.internal_key()),
-                )
-                .unwrap();
+            let c = compact_keys(&mut vs, 0, b"000", b"zzz");
             let mut cursor = OutputCursor::default();
             assert!(cursor.is_base_level_for(&c, b"aaa".as_ref()));
             assert!(!cursor.is_base_level_for(&c, b"hac".as_ref()));
 
             // input/add_input_deletions
-            let from = LookupKey::new(b"000", SequenceNumber::of(1000));
-            let to = LookupKey::new(b"zzz", SequenceNumber::of(1010));
-            let mut c = vs
-                .compact_range(
-                    Level::ZERO,
-                    Some(from.internal_key()),
-                    Some(to.internal_key()),
-                )
-                .unwrap();
+            let mut c = compact_keys(&mut vs, 0, b"000", b"zzz");
             for inp in &[(0, 0, 1), (0, 1, 2), (1, 0, 3)] {
                 let side = [&c.inputs.level, &c.inputs.next][inp.0];
                 let f = &side[inp.1];
                 assert_eq!(inp.2, f.num.get());
             }
             c.add_input_deletions();
-            assert_eq!(23, c.edit().encode().len())
+            assert_eq!(23, c.edit().encode().len());
         }
     }
 
