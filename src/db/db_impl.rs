@@ -1660,7 +1660,7 @@ impl DBInner {
                 // delaying each individual write by 1ms to let compaction catch up. Release the core
                 // lock around the sleep.
                 drop(core);
-                self.opt.env.sleep_for(1000);
+                self.opt.env.sleep_for(Duration::from_millis(1));
                 core = self.core.lock();
                 allow_delay = false;
                 continue;
@@ -2491,7 +2491,7 @@ impl DBInner {
         }
 
         let stats = CompactionStats {
-            micros: self.opt.env.micros() - start_ts,
+            micros: self.opt.env.micros().saturating_sub(start_ts),
             written: fmd.size,
             ..Default::default()
         };
@@ -2696,7 +2696,7 @@ impl DBInner {
         }
 
         let mut stats = CompactionStats {
-            micros: self.opt.env.micros() - cursor.start_ts,
+            micros: self.opt.env.micros().saturating_sub(cursor.start_ts),
             ..Default::default()
         };
         for parent in 0..2 {
@@ -5475,8 +5475,8 @@ mod tests {
             fn micros(&self) -> u64 {
                 self.inner.micros()
             }
-            fn sleep_for(&self, micros: u32) {
-                self.inner.sleep_for(micros)
+            fn sleep_for(&self, d: std::time::Duration) {
+                self.inner.sleep_for(d)
             }
         }
 

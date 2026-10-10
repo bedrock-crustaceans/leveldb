@@ -1,6 +1,5 @@
 //! An in-memory implementation of Env.
 
-use crate::env::env_common::{micros, sleep_for};
 use crate::env::{path_to_str, path_to_string, Env, FileLock, Logger, RandomAccess, WritableFile};
 use crate::util::error::{err, Result, StatusCode};
 
@@ -319,16 +318,21 @@ impl Env for MemEnv {
         self.0.unlock_(p)
     }
 
-    fn micros(&self) -> u64 {
-        micros()
-    }
-    fn sleep_for(&self, micros: u32) {
-        sleep_for(micros)
+    // Nothing to make durable.
+    fn sync_directory(&self, _p: &Path) -> Result<()> {
+        Ok(())
     }
 
     fn new_logger(&self, p: &Path) -> Result<Logger> {
         self.open_appendable_file(p)
             .map(|dst| Logger::new(Box::new(dst)))
+    }
+
+    fn micros(&self) -> u64 {
+        crate::env::env_common::micros()
+    }
+    fn sleep_for(&self, d: std::time::Duration) {
+        crate::env::env_common::sleep_for(d)
     }
 }
 
@@ -474,7 +478,7 @@ mod tests {
     #[test]
     fn test_memenv_sync_noop() {
         // sync() on an in-memory writable file is a no-op that always succeeds,
-        // and the directory fsync (defaulted) is likewise a no-op success.
+        // and the directory fsync is likewise a no-op success.
         let me = MemEnv::new();
         let path = Path::new("/a/sync.txt");
         let mut f = me.open_writable_file(path).unwrap();
@@ -610,7 +614,7 @@ mod tests {
 
         me.new_logger(p1).unwrap();
         assert!(me.micros() > 0);
-        me.sleep_for(10);
+        me.sleep_for(std::time::Duration::from_micros(10));
     }
 
     #[cfg(windows)]
@@ -647,7 +651,7 @@ mod tests {
 
         me.new_logger(p1).unwrap();
         assert!(me.micros() > 0);
-        me.sleep_for(10);
+        me.sleep_for(std::time::Duration::from_micros(10));
     }
 
     // Basic create/write/append/rename/delete/exists/children/size_of/lock-unlock/sync-noop

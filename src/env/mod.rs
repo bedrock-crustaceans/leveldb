@@ -15,9 +15,10 @@ use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-/// A file that can be read at arbitrary offsets through a shared reference.
-pub trait RandomAccess {
+/// A file that can be read at arbitrary offsets through a shared reference, from any thread.
+pub trait RandomAccess: Send + Sync {
     /// Reads bytes starting at offset `off` into `dst` and returns how many were read.
     ///
     /// Unlike `pread(2)`, a short read means end of file: an implementation returns fewer than
@@ -69,7 +70,9 @@ pub struct FileLock {
 /// only called where canonical LevelDB calls it (sync writes, MANIFEST
 /// commits, and finished table files before a MANIFEST commit references
 /// them), never on every write.
-pub trait WritableFile: Write {
+///
+/// Writers are handed between the database's threads, hence `Send + Sync`.
+pub trait WritableFile: Write + Send + Sync {
     /// Flush buffered data and fsync the underlying file so that previously
     /// written data is durable across a crash/power loss.
     fn sync(&mut self) -> Result<()>;
@@ -94,7 +97,10 @@ impl<W: WritableFile> WritableFile for std::io::BufWriter<W> {
     }
 }
 
-pub trait Env {
+/// The file system and clock a database runs on.
+///
+/// A database shares its `Env` between threads, hence the `Send + Sync` bound.
+pub trait Env: Send + Sync {
     fn open_sequential_file(&self, _: &Path) -> Result<Box<dyn Read + Send>>;
     fn open_random_access_file(&self, _: &Path) -> Result<Box<dyn RandomAccess + Send + Sync>>;
     fn open_writable_file(&self, _: &Path) -> Result<Box<dyn WritableFile + Send + Sync>>;
@@ -112,20 +118,24 @@ pub trait Env {
     fn rename(&self, _: &Path, _: &Path) -> Result<()>;
 
     /// fsync the given directory so that prior `rename`/create operations within
-    /// it (e.g. the CURRENT file rename) are durable. Best-effort: implementations
-    /// that cannot fsync a directory (in-memory, or non-unix platforms) return
-    /// `Ok(())` without doing anything.
-    fn sync_directory(&self, _: &Path) -> Result<()> {
-        Ok(())
-    }
+    /// it (e.g. the CURRENT file rename) are durable. Implementations that cannot
+    /// fsync a directory (in-memory, or non-unix platforms) return `Ok(())`
+    /// without doing anything.
+    ///
+    /// This has no default so that an Env wrapping another one cannot silently
+    /// turn it into a no-op by forgetting to forward it.
+    fn sync_directory(&self, _: &Path) -> Result<()>;
 
     fn lock(&self, _: &Path) -> Result<FileLock>;
     fn unlock(&self, l: FileLock) -> Result<()>;
 
     fn new_logger(&self, _: &Path) -> Result<Logger>;
 
+    /// Microseconds since the Unix epoch. The built-in Envs read the system clock and saturate
+    /// to 0 if it is set before the epoch; the clock may also go backwards, so differences of
+    /// two readings should saturate too.
     fn micros(&self) -> u64;
-    fn sleep_for(&self, micros: u32);
+    fn sleep_for(&self, d: Duration);
 }
 
 pub struct Logger {
@@ -256,8 +266,8 @@ mod tests {
         fn micros(&self) -> u64 {
             self.0.micros()
         }
-        fn sleep_for(&self, micros: u32) {
-            self.0.sleep_for(micros)
+        fn sleep_for(&self, d: std::time::Duration) {
+            self.0.sleep_for(d)
         }
     }
 

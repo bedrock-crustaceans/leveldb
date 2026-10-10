@@ -135,8 +135,8 @@ impl Env for FaultyEnv {
     fn micros(&self) -> u64 {
         self.inner.micros()
     }
-    fn sleep_for(&self, micros: u32) {
-        self.inner.sleep_for(micros)
+    fn sleep_for(&self, d: std::time::Duration) {
+        self.inner.sleep_for(d)
     }
 }
 

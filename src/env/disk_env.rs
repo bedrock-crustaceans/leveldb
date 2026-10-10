@@ -1,4 +1,3 @@
-use crate::env::env_common::{micros, sleep_for};
 use crate::env::{path_to_string, Env, FileLock, Logger, RandomAccess, WritableFile};
 use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::types::{share, Shared};
@@ -331,11 +330,10 @@ impl Env for PosixDiskEnv {
     }
 
     fn micros(&self) -> u64 {
-        micros()
+        crate::env::env_common::micros()
     }
-
-    fn sleep_for(&self, micros: u32) {
-        sleep_for(micros);
+    fn sleep_for(&self, d: std::time::Duration) {
+        crate::env::env_common::sleep_for(d)
     }
 }
 

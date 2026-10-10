@@ -105,8 +105,11 @@ impl Env for GatedEnv {
     fn micros(&self) -> u64 {
         self.inner.micros()
     }
-    fn sleep_for(&self, micros: u32) {
-        self.inner.sleep_for(micros)
+    fn sleep_for(&self, d: std::time::Duration) {
+        self.inner.sleep_for(d)
+    }
+    fn sync_directory(&self, p: &Path) -> Result<()> {
+        self.inner.sync_directory(p)
     }
 }
 

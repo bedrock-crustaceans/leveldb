@@ -378,7 +378,7 @@ fn logger_writes_lines_and_clock_advances() {
         assert_eq!(read_file(env, &path), b"hello\nworld\n", "{label}");
 
         let start = env.micros();
-        env.sleep_for(2000);
+        env.sleep_for(std::time::Duration::from_millis(2));
         assert!(env.micros() >= start + 1000, "{label}");
     });
 }
