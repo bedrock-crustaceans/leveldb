@@ -42,8 +42,7 @@ impl BlockingPool {
     fn new() -> BlockingPool {
         let (send, recv) = async_channel::bounded(POOL_QUEUE_SIZE);
         let max_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
+            .map_or(1, std::num::NonZero::get)
             .min(4);
         BlockingPool {
             send,
@@ -241,7 +240,7 @@ mod tests {
             let opt = options::in_memory();
             for i in 0..20 {
                 let db = AsyncDB::new("reopen", opt.clone())
-                    .unwrap_or_else(|e| panic!("reopen {} failed: {:?}", i, e));
+                    .unwrap_or_else(|e| panic!("reopen {i} failed: {e:?}"));
                 db.put(b"k".to_vec(), vec![i]).await.unwrap();
                 db.close().await.unwrap();
                 drop(db);
@@ -275,9 +274,9 @@ mod tests {
                 got.push((k, v));
             }
             assert_eq!(got.len(), 32);
-            for (i, (k, v)) in got.iter().enumerate() {
-                assert_eq!(k, &vec![i as u8]);
-                assert_eq!(v, &vec![i as u8, i as u8]);
+            for ((k, v), i) in got.iter().zip(0u8..) {
+                assert_eq!(k, &vec![i]);
+                assert_eq!(v, &vec![i, i]);
             }
             for w in got.windows(2) {
                 assert!(w[0].0 < w[1].0);
@@ -308,9 +307,9 @@ mod tests {
                 got.push((k, v));
             }
             assert_eq!(got.len(), 45);
-            for (i, (k, v)) in got.iter().enumerate() {
-                assert_eq!(k, &vec![i as u8]);
-                assert_eq!(v, &vec![i as u8, i as u8]);
+            for ((k, v), i) in got.iter().zip(0u8..) {
+                assert_eq!(k, &vec![i]);
+                assert_eq!(v, &vec![i, i]);
             }
             for w in got.windows(2) {
                 assert!(w[0].0 < w[1].0);
@@ -321,7 +320,7 @@ mod tests {
         });
     }
 
-    /// A minimal join_all built from `futures_lite::future::zip` (futures-lite has no join_all):
+    /// A minimal `join_all` built from `futures_lite::future::zip` (futures-lite has none):
     /// folds the futures into one that polls them all concurrently and collects the outputs.
     async fn join_all<T: Send + 'static>(futs: Vec<futures_lite::future::Boxed<T>>) -> Vec<T> {
         use futures_lite::future::{zip, Boxed, FutureExt};
@@ -380,9 +379,9 @@ mod tests {
         // counters (they're private), but it does assert the *outcome*: this must never panic, hang,
         // or double-free, across many repetitions, which is the only externally observable proxy for
         // soundness available from outside the module.
+        const N: usize = 8;
         for _ in 0..20 {
             let db = new_db();
-            const N: usize = 8;
             // N-1 extra clones plus the original `db` itself: N owners total, all dropped
             // concurrently below so the *last* decrement (whichever thread wins it) is genuinely
             // racing against the others, rather than the original outstanding in the main thread.

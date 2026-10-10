@@ -88,6 +88,12 @@ fn _static_assertions() {
 /// writer queue serializes the WAL append phase of writes). The methods follow the [`DB`] API
 /// closely; iteration is available via [`new_iter`](AsyncDB::new_iter), which returns an
 /// [`AsyncIter`] cursor.
+///
+/// # Errors
+///
+/// Each method returns the error of the [`DB`] method it runs, and an
+/// [`AsyncError`](StatusCode::AsyncError) error if the blocking pool could not run that method to
+/// completion (e.g. because it panicked, or the pool has shut down).
 #[derive(Clone)]
 pub struct AsyncDB {
     // `Option` only so `Drop` can move the `Arc` out; always `Some` during normal use.
@@ -135,6 +141,10 @@ impl AsyncDB {
     /// Opens or creates a database, like [`DB::open`], blocking the calling thread while it
     /// recovers. In async code prefer [`open`](AsyncDB::open), which does that on the blocking
     /// pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`DB::open`].
     pub fn new<P: AsRef<Path>>(name: P, opts: Options) -> Result<AsyncDB> {
         let db = DB::open(name, opts)?;
         Ok(AsyncDB {
@@ -145,6 +155,11 @@ impl AsyncDB {
 
     /// Opens or creates a database, like [`DB::open`], running the open (which recovers the
     /// write-ahead log and may compact) on the blocking pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`DB::open`], or an `AsyncError` error if the blocking pool could not
+    /// run it to completion.
     pub async fn open<P: AsRef<Path>>(name: P, opts: Options) -> Result<AsyncDB> {
         let backend = Backend::new();
         let name = name.as_ref().to_path_buf();
@@ -180,30 +195,55 @@ impl AsyncDB {
     /// Dropping the last handle without calling `close()` also closes the database, but on a
     /// detached thread: the lock may still be held for a moment after the drop, and the teardown
     /// may not finish at all if the process exits first.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`DB::close`], or an `AsyncError` error if the blocking pool could not
+    /// run it to completion.
     pub async fn close(&self) -> Result<()> {
         let db = self.db_handle();
         self.offload(move || db.close()).await?
     }
 
     /// See [`DB::put`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`DB::put`], or an `AsyncError` error if the blocking pool could not
+    /// run it to completion.
     pub async fn put(&self, key: Vec<u8>, val: Vec<u8>) -> Result<()> {
         let db = self.db_handle();
         self.offload(move || db.put(&key, &val)).await?
     }
 
     /// See [`DB::delete`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`DB::delete`], or an `AsyncError` error if the blocking pool could not
+    /// run it to completion.
     pub async fn delete(&self, key: Vec<u8>) -> Result<()> {
         let db = self.db_handle();
         self.offload(move || db.delete(&key)).await?
     }
 
     /// See [`DB::write`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`DB::write`], or an `AsyncError` error if the blocking pool could not
+    /// run it to completion.
     pub async fn write(&self, batch: WriteBatch, sync: bool) -> Result<()> {
         let db = self.db_handle();
         self.offload(move || db.write(batch, sync)).await?
     }
 
     /// See [`DB::flush`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`DB::flush`], or an `AsyncError` error if the blocking pool could not
+    /// run it to completion.
     pub async fn flush(&self) -> Result<()> {
         let db = self.db_handle();
         self.offload(move || db.flush()).await?
@@ -211,13 +251,23 @@ impl AsyncDB {
 
     /// Reads the latest value for `key`; see [`DB::try_get`]. A read error is returned, not
     /// reported as `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`DB::try_get`], such as a read error, or an `AsyncError` error if the
+    /// blocking pool could not run it to completion.
     pub async fn get(&self, key: Vec<u8>) -> Result<Option<Vec<u8>>> {
         let db = self.db_handle();
         self.offload(move || db.try_get(&key)).await?
     }
 
-    /// See [`DB::get_at`]. A snapshot taken from another database handle is rejected with
-    /// `InvalidArgument`.
+    /// See [`DB::get_at`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InvalidArgument` error for a snapshot taken from another database handle, any
+    /// other error of [`DB::get_at`], or an `AsyncError` error if the blocking pool could not run
+    /// it to completion.
     pub async fn get_at(&self, snapshot: &Snapshot, key: Vec<u8>) -> Result<Option<Vec<u8>>> {
         let db = self.db_handle();
         // The clone keeps the snapshot pinned while the read runs on the pool, even if the
@@ -227,12 +277,22 @@ impl AsyncDB {
     }
 
     /// See [`DB::get_snapshot`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an `AsyncError` error if the blocking pool could not run it to completion; taking a
+    /// snapshot cannot fail otherwise.
     pub async fn get_snapshot(&self) -> Result<Snapshot> {
         let db = self.db_handle();
         self.offload(move || db.get_snapshot()).await
     }
 
     /// See [`DB::get_property`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an `AsyncError` error if the blocking pool could not run it to completion; an
+    /// unknown property is `Ok(None)`, not an error.
     pub async fn get_property(&self, name: &str) -> Result<Option<String>> {
         let db = self.db_handle();
         let name = name.to_owned();
@@ -242,6 +302,11 @@ impl AsyncDB {
     /// Returns the approximate number of bytes of file system space used by keys in each of the
     /// given ranges. Each range is a `(start_key, limit_key)` pair. See
     /// [`DB::get_approximate_sizes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an `AsyncError` error if the blocking pool could not run it to completion; the
+    /// estimate cannot fail otherwise.
     pub async fn get_approximate_sizes(&self, ranges: Vec<(Vec<u8>, Vec<u8>)>) -> Result<Vec<u64>> {
         let db = self.db_handle();
         self.offload(move || {
@@ -255,6 +320,11 @@ impl AsyncDB {
     }
 
     /// See [`DB::compact_range`]: a `None` bound leaves that end of the range unbounded.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`DB::compact_range`], or an `AsyncError` error if the blocking pool
+    /// could not run it to completion.
     pub async fn compact_range(&self, from: Option<Vec<u8>>, to: Option<Vec<u8>>) -> Result<()> {
         let db = self.db_handle();
         self.offload(move || db.compact_range(from.as_deref(), to.as_deref()))
@@ -262,6 +332,11 @@ impl AsyncDB {
     }
 
     /// See [`DB::maybe_compact`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`DB::maybe_compact`], or an `AsyncError` error if the blocking pool
+    /// could not run it to completion.
     pub async fn maybe_compact(&self) -> Result<()> {
         let db = self.db_handle();
         self.offload(move || db.maybe_compact()).await?
@@ -269,6 +344,11 @@ impl AsyncDB {
 
     /// See [`DB::compact_step`]. The work runs on the blocking pool, so the budget bounds how long
     /// a pool thread is busy, not how long the returned future takes to resolve.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`DB::compact_step`], or an `AsyncError` error if the blocking pool
+    /// could not run it to completion.
     pub async fn compact_step(&self, budget: Duration) -> Result<bool> {
         let db = self.db_handle();
         self.offload(move || db.compact_step(budget)).await?
@@ -277,6 +357,11 @@ impl AsyncDB {
     /// Create a new async iterator over the current state of the database. The returned `AsyncIter`
     /// yields key/value pairs in order via its `next()` method. The iterator is backed by a snapshot
     /// taken at creation time, so it is not affected by writes happening after creation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`DB::new_iter`], or an `AsyncError` error if the blocking pool could
+    /// not run it to completion.
     pub async fn new_iter(&self) -> Result<AsyncIter> {
         let db = self.db_handle();
         let iter = self.offload(move || db.new_iter()).await??;
@@ -284,6 +369,12 @@ impl AsyncDB {
     }
 
     /// Create a new async iterator over the database as of `snapshot`; see [`DB::new_iter_at`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`DB::new_iter_at`], such as an `InvalidArgument` error for a snapshot
+    /// taken from another database handle, or an `AsyncError` error if the blocking pool could not
+    /// run it to completion.
     pub async fn new_iter_at(&self, snapshot: &Snapshot) -> Result<AsyncIter> {
         let db = self.db_handle();
         let snapshot = snapshot.clone();
@@ -361,12 +452,16 @@ impl fmt::Debug for AsyncIter {
 
 impl AsyncIter {
     /// Returns the next key/value pair in order, or `Ok(None)` when the iterator is exhausted.
-    /// Returns `Err(_)` if the blocking-offload machinery fails (e.g. the pool has shut down), or
-    /// if the iterator stopped at a read error such as a corrupt block, once every entry read
-    /// before it has been returned; see [`DBIterator::try_next`].
     ///
     /// If this call's future is dropped before it resolves (cancellation), the `AsyncIter`
     /// becomes permanently unusable -- see the cancellation contract on [`AsyncIter`] itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns the read error, such as a corrupt block, that stopped the iterator, once every entry
+    /// read before it has been returned; see [`DBIterator::try_next`]. Returns an `AsyncError`
+    /// error if the blocking-offload machinery fails (e.g. the pool has shut down), and on every
+    /// call after a cancelled one.
     pub async fn next(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         if let Some(kv) = self.buf.pop_front() {
             return Ok(Some(kv));
@@ -374,9 +469,8 @@ impl AsyncIter {
         if self.exhausted {
             return self.end.clone().map(|()| None);
         }
-        let mut iter = match self.iter.take() {
-            Some(it) => it,
-            None => return Err(async_err("iterator is no longer usable")),
+        let Some(mut iter) = self.iter.take() else {
+            return Err(async_err("iterator is no longer usable"));
         };
         // Move the iterator onto a pool thread, advance up to ITER_BATCH_SIZE steps, and move it
         // back together with the batch of yielded pairs and how it ended. `DBIterator: Send` makes

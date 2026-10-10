@@ -12,7 +12,7 @@ impl Backend {
     }
 
     /// Run a blocking database operation on async-std's blocking-thread pool. `async-std`'s
-    /// `spawn_blocking` propagates panics rather than surfacing a JoinError, so the offload itself
+    /// `spawn_blocking` propagates panics rather than surfacing a `JoinError`, so the offload itself
     /// never fails here; the operation's own `Result` is the `T` returned inside `Ok`.
     pub(crate) async fn offload<T, F>(&self, f: F) -> Result<T>
     where
@@ -98,7 +98,7 @@ mod tests {
             let opt = options::in_memory();
             for i in 0..20 {
                 let db = AsyncDB::new("reopen", opt.clone())
-                    .unwrap_or_else(|e| panic!("reopen {} failed: {:?}", i, e));
+                    .unwrap_or_else(|e| panic!("reopen {i} failed: {e:?}"));
                 db.put(b"k".to_vec(), vec![i]).await.unwrap();
                 db.close().await.unwrap();
                 drop(db);
@@ -130,9 +130,9 @@ mod tests {
                 got.push((k, v));
             }
             assert_eq!(got.len(), 32);
-            for (i, (k, v)) in got.iter().enumerate() {
-                assert_eq!(k, &vec![i as u8]);
-                assert_eq!(v, &vec![i as u8, i as u8]);
+            for ((k, v), i) in got.iter().zip(0u8..) {
+                assert_eq!(k, &vec![i]);
+                assert_eq!(v, &vec![i, i]);
             }
             for w in got.windows(2) {
                 assert!(w[0].0 < w[1].0);
@@ -163,9 +163,9 @@ mod tests {
                 got.push((k, v));
             }
             assert_eq!(got.len(), 45);
-            for (i, (k, v)) in got.iter().enumerate() {
-                assert_eq!(k, &vec![i as u8]);
-                assert_eq!(v, &vec![i as u8, i as u8]);
+            for ((k, v), i) in got.iter().zip(0u8..) {
+                assert_eq!(k, &vec![i]);
+                assert_eq!(v, &vec![i, i]);
             }
             for w in got.windows(2) {
                 assert!(w[0].0 < w[1].0);
@@ -188,9 +188,9 @@ mod tests {
                 let db = db.clone();
                 handles.push(async_std::task::spawn(async move { db.get(vec![i]).await }));
             }
-            for (i, h) in handles.into_iter().enumerate() {
+            for (h, i) in handles.into_iter().zip(0u8..) {
                 let got = h.await.unwrap();
-                assert_eq!(got, Some(vec![i as u8, i as u8, i as u8]));
+                assert_eq!(got, Some(vec![i, i, i]));
             }
             db.close().await.unwrap();
         });
