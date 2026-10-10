@@ -107,7 +107,7 @@ impl Env for GatedEnv {
         self.inner.micros()
     }
     fn sleep_for(&self, d: std::time::Duration) {
-        self.inner.sleep_for(d)
+        self.inner.sleep_for(d);
     }
     fn sync_directory(&self, p: &Path) -> Result<()> {
         self.inner.sync_directory(p)
@@ -269,7 +269,7 @@ fn reopen_with_level0_table(env: &Arc<GatedEnv>) -> Arc<DB> {
     open(env)
 }
 
-/// new_iter opens every level-0 table up front; that must not hold up snapshots or writes.
+/// `new_iter` opens every level-0 table up front; that must not hold up snapshots or writes.
 #[test]
 fn slow_table_open_in_new_iter_does_not_block_writes() {
     let (env, gate) = gated_env();
@@ -311,7 +311,7 @@ fn slow_compaction_input_open_does_not_block_writes() {
     wrote.unwrap().unwrap();
 }
 
-/// get_approximate_sizes opens the tables a range boundary falls into; a write must not wait for
+/// `get_approximate_sizes` opens the tables a range boundary falls into; a write must not wait for
 /// that.
 #[test]
 fn slow_table_open_in_approximate_sizes_does_not_block_writes() {

@@ -48,7 +48,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
     ]
 }
 
-/// Create fresh Options backed by the given (shared) MemEnv.
+/// Create fresh Options backed by the given (shared) `MemEnv`.
 fn opts_with_env(env: Arc<MemEnv>) -> Options {
     opts_with_env_mode(env, CompactionMode::Background)
 }
@@ -89,12 +89,12 @@ fn run_model(ops: &[Op], dbname: &str, mode: CompactionMode) -> Result<(), TestC
             Op::Delete(ki) => {
                 let key = KEY_POOL[*ki];
                 db.delete(key).unwrap();
-                oracle.remove(&key.to_vec());
+                oracle.remove(key);
             }
             Op::Get(ki) => {
                 let key = KEY_POOL[*ki];
-                let db_val = db.get(key).map(|b| b.to_vec());
-                let oracle_val = oracle.get(&key.to_vec()).cloned();
+                let db_val = db.get(key);
+                let oracle_val = oracle.get(key).cloned();
                 prop_assert_eq!(
                     &db_val,
                     &oracle_val,
@@ -122,7 +122,7 @@ fn run_model(ops: &[Op], dbname: &str, mode: CompactionMode) -> Result<(), TestC
 
     // Final verification: every oracle key must match the DB.
     for (key, expected) in &oracle {
-        let actual = db.get(key).map(|b| b.to_vec());
+        let actual = db.get(key);
         prop_assert_eq!(
             actual.as_ref(),
             Some(expected),
@@ -139,7 +139,7 @@ fn run_model(ops: &[Op], dbname: &str, mode: CompactionMode) -> Result<(), TestC
         let mut iter = db.new_iter().unwrap();
         while iter.next() {
             let (k, v) = iter.current().unwrap();
-            db_keys.insert(k.to_vec(), v.to_vec());
+            db_keys.insert(k.clone(), v.clone());
         }
     }
     prop_assert_eq!(
@@ -183,12 +183,12 @@ proptest! {
                 Op::Delete(ki) => {
                     let key = KEY_POOL[*ki];
                     db.delete(key).unwrap();
-                    oracle.remove(&key.to_vec());
+                    oracle.remove(key);
                 }
                 Op::Get(ki) => {
                     let key = KEY_POOL[*ki];
-                    let db_val = db.get(key).map(|b| b.to_vec());
-                    let oracle_val = oracle.get(&key.to_vec()).cloned();
+                    let db_val = db.get(key);
+                    let oracle_val = oracle.get(key).cloned();
                     prop_assert_eq!(
                         &db_val, &oracle_val,
                         "GET mismatch at op #{} for key {:?}: db={:?}, oracle={:?}",
@@ -217,7 +217,7 @@ proptest! {
 
         // Final verification: every oracle key must match the DB.
         for (key, expected) in &oracle {
-            let actual = db.get(key).map(|b| b.to_vec());
+            let actual = db.get(key);
             prop_assert_eq!(
                 actual.as_ref(),
                 Some(expected),
@@ -232,7 +232,7 @@ proptest! {
             let mut iter = db.new_iter().unwrap();
             while iter.next() {
                 let (k, v) = iter.current().unwrap();
-                db_keys.insert(k.to_vec(), v.to_vec());
+                db_keys.insert(k.clone(), v.clone());
             }
         }
         prop_assert_eq!(
@@ -298,9 +298,7 @@ proptest! {
         // Verify snapshot reads match the oracle at snapshot time.
         for key_bytes in KEY_POOL {
             let key = key_bytes.to_vec();
-            let snap_val = db.get_at(&snap, &key)
-                .unwrap()
-                .map(|b| b.to_vec());
+            let snap_val = db.get_at(&snap, &key).unwrap();
             let oracle_val = oracle_at_snapshot.get(&key).cloned();
             prop_assert_eq!(
                 &snap_val, &oracle_val,
@@ -315,13 +313,13 @@ proptest! {
 // Regression test for Version::get deletion-key mismatch bug.
 // ---------------------------------------------------------------------------
 
-/// Regression test: Version::get used to return Ok(None) upon encountering ANY
+/// Regression test: `Version::get` used to return Ok(None) upon encountering ANY
 /// deletion tombstone in an SST file, even if the tombstone's user key did not
-/// match the sought key.  This caused get() to report a key as absent when the
+/// match the sought key.  This caused `get()` to report a key as absent when the
 /// L0 file contained a deletion for a DIFFERENT key whose internal-key
 /// representation sorted immediately after the sought key.
 ///
-/// Root cause: the `else if typ == TypeDeletion` branch in Version::get did not
+/// Root cause: the `else if typ == TypeDeletion` branch in `Version::get` did not
 /// verify that the found key's user key matched the lookup key.
 ///
 /// Fix: added `&& self.user_cmp.cmp(foundkey, ukey) == Ordering::Equal` to the

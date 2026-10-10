@@ -1,5 +1,6 @@
 //! `DB::get_property`, LevelDB's `GetProperty`.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use rusty_leveldb::{CompactionMode, MemEnv, Options, DB};
@@ -22,7 +23,7 @@ fn files_at(db: &DB, level: usize) -> usize {
         .unwrap()
 }
 
-/// `FilesPerLevel` from db_test.cc: comma-separated counts, trailing empty levels omitted.
+/// `FilesPerLevel` from `db_test.cc`: comma-separated counts, trailing empty levels omitted.
 fn files_per_level(db: &DB) -> String {
     let counts: Vec<String> = (0..NUM_LEVELS)
         .map(|l| files_at(db, l).to_string())
@@ -41,14 +42,14 @@ fn flush_overlapping_table(db: &DB) {
 /// A deterministic, incompressible value.
 fn value(i: usize, len: usize) -> Vec<u8> {
     let mut x = (i as u64)
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
     (0..len)
         .map(|_| {
             x = x
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (x >> 33) as u8
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            u8::try_from((x >> 33) & 0xff).unwrap()
         })
         .collect()
 }
@@ -177,7 +178,10 @@ fn stats_lists_levels_with_files_or_compaction_time() {
     let (_, _, size, _, read, written) = rows.iter().find(|r| r.1 > 0).copied().unwrap();
     assert!(size >= 2.0, "{rows:?}");
     assert!(written >= 2.0, "{rows:?}");
-    assert_eq!(read, 0.0, "a memtable flush reads no tables: {rows:?}");
+    assert!(
+        read.abs() < f64::EPSILON,
+        "a memtable flush reads no tables: {rows:?}"
+    );
 }
 
 /// C++ charges a compaction to the level it writes, not the level it starts from.
@@ -210,9 +214,10 @@ fn stats_charge_a_compaction_to_its_output_level() {
 fn sstables_lists_every_level_and_the_flushed_file() {
     let db = open(CompactionMode::Manual);
     let empty = db.get_property("leveldb.sstables").unwrap();
-    let expected: String = (0..NUM_LEVELS)
-        .map(|l| format!("--- level {l} ---\n"))
-        .collect();
+    let expected = (0..NUM_LEVELS).fold(String::new(), |mut out, l| {
+        writeln!(out, "--- level {l} ---").unwrap();
+        out
+    });
     assert_eq!(empty, expected);
 
     db.put(b"a", b"1").unwrap();

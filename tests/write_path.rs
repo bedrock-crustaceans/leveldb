@@ -38,18 +38,16 @@ struct FaultyFile {
 }
 
 /// Consumes a pending one-shot fault.
-fn take_fault(fault: &Option<Arc<AtomicBool>>) -> bool {
-    fault
-        .as_ref()
-        .is_some_and(|f| f.swap(false, Ordering::SeqCst))
+fn take_fault(fault: Option<&Arc<AtomicBool>>) -> bool {
+    fault.is_some_and(|f| f.swap(false, Ordering::SeqCst))
 }
 
 impl Write for FaultyFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if take_fault(&self.fail_next_write) {
+        if take_fault(self.fail_next_write.as_ref()) {
             return Err(io::Error::other("injected WAL write failure"));
         }
-        if take_fault(&self.tear_next_write) {
+        if take_fault(self.tear_next_write.as_ref()) {
             // A short write that reaches the file, then a failing retry, as when the disk fills.
             if let Some(fail) = &self.fail_next_write {
                 fail.store(true, Ordering::SeqCst);
@@ -65,7 +63,7 @@ impl Write for FaultyFile {
 
 impl WritableFile for FaultyFile {
     fn sync(&mut self) -> Result<()> {
-        if take_fault(&self.fail_next_sync) {
+        if take_fault(self.fail_next_sync.as_ref()) {
             return Err(io::Error::other("injected WAL sync failure").into());
         }
         self.inner.sync()
@@ -138,7 +136,7 @@ impl Env for FaultyEnv {
         self.inner.micros()
     }
     fn sleep_for(&self, d: std::time::Duration) {
-        self.inner.sleep_for(d)
+        self.inner.sleep_for(d);
     }
 }
 
@@ -284,9 +282,9 @@ fn test_close_racing_writers_keeps_acknowledged_writes() {
                 .collect();
 
             std::thread::sleep(Duration::from_micros(200 * round));
-            let closer = db.clone();
-            let closed = with_timeout(move || closer.close());
-            closed
+            let closing_db = db.clone();
+            let close_result = with_timeout(move || closing_db.close());
+            close_result
                 .unwrap_or_else(|| panic!("{mode:?}: close hung or panicked"))
                 .unwrap();
             let acked: Vec<String> = writers
@@ -333,7 +331,7 @@ fn test_failed_write_still_consumes_its_sequence_numbers() {
     // The value exceeds the WAL's 8 KiB BufWriter, so the write goes straight to the file and the
     // injected failure surfaces from this call.
     let mut batch = WriteBatch::default();
-    batch.put(b"big", &[b'v'; 20_000]);
+    batch.put(b"big", &vec![b'v'; 20_000]);
     batch.put(b"b", b"2");
     env.fail_next_wal_write.store(true, Ordering::SeqCst);
     assert!(db.write(batch, false).is_err());
@@ -358,7 +356,7 @@ fn test_failed_wal_append_poisons_db_and_keeps_log_recoverable() {
         // Larger than the WAL's 8 KiB BufWriter, so the payload goes straight to the file while
         // the record header is still buffered.
         let mut batch = WriteBatch::default();
-        batch.put(b"big", &[b'v'; 20_000]);
+        batch.put(b"big", &vec![b'v'; 20_000]);
         env.fail_next_wal_write.store(true, Ordering::SeqCst);
         assert!(db.write(batch, false).is_err());
         assert!(db.put(b"after_failure", b"1").is_err());

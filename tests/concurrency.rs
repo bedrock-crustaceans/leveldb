@@ -1,5 +1,5 @@
-//! Concurrency tests: lock-order deadlocks, background-thread failures, the db_test.cc
-//! MultiThreaded port and bounded stress runs of writers, readers, snapshots and compactions.
+//! Concurrency tests: lock-order deadlocks, background-thread failures, the `db_test.cc`
+//! `MultiThreaded` port and bounded stress runs of writers, readers, snapshots and compactions.
 //! Every scenario runs under `within`, so a hang fails the test instead of blocking the suite.
 
 use std::io::Read;
@@ -24,7 +24,7 @@ fn within<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'st
     });
     match rx.recv_timeout(limit) {
         Ok(v) => v,
-        Err(RecvTimeoutError::Timeout) => panic!("hung for {:?}", limit),
+        Err(RecvTimeoutError::Timeout) => panic!("hung for {limit:?}"),
         Err(RecvTimeoutError::Disconnected) => {
             std::panic::resume_unwind(handle.join().unwrap_err())
         }
@@ -39,7 +39,7 @@ fn opts(mode: CompactionMode, write_buffer_size: usize) -> Options {
 }
 
 /// Iterators sample reads (which may mark a seek-compaction candidate on the current version)
-/// while another thread repeatedly flushes the memtable to L0. Both paths touch the VersionSet and
+/// while another thread repeatedly flushes the memtable to L0. Both paths touch the `VersionSet` and
 /// the current Version's locks, so acquiring them in opposite orders wedges the whole DB.
 fn read_sampling_vs_memtable_flush(mode: CompactionMode) {
     within(Duration::from_secs(30), move || {
@@ -47,7 +47,7 @@ fn read_sampling_vs_memtable_flush(mode: CompactionMode) {
         // Large values make each iterator pass cross its ~1 MiB read-sample period.
         let big = vec![b'v'; 256 * 1024];
         for i in 0..8 {
-            db.put(format!("big{:02}", i).as_bytes(), &big).unwrap();
+            db.put(format!("big{i:02}").as_bytes(), &big).unwrap();
         }
         db.flush().unwrap();
 
@@ -67,7 +67,7 @@ fn read_sampling_vs_memtable_flush(mode: CompactionMode) {
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut i = 0u32;
         while Instant::now() < deadline {
-            db.put(format!("k{:06}", i).as_bytes(), b"x").unwrap();
+            db.put(format!("k{i:06}").as_bytes(), b"x").unwrap();
             db.flush().unwrap();
             i += 1;
         }
@@ -88,7 +88,7 @@ fn read_sampling_does_not_deadlock_memtable_flush_background() {
     read_sampling_vs_memtable_flush(CompactionMode::Background);
 }
 
-/// A MemEnv that panics when asked to create a table file once `armed` is set.
+/// A `MemEnv` that panics when asked to create a table file once `armed` is set.
 struct PanicOnTableEnv {
     inner: MemEnv,
     armed: Arc<AtomicBool>,
@@ -102,9 +102,11 @@ impl Env for PanicOnTableEnv {
         self.inner.open_random_access_file(p)
     }
     fn open_writable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
-        if self.armed.load(Ordering::SeqCst) && p.extension().is_some_and(|e| e == "ldb") {
-            panic!("injected panic creating {}", p.display());
-        }
+        assert!(
+            !(self.armed.load(Ordering::SeqCst) && p.extension().is_some_and(|e| e == "ldb")),
+            "injected panic creating {}",
+            p.display()
+        );
         self.inner.open_writable_file(p)
     }
     fn open_appendable_file(&self, p: &Path) -> Result<Box<dyn WritableFile + Send + Sync>> {
@@ -144,7 +146,7 @@ impl Env for PanicOnTableEnv {
         self.inner.micros()
     }
     fn sleep_for(&self, d: std::time::Duration) {
-        self.inner.sleep_for(d)
+        self.inner.sleep_for(d);
     }
     fn sync_directory(&self, p: &Path) -> Result<()> {
         self.inner.sync_directory(p)
@@ -167,19 +169,17 @@ fn compaction_thread_panic_fails_writers_instead_of_hanging() {
         armed.store(true, Ordering::SeqCst);
 
         // The memtable fills after ~70 puts; the second rotation has to wait for the first flush.
-        let key = |i: usize| format!("k{:06}", i).into_bytes();
+        let key = |i: usize| format!("k{i:06}").into_bytes();
         let (acked, err) = (0..5000)
             .find_map(|i| db.put(&key(i), &[b'v'; 100]).err().map(|e| (i, e)))
             .expect("writes kept succeeding after the compaction thread panicked");
         assert!(
             err.err.contains("compaction thread panicked"),
-            "unexpected error: {}",
-            err
+            "unexpected error: {err}"
         );
         assert!(
             err.err.contains("injected panic"),
-            "unexpected error: {}",
-            err
+            "unexpected error: {err}"
         );
 
         assert!(db.put(b"after", b"panic").is_err());
@@ -195,7 +195,7 @@ fn compaction_thread_panic_fails_writers_instead_of_hanging() {
         let db = DB::open("bg-panic", o).unwrap();
         assert_eq!(db.get(b"before"), Some(b"panic".to_vec()));
         for i in 0..acked {
-            assert!(db.get(&key(i)).is_some(), "acknowledged put {} lost", i);
+            assert!(db.get(&key(i)).is_some(), "acknowledged put {i} lost");
         }
     });
 }
@@ -216,7 +216,7 @@ fn foreground_compaction_panic(mode: CompactionMode) {
         armed.store(true, Ordering::SeqCst);
 
         let panicked = (0..5000).any(|i| {
-            let put = || db.put(format!("k{:06}", i).as_bytes(), &[b'v'; 100]);
+            let put = || db.put(format!("k{i:06}").as_bytes(), &[b'v'; 100]);
             std::panic::catch_unwind(AssertUnwindSafe(put)).is_err()
         });
         assert!(panicked, "no write ran into the injected panic");
@@ -224,8 +224,7 @@ fn foreground_compaction_panic(mode: CompactionMode) {
         let err = db.put(b"after", b"panic").unwrap_err();
         assert!(
             err.err.contains("injected panic"),
-            "unexpected error: {}",
-            err
+            "unexpected error: {err}"
         );
         assert!(db.flush().is_err());
         assert!(db.compact_range(Some(b"a"), Some(b"z")).is_err());
@@ -252,7 +251,7 @@ const ALL_MODES: [CompactionMode; 3] = [
     CompactionMode::Manual,
 ];
 
-/// Port of db_test.cc `MultiThreaded`, run for half a second per mode instead of ten. Each thread
+/// Port of `db_test.cc` `MultiThreaded`, run for half a second per mode instead of ten. Each thread
 /// writes "key.thread.counter" values and checks that any value it reads names a counter the
 /// writing thread has already reached.
 #[test]
@@ -274,12 +273,12 @@ fn multi_threaded() {
                         while !stop.load(Ordering::Acquire) {
                             counters[id].store(counter, Ordering::Release);
                             rnd = rnd
-                                .wrapping_mul(6364136223846793005)
-                                .wrapping_add(1442695040888963407);
+                                .wrapping_mul(6_364_136_223_846_793_005)
+                                .wrapping_add(1_442_695_040_888_963_407);
                             let key = (rnd >> 33) % NUM_KEYS;
-                            let kb = format!("{:016}", key);
+                            let kb = format!("{key:016}");
                             if (rnd >> 20) & 1 == 0 {
-                                let value = format!("{}.{}.{:<1000}", key, id, counter);
+                                let value = format!("{key}.{id}.{counter:<1000}");
                                 db.put(kb.as_bytes(), value.as_bytes()).unwrap();
                             } else if let Some(value) = db.get(kb.as_bytes()) {
                                 let value = String::from_utf8(value).unwrap();
@@ -321,11 +320,11 @@ fn stress(mode: CompactionMode) {
                 for i in 1..=ITERS {
                     // Every key belongs to one writer, so a read must return its latest write.
                     let key = format!("w{:02}-k{:03}", w, i % 50);
-                    let value = format!("{:08}", i);
+                    let value = format!("{i:08}");
                     if i % 3 == 0 {
                         let mut batch = WriteBatch::default();
                         batch.put(key.as_bytes(), value.as_bytes());
-                        batch.put(format!("w{:02}-b", w).as_bytes(), value.as_bytes());
+                        batch.put(format!("w{w:02}-b").as_bytes(), value.as_bytes());
                         db.write(batch, i % 7 == 0).unwrap();
                     } else {
                         db.put(key.as_bytes(), value.as_bytes()).unwrap();
@@ -353,7 +352,7 @@ fn stress(mode: CompactionMode) {
                         let mut prev: Option<Vec<u8>> = None;
                         while it.next() {
                             let (k, _) = it.current().unwrap();
-                            assert!(prev.as_ref().map_or(true, |p| *p < k), "unsorted at {k:?}");
+                            assert!(prev.as_ref().is_none_or(|p| *p < k), "unsorted at {k:?}");
                             prev = Some(k);
                         }
                     }
@@ -392,10 +391,10 @@ fn stress(mode: CompactionMode) {
     for w in 0..WRITERS {
         for k in 0..50 {
             let last = (1..=ITERS).rev().find(|i| i % 50 == k).unwrap();
-            let key = format!("w{:02}-k{:03}", w, k);
+            let key = format!("w{w:02}-k{k:03}");
             assert_eq!(
                 db.get(key.as_bytes()),
-                Some(format!("{:08}", last).into_bytes()),
+                Some(format!("{last:08}").into_bytes()),
                 "{key}"
             );
         }
@@ -423,14 +422,14 @@ fn visibility(mode: CompactionMode) {
             let db = db.clone();
             thread::spawn(move || {
                 for i in 1..=ITERS {
-                    let value = format!("{:08}", i);
+                    let value = format!("{i:08}");
                     let mut batch = WriteBatch::default();
-                    batch.put(format!("pair{}x", w).as_bytes(), value.as_bytes());
-                    batch.put(format!("pair{}y", w).as_bytes(), value.as_bytes());
+                    batch.put(format!("pair{w}x").as_bytes(), value.as_bytes());
+                    batch.put(format!("pair{w}y").as_bytes(), value.as_bytes());
                     db.write(batch, false).unwrap();
-                    db.put(format!("ord{}a", w).as_bytes(), value.as_bytes())
+                    db.put(format!("ord{w}a").as_bytes(), value.as_bytes())
                         .unwrap();
-                    db.put(format!("ord{}b", w).as_bytes(), value.as_bytes())
+                    db.put(format!("ord{w}b").as_bytes(), value.as_bytes())
                         .unwrap();
                     // Padding to churn memtables.
                     db.put(format!("pad{}-{:04}", w, i % 200).as_bytes(), &[b'p'; 64])
@@ -448,26 +447,29 @@ fn visibility(mode: CompactionMode) {
                     let snapshot = db.get_snapshot();
                     let get = |key: String| db.get_at(&snapshot, key.as_bytes()).unwrap();
                     for w in 0..WRITERS {
-                        assert_eq!(get(format!("pair{}x", w)), get(format!("pair{}y", w)));
-                        let (a, b) = (get(format!("ord{}a", w)), get(format!("ord{}b", w)));
-                        if b.is_some() {
-                            assert!(b <= a, "saw ord{w}b = {b:?} after ord{w}a = {a:?}");
+                        assert_eq!(get(format!("pair{w}x")), get(format!("pair{w}y")));
+                        let (ord_a, ord_b) = (get(format!("ord{w}a")), get(format!("ord{w}b")));
+                        if ord_b.is_some() {
+                            assert!(
+                                ord_b <= ord_a,
+                                "saw ord{w}b = {ord_b:?} after ord{w}a = {ord_a:?}"
+                            );
                         }
                     }
                     if r % 2 == 0 {
                         let mut it = db.new_iter_at(&snapshot).unwrap();
-                        let (mut x, mut y) = (vec![None; WRITERS], vec![None; WRITERS]);
+                        let (mut xs, mut ys) = (vec![None; WRITERS], vec![None; WRITERS]);
                         while it.next() {
                             let (k, v) = it.current().unwrap();
                             if let Some(rest) = k.strip_prefix(b"pair") {
-                                let w = (rest[0] - b'0') as usize;
+                                let w = usize::from(rest[0] - b'0');
                                 match rest[1] {
-                                    b'x' => x[w] = Some(v),
-                                    _ => y[w] = Some(v),
+                                    b'x' => xs[w] = Some(v),
+                                    _ => ys[w] = Some(v),
                                 }
                             }
                         }
-                        assert_eq!(x, y, "iterator saw a torn batch");
+                        assert_eq!(xs, ys, "iterator saw a torn batch");
                     }
                 }
             })

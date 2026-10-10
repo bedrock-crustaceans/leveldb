@@ -5,7 +5,7 @@
 //!   * issue200 -- an iterator switching from backward to forward must not
 //!     yield a mutation added after the iterator was created.
 //!   * issue320 -- randomized put/delete/overwrite churn with live snapshots
-//!     must always return the last-written value (the AddBoundaryInputs family
+//!     must always return the last-written value (the `AddBoundaryInputs` family
 //!     of bugs).
 //!
 //! Adaptation notes:
@@ -46,7 +46,7 @@ fn mem_options() -> (Arc<MemEnv>, Options) {
 // ---------------------------------------------------------------------------
 
 fn key1(i: usize) -> Vec<u8> {
-    format!("my_key_{}", i).into_bytes()
+    format!("my_key_{i}").into_bytes()
 }
 
 fn key2(i: usize) -> Vec<u8> {
@@ -147,8 +147,8 @@ struct Lcg(u64);
 impl Lcg {
     fn next_u32(&mut self) -> u32 {
         // Numerical Recipes constants.
-        self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
-        (self.0 >> 16) as u32
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        u32::try_from((self.0 >> 16) & 0xffff_ffff).unwrap()
     }
     fn below(&mut self, max: u32) -> u32 {
         self.next_u32() % max
@@ -162,9 +162,9 @@ fn create_random_string(index: u32, rng: &mut Lcg) -> Vec<u8> {
     // reconstructible/stable, and later bytes are random.
     for (i, b) in bytes.iter_mut().enumerate() {
         if i < 8 {
-            *b = b'a' + ((index >> (4 * i)) & 0xf) as u8;
+            *b = b'a' + u8::try_from((index >> (4 * i)) & 0xf).unwrap();
         } else {
-            *b = b'a' + (rng.below(26)) as u8;
+            *b = b'a' + u8::try_from(rng.below(26)).unwrap();
         }
     }
     bytes
@@ -194,13 +194,13 @@ fn issue320_random_churn_with_snapshots() {
 
     while count < ITERS {
         count += 1;
-        let index = rng.below(MAP_SIZE as u32) as usize;
+        let index = rng.below(u32::try_from(MAP_SIZE).unwrap()) as usize;
         let mut batch = WriteBatch::default();
 
         if test_map[index].is_none() {
             num_items += 1;
-            let key = create_random_string(index as u32, &mut rng);
-            let value = create_random_string(index as u32, &mut rng);
+            let key = create_random_string(u32::try_from(index).unwrap(), &mut rng);
+            let value = create_random_string(u32::try_from(index).unwrap(), &mut rng);
             batch.put(&key, &value);
             test_map[index] = Some((key, value));
         } else {
@@ -210,9 +210,7 @@ fn issue320_random_churn_with_snapshots() {
             assert_eq!(
                 got.as_deref(),
                 Some(expected.as_slice()),
-                "incorrect value returned by Get at count={} index={}",
-                count,
-                index
+                "incorrect value returned by Get at count={count} index={index}"
             );
 
             if num_items >= TARGET_SIZE && rng.below(100) > 30 {
@@ -220,7 +218,7 @@ fn issue320_random_churn_with_snapshots() {
                 test_map[index] = None;
                 num_items -= 1;
             } else {
-                let new_value = create_random_string(index as u32, &mut rng);
+                let new_value = create_random_string(u32::try_from(index).unwrap(), &mut rng);
                 batch.put(&key, &new_value);
                 test_map[index] = Some((key, new_value));
             }
@@ -229,7 +227,7 @@ fn issue320_random_churn_with_snapshots() {
         db.write(batch, false).unwrap();
 
         if rng.below(10) == 0 {
-            let i = rng.below(NUM_SNAPSHOTS as u32) as usize;
+            let i = rng.below(u32::try_from(NUM_SNAPSHOTS).unwrap()) as usize;
             // Dropping the old snapshot releases it (RAII), matching
             // ReleaseSnapshot.
             snapshots[i] = Some(db.get_snapshot());

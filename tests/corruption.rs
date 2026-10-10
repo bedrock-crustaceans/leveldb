@@ -3,7 +3,7 @@
 //! Corrupts on-disk files (WAL, table, MANIFEST) through the public `Env` and
 //! verifies the DB's degradation / recovery behavior.
 //!
-//! Every corruption_test.cc case is ported.
+//! Every `corruption_test.cc` case is ported.
 //!
 //! Adaptation notes:
 //!   * The C++ fixture's `test::ErrorEnv` is `support::SpecialEnv`, whose
@@ -12,13 +12,13 @@
 //!   * C++ reads skip block checksums by default (`ReadOptions`), compactions
 //!     included unless `paranoid_checks` is set; ours verify them unless
 //!     `verify_checksums` is off. Ports whose bounds depend on reading through
-//!     a corrupt block (TableFile, CompactionInputError) turn it off.
+//!     a corrupt block (`TableFile`, `CompactionInputError`) turn it off.
 //!   * Survivor-count bounds: our port lands exactly where C++ does -- the
 //!     table-corruption cases (Check(90,99)->99, Check(95,99)->98) and even the
 //!     WAL-corruption `Recovery` case (Check(36,36)->36) match, since we share
 //!     the 32KiB WAL block layout and the same block-skip recovery behaviour.
 //!     All bounds are kept verbatim from the C++ test.
-//!   * `TEST_CompactMemTable` -> flush()+maybe_compact(); `TEST_CompactRange`
+//!   * `TEST_CompactMemTable` -> `flush()+maybe_compact()`; `TEST_CompactRange`
 //!     over a level -> `compact_range` over the full key range.
 
 mod support;
@@ -39,19 +39,21 @@ const DBNAME: &str = "corruption_test";
 // use the same function, so the exact byte sequence is irrelevant as long as it
 // is reproducible (mirrors C++ Value(k) = RandomString(Random(k), 1000)).
 fn value(k: u64) -> Vec<u8> {
-    let mut state = k.wrapping_mul(2862933555777941757).wrapping_add(3037000493);
+    let mut state = k
+        .wrapping_mul(2_862_933_555_777_941_757)
+        .wrapping_add(3_037_000_493);
     let mut out = Vec::with_capacity(VALUE_SIZE);
     for _ in 0..VALUE_SIZE {
         state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        out.push((state >> 33) as u8);
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        out.push(u8::try_from((state >> 33) & 0xff).unwrap());
     }
     out
 }
 
 fn key(i: u64) -> Vec<u8> {
-    format!("{:016}", i).into_bytes()
+    format!("{i:016}").into_bytes()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -120,7 +122,7 @@ impl Corrupter {
     }
 
     /// Iterates the whole DB and counts how many keys are present with the
-    /// correct value. Returns (correct, bad_values). Asserts min<=correct<=max.
+    /// correct value. Returns (correct, `bad_values`). Asserts min<=correct<=max.
     fn check(&self, min_expected: u64, max_expected: u64) {
         let db = self.db.as_ref().unwrap();
         let mut next_expected: u64 = 0;
@@ -162,20 +164,15 @@ impl Corrupter {
             }
         }
         eprintln!(
-            "expected={}..{}; got={}; bad_keys={}; bad_values={}; missed={}",
-            min_expected, max_expected, correct, bad_keys, bad_values, missed
+            "expected={min_expected}..{max_expected}; got={correct}; bad_keys={bad_keys}; bad_values={bad_values}; missed={missed}"
         );
         assert!(
             min_expected <= correct,
-            "min_expected {} > correct {}",
-            min_expected,
-            correct
+            "min_expected {min_expected} > correct {correct}"
         );
         assert!(
             correct <= max_expected,
-            "correct {} > max_expected {}",
-            correct,
-            max_expected
+            "correct {correct} > max_expected {max_expected}"
         );
     }
 
@@ -191,7 +188,7 @@ impl Corrupter {
     }
 
     /// Corrupts `bytes_to_corrupt` bytes at `offset` (negative = from EOF) of the
-    /// latest file of the given type, by XORing each with 0x80. Returns the file's name.
+    /// latest file of the given type, by `XORing` each with 0x80. Returns the file's name.
     fn corrupt(&self, filetype: FileType, offset: i64, bytes_to_corrupt: usize) -> String {
         // Pick the latest (highest-numbered) matching file.
         let mut picked: Option<(u64, String)> = None;
@@ -209,7 +206,7 @@ impl Corrupter {
                     .and_then(|s| s.parse::<u64>().ok()),
             };
             if let Some(n) = num {
-                if picked.as_ref().map_or(true, |(pn, _)| n > *pn) {
+                if picked.as_ref().is_none_or(|(pn, _)| n > *pn) {
                     picked = Some((n, name));
                 }
             }
@@ -224,20 +221,20 @@ impl Corrupter {
             .unwrap()
             .read_to_end(&mut contents)
             .unwrap();
-        let file_size = contents.len() as i64;
+        let file_size = i64::try_from(contents.len()).unwrap();
 
         let mut offset = offset;
         if offset < 0 {
             if -offset > file_size {
                 offset = 0;
             } else {
-                offset = file_size + offset;
+                offset += file_size;
             }
         }
         if offset > file_size {
             offset = file_size;
         }
-        let offset = offset as usize;
+        let offset = usize::try_from(offset).unwrap();
         let mut bytes = bytes_to_corrupt;
         if offset + bytes > contents.len() {
             bytes = contents.len() - offset;
@@ -458,7 +455,7 @@ fn table_file_iteration_reports_corruption() {
     assert!(iter.status().is_ok());
     drop(iter);
 
-    c.corrupt(FileType::Table, 50 * VALUE_SIZE as i64, 1);
+    c.corrupt(FileType::Table, i64::try_from(50 * VALUE_SIZE).unwrap(), 1);
     c.reopen();
     let db = c.db.as_ref().unwrap();
     for forward in [true, false] {
@@ -545,7 +542,7 @@ fn try_next_reports_the_read_error() {
     let mut c = Corrupter::new();
     c.build(100);
     c.compact_mem();
-    c.corrupt(FileType::Table, 50 * VALUE_SIZE as i64, 1);
+    c.corrupt(FileType::Table, i64::try_from(50 * VALUE_SIZE).unwrap(), 1);
     c.reopen();
 
     let mut iter = c.db.as_ref().unwrap().new_iter().unwrap();
@@ -567,11 +564,14 @@ fn entries_yields_the_read_error_once() {
     let mut c = Corrupter::new();
     c.build(100);
     c.compact_mem();
-    c.corrupt(FileType::Table, 50 * VALUE_SIZE as i64, 1);
+    c.corrupt(FileType::Table, i64::try_from(50 * VALUE_SIZE).unwrap(), 1);
     c.reopen();
 
     let mut entries = c.db.as_ref().unwrap().new_iter().unwrap().entries();
-    let n = entries.by_ref().take_while(|e| e.is_ok()).count();
+    let n = entries
+        .by_ref()
+        .take_while(std::result::Result::is_ok)
+        .count();
     assert!(0 < n && n < 100, "{n} entries before the error");
     // `take_while` consumed the error; the iterator is fused after it.
     assert!(entries.next().is_none());
@@ -584,7 +584,7 @@ fn entries_yields_the_read_error_once() {
             .entries()
             .collect();
     let (err, ok) = all.split_last().unwrap();
-    assert!(ok.iter().all(|e| e.is_ok()));
+    assert!(ok.iter().all(std::result::Result::is_ok));
     let err = err.as_ref().unwrap_err();
     assert_eq!(err.code, StatusCode::Corruption, "{err}");
 }
@@ -626,8 +626,8 @@ fn table_files(c: &Corrupter) -> Vec<String> {
         .children(Path::new(DBNAME))
         .unwrap()
         .into_iter()
+        .filter(|f| f.extension().is_some_and(|ext| ext == "ldb"))
         .map(|f| f.to_string_lossy().into_owned())
-        .filter(|f| f.ends_with(".ldb"))
         .collect();
     tables.sort();
     tables
@@ -705,7 +705,7 @@ fn compaction_input_error_keeps_inputs() {
         c.build(100);
         c.compact_mem();
     }
-    c.corrupt(FileType::Table, 50 * VALUE_SIZE as i64, 1);
+    c.corrupt(FileType::Table, i64::try_from(50 * VALUE_SIZE).unwrap(), 1);
     c.reopen();
     let tables = table_files(&c);
     assert_eq!(tables.len(), 2);

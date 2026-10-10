@@ -255,7 +255,7 @@ impl Env for SpecialEnv {
         self.base.micros()
     }
     fn sleep_for(&self, d: std::time::Duration) {
-        self.base.sleep_for(d)
+        self.base.sleep_for(d);
     }
     fn sync_directory(&self, p: &Path) -> Result<()> {
         self.base.sync_directory(p)

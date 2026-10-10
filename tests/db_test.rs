@@ -15,22 +15,22 @@
 //!   * `DelayMilliseconds` waiting for background compactions ->
 //!     `maybe_compact()`, which in `Background` mode waits for quiescence.
 //!   * `NewIterator` snapshots at creation, matching C++.
-//!   * ManifestWriteError compacts with `compact_range` instead of
+//!   * `ManifestWriteError` compacts with `compact_range` instead of
 //!     `TEST_CompactRange(2)`; see the test.
-//!   * LogCloseError injects a failing `Close()`, which our `Env` lacks; the
+//!   * `LogCloseError` injects a failing `Close()`, which our `Env` lacks; the
 //!     port fails the creation of the next log instead.
 //!
 //! Cases ported in `src/db/db_impl/compaction_tests.rs`, most because they need
 //! a single-level `TEST_CompactRange`, `AllEntriesFor` or
-//! `TEST_MaxNextLevelOverlappingBytes`: GetEncountersEmptyLevel, SparseMerge
-//! (scaled down), ApproximateSizes, HiddenValuesAreRemoved, DeletionMarkers1/2,
-//! OverlapInLevel0, NoSpace, ManualCompaction, FilesDeletedAfterCompaction.
+//! `TEST_MaxNextLevelOverlappingBytes`: `GetEncountersEmptyLevel`, `SparseMerge`
+//! (scaled down), `ApproximateSizes`, `HiddenValuesAreRemoved`, DeletionMarkers1/2,
+//! `OverlapInLevel0`, `NoSpace`, `ManualCompaction`, `FilesDeletedAfterCompaction`.
 //!
-//! Cases ported elsewhere: GetMemUsage in `tests/properties.rs`, MultiThreaded
+//! Cases ported elsewhere: `GetMemUsage` in `tests/properties.rs`, `MultiThreaded`
 //! in `tests/concurrency.rs`, Randomized in `tests/db_model.rs` plus the
 //! iterator model in `tests/iterators.rs`.
 //!
-//! Not ported: Fflush_Issue474 guards against `fflush(nullptr)` racing a closed
+//! Not ported: `Fflush_Issue474` guards against `fflush(nullptr)` racing a closed
 //! C stdio `FILE*`; there is no process-wide stdio flush to race here.
 
 mod support;
@@ -55,15 +55,15 @@ struct Rnd(u64);
 impl Rnd {
     fn new(seed: u64) -> Rnd {
         Rnd(seed
-            .wrapping_mul(2862933555777941757)
-            .wrapping_add(3037000493))
+            .wrapping_mul(2_862_933_555_777_941_757)
+            .wrapping_add(3_037_000_493))
     }
     fn byte(&mut self) -> u8 {
         self.0 = self
             .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (self.0 >> 33) as u8
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        u8::try_from((self.0 >> 33) & 0xff).unwrap()
     }
     fn string(&mut self, len: usize) -> Vec<u8> {
         (0..len).map(|_| self.byte()).collect()
@@ -71,7 +71,7 @@ impl Rnd {
 }
 
 fn dkey(i: usize) -> Vec<u8> {
-    format!("key{:06}", i).into_bytes()
+    format!("key{i:06}").into_bytes()
 }
 
 // --- iterator helpers -------------------------------------------------------
@@ -141,7 +141,7 @@ impl Harness {
         self.db().delete(k).unwrap();
     }
 
-    /// Get returning the sentinel "NOT_FOUND" when absent, like the C++ Get().
+    /// Get returning the sentinel "`NOT_FOUND`" when absent, like the C++ `Get()`.
     fn get(&self, k: &[u8]) -> String {
         match self.db().get(k) {
             Some(v) => String::from_utf8_lossy(&v).to_string(),
@@ -184,7 +184,7 @@ impl Harness {
 
     fn num_files_at_level(&self, level: usize) -> usize {
         self.db()
-            .get_property(&format!("leveldb.num-files-at-level{}", level))
+            .get_property(&format!("leveldb.num-files-at-level{level}"))
             .unwrap()
             .parse()
             .unwrap()
@@ -225,7 +225,10 @@ impl Harness {
         }
         backward.reverse();
         assert_eq!(forward, backward);
-        forward.iter().map(|e| format!("({})", e)).collect()
+        forward
+            .iter()
+            .flat_map(|e| ["(", e.as_str(), ")"])
+            .collect()
     }
 }
 
@@ -310,15 +313,15 @@ fn try_get_found_and_missing() {
 #[test]
 fn get_from_immutable_layer() {
     let h = Harness::with_opts("dbt_get_imm", |o| Options {
-        write_buffer_size: 100000,
+        write_buffer_size: 100_000,
         ..o
     });
     h.put(b"foo", b"v1");
     assert_eq!(h.get(b"foo"), "v1");
     // Fill the memtable (forces it to become immutable / flush) and confirm the
     // earlier value is still visible across the layer transition.
-    h.put(b"k1", &vec![b'x'; 100000]);
-    h.put(b"k2", &vec![b'y'; 100000]);
+    h.put(b"k1", &vec![b'x'; 100_000]);
+    h.put(b"k2", &vec![b'y'; 100_000]);
     assert_eq!(h.get(b"foo"), "v1");
 }
 
@@ -746,8 +749,9 @@ fn iter_with_tiny_block_size() {
 fn read_after_flush_with_tiny_block_sizes() {
     const N: usize = 10;
     for block_size in [0, 1, 7, 8, 9] {
-        let h = Harness::with_opts(&format!("dbt_tiny_block_size_{}", block_size), |o| {
-            Options { block_size, ..o }
+        let h = Harness::with_opts(&format!("dbt_tiny_block_size_{block_size}"), |o| Options {
+            block_size,
+            ..o
         });
         for i in 0..N {
             h.put(&dkey(i), b"v");
@@ -755,20 +759,19 @@ fn read_after_flush_with_tiny_block_sizes() {
         h.compact_mem();
 
         for i in 0..N {
-            assert_eq!(h.get(&dkey(i)), "v", "block_size {} key {}", block_size, i);
+            assert_eq!(h.get(&dkey(i)), "v", "block_size {block_size} key {i}");
         }
         let mut iter = h.db().new_iter().unwrap();
         let mut scanned = 0;
         while iter.next() {
             scanned += 1;
         }
-        assert_eq!(scanned, N, "block_size {}", block_size);
+        assert_eq!(scanned, N, "block_size {block_size}");
         iter.seek_to_last();
         assert_eq!(
             iter.current().map(|(k, _)| k),
             Some(dkey(N - 1)),
-            "block_size {}",
-            block_size
+            "block_size {block_size}"
         );
     }
 }
@@ -777,16 +780,16 @@ fn read_after_flush_with_tiny_block_sizes() {
 fn iter_small_and_large_mix() {
     let h = Harness::new("dbt_iter_mix");
     h.put(b"a", b"va");
-    h.put(b"b", &vec![b'b'; 100000]);
+    h.put(b"b", &vec![b'b'; 100_000]);
     h.put(b"c", b"vc");
-    h.put(b"d", &vec![b'd'; 100000]);
-    h.put(b"e", &vec![b'e'; 100000]);
+    h.put(b"d", &vec![b'd'; 100_000]);
+    h.put(b"e", &vec![b'e'; 100_000]);
 
     let big = |c: u8| {
         format!(
             "{}->{}",
             (c as char),
-            String::from_utf8(vec![c; 100000]).unwrap()
+            String::from_utf8(vec![c; 100_000]).unwrap()
         )
     };
 
@@ -834,16 +837,16 @@ fn iter_multi_with_delete() {
     assert_eq!(iter_status(&iter), "a->va");
 }
 
-/// REGRESSION (found + fixed by this port): MergingIter's forward-to-reverse
-/// direction switch (`update_direction`, src/merging_iter.rs) used to reposition
+/// REGRESSION (found + fixed by this port): `MergingIter`'s forward-to-reverse
+/// direction switch (`update_direction`, `src/merging_iter.rs`) used to reposition
 /// the non-current child iterators with `seek(key)` + `prev()`, and when a
 /// child's seek landed past its end it fell back to "seek to last" via
 /// `while advance() {}` -- but that loop terminates with the child INVALID
 /// (past-end), so any child whose keys are all below the pivot key was dropped
 /// from the reverse merge entirely. Concretely: with keys a,b,c in an SST and a
-/// tombstone for b in the memtable, seek("c") then prev() yielded "b->vb"
-/// instead of "a->va". The fix adds a real seek_to_last() primitive to
-/// LdbIterator and uses it in MergingIter::update_direction (matching C++
+/// tombstone for b in the memtable, seek("c") then `prev()` yielded "b->vb"
+/// instead of "a->va". The fix adds a real `seek_to_last()` primitive to
+/// `LdbIterator` and uses it in `MergingIter::update_direction` (matching C++
 /// table/merger.cc's Prev direction switch).
 #[test]
 fn iter_multi_with_delete_and_compaction() {
@@ -875,7 +878,7 @@ fn iterator_pins_ref() {
     h.put(b"foo", b"newvalue1");
     for i in 0..100 {
         let mut v = dkey(i);
-        v.extend_from_slice(&vec![b'v'; 100000]);
+        v.extend_from_slice(&vec![b'v'; 100_000]);
         h.put(&dkey(i), &v);
     }
     h.put(b"foo", b"newvalue2");
@@ -926,28 +929,28 @@ fn recovery_with_empty_log() {
 #[test]
 fn recover_during_memtable_compaction() {
     let mut h = Harness::with_opts("dbt_recover_during_compact", |o| Options {
-        write_buffer_size: 1000000,
+        write_buffer_size: 1_000_000,
         ..o
     });
     h.put(b"foo", b"v1"); // Goes to 1st log file.
-    h.put(b"big1", &vec![b'x'; 10000000]); // Fills memtable.
+    h.put(b"big1", &vec![b'x'; 10_000_000]); // Fills memtable.
     h.put(b"big2", &vec![b'y'; 1000]); // Triggers compaction.
     h.put(b"bar", b"v2"); // Goes to new log file.
 
     h.reopen();
     assert_eq!(h.get(b"foo"), "v1");
     assert_eq!(h.get(b"bar"), "v2");
-    assert_eq!(h.db().get(b"big1").unwrap(), vec![b'x'; 10000000]);
+    assert_eq!(h.db().get(b"big1").unwrap(), vec![b'x'; 10_000_000]);
     assert_eq!(h.db().get(b"big2").unwrap(), vec![b'y'; 1000]);
 }
 
 #[test]
 fn minor_compactions_happen() {
+    const N: usize = 500;
     let mut h = Harness::with_opts("dbt_minor_compactions", |o| Options {
         write_buffer_size: 10000,
         ..o
     });
-    const N: usize = 500;
     let starting = h.total_table_files();
     for i in 0..N {
         let mut v = dkey(i);
@@ -976,14 +979,14 @@ fn minor_compactions_happen() {
 fn approximate_sizes_mix_of_small_and_large() {
     let mut h = Harness::new("dbt_approx_mix");
     let mut rnd = Rnd::new(301);
-    let big1 = rnd.string(100000);
+    let big1 = rnd.string(100_000);
     h.put(&dkey(0), &rnd.string(10000));
     h.put(&dkey(1), &rnd.string(10000));
     h.put(&dkey(2), &big1);
     h.put(&dkey(3), &rnd.string(10000));
     h.put(&dkey(4), &big1);
     h.put(&dkey(5), &rnd.string(10000));
-    h.put(&dkey(6), &rnd.string(300000));
+    h.put(&dkey(6), &rnd.string(300_000));
     h.put(&dkey(7), &rnd.string(10000));
 
     for _ in 0..3 {
@@ -991,13 +994,13 @@ fn approximate_sizes_mix_of_small_and_large() {
         assert!(between(h.size(b"", &dkey(0)), 0, 0));
         assert!(between(h.size(b"", &dkey(1)), 10000, 11000));
         assert!(between(h.size(b"", &dkey(2)), 20000, 21000));
-        assert!(between(h.size(b"", &dkey(3)), 120000, 121000));
-        assert!(between(h.size(b"", &dkey(4)), 130000, 131000));
-        assert!(between(h.size(b"", &dkey(5)), 230000, 231000));
-        assert!(between(h.size(b"", &dkey(6)), 240000, 241000));
-        assert!(between(h.size(b"", &dkey(7)), 540000, 541000));
-        assert!(between(h.size(b"", &dkey(8)), 550000, 560000));
-        assert!(between(h.size(&dkey(3), &dkey(5)), 110000, 111000));
+        assert!(between(h.size(b"", &dkey(3)), 120_000, 121_000));
+        assert!(between(h.size(b"", &dkey(4)), 130_000, 131_000));
+        assert!(between(h.size(b"", &dkey(5)), 230_000, 231_000));
+        assert!(between(h.size(b"", &dkey(6)), 240_000, 241_000));
+        assert!(between(h.size(b"", &dkey(7)), 540_000, 541_000));
+        assert!(between(h.size(b"", &dkey(8)), 550_000, 560_000));
+        assert!(between(h.size(&dkey(3), &dkey(5)), 110_000, 111_000));
         h.compact_all();
     }
 }
@@ -1281,7 +1284,7 @@ fn missing_sst_file() {
             env.delete(&Path::new(name).join(t)).unwrap();
         }
 
-        let e = DB::open(name, opts).err().expect("open must fail");
+        let e = DB::open(name, opts).expect_err("open must fail");
         assert!(e.to_string().contains("issing"), "{e:?}");
     }
 }
@@ -1301,7 +1304,7 @@ fn still_read_sst() {
         if let Some(stem) = f.strip_suffix(".ldb") {
             h.env
                 .base
-                .rename(&dir.join(&f), &dir.join(format!("{}.sst", stem)))
+                .rename(&dir.join(&f), &dir.join(format!("{stem}.sst")))
                 .unwrap();
             renamed += 1;
         }
@@ -1317,17 +1320,17 @@ fn still_read_sst() {
 #[test]
 fn recover_with_large_log() {
     let mut h = Harness::new("dbt_recover_large_log");
-    h.put(b"big1", &[b'1'; 200000]);
-    h.put(b"big2", &[b'2'; 200000]);
+    h.put(b"big1", &vec![b'1'; 200_000]);
+    h.put(b"big2", &vec![b'2'; 200_000]);
     h.put(b"small3", &[b'3'; 10]);
     h.put(b"small4", &[b'4'; 10]);
     assert_eq!(h.num_files_at_level(0), 0);
 
     // Reopening with a small write buffer must flush tables in the middle of the large log.
-    h.reopen_with(|o| o.write_buffer_size = 100000);
+    h.reopen_with(|o| o.write_buffer_size = 100_000);
     assert_eq!(h.num_files_at_level(0), 3);
-    assert_eq!(h.get(b"big1"), "1".repeat(200000));
-    assert_eq!(h.get(b"big2"), "2".repeat(200000));
+    assert_eq!(h.get(b"big1"), "1".repeat(200_000));
+    assert_eq!(h.get(b"big2"), "2".repeat(200_000));
     assert_eq!(h.get(b"small3"), "3".repeat(10));
     assert_eq!(h.get(b"small4"), "4".repeat(10));
     assert!(h.num_files_at_level(0) > 1);
@@ -1345,7 +1348,7 @@ fn compactions_generate_multiple_files() {
     assert_eq!(h.num_files_at_level(0), 0);
     let values: Vec<Vec<u8>> = (0..80)
         .map(|i| {
-            let v = rnd.string(100000);
+            let v = rnd.string(100_000);
             h.put(&dkey(i), &v);
             v
         })
@@ -1359,7 +1362,7 @@ fn compactions_generate_multiple_files() {
     assert_eq!(h.num_files_at_level(0), 0);
     assert!(h.num_files_at_level(1) > 1);
     for (i, v) in values.iter().enumerate() {
-        assert_eq!(&h.db().get(&dkey(i)).unwrap(), v, "key {}", i);
+        assert_eq!(&h.db().get(&dkey(i)).unwrap(), v, "key {i}");
     }
 }
 
@@ -1367,14 +1370,14 @@ fn compactions_generate_multiple_files() {
 fn repeated_writes_to_same_key() {
     for mode in [CompactionMode::Inline, CompactionMode::Background] {
         let h = Harness::with_opts("dbt_repeated_writes", |o| Options {
-            write_buffer_size: 100000,
+            write_buffer_size: 100_000,
             compaction_mode: mode,
             ..o
         });
         // At most one file per level, except level 0 which may have up to
         // kL0_StopWritesTrigger files.
         let max_files = LEVELS + L0_STOP_WRITES_TRIGGER;
-        let value = Rnd::new(301).string(2 * 100000);
+        let value = Rnd::new(301).string(2 * 100_000);
         for i in 0..5 * max_files {
             h.put(b"key", &value);
             let files = h.total_table_files();
@@ -1494,7 +1497,7 @@ fn non_writable_file_system() {
             .faults
             .non_writable
             .store(true, AtomicOrdering::SeqCst);
-        let big = vec![b'x'; 100000];
+        let big = vec![b'x'; 100_000];
         let errors = (0..20)
             .filter(|_| h.db().put(b"foo", &big).is_err())
             .count();
@@ -1572,6 +1575,7 @@ fn log_close_error() {
 
 #[test]
 fn bloom_filter() {
+    const N: usize = 10_000;
     let h = Harness::with_opts("dbt_bloom_filter", |o| Options {
         block_cache_capacity_bytes: 0, // Prevent cache hits.
         filter_policy: Some(Arc::new(BloomPolicy::new(10))),
@@ -1583,7 +1587,6 @@ fn bloom_filter() {
         .store(true, AtomicOrdering::SeqCst);
 
     // Populate multiple layers.
-    const N: usize = 10000;
     for i in 0..N {
         h.put(&dkey(i), &dkey(i));
     }
@@ -1600,7 +1603,7 @@ fn bloom_filter() {
     }
     let reads = faults.random_reads.load(AtomicOrdering::SeqCst);
     assert!(
-        N <= reads && reads <= N + 2 * N / 100,
+        (N..=N + 2 * N / 100).contains(&reads),
         "{N} present => {reads} reads"
     );
 
@@ -1618,15 +1621,14 @@ fn bloom_filter() {
 // --- comparators ------------------------------------------------------------
 
 /// A pluggable numeric comparator: keys look like "[<int>]" (decimal or 0x hex)
-/// and compare by numeric value. Mirrors the C++ CustomComparator test.
+/// and compare by numeric value. Mirrors the C++ `CustomComparator` test.
 struct NumberComparator;
 
 impl NumberComparator {
     fn to_number(x: &[u8]) -> i64 {
         assert!(
             x.len() >= 2 && x[0] == b'[' && x[x.len() - 1] == b']',
-            "bad key {:?}",
-            x
+            "bad key {x:?}"
         );
         let inner = std::str::from_utf8(&x[1..x.len() - 1]).unwrap();
         if let Some(hex) = inner
@@ -1710,8 +1712,8 @@ fn custom_comparator() {
 
 /// REGRESSION (found + fixed by this port): `VersionSet::recover` now validates
 /// the comparator name stored in the MANIFEST against the currently-configured
-/// comparator on reopen, returning InvalidArgument on mismatch (matching C++
-/// VersionSet::Recover). Previously it stored the name but never compared it, so
+/// comparator on reopen, returning `InvalidArgument` on mismatch (matching C++
+/// `VersionSet::Recover`). Previously it stored the name but never compared it, so
 /// reopening with a differently-named comparator silently succeeded.
 #[test]
 fn comparator_check() {

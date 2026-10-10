@@ -27,16 +27,16 @@ struct Random {
 }
 impl Random {
     fn new(s: u32) -> Self {
-        let mut seed = s & 0x7fffffff;
-        if seed == 0 || seed == 2147483647 {
+        let mut seed = s & 0x7fff_ffff;
+        if seed == 0 || seed == 2_147_483_647 {
             seed = 1;
         }
         Random { seed }
     }
     fn next(&mut self) -> u32 {
-        const M: u32 = 2147483647;
-        let product = self.seed as u64 * 16807;
-        let mut seed = ((product >> 31) + (product & M as u64)) as u32;
+        const M: u32 = 2_147_483_647;
+        let product = u64::from(self.seed) * 16807;
+        let mut seed = u32::try_from((product >> 31) + (product & u64::from(M))).unwrap();
         if seed > M {
             seed -= M;
         }
@@ -49,7 +49,7 @@ impl Random {
 }
 
 fn key_for(k: usize) -> Vec<u8> {
-    format!("{:016}", k).into_bytes()
+    format!("{k:016}").into_bytes()
 }
 
 #[test]
@@ -87,7 +87,7 @@ fn overwrite_background_compaction_pending_outputs() {
         let end = (i + 1000).min(num);
         let mut batch = WriteBatch::default();
         for _ in i..end {
-            let k = rnd.uniform(num as u32) as usize;
+            let k = rnd.uniform(u32::try_from(num).unwrap()) as usize;
             batch.put(&key_for(k), &value);
         }
         db.write(batch, false).expect("fill write");
@@ -96,7 +96,7 @@ fn overwrite_background_compaction_pending_outputs() {
 
     let mut rnd = Random::new(9);
     for _ in 0..num {
-        let k = rnd.uniform(num as u32) as usize;
+        let k = rnd.uniform(u32::try_from(num).unwrap()) as usize;
         // Single-entry writes maximize the number of memtable rotations / flushes, which is what
         // interleaves with in-flight compactions.
         db.put(&key_for(k), &value).expect("overwrite put");

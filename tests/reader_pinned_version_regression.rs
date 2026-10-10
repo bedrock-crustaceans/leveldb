@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use rusty_leveldb::{CompactionMode, Options, DB};
 
 fn key_for(k: usize) -> Vec<u8> {
-    format!("key{:012}", k).into_bytes()
+    format!("key{k:012}").into_bytes()
 }
 
 #[test]

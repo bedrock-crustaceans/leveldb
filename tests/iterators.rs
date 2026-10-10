@@ -71,17 +71,17 @@ fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
 }
 
 fn key(i: u32) -> Vec<u8> {
-    format!("key{:04}", i).into_bytes()
+    format!("key{i:04}").into_bytes()
 }
 
 /// Writes 100 keys to a table and 100 to the memtable.
 fn fill_table_and_memtable(db: &DB) {
     for i in 0..100 {
-        db.put(format!("a{:03}", i).as_bytes(), b"table").unwrap();
+        db.put(format!("a{i:03}").as_bytes(), b"table").unwrap();
     }
     db.flush().unwrap();
     for i in 0..100 {
-        db.put(format!("b{:03}", i).as_bytes(), b"mem").unwrap();
+        db.put(format!("b{i:03}").as_bytes(), b"mem").unwrap();
     }
 }
 
@@ -170,7 +170,7 @@ fn read_sampling_schedules_seek_compaction() {
     let val = vec![b'x'; 10_000];
     for _ in 0..2 {
         for i in 0..100 {
-            db.put(format!("key{:03}", i).as_bytes(), &val).unwrap();
+            db.put(format!("key{i:03}").as_bytes(), &val).unwrap();
         }
         db.flush().unwrap();
     }
@@ -305,7 +305,7 @@ fn snapshot_outlives_dropped_db() {
 #[test]
 fn concurrent_iterators_see_a_consistent_prefix() {
     const WRITES: usize = 3000;
-    let ordered_key = |i: usize| format!("k{:08}", i).into_bytes();
+    let ordered_key = |i: usize| format!("k{i:08}").into_bytes();
 
     for mode in MODES {
         let db = Arc::new(
@@ -353,19 +353,19 @@ impl Rng {
     fn below(&mut self, n: u64) -> u64 {
         self.0 = self
             .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
         (self.0 >> 33) % n
     }
 }
 
 fn model_key(i: u64) -> Vec<u8> {
-    format!("k{:03}", i).into_bytes()
+    format!("k{i:03}").into_bytes()
 }
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
-/// Drives `iter` with random seek/seek_to_first/seek_to_last/advance/prev steps and checks every
+/// Drives `iter` with random `seek/seek_to_first/seek_to_last/advance/prev` steps and checks every
 /// position against `model`.
 fn check_iterator_against_model(iter: &mut DBIterator, model: &Model, rng: &mut Rng) {
     let keys: Vec<&Vec<u8>> = model.keys().collect();
@@ -408,8 +408,8 @@ fn check_iterator_against_model(iter: &mut DBIterator, model: &Model, rng: &mut 
         let expected = pos
             .flatten()
             .map(|p| (keys[p].clone(), model[keys[p]].clone()));
-        assert_eq!(iter.valid(), expected.is_some(), "after {:?}", ops);
-        assert_eq!(iter.current(), expected, "after {:?}", ops);
+        assert_eq!(iter.valid(), expected.is_some(), "after {ops:?}");
+        assert_eq!(iter.current(), expected, "after {ops:?}");
     }
 }
 

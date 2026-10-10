@@ -4,9 +4,9 @@
 //! (in a fresh temporary directory), so the two backends are held to the same contract.
 //!
 //! Not ported:
-//!   * env_test.cc RunImmediately, RunMany and StartThread exercise `Env::Schedule` and
+//!   * `env_test.cc` `RunImmediately`, `RunMany` and `StartThread` exercise `Env::Schedule` and
 //!     `Env::StartThread`, which our `Env` does not have.
-//!   * memenv_test.cc Locks, Misc, LargeWrite and OverwriteOpenFile are ported in
+//!   * `memenv_test.cc` Locks, Misc, `LargeWrite` and `OverwriteOpenFile` are ported in
 //!     `src/env/mem_env.rs` (`test_memenv_all`, `test_memenv_sync_noop`,
 //!     `test_cpp_port_memenv_large_write`, `test_cpp_port_memenv_overwrite_open_file`).
 //!
@@ -56,8 +56,8 @@ impl Rnd {
     fn uniform(&mut self, n: usize) -> usize {
         self.0 = self
             .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
         ((self.0 >> 33) as usize) % n
     }
 
@@ -83,7 +83,9 @@ fn read_write() {
         let mut f = env.open_writable_file(&path).unwrap();
         while data.len() < DATA_SIZE {
             let len = rnd.skewed(18);
-            let chunk: Vec<u8> = (0..len).map(|_| rnd.uniform(256) as u8).collect();
+            let chunk: Vec<u8> = (0..len)
+                .map(|_| u8::try_from(rnd.uniform(256)).unwrap())
+                .collect();
             f.write_all(&chunk).unwrap();
             data.extend_from_slice(&chunk);
             if rnd.uniform(10) == 0 {
@@ -205,7 +207,7 @@ fn basics() {
     });
 }
 
-/// The end of memenv_test.cc Basics: removing the directory it created and emptied.
+/// The end of `memenv_test.cc` Basics: removing the directory it created and emptied.
 #[test]
 fn rmdir_after_mkdir() {
     for_each_env("rmdir_after_mkdir", |label, env, dir| {

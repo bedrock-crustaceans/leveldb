@@ -9,7 +9,7 @@
 //! version to level 1, reads (which search shallower levels first) returned the stale value.
 //!
 //! Fix: swapped the two variants in `Version::overlap_in_level` to mirror C++
-//! `SomeFileOverlapsRange(icmp_, level > 0, ...)` (db/version_set.cc).
+//! `SomeFileOverlapsRange(icmp_, level > 0, ...)` (`db/version_set.cc`).
 //!
 //! Sequence minimized from the `db_model_oracle` proptest.
 

@@ -27,7 +27,7 @@ const TOTAL_SIZE: usize = 10 * 1024 * 1024;
 const COUNT: usize = TOTAL_SIZE / VALUE_SIZE;
 
 fn key(i: usize) -> Vec<u8> {
-    format!("key{:06}", i).into_bytes()
+    format!("key{i:06}").into_bytes()
 }
 
 fn options() -> (Arc<MemEnv>, Options) {
@@ -55,6 +55,12 @@ fn size(db: &DB, start: &[u8], limit: &[u8]) -> u64 {
     db.get_approximate_sizes(&[(start, limit)])[0]
 }
 
+/// Converts a byte count to MiB for diagnostics. Sizes beyond `u32::MAX` bytes saturate, which is
+/// far above anything this test produces.
+fn mib(bytes: u64) -> f64 {
+    f64::from(u32::try_from(bytes).unwrap_or(u32::MAX)) / 1_048_576.0
+}
+
 fn do_reads(db: &DB, n: usize) {
     let value = vec![b'x'; VALUE_SIZE];
 
@@ -73,8 +79,8 @@ fn do_reads(db: &DB, n: usize) {
     db.maybe_compact().unwrap();
 
     // Initial measurement of the space we will be reading.
-    let initial_size = size(db, &key(0), &key(n)) as i64;
-    let initial_other_size = size(db, &key(n), &key(COUNT)) as i64;
+    let initial_size = size(db, &key(0), &key(n));
+    let initial_other_size = size(db, &key(n), &key(COUNT));
 
     // Read until size drops significantly.
     let limit_key = key(n);
@@ -94,12 +100,12 @@ fn do_reads(db: &DB, n: usize) {
         }
         drop(iter);
 
-        let sz = size(db, &key(0), &key(n)) as i64;
+        let sz = size(db, &key(0), &key(n));
         eprintln!(
             "iter {:3} => {:.3} MB [other {:.3} MB]",
             read + 1,
-            sz as f64 / 1048576.0,
-            size(db, &key(n), &key(COUNT)) as f64 / 1048576.0
+            mib(sz),
+            mib(size(db, &key(n), &key(COUNT)))
         );
         if sz <= initial_size / 10 {
             break;
@@ -109,12 +115,10 @@ fn do_reads(db: &DB, n: usize) {
 
     // The untouched key space must not GROW (this upper-bound half of the C++
     // assertion holds under our model).
-    let final_other_size = size(db, &key(n), &key(COUNT)) as i64;
+    let final_other_size = size(db, &key(n), &key(COUNT));
     assert!(
-        final_other_size <= initial_other_size + 1048576,
-        "other range grew unexpectedly: {} > {} + 1MB",
-        final_other_size,
-        initial_other_size
+        final_other_size <= initial_other_size + 1_048_576,
+        "other range grew unexpectedly: {final_other_size} > {initial_other_size} + 1MB"
     );
 
     // DIVERGENCE: the C++ test additionally asserts the untouched range stays

@@ -12,10 +12,10 @@
 //!   * `MakeLogFile` uses the internal `log::Writer`, which is not public, so
 //!     `write_log_file` encodes the log records by hand.
 //!   * `CanAppend()` is always true for `MemEnv` (it implements
-//!     `open_appendable_file`), so the C++ "skip if !CanAppend" guards are
+//!     `open_appendable_file`), so the C++ "skip if !`CanAppend`" guards are
 //!     dropped.
 //!
-//! Every recovery_test.cc case is ported. The tests after them cover WAL
+//! Every `recovery_test.cc` case is ported. The tests after them cover WAL
 //! replay edge cases and `repair_db`, which has no C++ test suite.
 
 mod support;
@@ -48,7 +48,7 @@ fn base_options(env: Arc<MemEnv>) -> Options {
 /// Returns the numbers of all files in the DB directory whose name ends with
 /// `.<ext>` (e.g. "log", "ldb").
 fn files_with_ext(env: &MemEnv, ext: &str) -> Vec<u64> {
-    let suffix = format!(".{}", ext);
+    let suffix = format!(".{ext}");
     let mut out = vec![];
     for child in env.children(Path::new(DBNAME)).unwrap() {
         let name = child.to_string_lossy().to_string();
@@ -82,7 +82,7 @@ fn manifest_file_name(env: &MemEnv) -> String {
         .read_to_string(&mut current)
         .unwrap();
     let current = current.trim_end_matches('\n');
-    format!("{}/{}", DBNAME, current)
+    format!("{DBNAME}/{current}")
 }
 
 fn file_size(env: &MemEnv, fname: &str) -> usize {
@@ -108,16 +108,17 @@ fn encode(batch: &WriteBatch, seq: u64) -> Vec<u8> {
 fn write_log_file(env: &MemEnv, num: u64, records: &[Vec<u8>]) {
     const FULL: u8 = 1;
     let mut f = env
-        .open_writable_file(&Path::new(DBNAME).join(format!("{:06}.log", num)))
+        .open_writable_file(&Path::new(DBNAME).join(format!("{num:06}.log")))
         .unwrap();
     for payload in records {
         let mut crc_input = vec![FULL];
         crc_input.extend_from_slice(payload);
         let crc = crc32c::crc32c(&crc_input);
-        let masked_crc = ((crc >> 15) | (crc << 17)).wrapping_add(0xa282ead8);
+        let masked_crc = crc.rotate_right(15).wrapping_add(0xa282_ead8);
 
         f.write_all(&masked_crc.to_le_bytes()).unwrap();
-        f.write_all(&(payload.len() as u16).to_le_bytes()).unwrap();
+        f.write_all(&u16::try_from(payload.len()).unwrap().to_le_bytes())
+            .unwrap();
         f.write_all(&[FULL]).unwrap();
         f.write_all(payload).unwrap();
     }
@@ -158,7 +159,7 @@ impl Harness {
         self.db.as_ref().unwrap().put(k, v).unwrap();
     }
 
-    /// Mirrors the C++ Get: returns "NOT_FOUND" as bytes when absent.
+    /// Mirrors the C++ Get: returns "`NOT_FOUND`" as bytes when absent.
     fn get(&self, k: &[u8]) -> Vec<u8> {
         match self.db.as_ref().unwrap().get(k) {
             Some(v) => v,
@@ -203,7 +204,7 @@ fn large_manifest_compacted() {
             .env
             .open_appendable_file(Path::new(&old_manifest))
             .unwrap();
-        let zeroes = vec![0u8; 3 * 1048576 - len];
+        let zeroes = vec![0u8; 3 * 1_048_576 - len];
         f.write_all(&zeroes).unwrap();
         f.flush().unwrap();
     }
@@ -234,7 +235,7 @@ fn no_log_files() {
     assert_eq!(1, logs.len());
     for n in &logs {
         h.env
-            .delete(&Path::new(DBNAME).join(format!("{:06}.log", n)))
+            .delete(&Path::new(DBNAME).join(format!("{n:06}.log")))
             .unwrap();
     }
 
@@ -256,7 +257,7 @@ fn log_file_reuse() {
         h.close();
         assert_eq!(1, num_logs(&h.env));
         let number = first_log_file(&h.env);
-        let sz = file_size(&h.env, &format!("{}/{:06}.log", DBNAME, number));
+        let sz = file_size(&h.env, &format!("{DBNAME}/{number:06}.log"));
         if i == 0 {
             assert_eq!(0, sz, "log should be empty after compaction");
         } else {
@@ -275,10 +276,10 @@ fn log_file_reuse() {
 
 #[test]
 fn multiple_mem_tables() {
-    let mut h = Harness::new();
     const NUM: usize = 1000;
+    let mut h = Harness::new();
     for i in 0..NUM {
-        let buf = format!("{:050}", i).into_bytes();
+        let buf = format!("{i:050}").into_bytes();
         h.put(&buf, &buf);
     }
     assert_eq!(0, num_tables(&h.env));
@@ -297,8 +298,8 @@ fn multiple_mem_tables() {
     assert_eq!(1, num_logs(&h.env));
     assert_ne!(old_log_file, first_log_file(&h.env), "must not reuse log");
     for i in 0..NUM {
-        let buf = format!("{:050}", i).into_bytes();
-        assert_eq!(h.get(&buf), buf, "mismatch at {}", i);
+        let buf = format!("{i:050}").into_bytes();
+        assert_eq!(h.get(&buf), buf, "mismatch at {i}");
     }
 }
 
@@ -448,7 +449,7 @@ fn log_not_reused_after_torn_tail() {
         h.close();
         let log = first_log_file(&h.env);
         write_log_file(&h.env, log, &[put_batch(1, b"a", b"1"), b.clone()]);
-        let fname = format!("{}/{:06}.log", DBNAME, log);
+        let fname = format!("{DBNAME}/{log:06}.log");
         let torn_len = file_size(&h.env, &fname) - (7 + b.len()) + keep;
         let mut contents = vec![];
         h.env
@@ -482,7 +483,7 @@ fn log_not_reused_after_dropped_record() {
     }
     h.close();
     let log = first_log_file(&h.env);
-    let fname = format!("{}/{:06}.log", DBNAME, log);
+    let fname = format!("{DBNAME}/{log:06}.log");
     let mut contents = vec![];
     h.env
         .open_sequential_file(Path::new(&fname))
@@ -618,7 +619,7 @@ fn repair_converts_logs_in_number_order() {
     h.close();
     for n in files_with_ext(&h.env, "log") {
         h.env
-            .delete(&Path::new(DBNAME).join(format!("{:06}.log", n)))
+            .delete(&Path::new(DBNAME).join(format!("{n:06}.log")))
             .unwrap();
     }
     for i in 0..10u64 {
@@ -713,9 +714,7 @@ fn file_numbers_that_cannot_be_advanced() {
     db.close().unwrap();
 
     write_log_file(&env, u64::MAX - 1, &[]);
-    let e = DB::open(DBNAME, opt.clone())
-        .err()
-        .expect("no file numbers are left");
+    let e = DB::open(DBNAME, opt.clone()).expect_err("no file numbers are left");
     assert_eq!(e.code, StatusCode::Corruption, "{e}");
     repair_db(DBNAME, opt).unwrap();
 }

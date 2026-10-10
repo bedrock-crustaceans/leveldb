@@ -73,7 +73,9 @@ impl WritableFile for FaultFile {
             let unsynced: Vec<String> = st
                 .files
                 .iter()
-                .filter(|(name, f)| name.ends_with(".ldb") && f.pos != f.synced)
+                .filter(|(name, f)| {
+                    Path::new(name).extension().is_some_and(|ext| ext == "ldb") && f.pos != f.synced
+                })
                 .map(|(name, _)| name.clone())
                 .collect();
             st.tables_unsynced_at_manifest_sync.extend(unsynced);
@@ -226,7 +228,7 @@ impl Env for FaultEnv {
         self.base.micros()
     }
     fn sleep_for(&self, d: std::time::Duration) {
-        self.base.sleep_for(d)
+        self.base.sleep_for(d);
     }
 }
 
@@ -240,19 +242,19 @@ fn options(env: Arc<FaultEnv>, mode: CompactionMode) -> Options {
 }
 
 fn key(i: usize) -> Vec<u8> {
-    format!("{:016}", i).into_bytes()
+    format!("{i:016}").into_bytes()
 }
 
 /// A deterministic, incompressible 1000-byte printable value.
 fn value(k: usize) -> Vec<u8> {
     let mut x = (k as u64)
-        .wrapping_mul(2862933555777941757)
-        .wrapping_add(3037000493);
+        .wrapping_mul(2_862_933_555_777_941_757)
+        .wrapping_add(3_037_000_493);
     (0..1000)
         .map(|_| {
             x = x
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             b' ' + ((x >> 33) % 95) as u8
         })
         .collect()
@@ -290,9 +292,7 @@ fn test_table_files_synced_before_manifest_commit() {
                 .into_owned();
             assert!(
                 !st.tables_unsynced_at_manifest_sync.contains(&name),
-                "{:?}: {} was committed to the MANIFEST before being synced",
-                mode,
-                name
+                "{mode:?}: {name} was committed to the MANIFEST before being synced"
             );
         }
     }
@@ -327,8 +327,8 @@ fn fault_injection_test(reuse: bool) {
     let mut rng: u64 = 0;
     let mut uniform = |m: u64| {
         rng = rng
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
         ((rng >> 33) % m) as usize
     };
 
@@ -365,10 +365,10 @@ fn fault_injection_test(reuse: bool) {
                 num_pre_sync + num_post_sync
             };
             for i in 0..num_survivors {
-                assert!(db.get(&key(i)) == Some(value(i)), "lost synced key {}", i);
+                assert!(db.get(&key(i)) == Some(value(i)), "lost synced key {i}");
             }
             for i in num_survivors..num_pre_sync + num_post_sync {
-                assert!(db.get(&key(i)).is_none(), "unsynced key {} survived", i);
+                assert!(db.get(&key(i)).is_none(), "unsynced key {i} survived");
             }
 
             // A second crash without new writes must not lose anything either.
