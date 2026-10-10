@@ -9,7 +9,7 @@ use crate::util::cache::Cache;
 use crate::db::infolog::Logger;
 use crate::db::memtable::MemTable;
 use crate::db::snapshot::{Snapshot, SnapshotList};
-use crate::db::table_cache::{table_file_name, TableCache};
+use crate::db::table_cache::{sst_table_file_name, table_file_name, TableCache};
 use crate::db::version::Version;
 use crate::db::version_edit::VersionEdit;
 use crate::db::version_set::{
@@ -2831,6 +2831,7 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
             Err(e) => {
                 log!(opt.log, "Table #{}: dropped: {}", num, e);
                 archive_file(env.as_ref(), &dbname, &table_file_name(&dbname, num));
+                archive_file(env.as_ref(), &dbname, &sst_table_file_name(&dbname, num));
             }
         }
     }
@@ -2957,9 +2958,14 @@ fn scan_table(
     cache: &Shared<TableCache>,
     num: FileNum,
 ) -> Result<RepairTableInfo> {
-    // Get file size.
-    let fname = table_file_name(dbname, num);
-    let file_size = opt.env.size_of(Path::new(&fname))?;
+    let file_size = opt
+        .env
+        .size_of(&table_file_name(dbname, num))
+        .or_else(|e| {
+            opt.env
+                .size_of(&sst_table_file_name(dbname, num))
+                .map_err(|_| e)
+        })?;
 
     // Open the table through the cache and iterate.
     let tbl = cache.write().get_table(num)?;
@@ -4223,6 +4229,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_repair_db_keeps_legacy_sst_tables() {
+        let mut opt = options::for_test();
+        opt.reuse_logs = false;
+        let env = opt.env.clone();
+        let dbname = Path::new("repair_sst_test");
+
+        {
+            let db = DB::open(dbname, opt.clone()).unwrap();
+            db.put(b"key", b"val").unwrap();
+            db.flush().unwrap();
+        }
+        let ldb: Vec<FileNum> = env
+            .children(dbname)
+            .unwrap()
+            .iter()
+            .filter(|c| c.extension().is_some_and(|e| e == "ldb"))
+            .map(|c| parse_file_name(c).unwrap().0)
+            .collect();
+        assert_eq!(ldb.len(), 1);
+        let num = ldb[0];
+        env.rename(
+            &table_file_name(dbname, num),
+            &sst_table_file_name(dbname, num),
+        )
+        .unwrap();
+
+        repair_db(dbname, opt.clone()).unwrap();
+
+        let db = DB::open(dbname, opt).unwrap();
+        assert_eq!(db.get(b"key").as_deref(), Some(&b"val"[..]));
+        assert!(env.exists(&sst_table_file_name(dbname, num)).unwrap());
     }
 
     #[test]
