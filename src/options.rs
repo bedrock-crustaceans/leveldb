@@ -80,6 +80,7 @@ pub struct Options {
     /// Clipped to `[74, 50000]` when the database is opened, as in LevelDB.
     pub max_open_files: usize,
     pub max_file_size: usize,
+    /// Byte budget of the block cache; 0 disables block caching.
     pub block_cache_capacity_bytes: usize,
     pub block_size: usize,
     pub block_restart_interval: usize,

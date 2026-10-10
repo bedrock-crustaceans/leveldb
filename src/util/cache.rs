@@ -159,8 +159,8 @@ pub struct Cache<T> {
 impl<T> Cache<T> {
     /// Creates a cache with the given capacity, expressed as a BYTE budget. The cache evicts the
     /// least-recently-used entries while the total charge of cached entries exceeds `capacity`.
+    /// A zero capacity disables caching: nothing is ever retained.
     pub fn new(capacity: usize) -> Cache<T> {
-        assert!(capacity > 0);
         Cache {
             list: LRUList::new(),
             map: HashMap::with_capacity(1024),
@@ -196,9 +196,12 @@ impl<T> Cache<T> {
     ///
     /// After insertion, the least recently used elements are evicted while the cache's total byte
     /// usage exceeds its capacity. Note that an entry whose charge by itself exceeds the capacity
-    /// is still inserted; it then gets evicted by the next insert (it survives only as the single
-    /// most-recently-used entry until then).
+    /// is still inserted, unless the capacity is 0; it then gets evicted by the next insert (it
+    /// survives only as the single most-recently-used entry until then).
     pub fn insert(&mut self, key: &CacheKey, elem: T, charge: usize) {
+        if self.cap == 0 {
+            return;
+        }
         // If the key already exists, drop the old entry first so its charge is accounted correctly.
         if let Some((_, old_handle, old_charge)) = self.map.remove(key) {
             self.list.remove(old_handle);
@@ -680,12 +683,14 @@ mod tests {
     // handle) since there is no handle-pinning concept here to make such an
     // operation meaningful.
 
-    // `Cache::new` enforces `capacity > 0` via assert, treating a zero-size cache
-    // as a programmer error rather than a degenerate-but-legal configuration.
     #[test]
-    #[should_panic]
     fn test_cpp_port_cache_zero_size_cache() {
-        let _cache = Cache::<i32>::new(0);
+        let mut cache = Cache::new(0);
+        let k = make_key(1, 0, 0);
+        cache.insert(&k, 100, 1);
+        assert_eq!(cache.get(&k), None);
+        assert_eq!(cache.count(), 0);
+        assert_eq!(cache.usage(), 0);
     }
 
     #[test]

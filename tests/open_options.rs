@@ -36,3 +36,11 @@ fn open_with_max_open_files_equal_to_reserved_count() {
         ..inline_opts()
     });
 }
+
+#[test]
+fn open_with_zero_byte_block_cache() {
+    assert_usable(Options {
+        block_cache_capacity_bytes: 0,
+        ..inline_opts()
+    });
+}
