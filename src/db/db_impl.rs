@@ -531,7 +531,7 @@ impl DBInner {
         let mut save_manifest = false;
 
         loop {
-            // read() returns Ok(0) for a clean EOF (including a writer that crashed mid-record,
+            // read() returns Ok(None) for a clean EOF (including a writer that crashed mid-record,
             // treated as a clean truncation), and Err only for a genuine read error. In-log
             // corruption is skipped by the reader and handled by report_log_corruption.
             //
@@ -542,9 +542,8 @@ impl DBInner {
             for dropped in logreader.take_dropped() {
                 self.report_log_corruption(&filename, dropped.bytes, dropped.reason)?;
             }
-            let len = match read? {
-                0 => break,
-                len => len,
+            let Some(len) = read? else {
+                break;
             };
             if len < 12 {
                 self.report_log_corruption(
@@ -2947,8 +2946,8 @@ fn convert_log_to_table(
             );
         }
         let len = match read {
-            Ok(0) => break,
-            Ok(len) => len,
+            Ok(None) => break,
+            Ok(Some(len)) => len,
             Err(e) => {
                 log!(
                     opt.log,
@@ -3284,7 +3283,7 @@ mod tests {
             let mut reader = LogReader::new(env.open_sequential_file(&manifest).unwrap(), true);
             let mut names = vec![];
             let mut record = vec![];
-            while reader.read(&mut record).unwrap() > 0 {
+            while reader.read(&mut record).unwrap().is_some() {
                 let edit = VersionEdit::decode_from(&record).unwrap();
                 names.extend(edit.comparator_name().map(str::to_string));
             }
@@ -3946,6 +3945,59 @@ mod tests {
         cs.cleanup(env.as_ref(), name);
 
         assert!(!env.exists(&Path::new("db").join("000001.ldb")).unwrap());
+    }
+
+    /// prepend_empty_log_record inserts the zero-length FULL record that LevelDB writes for an
+    /// empty slice at the start of the (single-block) log file at `path`.
+    fn prepend_empty_log_record(env: &dyn Env, path: &Path) {
+        use crate::log::mask_crc;
+        use crate::util::crc;
+        use integer_encoding::FixedInt;
+
+        let mut contents = vec![];
+        env.open_sequential_file(path)
+            .unwrap()
+            .read_to_end(&mut contents)
+            .unwrap();
+        assert!(contents.len() < 32 * 1024 - 7, "log must stay in one block");
+
+        let full_type = 1;
+        let mut record = mask_crc(crc::crc32([full_type])).encode_fixed_vec();
+        record.extend_from_slice(&[0, 0, full_type]);
+        record.extend_from_slice(&contents);
+        let mut file = env.open_writable_file(path).unwrap();
+        file.write_all(&record).unwrap();
+        file.flush().unwrap();
+    }
+
+    #[test]
+    fn test_db_impl_recover_manifest_past_empty_record() {
+        let (db, opt) = build_db();
+        drop(db);
+        let current = read_current_file(opt.env.as_ref(), Path::new("db")).unwrap();
+        prepend_empty_log_record(opt.env.as_ref(), &Path::new("db").join(current.trim_end()));
+
+        let db = DB::open("db", opt).unwrap();
+        assert_eq!(db.get(b"aaa"), Some(b"val1".to_vec()));
+    }
+
+    #[test]
+    fn test_db_impl_recover_wal_past_empty_record() {
+        let (db, opt) = build_db();
+        db.put(b"xx1", b"111").unwrap();
+        drop(db);
+        let wal = opt
+            .env
+            .children(Path::new("db"))
+            .unwrap()
+            .into_iter()
+            .filter(|f| matches!(parse_file_name(f), Ok((_, FileType::Log))))
+            .max()
+            .unwrap();
+        prepend_empty_log_record(opt.env.as_ref(), &Path::new("db").join(wal));
+
+        let db = DB::open("db", opt).unwrap();
+        assert_eq!(db.get(b"xx1"), Some(b"111".to_vec()));
     }
 
     #[test]

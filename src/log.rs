@@ -75,8 +75,8 @@ impl<W: Write> LogWriter<W> {
 
     pub fn add_record(&mut self, mut record: &[u8]) -> Result<usize> {
         let mut first_frag = true;
-        let mut result = Ok(0);
-        while result.is_ok() && !record.is_empty() {
+        // Runs at least once: an empty record is written as a zero-length FULL record.
+        loop {
             assert!(self.block_size > HEADER_SIZE);
 
             let space_left = self.block_size - self.current_block_offset;
@@ -107,11 +107,13 @@ impl<W: Write> LogWriter<W> {
                 recordtype = RecordType::Middle;
             }
 
-            result = self.emit_record(recordtype, record, data_frag_len);
+            let result = self.emit_record(recordtype, record, data_frag_len);
             record = &record[data_frag_len..];
             first_frag = false;
+            if result.is_err() || record.is_empty() {
+                return result;
+            }
         }
-        result
     }
 
     fn emit_record(&mut self, t: RecordType, data: &[u8], len: usize) -> Result<usize> {
@@ -208,10 +210,11 @@ impl<R: Read> LogReader<R> {
     /// or more physical record fragments.
     ///
     /// Return values:
-    /// * `Ok(0)`  -- clean end of input. The log ended at a record boundary, or
-    ///   the writer crashed mid-record leaving a truncated tail; in both cases
-    ///   recovery should stop without error.
-    /// * `Ok(n)`  -- a logical record of length `n` was read into `dst`.
+    /// * `Ok(None)` -- clean end of input. The log ended at a record boundary,
+    ///   or the writer crashed mid-record leaving a truncated tail; in both
+    ///   cases recovery should stop without error.
+    /// * `Ok(Some(n))` -- a logical record of length `n` (possibly zero) was
+    ///   read into `dst`.
     /// * `Err(..)` -- an unrecoverable read error occurred (the underlying
     ///   reader returned an error other than EOF). This is surfaced so the
     ///   caller can distinguish "log ended cleanly" from "the log is broken
@@ -220,7 +223,7 @@ impl<R: Read> LogReader<R> {
     /// In-log corruption (bad length, bad checksum, unknown record type, orphaned
     /// fragments) is skipped -- after resyncing to the next block boundary where
     /// the record framing can't be trusted -- and recorded for `take_dropped`.
-    pub fn read(&mut self, dst: &mut Vec<u8>) -> Result<usize> {
+    pub fn read(&mut self, dst: &mut Vec<u8>) -> Result<Option<usize>> {
         let mut dst_offset: usize = 0;
         let mut record_start: usize = 0;
         // `in_fragmented_record` tracks whether a FIRST record has started a logical record that
@@ -253,7 +256,7 @@ impl<R: Read> LogReader<R> {
                         dst.drain(0..offset_before);
                         dst_offset -= offset_before;
                     }
-                    return Ok(dst_offset);
+                    return Ok(Some(dst_offset));
                 }
                 PhysicalRecord::Last => {
                     if self.resyncing {
@@ -274,7 +277,7 @@ impl<R: Read> LogReader<R> {
                         dst_offset = offset_before;
                         continue;
                     }
-                    return Ok(dst_offset);
+                    return Ok(Some(dst_offset));
                 }
                 PhysicalRecord::First => {
                     if self.resyncing {
@@ -314,7 +317,7 @@ impl<R: Read> LogReader<R> {
                 PhysicalRecord::Eof => {
                     // A truncated record at the tail (writer crashed mid-record)
                     // is treated as a clean EOF, not corruption.
-                    return Ok(0);
+                    return Ok(None);
                 }
                 PhysicalRecord::BadRecord => {
                     // The physical record was skipped. Drop any partial logical
@@ -667,7 +670,7 @@ mod tests {
 
             if r.is_err() {
                 panic!("{}", r.unwrap_err());
-            } else if r.unwrap() == 0 {
+            } else if r.unwrap().is_none() {
                 break;
             }
 
@@ -707,13 +710,13 @@ mod tests {
         let mut dst = Vec::with_capacity(256);
         for _ in 0..max_iters {
             match lr.read(&mut dst) {
-                Ok(0) => {
+                Ok(None) => {
                     let dropped = lr.take_dropped();
                     let bytes = dropped.iter().map(|d| d.bytes).sum();
                     let message = dropped.iter().map(|d| d.reason.to_string()).collect();
                     return (out, bytes, message);
                 }
-                Ok(_) => out.push(dst.clone()),
+                Ok(Some(_)) => out.push(dst.clone()),
                 Err(e) => panic!("unexpected read error: {e}"),
             }
         }
@@ -768,7 +771,7 @@ mod tests {
         );
         let mut dst = vec![];
         let mut got = vec![];
-        while lr.read(&mut dst).unwrap() != 0 {
+        while lr.read(&mut dst).unwrap().is_some() {
             got.push(dst.clone());
             assert!(got.len() < 10, "reader did not terminate");
         }
@@ -889,8 +892,8 @@ mod tests {
         let mut recovered = Vec::new();
         loop {
             match lr.read(&mut dst) {
-                Ok(0) => break,
-                Ok(_) => recovered.push(dst.clone()),
+                Ok(None) => break,
+                Ok(Some(_)) => recovered.push(dst.clone()),
                 Err(e) => panic!("unexpected error: {}", e),
             }
         }
@@ -931,8 +934,8 @@ mod tests {
         let mut recovered = Vec::new();
         loop {
             match lr.read(&mut dst) {
-                Ok(0) => break,
-                Ok(_) => recovered.push(dst.clone()),
+                Ok(None) => break,
+                Ok(Some(_)) => recovered.push(dst.clone()),
                 Err(e) => panic!("unexpected error: {}", e),
             }
         }
@@ -963,8 +966,8 @@ mod tests {
         let mut recovered = Vec::new();
         loop {
             match lr.read(&mut dst) {
-                Ok(0) => break,
-                Ok(_) => recovered.push(dst.clone()),
+                Ok(None) => break,
+                Ok(Some(_)) => recovered.push(dst.clone()),
                 Err(e) => panic!("unexpected error: {}", e),
             }
         }
@@ -996,15 +999,15 @@ mod tests {
 
         loop {
             match lr_new.read(&mut dst_new) {
-                Ok(0) => break,
-                Ok(_) => all_new.push(dst_new.clone()),
+                Ok(None) => break,
+                Ok(Some(_)) => all_new.push(dst_new.clone()),
                 Err(e) => panic!("new reader error: {}", e),
             }
         }
         loop {
             match lr_off.read(&mut dst_off) {
-                Ok(0) => break,
-                Ok(_) => all_off.push(dst_off.clone()),
+                Ok(None) => break,
+                Ok(Some(_)) => all_off.push(dst_off.clone()),
                 Err(e) => panic!("offset reader error: {}", e),
             }
         }
@@ -1043,8 +1046,8 @@ mod tests {
         let mut recovered = Vec::new();
         loop {
             match lr.read(&mut dst) {
-                Ok(0) => break,
-                Ok(_) => recovered.push(dst.clone()),
+                Ok(None) => break,
+                Ok(Some(_)) => recovered.push(dst.clone()),
                 Err(e) => panic!("unexpected error: {}", e),
             }
         }
@@ -1068,12 +1071,12 @@ mod tests {
         // Offset exactly at the end.
         let mut lr = LogReader::new_with_off(Cursor::new(buf.clone()), true, len).unwrap();
         let mut dst = Vec::new();
-        assert_eq!(lr.read(&mut dst).unwrap(), 0);
+        assert_eq!(lr.read(&mut dst).unwrap(), None);
 
         // Offset past the end (but within the same block so seek succeeds, then
         // reads hit EOF immediately).
         let mut lr2 = LogReader::new_with_off(Cursor::new(buf.clone()), true, len + 100).unwrap();
-        assert_eq!(lr2.read(&mut dst).unwrap(), 0);
+        assert_eq!(lr2.read(&mut dst).unwrap(), None);
     }
 
     // ---- ports of the upstream log reader/writer test suite below ----
@@ -1103,24 +1106,31 @@ mod tests {
         assert!(got.is_empty());
     }
 
-    // `LogReader::read` returns `Ok(0)` for both a genuine zero-length record and a clean EOF
-    // (see `read`'s doc-comment and the `log_roundtrip` proptest, which excludes empty records
-    // for the same reason), so an empty record isn't distinguishable through this API. This test
-    // covers only non-empty records plus repeated reads at EOF staying `Ok(0)`.
     #[test]
     fn test_cpp_port_log_read_write() {
         let bs = BLOCK_SIZE;
-        let records: Vec<&[u8]> = vec![b"foo", b"bar", b"xxxx"];
+        let records: Vec<&[u8]> = vec![b"foo", b"bar", b"", b"xxxx"];
         let buf = build_log(&records, bs);
         let mut lr = LogReader::new(buf.as_slice(), true);
         let mut dst = Vec::new();
         for want in &records {
-            assert_eq!(lr.read(&mut dst).unwrap(), want.len());
+            assert_eq!(lr.read(&mut dst).unwrap(), Some(want.len()));
             assert_eq!(&dst, want);
         }
         // EOF, and reads at EOF keep working (don't error/panic).
-        assert_eq!(lr.read(&mut dst).unwrap(), 0);
-        assert_eq!(lr.read(&mut dst).unwrap(), 0);
+        assert_eq!(lr.read(&mut dst).unwrap(), None);
+        assert_eq!(lr.read(&mut dst).unwrap(), None);
+    }
+
+    #[test]
+    fn test_writer_empty_record() {
+        let mut lw = LogWriter::new(Vec::new());
+        lw.add_record(&[]).unwrap();
+        assert_eq!(lw.current_block_offset, HEADER_SIZE);
+
+        let mut header = mask_crc(crc::crc32([RecordType::Full as u8])).encode_fixed_vec();
+        header.extend_from_slice(&[0, 0, RecordType::Full as u8]);
+        assert_eq!(lw.dst, header);
     }
 
     // Record count bounded down from the reference test's 100000 to keep this fast.
@@ -1147,10 +1157,6 @@ mod tests {
         assert_eq!(got, records);
     }
 
-    // A record filling the block down to exactly HEADER_SIZE bytes short of the end (leaving a
-    // trailer as long as an empty record's header), followed by an actually-empty record and
-    // then a normal one. Since an empty record isn't distinguishable from EOF through this API,
-    // only the first and last (non-empty) records are checked to survive intact.
     #[test]
     fn test_cpp_port_log_marginal_trailer() {
         let n = BLOCK_SIZE - 2 * HEADER_SIZE;
@@ -1163,10 +1169,7 @@ mod tests {
         let buf = lw.dst;
 
         let got = read_all(&buf, BLOCK_SIZE, 10);
-        // The empty record in the middle collapses into indistinguishable-from-nothing (see
-        // note above); what matters is that "foo..." and "bar" both survive, in order.
-        assert_eq!(got.first(), Some(&first));
-        assert_eq!(got.last(), Some(&b"bar".to_vec()));
+        assert_eq!(got, vec![first, vec![], b"bar".to_vec()]);
     }
 
     #[test]
@@ -1197,8 +1200,7 @@ mod tests {
         let buf = lw.dst;
 
         let got = read_all(&buf, BLOCK_SIZE, 10);
-        assert_eq!(got.first(), Some(&first));
-        assert_eq!(got.last(), Some(&b"bar".to_vec()));
+        assert_eq!(got, vec![first, vec![], b"bar".to_vec()]);
     }
 
     #[test]
@@ -1484,22 +1486,23 @@ mod tests {
         lw.add_record(b"correct").unwrap();
         let mut lr = LogReader::new_with_off(Cursor::new(lw.dst), true, BLOCK_SIZE).unwrap();
         let mut dst = Vec::new();
-        assert_eq!(lr.read(&mut dst).unwrap(), 7);
+        assert_eq!(lr.read(&mut dst).unwrap(), Some(7));
         assert_eq!(dst, b"correct");
         assert!(lr.take_dropped().is_empty());
-        assert_eq!(lr.read(&mut dst).unwrap(), 0);
+        assert_eq!(lr.read(&mut dst).unwrap(), None);
     }
 
     #[test]
     fn test_cpp_port_log_random_read() {
         use rand::{Rng, SeedableRng};
 
-        // Like RandomSkewedString: lengths are skewed towards short records.
+        // Like RandomSkewedString: lengths are skewed towards short records, but range from empty
+        // to records spanning several blocks.
         let mut rng = rand::rngs::StdRng::seed_from_u64(301);
-        let records: Vec<Vec<u8>> = (0..500usize)
-            .map(|i| {
-                let max_len = 1usize << rng.gen_range(0..=(i % 10 + 3).min(17));
-                let len = rng.gen_range(1..=max_len);
+        let records: Vec<Vec<u8>> = (0..500)
+            .map(|_| {
+                let max_len = 1usize << rng.gen_range(0..=17);
+                let len = rng.gen_range(0..max_len);
                 (0..len).map(|_| rng.gen()).collect()
             })
             .collect();
@@ -1535,7 +1538,7 @@ mod tests {
         for (i, &size) in expected.skip(expected_record) {
             assert_eq!(
                 lr.read(&mut dst).unwrap(),
-                size,
+                Some(size),
                 "record {i} read from initial offset {initial_offset}"
             );
             assert!(dst.iter().all(|&b| b == b'a' + i as u8));
@@ -1548,7 +1551,7 @@ mod tests {
         let initial_offset = buf.len() + offset_past_end;
         let mut lr = LogReader::new_with_off(Cursor::new(buf), true, initial_offset).unwrap();
         let mut dst = Vec::new();
-        assert_eq!(lr.read(&mut dst).unwrap(), 0);
+        assert_eq!(lr.read(&mut dst).unwrap(), None);
     }
 
     #[test]
@@ -1641,7 +1644,7 @@ mod proptests {
 
         /// Arbitrary bytes interpreted as WAL data must never cause LogReader to
         /// panic or infinite-loop. read() must terminate within a bounded number
-        /// of calls, returning Ok(0) or Err.
+        /// of calls, returning Ok(None) or Err.
         #[test]
         fn log_reader_arbitrary_bytes_no_panic(
             data in proptest::collection::vec(any::<u8>(), 0..2048),
@@ -1650,8 +1653,8 @@ mod proptests {
             let mut dst = Vec::with_capacity(256);
             for i in 0..MAX_READ_CALLS {
                 match lr.read(&mut dst) {
-                    Ok(0) => break,
-                    Ok(_) => {} // got a record, keep reading
+                    Ok(None) => break,
+                    Ok(Some(_)) => {} // got a record, keep reading
                     Err(_) => break,
                 }
                 assert!(i < MAX_READ_CALLS - 1,
@@ -1669,8 +1672,8 @@ mod proptests {
             let mut dst = Vec::with_capacity(256);
             for i in 0..MAX_READ_CALLS {
                 match lr.read(&mut dst) {
-                    Ok(0) => break,
-                    Ok(_) => {}
+                    Ok(None) => break,
+                    Ok(Some(_)) => {}
                     Err(_) => break,
                 }
                 assert!(i < MAX_READ_CALLS - 1,
@@ -1678,15 +1681,12 @@ mod proptests {
             }
         }
 
-        /// Roundtrip: write arbitrary non-empty records with LogWriter, then
-        /// read them back with LogReader and verify equality.
-        /// (Empty records are excluded because read() returns Ok(0) for both EOF
-        /// and a zero-length record, making them indistinguishable by API
-        /// contract.)
+        /// Roundtrip: write arbitrary records with LogWriter, then read them
+        /// back with LogReader and verify equality.
         #[test]
         fn log_roundtrip(
             records in proptest::collection::vec(
-                proptest::collection::vec(any::<u8>(), 1..256),
+                proptest::collection::vec(any::<u8>(), 0..256),
                 0..20
             ),
         ) {
@@ -1701,8 +1701,8 @@ mod proptests {
             let mut recovered = Vec::new();
             loop {
                 match lr.read(&mut dst) {
-                    Ok(0) => break,
-                    Ok(_) => recovered.push(dst.clone()),
+                    Ok(None) => break,
+                    Ok(Some(_)) => recovered.push(dst.clone()),
                     Err(e) => panic!("roundtrip read error: {}", e),
                 }
             }

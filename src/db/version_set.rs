@@ -713,11 +713,11 @@ impl VersionSet {
             loop {
                 // Every edit in the MANIFEST is needed to reconstruct the current version, so
                 // both read errors and skipped corrupt records fail recovery.
-                let size = logreader.read(&mut buf)?;
+                let read = logreader.read(&mut buf)?;
                 if let Some(dropped) = logreader.take_dropped().into_iter().next() {
                     return Err(dropped.reason.annotate(descfilename.display().to_string()));
                 }
-                if size == 0 {
+                if read.is_none() {
                     break;
                 }
                 let edit = VersionEdit::decode_from(&buf)?;
