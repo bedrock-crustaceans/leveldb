@@ -222,22 +222,23 @@ impl<Dst: Write> TableBuilder<Dst> {
         } else {
             None
         };
-        if let Some(last_key) = last_key {
-            if self.opt.cmp.cmp(last_key, key) != Ordering::Less {
-                return err(
-                    StatusCode::InvalidArgument,
-                    "TableBuilder::add: keys must be added in strictly increasing order",
-                );
-            }
+        if let Some(last_key) = last_key
+            && self.opt.cmp.cmp(last_key, key) != Ordering::Less
+        {
+            return err(
+                StatusCode::InvalidArgument,
+                "TableBuilder::add: keys must be added in strictly increasing order",
+            );
         }
 
         // LevelDB flushes right after the add that fills a block; this does it before the next
         // add instead, as the separator needs the next key.
-        if self.data_block.entries() > 0 && self.data_block.size_estimate() >= self.opt.block_size {
-            if let Err(e) = self.write_data_block(key) {
-                self.failed = Some(e.clone());
-                return Err(e);
-            }
+        if self.data_block.entries() > 0
+            && self.data_block.size_estimate() >= self.opt.block_size
+            && let Err(e) = self.write_data_block(key)
+        {
+            self.failed = Some(e.clone());
+            return Err(e);
         }
 
         if let Some(filter_block) = &mut self.filter_block {

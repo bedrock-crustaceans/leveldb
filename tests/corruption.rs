@@ -205,10 +205,10 @@ impl Corrupter {
                     .strip_prefix("MANIFEST-")
                     .and_then(|s| s.parse::<u64>().ok()),
             };
-            if let Some(n) = num {
-                if picked.as_ref().is_none_or(|(pn, _)| n > *pn) {
-                    picked = Some((n, name));
-                }
+            if let Some(n) = num
+                && picked.as_ref().is_none_or(|(pn, _)| n > *pn)
+            {
+                picked = Some((n, name));
             }
         }
         let (_, fname) = picked.expect("no file of requested type to corrupt");

@@ -42,10 +42,10 @@ impl Write for FaultFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.inner.write(buf)?;
         let mut st = self.state.lock().unwrap();
-        if st.active {
-            if let Some(f) = st.files.get_mut(&self.name) {
-                f.pos += n;
-            }
+        if st.active
+            && let Some(f) = st.files.get_mut(&self.name)
+        {
+            f.pos += n;
         }
         Ok(n)
     }

@@ -575,15 +575,15 @@ pub fn cmp_internal_key(ucmp: &dyn Cmp, a: &InternalKey, b: &InternalKey) -> Ord
 /// Formats an internal key as `'<user key>' @ <seq> : <type>`, or `(bad)<key>` if it does not
 /// parse (LevelDB's `InternalKey::DebugString`).
 pub fn debug_internal_key(ikey: &InternalKey) -> String {
-    if let Some((ukey, tag)) = ikey.split() {
-        if let Some(typ) = tag.value_type() {
-            return format!(
-                "'{}' @ {} : {}",
-                escape(ukey.as_bytes()),
-                tag.seq(),
-                typ as u8
-            );
-        }
+    if let Some((ukey, tag)) = ikey.split()
+        && let Some(typ) = tag.value_type()
+    {
+        return format!(
+            "'{}' @ {} : {}",
+            escape(ukey.as_bytes()),
+            tag.seq(),
+            typ as u8
+        );
     }
     format!("(bad){}", escape(ikey.as_bytes()))
 }

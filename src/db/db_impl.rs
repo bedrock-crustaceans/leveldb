@@ -1370,10 +1370,10 @@ impl DBInner {
             // and fsync.
             r = log.sync();
         }
-        if r.is_err() {
-            if let Wal::Active(log) = mem::replace(&mut ls.wal, Wal::Poisoned) {
-                let (_file, _discarded) = log.into_inner().into_parts();
-            }
+        if r.is_err()
+            && let Wal::Active(log) = mem::replace(&mut ls.wal, Wal::Poisoned)
+        {
+            let (_file, _discarded) = log.into_inner().into_parts();
         }
         r
     }
@@ -1743,10 +1743,10 @@ impl DBInner {
             if core.mem.len() > 0 {
                 iters.push(Box::new(core.mem.iter()));
             }
-            if let Some(ref imm) = core.imm {
-                if imm.len() > 0 {
-                    iters.push(Box::new(imm.iter()));
-                }
+            if let Some(ref imm) = core.imm
+                && imm.len() > 0
+            {
+                iters.push(Box::new(imm.iter()));
             }
             self.vset.read().current()
         };
@@ -1782,11 +1782,11 @@ impl DBInner {
     pub(crate) fn record_read_sample(&self, k: &InternalKey) {
         let current = self.current();
         let candidate = current.read().sample_read(k);
-        if let Some((file, level)) = candidate {
-            if current.write().note_seek_compaction(file, level) {
-                let mut core = self.core.lock();
-                self.maybe_schedule_compaction(&mut core);
-            }
+        if let Some((file, level)) = candidate
+            && current.write().note_seek_compaction(file, level)
+        {
+            let mut core = self.core.lock();
+            self.maybe_schedule_compaction(&mut core);
         }
     }
 }
@@ -3168,10 +3168,10 @@ pub fn destroy_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
                 continue;
             }
             let full_path = dir.join(child);
-            if let Err(e) = env.delete(&full_path) {
-                if first_error.is_none() {
-                    first_error = Some(e);
-                }
+            if let Err(e) = env.delete(&full_path)
+                && first_error.is_none()
+            {
+                first_error = Some(e);
             }
         }
         // Files that don't parse as DB files are skipped (not deleted).

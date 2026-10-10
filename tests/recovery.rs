@@ -52,10 +52,10 @@ fn files_with_ext(env: &MemEnv, ext: &str) -> Vec<u64> {
     let mut out = vec![];
     for child in env.children(Path::new(DBNAME)).unwrap() {
         let name = child.to_string_lossy().to_string();
-        if let Some(stem) = name.strip_suffix(&suffix) {
-            if let Ok(n) = stem.parse::<u64>() {
-                out.push(n);
-            }
+        if let Some(stem) = name.strip_suffix(&suffix)
+            && let Ok(n) = stem.parse::<u64>()
+        {
+            out.push(n);
         }
     }
     out.sort_unstable();

@@ -9,7 +9,7 @@ readme = "README.md"
 keywords = ["LevelDB", "key-value", "database", "SSTable", "Google"]
 license = "MIT"
 publish = true
-edition = "2021"
+edition = "2024"
 # `std::fs::File::try_lock` (used by `PosixDiskEnv`) was stabilised in 1.89.
 rust-version = "1.89"
 include = ["src/**/*", "src/*", "Cargo.toml", "LICENSE", "README.md"]

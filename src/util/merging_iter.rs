@@ -70,10 +70,10 @@ impl MergingIter {
         };
         let mut found: Option<(usize, &[u8])> = None;
         for (i, it) in self.iters.iter().enumerate() {
-            if let Some(key) = it.key() {
-                if found.is_none_or(|(_, best)| self.cmp.cmp(key, best) == ord) {
-                    found = Some((i, key));
-                }
+            if let Some(key) = it.key()
+                && found.is_none_or(|(_, best)| self.cmp.cmp(key, best) == ord)
+            {
+                found = Some((i, key));
             }
         }
         found.map(|(i, _)| i)
@@ -86,10 +86,10 @@ impl MergingIter {
                 it.seek(key);
                 // This doesn't work if two iterators are returning the exact same keys. However,
                 // in reality, two entries will always have differing sequence numbers.
-                if let Some(child_key) = it.key() {
-                    if self.cmp.cmp(child_key, key) == Ordering::Equal {
-                        it.advance();
-                    }
+                if let Some(child_key) = it.key()
+                    && self.cmp.cmp(child_key, key) == Ordering::Equal
+                {
+                    it.advance();
                 }
             }
         }

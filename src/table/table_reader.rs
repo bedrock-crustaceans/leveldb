@@ -325,10 +325,10 @@ impl Table {
         // found correct block.
 
         // Check bloom (or whatever) filter
-        if let Some(filters) = &self.filters {
-            if !filters.key_may_match(handle.offset(), key) {
-                return Ok(None);
-            }
+        if let Some(filters) = &self.filters
+            && !filters.key_may_match(handle.offset(), key)
+        {
+            return Ok(None);
         }
 
         // Read block (potentially from cache)
@@ -461,10 +461,10 @@ impl TableIterator {
 
 impl LdbIterator for TableIterator {
     fn advance(&mut self) -> bool {
-        if let Some(ref mut cb) = self.current_block {
-            if cb.advance() {
-                return true;
-            }
+        if let Some(ref mut cb) = self.current_block
+            && cb.advance()
+        {
+            return true;
         }
         self.skip_empty_blocks_forward();
         self.valid()
