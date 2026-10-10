@@ -135,11 +135,13 @@ impl Default for Options {
 
 /// Customize compressor method for leveldb
 ///
+/// Id 0 is reserved for uncompressed blocks and always resolves to
+/// [`compressor::NoneCompressor`]; anything registered there is ignored.
+///
 /// `Default` value is like the code below
 /// ```
 /// # use rusty_leveldb::{compressor, CompressorList};
 /// let mut list = CompressorList::new();
-/// list.set(compressor::NoneCompressor);
 /// list.set(compressor::SnappyCompressor);
 /// ```
 pub struct CompressorList([Option<Box<dyn Compressor + Send + Sync>>; 256]);
@@ -159,16 +161,23 @@ impl CompressorList {
         self.set_with_id(T::ID, compressor)
     }
 
-    /// Set compressor with id
+    /// Set compressor with id. Id 0 is reserved for uncompressed blocks, so a compressor
+    /// registered under it is ignored.
     pub fn set_with_id(&mut self, id: u8, compressor: impl Compressor + Send + Sync + 'static) {
         self.0[id as usize] = Some(Box::new(compressor));
     }
 
     pub fn is_set(&self, id: u8) -> bool {
-        self.0[id as usize].is_some()
+        id == compressor::NoneCompressor::ID || self.0[id as usize].is_some()
     }
 
+    /// Returns the compressor for `id`. Id 0 always resolves to [`compressor::NoneCompressor`]: as
+    /// in LevelDB, it marks uncompressed blocks, which every table may contain (its filter block
+    /// and any block that doesn't compress well).
     pub fn get(&self, id: u8) -> Result<&(dyn Compressor + Send + Sync)> {
+        if id == compressor::NoneCompressor::ID {
+            return Ok(&compressor::NoneCompressor);
+        }
         self.0[id as usize]
             .as_ref()
             .map(AsRef::as_ref)
@@ -182,7 +191,6 @@ impl CompressorList {
 impl Default for CompressorList {
     fn default() -> Self {
         let mut list = Self::new();
-        list.set(compressor::NoneCompressor);
         list.set(compressor::SnappyCompressor);
         #[cfg(feature = "zstd")]
         list.set(compressor::ZstdCompressor);

@@ -99,19 +99,15 @@ fn open_rejects_unregistered_compressor() {
 }
 
 #[test]
-fn open_rejects_compressor_list_without_none() {
-    // Blocks that do not compress well are stored raw under id 0, so id 0 must be decodable.
+fn open_with_compressor_list_without_none() {
+    // Id 0 marks uncompressed blocks; it is part of the table format and needs no registration.
     let mut list = CompressorList::new();
     list.set(SnappyCompressor);
-    let opt = Options {
+    assert_usable(Options {
         compressor: SnappyCompressor::ID,
         compressor_list: Arc::new(list),
         ..inline_opts()
-    };
-    match DB::open("db", opt) {
-        Err(e) => assert_eq!(e.code, StatusCode::InvalidArgument),
-        Ok(_) => panic!("open accepted a compressor_list without NoneCompressor"),
-    }
+    });
 }
 
 #[test]

@@ -22,7 +22,6 @@ use crate::options::{CompactionMode, Options};
 use crate::table::filter::{BoxedFilterPolicy, InternalFilterPolicy};
 use crate::table::table_builder::TableBuilder;
 use crate::util::cmp::{Cmp, InternalKeyCmp};
-use crate::util::compressor::{CompressorId, NoneCompressor};
 use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::key_types::{parse_internal_key, InternalKey, LookupKey, ValueType};
 use crate::util::merging_iter::MergingIter;
@@ -349,15 +348,14 @@ fn sanitize_options(mut opt: Options) -> Options {
 /// Rejects options that cannot work, so the failure surfaces up front instead of on a later
 /// flush.
 fn validate_options(opt: &Options) -> Result<()> {
-    // Blocks that compress poorly are stored raw under `NoneCompressor::ID` whatever compressor is
-    // configured, so that id must be decodable too.
-    for id in [opt.compressor, NoneCompressor::ID] {
-        if !opt.compressor_list.is_set(id) {
-            return err(
-                StatusCode::InvalidArgument,
-                &format!("compressor id {} is not registered in compressor_list", id),
-            );
-        }
+    if !opt.compressor_list.is_set(opt.compressor) {
+        return err(
+            StatusCode::InvalidArgument,
+            &format!(
+                "compressor id {} is not registered in compressor_list",
+                opt.compressor
+            ),
+        );
     }
     Ok(())
 }
