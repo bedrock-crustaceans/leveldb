@@ -37,6 +37,8 @@ fn make_tables(db: &DB, n: usize, small: &[u8], large: &[u8]) {
 }
 
 /// A deterministic, incompressible 200-byte value.
+// Each byte is bits 33..41 of the generator state; the cast drops the higher bits on purpose.
+#[allow(clippy::cast_possible_truncation)]
 fn value(i: usize) -> Vec<u8> {
     let mut x = (i as u64)
         .wrapping_mul(6_364_136_223_846_793_005)
@@ -554,7 +556,7 @@ fn test_compaction_input_error() {
         let r = if stepped {
             loop {
                 match db.compact_step(Duration::ZERO) {
-                    Ok(true) => continue,
+                    Ok(true) => {}
                     r => break r.map(|_| ()),
                 }
             }
@@ -907,8 +909,11 @@ fn test_approximate_sizes() {
     assert_eq!(files_per_level(&db)[0], 0);
     let mut seed = 301;
     for i in 0..N {
-        db.put(&cpp_key(i), &random_string(&mut seed, S1 as usize))
-            .unwrap();
+        db.put(
+            &cpp_key(i),
+            &random_string(&mut seed, usize::try_from(S1).unwrap()),
+        )
+        .unwrap();
     }
     // 0 because get_approximate_sizes() does not account for memtable space.
     between(&db, b"", &cpp_key(50), 0, 0);

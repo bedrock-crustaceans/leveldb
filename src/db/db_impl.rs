@@ -3715,15 +3715,14 @@ mod tests {
 
     fn build_memtable() -> MemTable {
         let mt = MemTable::new(options::for_test().cmp);
-        let mut i = 1;
-        for k in ["abc", "def", "ghi", "jkl", "mno", "aabc", "test123"].iter() {
+        let keys = ["abc", "def", "ghi", "jkl", "mno", "aabc", "test123"];
+        for (i, k) in (1..).zip(keys) {
             assert!(mt.add(
                 SequenceNumber::of(i),
                 ValueType::TypeValue,
                 k.as_bytes(),
                 b"looooongval"
             ));
-            i += 1;
         }
         mt
     }
@@ -3886,6 +3885,9 @@ mod tests {
         assert_eq!(e.code, StatusCode::Corruption);
     }
 
+    // One recovery scenario: each block reopens the database the previous block left behind, so
+    // splitting it into functions would only scatter that sequence.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn test_db_impl_init() {
         // A sanity check for recovery and basic persistence.
@@ -4843,10 +4845,9 @@ mod tests {
 
         // After destroy, the directory should have no recognized DB files.
         // With MemEnv, children() may return an empty list or error.
-        let children_after = env.children(Path::new(dbname));
-        match children_after {
-            Ok(c) => assert!(c.is_empty(), "Expected no files after destroy, got: {c:?}"),
-            Err(_) => {} // directory gone, also fine
+        // An error means the directory is gone, which is also fine.
+        if let Ok(c) = env.children(Path::new(dbname)) {
+            assert!(c.is_empty(), "Expected no files after destroy, got: {c:?}");
         }
 
         // Re-opening should create a fresh empty DB.
@@ -4984,13 +4985,8 @@ mod tests {
 
         // Delete CURRENT and MANIFEST files to simulate a lost descriptor.
         for child in &children {
-            if let Ok(parsed) = parse_file_name(child) {
-                match parsed {
-                    ParsedName::Current | ParsedName::Descriptor(_) => {
-                        let _ = env.delete(&Path::new(dbname).join(child));
-                    }
-                    _ => {}
-                }
+            if let Ok(ParsedName::Current | ParsedName::Descriptor(_)) = parse_file_name(child) {
+                let _ = env.delete(&Path::new(dbname).join(child));
             }
         }
 
@@ -5656,14 +5652,9 @@ mod tests {
         assert!(opt.env.exists(&table).unwrap());
     }
 
-    // A WAL fsync failure leaves the on-disk log state indeterminate (the just-appended record may
-    // or may not survive a reopen). Like the original -- which latches a background error on a
-    // failed WAL sync -- it must POISON the DB:
-    // the failing sync write returns an error AND every subsequent write fails fast on the latched
-    // bg_error, even after the underlying fault clears. Injected through a wrapper Env whose
-    // WritableFile::sync() fails while armed.
-    #[test]
-    fn test_db_impl_wal_sync_failure_poisons_db() {
+    /// An Env whose writable files fail `sync` while `armed` is set.
+    mod sync_fault {
+        use super::*;
         use crate::env::RandomAccess;
         use std::io::{Read, Write};
         use std::path::PathBuf;
@@ -5690,9 +5681,9 @@ mod tests {
             }
         }
 
-        struct SyncFaultEnv {
-            inner: Arc<dyn Env + Send + Sync>,
-            armed: Arc<AtomicBool>,
+        pub(super) struct SyncFaultEnv {
+            pub(super) inner: Arc<dyn Env + Send + Sync>,
+            pub(super) armed: Arc<AtomicBool>,
         }
         impl Env for SyncFaultEnv {
             fn open_sequential_file(&self, p: &Path) -> Result<Box<dyn Read + Send>> {
@@ -5761,6 +5752,18 @@ mod tests {
                 self.inner.sleep_for(d);
             }
         }
+    }
+
+    // A WAL fsync failure leaves the on-disk log state indeterminate (the just-appended record may
+    // or may not survive a reopen). Like the original -- which latches a background error on a
+    // failed WAL sync -- it must POISON the DB:
+    // the failing sync write returns an error AND every subsequent write fails fast on the latched
+    // bg_error, even after the underlying fault clears. Injected through a wrapper Env whose
+    // WritableFile::sync() fails while armed.
+    #[test]
+    fn test_db_impl_wal_sync_failure_poisons_db() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use sync_fault::SyncFaultEnv;
 
         let armed = Arc::new(AtomicBool::new(false));
         let mut opt = options::for_test();
@@ -5823,10 +5826,8 @@ mod tests {
         });
 
         // The drop (and thus the background-thread join) must complete promptly.
-        match rx.recv_timeout(Duration::from_secs(60)) {
-            Ok(()) => {}
-            Err(_) => panic!("Drop hung waiting for the background compaction thread"),
-        }
+        rx.recv_timeout(Duration::from_secs(60))
+            .expect("Drop hung waiting for the background compaction thread");
         worker.join().expect("worker thread panicked");
     }
 
