@@ -1250,6 +1250,11 @@ fn manifest_write_error() {
         db.put(b"foo", b"bar").unwrap();
         assert_eq!(db.get(b"foo").unwrap(), b"bar");
         db.flush().unwrap();
+        // C++ merges the lone L2 file down with TEST_CompactRange(2), which has no public
+        // counterpart: compact_range leaves the deepest overlapping level in place. A second
+        // copy, flushed to L1, gives compact_range a merging compaction into L2 instead.
+        db.put(b"foo", b"bar").unwrap();
+        db.flush().unwrap();
         db.maybe_compact().unwrap();
         assert_eq!(db.get(b"foo").unwrap(), b"bar");
 

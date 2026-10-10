@@ -10,6 +10,22 @@ fn files_per_level(db: &DB) -> Vec<usize> {
     (0..NUM_LEVELS).map(|l| v.num_level_files(l)).collect()
 }
 
+/// `FilesPerLevel` from db_test.cc: comma-separated counts, trailing empty levels omitted.
+fn files_per_level_string(db: &DB) -> String {
+    let counts: Vec<String> = files_per_level(db).iter().map(|n| n.to_string()).collect();
+    let last = counts.iter().rposition(|n| n != "0").map_or(0, |i| i + 1);
+    counts[..last].join(",")
+}
+
+/// `MakeTables` from db_test.cc: `n` single-flush tables, each spanning `small..=large`.
+fn make_tables(db: &DB, n: usize, small: &[u8], large: &[u8]) {
+    for _ in 0..n {
+        db.put(small, b"begin").unwrap();
+        db.put(large, b"end").unwrap();
+        db.flush().unwrap();
+    }
+}
+
 /// A deterministic, incompressible 200-byte value.
 fn value(i: usize) -> Vec<u8> {
     let mut x = (i as u64)
@@ -72,4 +88,72 @@ fn test_compact_range_restarts_each_level_from_begin() {
         "L1 files in the range were skipped: {:?}",
         levels
     );
+}
+
+/// Port of db_test.cc `ManualCompaction`.
+#[test]
+fn test_compact_range_manual_compaction() {
+    let mut opt = options::for_test();
+    opt.compaction_mode = CompactionMode::Inline;
+    let db = DB::open("manual", opt).unwrap();
+
+    make_tables(&db, 3, b"p", b"q");
+    assert_eq!(files_per_level_string(&db), "1,1,1");
+
+    // Compaction range falls before files.
+    db.compact_range(b"", b"c").unwrap();
+    assert_eq!(files_per_level_string(&db), "1,1,1");
+
+    // Compaction range falls after files.
+    db.compact_range(b"r", b"z").unwrap();
+    assert_eq!(files_per_level_string(&db), "1,1,1");
+
+    // Compaction range overlaps files.
+    db.compact_range(b"p1", b"p9").unwrap();
+    assert_eq!(files_per_level_string(&db), "0,0,1");
+
+    // Populate a different range.
+    make_tables(&db, 3, b"c", b"e");
+    assert_eq!(files_per_level_string(&db), "1,1,2");
+
+    // Compact just the new range.
+    db.compact_range(b"b", b"f").unwrap();
+    assert_eq!(files_per_level_string(&db), "0,0,2");
+
+    // Compact all.
+    make_tables(&db, 1, b"a", b"z");
+    assert_eq!(files_per_level_string(&db), "0,1,2");
+    db.compact_range(b"", &[0xff; 16]).unwrap();
+    assert_eq!(files_per_level_string(&db), "0,0,1");
+}
+
+/// C++ only compacts levels shallower than the deepest one holding data in the range.
+#[test]
+fn test_compact_range_keeps_deepest_level_in_place() {
+    let db = DB::open("deepest", small_file_options(CompactionMode::Manual)).unwrap();
+    db.put(b"a000", b"x").unwrap();
+    db.flush().unwrap();
+    assert_eq!(files_per_level_string(&db), "0,0,1");
+
+    db.compact_range(b"a000", b"a999").unwrap();
+    assert_eq!(files_per_level_string(&db), "0,0,1");
+}
+
+/// Port of db_test.cc `FilesDeletedAfterCompaction`.
+#[test]
+fn test_compact_range_deletes_obsolete_files() {
+    let mut opt = options::for_test();
+    opt.compaction_mode = CompactionMode::Inline;
+    let env = opt.env.clone();
+    let db = DB::open("deleted", opt).unwrap();
+    let count_files = || env.children(Path::new("deleted")).unwrap().len();
+
+    db.put(b"foo", b"v2").unwrap();
+    db.compact_range(b"a", b"z").unwrap();
+    let num_files = count_files();
+    for _ in 0..10 {
+        db.put(b"foo", b"v2").unwrap();
+        db.compact_range(b"a", b"z").unwrap();
+    }
+    assert_eq!(count_files(), num_files);
 }

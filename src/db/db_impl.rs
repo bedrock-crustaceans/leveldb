@@ -134,7 +134,7 @@ struct DbCore {
 }
 
 /// A manual range-compaction request submitted by `compact_range` and serviced by the background
-/// thread. Levels `0..=max_level` are compacted in turn, each over the whole requested range.
+/// thread. Levels `0..=last_level` are compacted in turn, each over the whole requested range.
 /// `range_begin`/`begin`/`end` are encoded internal keys.
 struct ManualCompaction {
     /// Unique per-request identity (see `DbCore::next_manual_id`). Used by `compact_range` in
@@ -142,7 +142,7 @@ struct ManualCompaction {
     /// still holds that request.
     id: u64,
     level: usize,
-    max_level: usize,
+    last_level: usize,
     /// Start of the requested range; every level pass restarts from here.
     range_begin: Vec<u8>,
     /// Where the current level pass resumes: `range_begin`, then the largest key of each
@@ -153,11 +153,11 @@ struct ManualCompaction {
 }
 
 impl ManualCompaction {
-    fn new(id: u64, max_level: usize, range_begin: Vec<u8>, end: Vec<u8>) -> ManualCompaction {
+    fn new(id: u64, last_level: usize, range_begin: Vec<u8>, end: Vec<u8>) -> ManualCompaction {
         ManualCompaction {
             id,
             level: 0,
-            max_level,
+            last_level,
             begin: range_begin.clone(),
             range_begin,
             end,
@@ -1659,7 +1659,7 @@ impl DBInner {
                     let m = core.manual.as_mut().unwrap();
                     m.level += 1;
                     m.begin.clone_from(&m.range_begin);
-                    if m.level > m.max_level {
+                    if m.level > m.last_level {
                         m.done = true;
                         self.bg_cv.notify_all();
                         return core;
@@ -1884,16 +1884,19 @@ impl DBInner {
     /// `background_compaction` per-round code the thread uses. Either way file numbers are
     /// allocated in the same order.
     pub fn compact_range(&self, from: &[u8], to: &[u8]) -> Result<()> {
-        let mut max_level = 1;
+        // The deepest level overlapping the range is the compaction target; it is not itself
+        // pushed further down.
+        let mut max_level_with_files = 1;
         {
             let v = self.vset.read().current();
             let v = v.read();
-            for l in 1..NUM_LEVELS - 1 {
+            for l in 1..NUM_LEVELS {
                 if v.overlap_in_level(l, from, to) {
-                    max_level = l;
+                    max_level_with_files = l;
                 }
             }
         }
+        let last_level = max_level_with_files - 1;
 
         // Rotate the memtable through the writer queue: a group leader inserts into `mem` with the
         // core lock RELEASED, so rotating `mem` out from under it here would lose acknowledged
@@ -1917,7 +1920,7 @@ impl DBInner {
             let mut core = self.acquire_driver_lease(core);
             let id = core.next_manual_id;
             core.next_manual_id = core.next_manual_id.wrapping_add(1);
-            core.manual = Some(ManualCompaction::new(id, max_level, ifrom, iend));
+            core.manual = Some(ManualCompaction::new(id, last_level, ifrom, iend));
             let mut rounds: u32 = 0;
             let result = loop {
                 if let Some(e) = &core.bg_error {
@@ -1970,7 +1973,7 @@ impl DBInner {
                 None => {
                     core.manual = Some(ManualCompaction::new(
                         my_id,
-                        max_level,
+                        last_level,
                         ifrom.clone(),
                         iend.clone(),
                     ));
@@ -3468,9 +3471,13 @@ mod tests {
         assert_eq!(
             435,
             opt.env
-                .size_of(&Path::new("db").join("000015.ldb"))
+                .size_of(&Path::new("db").join("000014.ldb"))
                 .unwrap()
         );
+        // L2 is the deepest level overlapping the range: L0 and L1 are compacted into it, but it is
+        // not pushed down itself.
+        assert_eq!(2, db.current().read().num_level_files(2));
+        assert_eq!(2, db.current().read().num_level_files(3));
 
         assert!(!opt.env.exists(&Path::new("db").join("000001.ldb")).unwrap());
         assert!(!opt.env.exists(&Path::new("db").join("000002.ldb")).unwrap());
@@ -3478,7 +3485,6 @@ mod tests {
         assert!(!opt.env.exists(&Path::new("db").join("000005.ldb")).unwrap());
         assert!(!opt.env.exists(&Path::new("db").join("000006.ldb")).unwrap());
         assert!(!opt.env.exists(&Path::new("db").join("000013.ldb")).unwrap());
-        assert!(!opt.env.exists(&Path::new("db").join("000014.ldb")).unwrap());
 
         assert_eq!(b"val1".to_vec(), db.get(b"aaa").unwrap());
         assert_eq!(b"val2".to_vec(), db.get(b"cab").unwrap());
@@ -3530,9 +3536,11 @@ mod tests {
         assert_eq!(
             435,
             opt.env
-                .size_of(&Path::new("db").join("000017.ldb"))
+                .size_of(&Path::new("db").join("000016.ldb"))
                 .unwrap()
         );
+        assert_eq!(3, db.current().read().num_level_files(2));
+        assert_eq!(2, db.current().read().num_level_files(3));
 
         assert!(!opt.env.exists(&Path::new("db").join("000001.ldb")).unwrap());
         assert!(!opt.env.exists(&Path::new("db").join("000002.ldb")).unwrap());
@@ -3541,7 +3549,6 @@ mod tests {
         assert!(!opt.env.exists(&Path::new("db").join("000005.ldb")).unwrap());
         assert!(!opt.env.exists(&Path::new("db").join("000006.ldb")).unwrap());
         assert!(!opt.env.exists(&Path::new("db").join("000015.ldb")).unwrap());
-        assert!(!opt.env.exists(&Path::new("db").join("000016.ldb")).unwrap());
 
         assert_eq!(b"val1".to_vec(), db.get(b"aaa").unwrap());
         assert_eq!(b"val2".to_vec(), db.get(b"cab").unwrap());
