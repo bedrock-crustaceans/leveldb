@@ -2,6 +2,7 @@
 //! runs under `within`, so a hang fails the test instead of blocking the suite.
 
 use std::io::Read;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -192,4 +193,48 @@ fn compaction_thread_panic_fails_writers_instead_of_hanging() {
             assert!(db.get(&key(i)).is_some(), "acknowledged put {} lost", i);
         }
     });
+}
+
+/// In Inline/Manual mode compaction runs on the writing thread, so a panic there reaches the
+/// caller. It must not leave the driver lease taken or the panicking writer at the front of the
+/// queue: later writes have to fail, and `close` has to return.
+fn foreground_compaction_panic(mode: CompactionMode) {
+    within(Duration::from_secs(30), move || {
+        let armed = Arc::new(AtomicBool::new(false));
+        let mut o = opts(mode, 8 * 1024);
+        o.env = Arc::new(PanicOnTableEnv {
+            inner: MemEnv::new(),
+            armed: armed.clone(),
+        });
+        let db = DB::open("fg-panic", o).unwrap();
+        db.put(b"before", b"panic").unwrap();
+        armed.store(true, Ordering::SeqCst);
+
+        let panicked = (0..5000).any(|i| {
+            let put = || db.put(format!("k{:06}", i).as_bytes(), &[b'v'; 100]);
+            std::panic::catch_unwind(AssertUnwindSafe(put)).is_err()
+        });
+        assert!(panicked, "no write ran into the injected panic");
+
+        let err = db.put(b"after", b"panic").unwrap_err();
+        assert!(
+            err.err.contains("injected panic"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(db.flush().is_err());
+        assert!(db.compact_range(Some(b"a"), Some(b"z")).is_err());
+        assert_eq!(db.get(b"before"), Some(b"panic".to_vec()));
+        assert!(db.close().is_err());
+    });
+}
+
+#[test]
+fn foreground_compaction_panic_releases_writers_inline() {
+    foreground_compaction_panic(CompactionMode::Inline);
+}
+
+#[test]
+fn foreground_compaction_panic_releases_writers_manual() {
+    foreground_compaction_panic(CompactionMode::Manual);
 }

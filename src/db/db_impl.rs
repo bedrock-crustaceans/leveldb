@@ -868,58 +868,8 @@ impl DBInner {
         }
 
         // This writer is now the front of the queue -- it is the group leader.
-        // MakeRoomForWrite may temporarily release the core lock (for the 1ms slowdown sleep).
-        let (mut core, room) = self.make_room_for_write(core, false);
-
-        let mut status: Result<()>;
-        // The last writer included in this leader's group; defaults to just the leader.
-        let mut last_writer = w.clone();
-
-        if let Err(e) = room {
-            status = Err(e);
-        } else {
-            // Build the merged group batch, assign sequence numbers.
-            let seq_start = self.vset.read().last_seq + 1;
-            let (group, last_w, grouped) = self.build_batch_group(&core, &w);
-            last_writer = last_w;
-            let count = group.count() as u64;
-            if grouped {
-                core.grouped_commits += 1;
-            }
-
-            // Clone the live memtable handle, then RELEASE the core lock for the WAL append + fsync +
-            // memtable insert. This is safe because &w is the sole front writer and therefore the
-            // sole owner of the log and the sole writer into `mem` right now.
-            let mem = core.mem.clone();
-            drop(core);
-
-            let wal_bytes = group.encode_with_seq(seq_start);
-            let appended = self.append_to_log(&wal_bytes, sync);
-            status = appended.clone();
-            if status.is_ok() {
-                // WAL-before-memtable: the record is durable (or at least buffered/fsynced) before
-                // it becomes visible.
-                status = group
-                    .insert_into_memtable(seq_start, &mem)
-                    .map(|duplicates| {
-                        debug_assert_eq!(duplicates, 0, "fresh sequence numbers collided");
-                    });
-            }
-
-            core = self.core.lock();
-            if let Err(e) = appended {
-                // A failed append or fsync may have left part of the record in the log, so
-                // anything appended after it could be misframed and lost on recovery. Poison the
-                // DB, as LevelDB does for a failed sync and RocksDB for any WAL error: every
-                // subsequent write then fails fast.
-                self.record_background_error(&mut core, e);
-            }
-            // Advance last_seq ONLY after the whole group is in the memtable, and under the core
-            // lock, so a concurrent reader capturing last_seq never observes half a group. Advance
-            // it even when the write failed: the group's record may already be in the WAL, and a
-            // later write reusing its sequence numbers would replay as duplicate internal keys.
-            self.vset.write().last_seq += count;
-        }
+        let (mut core, status, last_writer) =
+            self.as_front_writer(&w, || self.lead_write_group(core, &w));
 
         // Pop every writer in this group (front .. last_writer), fan the shared status out to each
         // follower and wake it. Then signal the new front, if any.
@@ -945,6 +895,91 @@ impl DBInner {
         self.write_cv.notify_all();
 
         status
+    }
+
+    /// as_front_writer runs `lead` on behalf of `w`, the front of the writer queue. If `lead`
+    /// panics, the panic is latched as a background error and `w` is popped before the panic
+    /// resumes, so the writers queued behind it take their turn and fail fast instead of waiting
+    /// forever for a front writer that is gone. Followers already grouped under `w` get that
+    /// error too, even though their batch may be in the WAL and replay on reopen — the same
+    /// contract as a failed WAL append. `lead` must own any core guard it uses, so that the lock
+    /// is free once it has unwound.
+    fn as_front_writer<T>(&self, w: &Arc<Writer>, lead: impl FnOnce() -> T) -> T {
+        match panic::catch_unwind(AssertUnwindSafe(lead)) {
+            Ok(r) => r,
+            Err(payload) => {
+                let mut core = self.core.lock();
+                self.record_background_error(&mut core, panic_status("write panicked", &*payload));
+                let front = core.writers.pop_front().expect("writer queue underflow");
+                debug_assert!(Arc::ptr_eq(&front, w));
+                drop(core);
+                self.write_cv.notify_all();
+                panic::resume_unwind(payload);
+            }
+        }
+    }
+
+    /// lead_write_group does the group leader's part of `write`: make room, merge the batches
+    /// queued behind `w` into one group, append it to the WAL and insert it into the memtable.
+    /// Returns the core guard, the group's status and the last writer included in the group.
+    fn lead_write_group<'a>(
+        &'a self,
+        core: MutexGuard<'a, DbCore>,
+        w: &Arc<Writer>,
+    ) -> (MutexGuard<'a, DbCore>, Result<()>, Arc<Writer>) {
+        // MakeRoomForWrite may temporarily release the core lock (for the 1ms slowdown sleep).
+        let (mut core, room) = self.make_room_for_write(core, false);
+
+        let mut status: Result<()>;
+        // The last writer included in this leader's group; defaults to just the leader.
+        let mut last_writer = w.clone();
+
+        if let Err(e) = room {
+            status = Err(e);
+        } else {
+            // Build the merged group batch, assign sequence numbers.
+            let seq_start = self.vset.read().last_seq + 1;
+            let (group, last_w, grouped) = self.build_batch_group(&core, w);
+            last_writer = last_w;
+            let count = group.count() as u64;
+            if grouped {
+                core.grouped_commits += 1;
+            }
+
+            // Clone the live memtable handle, then RELEASE the core lock for the WAL append + fsync +
+            // memtable insert. This is safe because w is the sole front writer and therefore the
+            // sole owner of the log and the sole writer into `mem` right now.
+            let mem = core.mem.clone();
+            drop(core);
+
+            let wal_bytes = group.encode_with_seq(seq_start);
+            let appended = self.append_to_log(&wal_bytes, w.sync);
+            status = appended.clone();
+            if status.is_ok() {
+                // WAL-before-memtable: the record is durable (or at least buffered/fsynced) before
+                // it becomes visible.
+                status = group
+                    .insert_into_memtable(seq_start, &mem)
+                    .map(|duplicates| {
+                        debug_assert_eq!(duplicates, 0, "fresh sequence numbers collided");
+                    });
+            }
+
+            core = self.core.lock();
+            if let Err(e) = appended {
+                // A failed append or fsync may have left part of the record in the log, so
+                // anything appended after it could be misframed and lost on recovery. Poison the
+                // DB, as LevelDB does for a failed sync and RocksDB for any WAL error: every
+                // subsequent write then fails fast.
+                self.record_background_error(&mut core, e);
+            }
+            // Advance last_seq ONLY after the whole group is in the memtable, and under the core
+            // lock, so a concurrent reader capturing last_seq never observes half a group. Advance
+            // it even when the write failed: the group's record may already be in the WAL, and a
+            // later write reusing its sequence numbers would replay as duplicate internal keys.
+            self.vset.write().last_seq += count;
+        }
+        (core, status, last_writer)
     }
 
     /// Returns true if `w` is the front of the writer queue.
@@ -1075,7 +1110,7 @@ impl DBInner {
         // make_room_for_write with force=true rotates a non-empty memtable into `imm` (allocating a
         // new WAL) and schedules the background thread to flush it; it does NOT wait for the flush.
         // An empty memtable is left as-is (no pointless rotation).
-        let (mut core, r) = self.make_room_for_write(core, true);
+        let (mut core, r) = self.as_front_writer(&w, || self.make_room_for_write(core, true));
         self.maybe_schedule_compaction(&mut core);
 
         self.leave_barrier(core, &w);
@@ -1091,9 +1126,10 @@ impl DBInner {
         if self.opt.compaction_mode == CompactionMode::Background {
             core.shutting_down = true;
         } else {
-            core = self.acquire_driver_lease(core);
-            core.shutting_down = true;
-            self.release_driver_lease(&mut core);
+            core = self.with_driver_lease(core, |mut core| {
+                core.shutting_down = true;
+                core
+            });
         }
         self.bg_cv.notify_all();
         self.leave_barrier(core, &w);
@@ -1130,11 +1166,12 @@ impl DBInner {
         let mut core = self.core.lock();
         if self.opt.compaction_mode != CompactionMode::Background {
             // Inline/Manual: flush the frozen memtable ourselves (single-driver via the lease).
-            core = self.acquire_driver_lease(core);
-            while core.imm.is_some() && core.bg_error.is_none() && !core.shutting_down {
-                core = self.bg_compact_memtable(core);
-            }
-            self.release_driver_lease(&mut core);
+            core = self.with_driver_lease(core, |mut core| {
+                while core.imm.is_some() && core.bg_error.is_none() && !core.shutting_down {
+                    core = self.bg_compact_memtable(core);
+                }
+                core
+            });
             if let Some(e) = &core.bg_error {
                 return Err(e.clone());
             }
@@ -1497,11 +1534,13 @@ impl DBInner {
                 // Inline/Manual: no thread -- flush the frozen memtable to L0 on this thread, under
                 // the driver lease so we never race another inline driver.
                 log!(self.opt.log, "Current memtable full; flushing inline...");
-                core = self.acquire_driver_lease(core);
-                if core.imm.is_some() && core.bg_error.is_none() && !core.shutting_down {
-                    core = self.bg_compact_memtable(core);
-                }
-                self.release_driver_lease(&mut core);
+                core = self.with_driver_lease(core, |core| {
+                    if core.imm.is_some() && core.bg_error.is_none() && !core.shutting_down {
+                        self.bg_compact_memtable(core)
+                    } else {
+                        core
+                    }
+                });
                 continue;
             }
 
@@ -1516,20 +1555,21 @@ impl DBInner {
                 // Inline: drive automatic compactions on this thread until L0 drops back under the
                 // stop trigger (bounded). Reuses the same per-round driver the bg thread uses.
                 log!(self.opt.log, "Too many L0 files; compacting inline...");
-                core = self.acquire_driver_lease(core);
-                let mut rounds: u32 = 0;
-                while core.bg_error.is_none()
-                    && !core.shutting_down
-                    && self.num_level_0_files() >= L0_STOP_WRITES_TRIGGER
-                    && self.vset.read().needs_compaction()
-                {
-                    core = self.background_compaction(core);
-                    rounds += 1;
-                    if rounds >= MAX_INLINE_COMPACTION_ROUNDS {
-                        break;
+                core = self.with_driver_lease(core, |mut core| {
+                    let mut rounds: u32 = 0;
+                    while core.bg_error.is_none()
+                        && !core.shutting_down
+                        && self.num_level_0_files() >= L0_STOP_WRITES_TRIGGER
+                        && self.vset.read().needs_compaction()
+                    {
+                        core = self.background_compaction(core);
+                        rounds += 1;
+                        if rounds >= MAX_INLINE_COMPACTION_ROUNDS {
+                            break;
+                        }
                     }
-                }
-                self.release_driver_lease(&mut core);
+                    core
+                });
                 continue;
             }
 
@@ -1599,28 +1639,47 @@ impl DBInner {
         self.bg_cv.notify_all();
     }
 
-    /// acquire_driver_lease takes the single inline-compaction-driver lease (Inline/Manual mode).
-    /// It reuses `bg_compaction_scheduled` as a plain mutex-style flag: since no background thread
-    /// exists in these modes, nothing else reads it, so setting it here serializes every inline
-    /// driver against every other. If another driver already holds the lease, this waits on `bg_cv`
+    /// with_driver_lease runs `drive` holding the single inline-compaction-driver lease
+    /// (Inline/Manual mode), then releases it and wakes any waiting driver. The lease reuses
+    /// `bg_compaction_scheduled` as a plain mutex-style flag: since no background thread exists in
+    /// these modes, nothing else reads it, so setting it here serializes every inline driver
+    /// against every other. If another driver already holds the lease, this waits on `bg_cv`
     /// (releasing `core`) until it is released. The lease is held for the entire drive -- including
-    /// the windows where the driver releases `core` for file I/O -- so no two drivers ever install
-    /// version edits concurrently. Must be paired with `release_driver_lease`.
-    fn acquire_driver_lease<'a>(
+    /// the windows where `drive` releases `core` for file I/O -- so no two drivers ever install
+    /// version edits concurrently.
+    ///
+    /// If `drive` panics, the panic is latched as a background error and the lease released before
+    /// the panic resumes: other drivers would otherwise wait for the lease forever, and nothing may
+    /// compact on top of whatever the panicking round left half done. The lease is scoped by a
+    /// closure rather than a `Drop` guard because releasing it takes the core lock: `drive` owns
+    /// the core guard, so once it has unwound the lock is known to be free, whereas a guard
+    /// dropped mid-unwind cannot tell whether its thread still holds it.
+    fn with_driver_lease<'a>(
         &'a self,
         mut core: MutexGuard<'a, DbCore>,
+        drive: impl FnOnce(MutexGuard<'a, DbCore>) -> MutexGuard<'a, DbCore>,
     ) -> MutexGuard<'a, DbCore> {
         while core.bg_compaction_scheduled && !core.shutting_down {
             self.bg_cv.wait(&mut core);
         }
         core.bg_compaction_scheduled = true;
-        core
-    }
-
-    /// release_driver_lease releases the inline-driver lease and wakes any waiting driver.
-    fn release_driver_lease(&self, core: &mut DbCore) {
+        let mut core = match panic::catch_unwind(AssertUnwindSafe(|| drive(core))) {
+            Ok(core) => core,
+            Err(payload) => {
+                let mut core = self.core.lock();
+                self.record_background_error(
+                    &mut core,
+                    panic_status("compaction panicked", &*payload),
+                );
+                core.bg_compaction_scheduled = false;
+                drop(core);
+                self.bg_cv.notify_all();
+                panic::resume_unwind(payload);
+            }
+        };
         core.bg_compaction_scheduled = false;
         self.bg_cv.notify_all();
+        core
     }
 
     /// drive_compactions_to_quiescence runs pending compaction work SYNCHRONOUSLY on the calling
@@ -1633,28 +1692,28 @@ impl DBInner {
         &'a self,
         core: MutexGuard<'a, DbCore>,
     ) -> MutexGuard<'a, DbCore> {
-        let mut core = self.acquire_driver_lease(core);
-        let mut rounds: u32 = 0;
-        loop {
-            if core.bg_error.is_some() || core.shutting_down {
-                break;
+        self.with_driver_lease(core, |mut core| {
+            let mut rounds: u32 = 0;
+            loop {
+                if core.bg_error.is_some() || core.shutting_down {
+                    break;
+                }
+                if !self.compaction_pending(&core) {
+                    break;
+                }
+                core = self.background_compaction(core);
+                rounds += 1;
+                if rounds >= MAX_INLINE_COMPACTION_ROUNDS {
+                    log!(
+                        self.opt.log,
+                        "drive_compactions_to_quiescence hit the round cap ({}); stopping",
+                        MAX_INLINE_COMPACTION_ROUNDS
+                    );
+                    break;
+                }
             }
-            if !self.compaction_pending(&core) {
-                break;
-            }
-            core = self.background_compaction(core);
-            rounds += 1;
-            if rounds >= MAX_INLINE_COMPACTION_ROUNDS {
-                log!(
-                    self.opt.log,
-                    "drive_compactions_to_quiescence hit the round cap ({}); stopping",
-                    MAX_INLINE_COMPACTION_ROUNDS
-                );
-                break;
-            }
-        }
-        self.release_driver_lease(&mut core);
-        core
+            core
+        })
     }
 
     /// background_loop is the entry point of the long-lived background compaction thread. It waits
@@ -1684,10 +1743,7 @@ impl DBInner {
                 Ok(core) => core,
                 Err(payload) => {
                     let mut core = self.core.lock();
-                    let e = Status::new(
-                        StatusCode::Unknown,
-                        &format!("compaction thread panicked: {}", panic_message(&*payload)),
-                    );
+                    let e = panic_status("compaction thread panicked", &*payload);
                     self.record_background_error(&mut core, e);
                     core
                 }
@@ -2030,31 +2086,33 @@ impl DBInner {
             // Inline/Manual: drive the manual compaction on this thread. Take the driver lease
             // BEFORE installing the manual request so the single slot is ours exclusively, then run
             // background_compaction rounds until it flushes any `imm` and reports the manual done.
+            let mut result = Ok(());
             let core = self.core.lock();
-            let mut core = self.acquire_driver_lease(core);
-            let id = core.next_manual_id;
-            core.next_manual_id = core.next_manual_id.wrapping_add(1);
-            core.manual = Some(ManualCompaction::new(id, last_level, ifrom, iend));
-            let mut rounds: u32 = 0;
-            let result = loop {
-                if let Some(e) = &core.bg_error {
-                    break Err(e.clone());
-                }
-                if core.shutting_down {
-                    break err(StatusCode::IOError, "database is shutting down");
-                }
-                let done = core.manual.as_ref().map_or(true, |m| m.done);
-                if done && core.imm.is_none() {
-                    break Ok(());
-                }
-                core = self.background_compaction(core);
-                rounds += 1;
-                if rounds >= MAX_INLINE_COMPACTION_ROUNDS {
-                    break Ok(());
-                }
-            };
-            core.manual = None;
-            self.release_driver_lease(&mut core);
+            let _core = self.with_driver_lease(core, |mut core| {
+                let id = core.next_manual_id;
+                core.next_manual_id = core.next_manual_id.wrapping_add(1);
+                core.manual = Some(ManualCompaction::new(id, last_level, ifrom, iend));
+                let mut rounds: u32 = 0;
+                result = loop {
+                    if let Some(e) = &core.bg_error {
+                        break Err(e.clone());
+                    }
+                    if core.shutting_down {
+                        break err(StatusCode::IOError, "database is shutting down");
+                    }
+                    let done = core.manual.as_ref().map_or(true, |m| m.done);
+                    if done && core.imm.is_none() {
+                        break Ok(());
+                    }
+                    core = self.background_compaction(core);
+                    rounds += 1;
+                    if rounds >= MAX_INLINE_COMPACTION_ROUNDS {
+                        break Ok(());
+                    }
+                };
+                core.manual = None;
+                core
+            });
             return result;
         }
 
@@ -2188,28 +2246,30 @@ impl DBInner {
         }
 
         let deadline = Instant::now() + budget;
-        core = self.acquire_driver_lease(core);
-        while core.bg_error.is_none() && !core.shutting_down {
-            let stepped = self.stepped.lock().take();
-            let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
-            if let Some(stepped) = stepped {
-                core = self.run_stepped_compaction(core, stepped, Some(deadline));
-            } else if core.imm.is_some() || manual_pending {
-                core = self.background_compaction(core);
-            } else if self.vset.read().needs_compaction() {
-                let Some(c) = self.vset.write().pick_compaction() else {
+        let mut more = false;
+        core = self.with_driver_lease(core, |mut core| {
+            while core.bg_error.is_none() && !core.shutting_down {
+                let stepped = self.stepped.lock().take();
+                let manual_pending = core.manual.as_ref().map_or(false, |m| !m.done);
+                if let Some(stepped) = stepped {
+                    core = self.run_stepped_compaction(core, stepped, Some(deadline));
+                } else if core.imm.is_some() || manual_pending {
+                    core = self.background_compaction(core);
+                } else if self.vset.read().needs_compaction() {
+                    let Some(c) = self.vset.write().pick_compaction() else {
+                        break;
+                    };
+                    core = self.start_stepped_compaction(core, c, deadline);
+                } else {
                     break;
-                };
-                core = self.start_stepped_compaction(core, c, deadline);
-            } else {
-                break;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
             }
-            if Instant::now() >= deadline {
-                break;
-            }
-        }
-        let more = self.compaction_pending(&core);
-        self.release_driver_lease(&mut core);
+            more = self.compaction_pending(&core);
+            core
+        });
 
         if let Some(e) = &core.bg_error {
             return Err(e.clone());
@@ -2838,16 +2898,17 @@ pub fn build_table<I: LdbIterator, P: AsRef<Path>>(
     Ok(md)
 }
 
-/// panic_message extracts the message of a caught panic (`panic!` payloads are a `&str` or a
-/// `String`).
-fn panic_message(payload: &(dyn Any + Send)) -> &str {
-    if let Some(s) = payload.downcast_ref::<&str>() {
+/// panic_status turns a caught panic into the error latched for it: `what` followed by the panic's
+/// message (`panic!` payloads are a `&str` or a `String`).
+fn panic_status(what: &str, payload: &(dyn Any + Send)) -> Status {
+    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
         s
     } else if let Some(s) = payload.downcast_ref::<String>() {
-        s
+        s.as_str()
     } else {
         "unknown panic payload"
-    }
+    };
+    Status::new(StatusCode::Unknown, &format!("{}: {}", what, msg))
 }
 
 fn log_file_name(db: &Path, num: FileNum) -> PathBuf {
