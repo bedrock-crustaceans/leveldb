@@ -183,8 +183,8 @@ impl Corrupter {
     }
 
     /// Corrupts `bytes_to_corrupt` bytes at `offset` (negative = from EOF) of the
-    /// latest file of the given type, by XORing each with 0x80.
-    fn corrupt(&self, filetype: FileType, offset: i64, bytes_to_corrupt: usize) {
+    /// latest file of the given type, by XORing each with 0x80. Returns the file's name.
+    fn corrupt(&self, filetype: FileType, offset: i64, bytes_to_corrupt: usize) -> String {
         // Pick the latest (highest-numbered) matching file.
         let mut picked: Option<(u64, String)> = None;
         for child in self.env.children(Path::new(DBNAME)).unwrap() {
@@ -245,6 +245,7 @@ impl Corrupter {
             f.write_all(&contents).unwrap();
             f.flush().unwrap();
         }
+        fname
     }
 }
 
@@ -392,8 +393,11 @@ fn table_file_repair() {
     c.compact_mem();
     c.compact_all();
 
-    c.corrupt(FileType::Table, 100, 1);
+    let damaged = c.corrupt(FileType::Table, 100, 1);
     c.repair();
+    // The damaged table was rebuilt from its readable entries and archived.
+    let archived = Path::new(DBNAME).join("lost").join(&damaged);
+    assert!(c.env.exists(&archived).unwrap());
     c.reopen();
     // Matches the C++ Check(95, 99).
     c.check(95, 99);

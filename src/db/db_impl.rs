@@ -22,6 +22,7 @@ use crate::options::{CompactionMode, Options};
 use crate::table::block::Block;
 use crate::table::filter::{BoxedFilterPolicy, InternalFilterPolicy};
 use crate::table::table_builder::TableBuilder;
+use crate::table::table_reader::Table;
 use crate::util::cmp::{Cmp, InternalKeyCmp};
 use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::key_types::{parse_internal_key, InternalKey, LookupKey, ValueType};
@@ -3070,7 +3071,8 @@ pub fn destroy_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
 ///    as a new SSTable, then archives the log file.
 /// 3. **Extract metadata**: opens every table file (pre-existing + newly converted from logs),
 ///    iterates it to determine smallest/largest internal keys and the maximum sequence number.
-///    Tables that cannot be read are archived (moved to a `lost/` subdirectory).
+///    A table with unreadable blocks is rebuilt from the entries that can still be read. Tables
+///    that cannot be read at all are archived (moved to a `lost/` subdirectory).
 /// 4. **Write descriptor**: writes a brand-new MANIFEST containing all recovered tables at
 ///    level 0, sets CURRENT to point at it, and archives old manifests.
 ///
@@ -3149,7 +3151,7 @@ pub fn repair_db<P: AsRef<Path>>(name: P, opt: Options) -> Result<()> {
 
     let mut tables: Vec<RepairTableInfo> = Vec::new();
     for &num in &table_numbers {
-        match scan_table(&dbname, &opt, &cache, num) {
+        match scan_table(&dbname, &opt, &cache, num, &mut next_file_number) {
             Ok(info) => {
                 tables.push(info);
             }
@@ -3280,26 +3282,29 @@ struct RepairTableInfo {
     max_sequence: SequenceNumber,
 }
 
-/// Opens and scans a table file to extract its metadata (smallest/largest key, max sequence).
+/// Opens and scans a table file to extract its metadata (smallest/largest key, max sequence). A
+/// table with unreadable blocks is rebuilt from the entries that can still be read.
 fn scan_table(
     dbname: &Path,
     opt: &Options,
     cache: &Shared<TableCache>,
     num: FileNum,
+    next_file_number: &mut FileNum,
 ) -> Result<RepairTableInfo> {
-    let file_size = opt
-        .env
-        .size_of(&table_file_name(dbname, num))
-        .or_else(|e| {
-            opt.env
-                .size_of(&sst_table_file_name(dbname, num))
-                .map_err(|_| e)
-        })?;
+    let (fname, file_size) = match opt.env.size_of(&table_file_name(dbname, num)) {
+        Ok(size) => (table_file_name(dbname, num), size),
+        Err(e) => {
+            let fname = sst_table_file_name(dbname, num);
+            let size = opt.env.size_of(&fname).map_err(|_| e)?;
+            (fname, size)
+        }
+    };
 
     // Open the table through the cache and iterate.
     let tbl = cache.write().get_table(num)?;
     let mut iter = tbl.iter();
 
+    let mut entries: usize = 0;
     let mut smallest: Option<Vec<u8>> = None;
     let mut largest: Option<Vec<u8>> = None;
     let mut max_sequence: SequenceNumber = 0;
@@ -3308,6 +3313,7 @@ fn scan_table(
         if let Some((key, _val)) = iter.current() {
             let (_, seq, _) = parse_internal_key(&key);
 
+            entries += 1;
             if smallest.is_none() {
                 smallest = Some(key.clone());
             }
@@ -3319,8 +3325,8 @@ fn scan_table(
         }
     }
 
-    match (smallest, largest) {
-        (Some(s), Some(l)) => Ok(RepairTableInfo {
+    let mut info = match (smallest, largest) {
+        (Some(s), Some(l)) => RepairTableInfo {
             meta: FileMetaData {
                 num,
                 size: file_size,
@@ -3329,9 +3335,66 @@ fn scan_table(
                 ..Default::default()
             },
             max_sequence,
-        }),
-        _ => err(StatusCode::Corruption, "table is empty"),
+        },
+        _ => {
+            return Err(iter
+                .status()
+                .err()
+                .unwrap_or_else(|| Status::new(StatusCode::Corruption, "table is empty")))
+        }
+    };
+    if let Err(e) = iter.status() {
+        log!(
+            opt.log,
+            "Table #{}: {} entries readable, rebuilding: {}",
+            num,
+            entries,
+            e
+        );
+        info.meta.size = rebuild_table(dbname, opt, &tbl, &fname, num, next_file_number)?;
     }
+    Ok(info)
+}
+
+/// Copies the readable entries of the damaged table `tbl` (stored at `src`) into a new table that
+/// takes over its number, and archives `src` (LevelDB's RepairTable). Returns the new table's size.
+fn rebuild_table(
+    dbname: &Path,
+    opt: &Options,
+    tbl: &Table,
+    src: &Path,
+    num: FileNum,
+    next_file_number: &mut FileNum,
+) -> Result<usize> {
+    let copy = table_file_name(dbname, *next_file_number);
+    *next_file_number += 1;
+
+    let built = (|| -> Result<(usize, usize)> {
+        let f = opt.env.open_writable_file(&copy)?;
+        let mut builder = TableBuilder::new(opt.clone(), BufWriter::new(f));
+        let mut iter = tbl.iter();
+        while let Some((k, v)) = iter.next() {
+            builder.add(&k, &v)?;
+        }
+        let entries = builder.entries();
+        Ok((entries, builder.finish_and_sync()?))
+    })();
+    archive_file(opt.env.as_ref(), dbname, src);
+
+    let installed = built.and_then(|(entries, size)| {
+        // The scan found entries, but a second read may not: never install an empty table under
+        // the scan's key range.
+        if entries == 0 {
+            return err(StatusCode::Corruption, "no entries could be salvaged");
+        }
+        opt.env.rename(&copy, &table_file_name(dbname, num))?;
+        log!(opt.log, "Table #{}: {} entries repaired", num, entries);
+        Ok(size)
+    });
+    if installed.is_err() {
+        let _ = opt.env.delete(&copy);
+    }
+    installed
 }
 
 /// Archives a file by moving it into a `lost/` subdirectory within the database directory.
@@ -4785,6 +4848,61 @@ mod tests {
         let db = DB::open(dbname, opt).unwrap();
         assert_eq!(db.get(b"key").as_deref(), Some(&b"val"[..]));
         assert!(env.exists(&sst_table_file_name(dbname, num)).unwrap());
+    }
+
+    // A table with an unreadable block is rebuilt from the entries that can still be read (as
+    // LevelDB's RepairTable does) and the damaged file archived, so the repaired database no longer
+    // fails reads or compactions on it.
+    #[test]
+    fn test_repair_db_rebuilds_table_with_unreadable_block() {
+        let mut opt = options::for_test();
+        opt.reuse_logs = false;
+        opt.block_size = 256;
+        let env = opt.env.clone();
+        let dbname = Path::new("repair_damaged_table");
+        let key = |i: usize| format!("key{:03}", i).into_bytes();
+
+        {
+            let db = DB::open(dbname, opt.clone()).unwrap();
+            for i in 0..100 {
+                db.put(&key(i), &[b'v'; 100]).unwrap();
+            }
+            db.flush().unwrap();
+        }
+        let table = env
+            .children(dbname)
+            .unwrap()
+            .into_iter()
+            .find(|c| matches!(parse_file_name(c), Ok((_, FileType::Table))))
+            .unwrap();
+        let num = parse_file_name(&table).unwrap().0;
+        let path = dbname.join(&table);
+        let mut contents = vec![];
+        env.open_sequential_file(&path)
+            .unwrap()
+            .read_to_end(&mut contents)
+            .unwrap();
+        // Well inside the data blocks, which make up most of the file.
+        let mid = contents.len() / 3;
+        contents[mid] ^= 0x80;
+        let mut file = env.open_writable_file(&path).unwrap();
+        file.write_all(&contents).unwrap();
+        file.flush().unwrap();
+        drop(file);
+
+        repair_db(dbname, opt.clone()).unwrap();
+        assert!(env.exists(&dbname.join("lost").join(&table)).unwrap());
+        assert!(env.exists(&table_file_name(dbname, num)).unwrap());
+
+        let db = DB::open(dbname, opt).unwrap();
+        let snapshot = db.get_snapshot();
+        let mut found = 0;
+        for i in 0..100 {
+            if db.get_at(&snapshot, &key(i)).unwrap().is_some() {
+                found += 1;
+            }
+        }
+        assert!((90..100).contains(&found), "{found} keys survived");
     }
 
     #[test]
