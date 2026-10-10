@@ -7,7 +7,7 @@ use crate::env::{Env, WritableFile};
 use crate::log::{LogReader, LogWriter};
 use crate::options::Options;
 use crate::util::cmp::{Cmp, InternalKeyCmp};
-use crate::util::error::{err, Result, StatusCode};
+use crate::util::error::{err, Result, Status, StatusCode};
 use crate::util::key_types::{parse_internal_key, InternalKey, UserKey};
 use crate::util::merging_iter::MergingIter;
 use crate::util::types::{
@@ -201,6 +201,10 @@ pub struct VersionSet {
     pending_outputs: HashSet<FileNum>,
 
     descriptor_log: Option<LogWriter<Box<dyn WritableFile + Send + Sync>>>,
+    /// Set when a failed install left behind a new MANIFEST that CURRENT may name although its
+    /// edit was never applied. Creating that MANIFEST again would truncate it, so log_and_apply
+    /// fails with this error until the database is reopened.
+    manifest_install_error: Option<Status>,
 }
 
 impl VersionSet {
@@ -226,6 +230,7 @@ impl VersionSet {
             live_versions: vec![initial],
             pending_outputs: HashSet::new(),
             descriptor_log: None,
+            manifest_install_error: None,
         }
     }
 
@@ -571,6 +576,9 @@ impl VersionSet {
     /// writes the VersionEdit to the manifest.
     pub fn log_and_apply(&mut self, mut edit: VersionEdit) -> Result<()> {
         assert!(self.current.is_some());
+        if let Some(e) = &self.manifest_install_error {
+            return Err(e.clone());
+        }
 
         if edit.log_number.is_none() {
             edit.set_log_num(self.log_num);
@@ -657,7 +665,9 @@ impl VersionSet {
                 if let Some(descname) = new_manifest_file {
                     self.descriptor_log = None;
                     let env = self.opt.env.as_ref();
-                    if !current_may_name_manifest(env, &self.dbname, self.manifest_num) {
+                    if current_may_name_manifest(env, &self.dbname, self.manifest_num) {
+                        self.manifest_install_error = Some(e.clone());
+                    } else {
                         let _ = env.delete(Path::new(&descname));
                     }
                 }
@@ -1660,18 +1670,21 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_version_set_failed_manifest_install_keeps_current_manifest() {
+    fn new_version_set(opt: &Options) -> VersionSet {
+        let cache = TableCache::new("db", opt.clone(), share(Cache::new(128)), 100);
+        VersionSet::new("db", opt.clone(), share(cache))
+    }
+
+    /// failed_manifest_install returns a VersionSet whose install of a fresh MANIFEST failed in the
+    /// directory sync after CURRENT had been renamed to name it. The returned Options' env is
+    /// healthy again.
+    fn failed_manifest_install() -> (VersionSet, Options) {
         let env = Arc::new(FlakyDirEnv {
             inner: MemEnv::new(),
             fail_sync_dir: AtomicBool::new(false),
         });
         let mut opt = options::for_test();
         opt.env = env.clone();
-        let new_vs = || {
-            let cache = TableCache::new("db", opt.clone(), share(Cache::new(128)), 100);
-            VersionSet::new("db", opt.clone(), share(cache))
-        };
 
         let mut ve = VersionEdit::new();
         ve.set_comparator_name(opt.cmp.id());
@@ -1684,15 +1697,32 @@ mod tests {
         lw.flush().unwrap();
         set_current_file(opt.env.as_ref(), "db", 19).unwrap();
 
-        // Installing a fresh MANIFEST renames CURRENT over to it, then fails the directory sync.
-        let mut vs = new_vs();
+        let mut vs = new_version_set(&opt);
         vs.recover().unwrap();
         env.fail_sync_dir.store(true, AtomicOrdering::SeqCst);
         assert!(vs.log_and_apply(VersionEdit::new()).is_err());
         env.fail_sync_dir.store(false, AtomicOrdering::SeqCst);
+        (vs, opt)
+    }
 
+    #[test]
+    fn test_version_set_failed_manifest_install_keeps_current_manifest() {
+        let (_, opt) = failed_manifest_install();
         // CURRENT may already name the new MANIFEST, so the rollback must have kept it.
-        new_vs().recover().unwrap();
+        new_version_set(&opt).recover().unwrap();
+    }
+
+    #[test]
+    fn test_version_set_refuses_log_and_apply_after_failed_manifest_install() {
+        let (mut vs, opt) = failed_manifest_install();
+        let current = read_current_file(opt.env.as_ref(), Path::new("db")).unwrap();
+        let manifest = Path::new("db").join(current.trim_end());
+        let size = opt.env.size_of(&manifest).unwrap();
+
+        // Retrying would rewrite the MANIFEST that CURRENT names from scratch.
+        assert!(vs.log_and_apply(VersionEdit::new()).is_err());
+        assert_eq!(size, opt.env.size_of(&manifest).unwrap());
+        new_version_set(&opt).recover().unwrap();
     }
 
     #[test]
