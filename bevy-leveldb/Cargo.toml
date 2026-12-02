@@ -1,0 +1,38 @@
+[package]
+name = "bevy-leveldb"
+description = "A LevelDB database for Bevy that the caller drives, with no threads of its own, built on the sans-io leveldb engine"
+readme = "README.md"
+keywords = ["LevelDB", "key-value", "bevy", "minecraft", "bedrock"]
+publish = true
+version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+include = ["src/**/*", "Cargo.toml", "README.md"]
+
+[lib]
+name = "bevy_leveldb"
+
+[dependencies]
+leveldb = { path = "../leveldb", version = "0.1.0" }
+bevy_app = { version = "0.20.0", default-features = false }
+bevy_ecs = { version = "0.20.0", default-features = false, features = ["std"] }
+crossbeam-queue = "0.3"
+rustc-hash.workspace = true
+memmap2 = { version = "0.9", optional = true }
+zip = { version = "=9.7.0", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
+
+[features]
+zstd = ["leveldb/zstd"]
+zlib = ["leveldb/zlib"]
+mmap = ["dep:memmap2"]
+zip = ["dep:zip"]
+
+[dev-dependencies]
+proptest = "1.11"
+rand = "0.10"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

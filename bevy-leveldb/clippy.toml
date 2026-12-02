@@ -1,0 +1,2 @@
+# Product names that `doc_markdown` would otherwise want in backticks.
+doc-valid-idents = ["LevelDB", "RocksDB", "SSTable", "SSTables", "MemTable", "MemTables", ".."]

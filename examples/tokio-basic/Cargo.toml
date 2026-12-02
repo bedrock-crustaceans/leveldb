@@ -1,0 +1,9 @@
+[package]
+name = "tokio-basic"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+leveldb-tokio = { path = "../../leveldb-tokio" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

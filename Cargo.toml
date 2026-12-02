@@ -1,0 +1,27 @@
+[workspace]
+members = [
+  "leveldb",
+  "leveldb-tokio",
+  "bevy-leveldb",
+  "examples/write-a-lot",
+  "examples/leveldb-tool",
+  "examples/word-analyze",
+  "examples/stresstest",
+  "examples/mcpe",
+  "examples/kvserver",
+  "examples/tokio-basic",
+  "examples/bevy-scheduler",
+]
+resolver = "3"
+
+[workspace.dependencies]
+rustc-hash = "2.1"
+tracing = "0.1"
+
+[workspace.package]
+version = "0.1.0"
+authors = ["bedrock-crustaceans"]
+repository = "https://github.com/bedrock-crustaceans/leveldb"
+license = "Apache-2.0"
+edition = "2024"
+rust-version = "1.95"

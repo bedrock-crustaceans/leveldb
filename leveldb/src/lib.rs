@@ -1,0 +1,82 @@
+//! A sans-io LevelDB engine in pure Rust, built for Minecraft Bedrock worlds. It reads and writes
+//! the same files as the C++ implementation and follows its design closely.
+//!
+//! This is the core of a family of crates. It reasons about I/O but never performs it, never
+//! spawns a thread and never reads the clock: the database is an [`engine::Engine`] state machine
+//! that a caller feeds with requests, file results, finished jobs and the time, and that tells
+//! the caller which file operations to carry out, which jobs to run, what to answer and what
+//! to wait for. `leveldb-tokio` and `bevy-leveldb` drive it with file executors of their own.
+//!
+//! Opening a database that does not exist fails unless [`Options::create_if_missing`] is set, as
+//! in LevelDB.
+//!
+//! ```no_run
+//! use leveldb::engine::{Engine, Input, IoRequest, IoResult, OpId, Output, Request};
+//! use leveldb::{Options, ReadOptions};
+//!
+//! fn execute(request: IoRequest) -> IoResult {
+//!     unimplemented!("carry out {request:?} on your files")
+//! }
+//!
+//! let now = std::time::Instant::now();
+//! let mut engine = Engine::open(Options::default().create_if_missing(true), now).unwrap();
+//! engine.handle(now, Input::Request(OpId(1), Request::get(b"key", None, ReadOptions::default())));
+//! while let Some(output) = engine.poll() {
+//!     match output {
+//!         Output::Io(id, request) => engine.handle(now, Input::Completed(id, execute(request))),
+//!         Output::Work(id, job) => engine.handle(now, Input::Work(id, job.run())),
+//!         Output::Abandon(_) => {}
+//!         Output::Ready(result) => result.unwrap(),
+//!         Output::Done(op, answer) => println!("{op:?}: {answer:?}"),
+//!     }
+//! }
+//! ```
+//!
+//! See the [`engine`] module for the complete protocol.
+//!
+//! # Repair
+//!
+//! [`Repair`] rebuilds a database whose manifest is lost or corrupt from the files that can
+//! still be read, and [`Destroy`] deletes one; both are handle/poll machines over the engine's
+//! I/O requests.
+#![warn(missing_docs, missing_debug_implementations)]
+
+/// Compiles and runs the crate README's examples as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct CrateReadmeDoctests;
+
+extern crate integer_encoding;
+extern crate snap;
+
+#[cfg(test)]
+extern crate rand;
+
+#[cfg(test)]
+#[macro_use]
+extern crate time_test;
+
+pub mod cursor;
+pub mod engine;
+mod log;
+mod options;
+mod property;
+mod repair;
+mod table;
+mod util;
+mod versions;
+
+pub use util::compressor;
+
+pub use engine::snapshot::Snapshot;
+pub use engine::write_batch::{BatchOp, WriteBatch};
+pub use util::compressor::Compressor;
+
+pub use options::{Durability, Options, ReadOptions, WriteOptions};
+pub use property::Property;
+pub use repair::{Destroy, Maintenance, MaintenanceInput, MaintenanceOutput, Repair};
+
+pub use table::filter::{BloomPolicy, FilterPolicy};
+pub use util::cmp::{Cmp, DefaultCmp, SharedCmp};
+pub use util::error::{Error, ErrorKind, Result};
+pub use util::types::{FileNum, SequenceNumber};

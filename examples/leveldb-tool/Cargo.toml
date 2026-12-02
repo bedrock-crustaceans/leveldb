@@ -1,0 +1,9 @@
+[package]
+name = "leveldb-tool"
+version = "0.1.0"
+authors = ["bedrock-crustaceans"]
+edition = "2024"
+
+[dependencies]
+leveldb-tokio = { path = "../../leveldb-tokio" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
