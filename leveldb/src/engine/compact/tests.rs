@@ -902,3 +902,39 @@ fn test_a_compaction_over_interleaved_inputs_keeps_every_entry() {
         model.into_iter().collect::<Entries>()
     );
 }
+
+#[test]
+fn test_a_compaction_split_into_parts_runs_them_as_separate_jobs_and_keeps_every_entry() {
+    let mut driver = MemHost::new();
+    let opt = small_buffer().compaction_parts(4);
+    let mut engine = open(&mut driver, opt.clone());
+    let model = churn(&mut driver, &mut engine, 3000, 400);
+    driver.hold = Some(JobKind::Compaction);
+    let request = Request::CompactRange {
+        from: None,
+        to: None,
+    };
+    engine.handle(Time::ZERO, Input::Request(OpId(1 << 30), request));
+    driver.run(&mut engine);
+    let parts = driver.held.len();
+    driver.hold = None;
+    driver.release_jobs(&mut engine);
+    call(&mut driver, &mut engine, 1 << 32, Request::WaitIdle).unwrap();
+    assert!(parts > 1, "the compaction ran as {parts} jobs");
+    assert_eq!(
+        scan(&mut driver, &mut engine),
+        model.clone().into_iter().collect::<Entries>()
+    );
+    call(
+        &mut driver,
+        &mut engine,
+        1 << 31,
+        Request::Close { flush: true },
+    )
+    .unwrap();
+    let mut engine = open(&mut driver, opt);
+    assert_eq!(
+        scan(&mut driver, &mut engine),
+        model.into_iter().collect::<Entries>()
+    );
+}

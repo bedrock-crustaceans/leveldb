@@ -5,9 +5,10 @@ use crate::engine::manifest::Committer;
 use crate::engine::needs::{Awaited, Waiter};
 use crate::engine::sansio::{Need, Supplied, mismatch};
 use crate::engine::work::{
-    Job, JobData, JobOutput, JobRead, JobReport, ReadAhead, TableFile, TableOutput, WorkId,
+    Job, JobData, JobOutput, JobRead, JobReport, ReadAhead, TableFile, TableOutput, UserKeyRange,
+    WorkId,
 };
-use crate::options::ReadOptions;
+use crate::options::{Options, ReadOptions};
 use crate::util::cmp::Comparator;
 use crate::util::error::{Error, ErrorKind, Result, err};
 use crate::util::key_types::{UserKey, UserKeyBuf};
@@ -21,6 +22,7 @@ use crate::versions::level::Level;
 use crate::versions::version::Version;
 
 use rustc_hash::FxHashSet;
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -30,22 +32,41 @@ enum Stage {
     Committing,
 }
 
-pub(super) struct Compact {
-    compaction: Option<Compaction>,
-    _pinned_version: Arc<Version>,
-    smallest_seq: SequenceNumber,
-    trivial: bool,
-    stage: Stage,
+struct Part {
     work: Option<WorkId>,
     parked: Option<Job>,
     blocking: Option<JobRead>,
     inflight: Vec<JobRead>,
     arrived: Vec<(JobRead, crate::util::error::Result<JobData>)>,
+    received: usize,
+    done: bool,
+}
+
+impl Part {
+    fn new(work: WorkId) -> Part {
+        Part {
+            work: Some(work),
+            parked: None,
+            blocking: None,
+            inflight: Vec::new(),
+            arrived: Vec::new(),
+            received: 0,
+            done: false,
+        }
+    }
+}
+
+pub(super) struct Compact {
+    compaction: Option<Arc<Compaction>>,
+    edit: VersionEdit,
+    _pinned_version: Arc<Version>,
+    smallest_seq: SequenceNumber,
+    trivial: bool,
+    stage: Stage,
+    parts: Vec<Part>,
     pending: VecDeque<TableFile>,
     finished: Vec<NewFile>,
     writing: Option<FileScript>,
-    job_done: bool,
-    received: usize,
     inputs: Vec<FileNum>,
     began: Option<Time>,
     read_bytes: usize,
@@ -56,7 +77,7 @@ pub(super) struct Compact {
 
 impl Compact {
     fn new(
-        compaction: Compaction,
+        mut compaction: Compaction,
         version: Arc<Version>,
         smallest_seq: SequenceNumber,
         started: Option<Time>,
@@ -65,8 +86,10 @@ impl Compact {
         let output_span = compaction
             .input_span()
             .map(|(smallest, largest)| (compaction.output_level(), smallest, largest));
+        let edit = compaction.take_edit();
         Compact {
-            compaction: Some(compaction),
+            compaction: Some(Arc::new(compaction)),
+            edit,
             _pinned_version: version,
             smallest_seq,
             trivial,
@@ -75,16 +98,10 @@ impl Compact {
             } else {
                 Stage::Merging
             },
-            work: None,
-            parked: None,
-            blocking: None,
-            inflight: Vec::new(),
-            arrived: Vec::new(),
+            parts: Vec::new(),
             pending: VecDeque::new(),
             finished: Vec::new(),
             writing: None,
-            job_done: false,
-            received: 0,
             inputs: Vec::new(),
             began: started,
             read_bytes: 0,
@@ -92,6 +109,14 @@ impl Compact {
             output_level: None,
             output_span,
         }
+    }
+
+    fn part(&mut self, id: WorkId) -> Option<&mut Part> {
+        self.parts.iter_mut().find(|part| part.work == Some(id))
+    }
+
+    fn merged(&self) -> bool {
+        !self.parts.is_empty() && self.parts.iter().all(|part| part.done)
     }
 
     pub(super) fn output_level_overlapping(
@@ -109,15 +134,51 @@ impl Compact {
     }
 }
 
+fn part_ranges(opt: &Options, compaction: &Compaction) -> Vec<UserKeyRange> {
+    let inputs = compaction.inputs();
+    let files = || inputs.level.iter().chain(&inputs.next);
+    let total: usize = files().map(|f| f.size).sum();
+    let wanted = opt
+        .compaction_parts
+        .min(total / opt.max_file_size.max(1))
+        .max(1);
+    let mut starts: Vec<&[u8]> = files()
+        .map(|f| f.smallest.as_key().user_key().as_bytes())
+        .collect();
+    starts.sort_unstable_by(|a, b| opt.cmp.cmp(a, b));
+    starts.dedup_by(|a, b| opt.cmp.cmp(a, b) == Ordering::Equal);
+    let inner = starts.get(1..).unwrap_or_default();
+    let mut bounds: Vec<&[u8]> = (1..wanted)
+        .filter_map(|k| inner.get(k * inner.len() / wanted).copied())
+        .collect();
+    bounds.dedup_by(|a, b| opt.cmp.cmp(a, b) == Ordering::Equal);
+    let mut ranges = Vec::with_capacity(bounds.len() + 1);
+    let mut start = None;
+    for bound in bounds {
+        ranges.push(UserKeyRange {
+            start,
+            end: Some(bound.to_vec()),
+        });
+        start = Some(bound.to_vec());
+    }
+    ranges.push(UserKeyRange { start, end: None });
+    ranges
+}
+
 impl Background {
     pub(super) fn abandon_compaction_job(&mut self, ox: &mut Outbox) {
-        if let Some(id) = self.compaction.as_mut().and_then(|c| c.work.take()) {
+        let Some(c) = self.compaction.as_mut() else {
+            return;
+        };
+        for id in c.parts.iter_mut().filter_map(|part| part.work.take()) {
             ox.out.push_back(Output::Abandon(id));
         }
     }
 
     fn runs_work(&self, id: WorkId) -> bool {
-        self.compaction.as_ref().is_some_and(|c| c.work == Some(id))
+        self.compaction
+            .as_ref()
+            .is_some_and(|c| c.parts.iter().any(|part| part.work == Some(id)))
     }
 
     fn take_dead(&mut self, live: &FxHashSet<FileNum>) -> Vec<FileNum> {
@@ -179,15 +240,15 @@ impl Core {
         let Some(c) = self.background.compaction.as_mut() else {
             return;
         };
-        if c.work != Some(id) {
+        let Some(part) = c.part(id) else {
             return;
-        }
-        c.work = None;
+        };
+        part.work = None;
         if failed {
             return;
         }
         match output.into_merged() {
-            Ok(merged) if c.received + merged.tables.len() != merged.produced => {
+            Ok(merged) if part.received + merged.tables.len() != merged.produced => {
                 self.latch_failure(
                     ox,
                     &Error::new(
@@ -197,9 +258,8 @@ impl Core {
                 );
             }
             Ok(merged) => {
-                c.compaction = Some(merged.compaction);
+                part.done = true;
                 c.pending.extend(merged.tables);
-                c.job_done = true;
                 self.write_next_output(ox);
             }
             Err(e) => self.latch_failure(ox, &e),
@@ -217,10 +277,10 @@ impl Core {
         let Some(c) = self.background.compaction.as_mut() else {
             return;
         };
-        if c.work != Some(id) {
+        let Some(part) = c.part(id) else {
             return;
-        }
-        c.received += 1;
+        };
+        part.received += 1;
         c.pending.push_back(file);
         self.write_next_output(ox);
     }
@@ -267,14 +327,11 @@ impl Core {
         self.dispatch_merge(ox);
     }
 
-    fn running_work(&mut self, id: WorkId) -> Option<&mut Compact> {
+    fn running_work(&mut self, id: WorkId) -> Option<&mut Part> {
         if self.failed.is_some() || self.ignores_background() {
             return None;
         }
-        self.background
-            .compaction
-            .as_mut()
-            .filter(|c| c.work == Some(id))
+        self.background.compaction.as_mut()?.part(id)
     }
 
     pub(super) fn work_wait(&mut self, ox: &mut Outbox, id: WorkId, mut job: Job) {
@@ -418,17 +475,19 @@ impl Core {
         let Some(c) = self.background.compaction.as_mut() else {
             return;
         };
-        let Some(compaction) = c.compaction.take() else {
+        let Some(compaction) = c.compaction.clone() else {
             let e = Error::new(ErrorKind::Internal, "a compaction is not running");
             self.latch_failure(ox, &e);
             return;
         };
-        let id = WorkId(ox.next_work);
-        ox.next_work += 1;
-        c.work = Some(id);
         c.stage = Stage::Merging;
-        let job = Job::compact(self.opt.clone(), compaction, c.smallest_seq);
-        ox.out.push_back(Output::Work(id, job));
+        for range in part_ranges(&self.opt, &compaction) {
+            let id = WorkId(ox.next_work);
+            ox.next_work += 1;
+            c.parts.push(Part::new(id));
+            let job = Job::compact(self.opt.clone(), compaction.clone(), c.smallest_seq, range);
+            ox.out.push_back(Output::Work(id, job));
+        }
     }
 
     fn write_next_output(&mut self, ox: &mut Outbox) {
@@ -442,7 +501,7 @@ impl Core {
             return;
         }
         let Some(table) = c.pending.pop_front() else {
-            if c.job_done {
+            if c.merged() {
                 self.submit_compaction_manifest(ox);
             }
             return;
@@ -513,22 +572,22 @@ impl Core {
             return Ok(None);
         };
         let trivial = c.trivial;
-        let Some(mut compaction) = c.compaction.take() else {
+        let Some(compaction) = c.compaction.take() else {
             return err(ErrorKind::Internal, "a compaction is not running");
         };
+        let mut edit = std::mem::take(&mut c.edit);
         let output_level = compaction.output_level();
         if trivial {
             let Some(file) = compaction.inputs().level.first().map(|f| f.to_new_file()) else {
                 return err(ErrorKind::Internal, "a trivial move has no input file");
             };
-            let level = compaction.level();
-            compaction.edit().delete_file(level, file.num);
-            compaction.edit().add_file(output_level, file);
+            edit.delete_file(compaction.level(), file.num);
+            edit.add_file(output_level, file);
         } else {
-            compaction.add_input_deletions();
+            compaction.add_input_deletions_to(&mut edit);
             c.written_bytes = c.finished.iter().map(|f| f.size).sum();
             for output in std::mem::take(&mut c.finished) {
-                compaction.edit().add_file(output_level, output);
+                edit.add_file(output_level, output);
             }
         }
         c.read_bytes = if trivial {
@@ -552,7 +611,7 @@ impl Core {
                 .map(|f| f.num)
                 .collect()
         };
-        Ok(Some(compaction.into_edit()))
+        Ok(Some(edit))
     }
 
     pub(super) fn compaction_committed(&mut self, ox: &mut Outbox, staged: Staged) {

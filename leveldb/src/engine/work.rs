@@ -15,7 +15,7 @@ use crate::util::cmp::Comparator;
 use crate::util::compressor::NO_COMPRESSION;
 use crate::util::error::{Error, ErrorKind, Result, err};
 use crate::util::iterator::LdbIterator;
-use crate::util::key_types::{InternalKey, InternalKeyBuf};
+use crate::util::key_types::{InternalKey, InternalKeyBuf, LookupKey};
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::compaction::{Compaction, OutputCursor};
 use crate::versions::level::Level;
@@ -23,6 +23,7 @@ use crate::versions::level_iter::new_level_iter;
 use bytes::Bytes;
 use rustc_hash::FxHashMap;
 
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::fmt;
 use std::num::NonZeroU8;
@@ -315,15 +316,18 @@ impl Job {
         }
     }
 
+    /// A job merging the entries of `compaction` whose user keys lie in `range`.
     pub(crate) fn compact(
         opt: Options,
-        compaction: Compaction,
+        compaction: Arc<Compaction>,
         smallest_seq: SequenceNumber,
+        range: UserKeyRange,
     ) -> Job {
         let input = input_iterator(&opt, &compaction);
         Job {
             kind: Kind::Compact(Box::new(CompactJob {
-                compaction: Some(compaction),
+                compaction,
+                range,
                 source: Source {
                     opt: opt.clone(),
                     tables: FxHashMap::default(),
@@ -540,7 +544,6 @@ pub(crate) struct TableFile {
 }
 
 pub(crate) struct Merged {
-    pub(crate) compaction: Compaction,
     pub(crate) tables: Vec<TableFile>,
     pub(crate) produced: usize,
 }
@@ -1179,8 +1182,17 @@ struct Passing {
     left: usize,
 }
 
+/// The user keys from `start` up to but not including `end`; a missing bound leaves that side
+/// open.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UserKeyRange {
+    pub(crate) start: Option<Vec<u8>>,
+    pub(crate) end: Option<Vec<u8>>,
+}
+
 struct CompactJob {
-    compaction: Option<Compaction>,
+    compaction: Arc<Compaction>,
+    range: UserKeyRange,
     source: Source,
     input: MergingIter,
     filter: DropFilter,
@@ -1210,14 +1222,10 @@ impl CompactJob {
             return Some(Stepped::Output(table));
         }
         (self.resume == Resume::Merged).then(|| {
-            Stepped::Done(Product::Compact(match self.compaction.take() {
-                Some(compaction) => Ok(Box::new(Merged {
-                    compaction,
-                    tables: Vec::new(),
-                    produced: self.produced,
-                })),
-                None => err(ErrorKind::Internal, "a compaction is not running"),
-            }))
+            Stepped::Done(Product::Compact(Ok(Box::new(Merged {
+                tables: Vec::new(),
+                produced: self.produced,
+            }))))
         })
     }
 
@@ -1228,7 +1236,13 @@ impl CompactJob {
         let ready = if self.resume == Resume::Fresh {
             self.resume = Resume::Merging;
             self.input.reset();
-            let poll = self.input.poll_advance();
+            let poll = match &self.range.start {
+                Some(start) => {
+                    let seek = LookupKey::new(start.as_slice(), SequenceNumber::MAX);
+                    self.input.poll_seek(seek.internal_key().as_bytes())
+                }
+                None => self.input.poll_advance(),
+            };
             self.source.drive(&mut self.input, poll)
         } else {
             self.source.resume(&mut self.input)
@@ -1252,9 +1266,13 @@ impl CompactJob {
                 );
             };
             let key = InternalKey::from_bytes(key);
-            let Some(compaction) = self.compaction.as_ref() else {
-                return err(ErrorKind::Internal, "a compaction is not running");
-            };
+            if let Some(end) = &self.range.end
+                && self.source.opt.cmp.cmp(key.user_key().as_bytes(), end) != Ordering::Less
+            {
+                self.out.finish()?;
+                return Ok(Merge::Finished);
+            }
+            let compaction = &*self.compaction;
 
             if self.passing.is_none()
                 && let Some(start) = self.input.clear_block_start()

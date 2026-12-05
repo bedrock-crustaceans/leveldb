@@ -2188,6 +2188,9 @@ fn gen_opts(rng: &mut Rng, durability: Durability, max_open: usize) -> Options {
     if rng.chance(300) {
         opts = opts.flush_parts(*rng.pick(&[2usize, 3, 5]));
     }
+    if rng.chance(300) {
+        opts = opts.compaction_parts(*rng.pick(&[2usize, 3, 5]));
+    }
     opts
 }
 
@@ -4383,6 +4386,12 @@ mod r2 {
         } else {
             o.no_filter()
         };
+        if rng.chance(300) {
+            o = o.flush_parts(*rng.pick(&[2usize, 3, 5]));
+        }
+        if rng.chance(300) {
+            o = o.compaction_parts(*rng.pick(&[2usize, 3, 5]));
+        }
         Params {
             ck,
             opts: with_cmp(o, ck),

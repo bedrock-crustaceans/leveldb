@@ -62,6 +62,7 @@ pub struct Options {
     pub(crate) block_size: usize,
     pub(crate) inline_decode_limit: usize,
     pub(crate) flush_parts: usize,
+    pub(crate) compaction_parts: usize,
     pub(crate) block_restart_interval: usize,
     pub(crate) compressor: Option<NonZeroU8>,
 
@@ -100,6 +101,7 @@ impl Default for Options {
             block_size: BLOCK_MAX_SIZE,
             inline_decode_limit: INLINE_DECODE_LIMIT,
             flush_parts: 1,
+            compaction_parts: 1,
             block_restart_interval: 16,
             compressor: Some(compressor::SnappyCompressor::ID),
             compressor_list: Arc::new(CompressorList::default()),
@@ -232,6 +234,16 @@ impl Options {
     #[must_use]
     pub fn flush_parts(mut self, parts: usize) -> Options {
         self.flush_parts = parts.clamp(1, 16);
+        self
+    }
+
+    /// Splits each compaction into up to `parts` jobs over separate key ranges, which merge and
+    /// compress at the same time when the host runs jobs in parallel. A compaction is split only
+    /// into parts of at least [`max_file_size`](Options::max_file_size) input each. 1, the default,
+    /// merges in a single job; 0 is treated as 1 and values above 16 as 16.
+    #[must_use]
+    pub fn compaction_parts(mut self, parts: usize) -> Options {
+        self.compaction_parts = parts.clamp(1, 16);
         self
     }
 
@@ -517,6 +529,7 @@ impl fmt::Debug for Options {
             .field("block_size", &self.block_size)
             .field("inline_decode_limit", &self.inline_decode_limit)
             .field("flush_parts", &self.flush_parts)
+            .field("compaction_parts", &self.compaction_parts)
             .field("block_restart_interval", &self.block_restart_interval)
             .field("compressor", &self.compressor)
             .field("compressor_list", &self.compressor_list)

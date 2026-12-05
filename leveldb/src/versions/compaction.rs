@@ -96,19 +96,34 @@ impl Compaction {
         &mut self.edit
     }
 
+    #[cfg(test)]
     pub fn into_edit(self) -> VersionEdit {
         self.edit
     }
 
+    /// Takes the edit out, leaving an empty one, so the compaction can be shared while its edit
+    /// is completed elsewhere.
+    pub fn take_edit(&mut self) -> VersionEdit {
+        std::mem::take(&mut self.edit)
+    }
+
     /// Marks the current input files as deleted in the inner `VersionEdit`.
+    #[cfg(test)]
     pub fn add_input_deletions(&mut self) {
+        let mut edit = std::mem::take(&mut self.edit);
+        self.add_input_deletions_to(&mut edit);
+        self.edit = edit;
+    }
+
+    /// Marks the current input files as deleted in `edit`.
+    pub fn add_input_deletions_to(&self, edit: &mut VersionEdit) {
         let inputs = [
             (self.level, &self.inputs.level),
             (self.output_level, &self.inputs.next),
         ];
         for (level, files) in inputs {
             for f in files {
-                self.edit.delete_file(level, f.num);
+                edit.delete_file(level, f.num);
             }
         }
     }
