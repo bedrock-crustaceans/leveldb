@@ -7,6 +7,7 @@ use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
+use std::task::Waker;
 
 type Task = Box<dyn FnOnce() + Send>;
 type Finished<H> = (IoId, IoResult, Gained<H>);
@@ -33,6 +34,7 @@ pub struct IoRunner {
     id: IoId,
     slot: Receiver<Task>,
     returns: Sender<IoId>,
+    waker: Option<Waker>,
 }
 
 impl IoRunner {
@@ -46,6 +48,9 @@ impl Drop for IoRunner {
     fn drop(&mut self) {
         if !self.slot.is_empty() {
             let _ = self.returns.send(self.id);
+            if let Some(waker) = &self.waker {
+                waker.wake_by_ref();
+            }
         }
     }
 }
@@ -60,6 +65,7 @@ impl fmt::Debug for IoRunner {
 
 pub(crate) trait Execute: Send + Sync {
     fn submit(&mut self, id: IoId, request: IoRequest, class: IoClass, lend: bool);
+    fn set_waker(&mut self, waker: Waker);
     fn poll(&mut self) -> Option<(IoId, IoResult)>;
     fn lend(&mut self) -> Option<IoRunner>;
     fn run_one(&mut self) -> bool;
@@ -80,7 +86,7 @@ pub(crate) struct Executor<F: Files> {
     returned: Receiver<IoId>,
     slots: FxHashMap<IoId, Receiver<Task>>,
     lendable: VecDeque<IoId>,
-    unlock: Option<IoId>,
+    waker: Option<Waker>,
     ready: VecDeque<(IoId, IoResult)>,
 }
 
@@ -97,7 +103,7 @@ impl<F: Files> Executor<F> {
             returned,
             slots: FxHashMap::default(),
             lendable: VecDeque::new(),
-            unlock: None,
+            waker: None,
             ready: VecDeque::new(),
         }
     }
@@ -113,18 +119,18 @@ impl<F: Files> Executor<F> {
 
 impl<F: Files> Execute for Executor<F> {
     fn submit(&mut self, id: IoId, request: IoRequest, class: IoClass, lend: bool) {
-        if matches!(request, IoRequest::Unlock) && !self.slots.is_empty() {
-            self.unlock = Some(id);
-            return;
-        }
         match self.handles.prepare(request) {
             Prepared::Answered(result) => self.ready.push_back((id, result)),
             Prepared::Run(work) if lend && class == IoClass::Pooled => {
                 let files = self.files.clone();
                 let sink = self.sink.clone();
+                let waker = self.waker.clone();
                 let task: Task = Box::new(move || {
                     let (result, gained) = work.run_caught(&*files);
                     let _ = sink.send((id, result, gained));
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
                 });
                 let (put, slot) = bounded(1);
                 let _ = put.send(task);
@@ -139,6 +145,10 @@ impl<F: Files> Execute for Executor<F> {
         }
     }
 
+    fn set_waker(&mut self, waker: Waker) {
+        self.waker = Some(waker);
+    }
+
     fn poll(&mut self) -> Option<(IoId, IoResult)> {
         if let Some(done) = self.ready.pop_front() {
             return Some(done);
@@ -146,12 +156,6 @@ impl<F: Files> Execute for Executor<F> {
         let (id, result, gained) = self.finished.try_recv().ok()?;
         self.slots.remove(&id);
         self.handles.absorb(gained);
-        if self.slots.is_empty()
-            && let Some(unlock) = self.unlock.take()
-            && let Prepared::Answered(result) = self.handles.prepare(IoRequest::Unlock)
-        {
-            self.ready.push_back((unlock, result));
-        }
         Some((id, result))
     }
 
@@ -165,6 +169,7 @@ impl<F: Files> Execute for Executor<F> {
                     id,
                     slot: slot.clone(),
                     returns: self.returns.clone(),
+                    waker: self.waker.clone(),
                 });
             }
         }

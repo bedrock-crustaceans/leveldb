@@ -4,8 +4,8 @@ use leveldb::engine::Bytes;
 
 use bevy_leveldb::files::{FileId, MemHandle};
 use bevy_leveldb::{
-    Drive, Files, IoRunner, JobKind, JobRunner, LevelDb, MemFiles, Result, Ticket, TicketValue,
-    WriteBatch, WriteOptions,
+    Drive, Files, IoRunner, JobKind, JobRunner, Lending as Policy, LevelDb, MemFiles, Result,
+    Ticket, TicketValue, WriteBatch, WriteOptions,
 };
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{ThreadId, current, sleep};
@@ -196,9 +196,14 @@ impl Lending {
         }
     }
 
-    fn settle<T: TicketValue>(&mut self, db: &mut LevelDb, ticket: &Ticket<T>) -> T {
+    fn settle<T: TicketValue>(
+        &mut self,
+        db: &mut LevelDb,
+        ticket: &Ticket<T>,
+        policy: Policy,
+    ) -> T {
         if matches!(self, Lending::Held(_) | Lending::Racing(_)) {
-            db.set_lending(true);
+            db.set_lending(policy);
             self.lend(db);
             while matches!(
                 db.drive(Instant::now() + Duration::from_millis(1)),
@@ -209,7 +214,11 @@ impl Lending {
             self.lend(db);
             return db.wait(ticket).unwrap();
         }
-        db.set_lending(matches!(self, Lending::Thread(_) | Lending::Held(_)));
+        db.set_lending(if matches!(self, Lending::Thread(_) | Lending::Held(_)) {
+            policy
+        } else {
+            Policy::Off
+        });
         let started = Instant::now();
         loop {
             self.lend(db);
@@ -229,13 +238,10 @@ impl Lending {
 }
 
 fn lent_workload(lending: &mut Lending) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
-    lent_workload_with(lending, false)
+    lent_workload_with(lending, Policy::JobsAndIo)
 }
 
-fn lent_workload_with(
-    lending: &mut Lending,
-    lend_decodes: bool,
-) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+fn lent_workload_with(lending: &mut Lending, policy: Policy) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
     let mut db = open_ready(
         LevelDb::open_in_memory(
             small_options()
@@ -244,7 +250,6 @@ fn lent_workload_with(
         )
         .unwrap(),
     );
-    db.set_lend_decodes(lend_decodes);
     let mut state = 0x2545_F491_4F6C_DD1D_u64;
     for round in 0..8 {
         let mut batch = WriteBatch::new();
@@ -257,16 +262,16 @@ fn lent_workload_with(
             }
         }
         let ticket = db.write(batch);
-        lending.settle(&mut db, &ticket);
+        lending.settle(&mut db, &ticket, policy);
     }
     let compact = db.compact_range(None, None);
-    lending.settle(&mut db, &compact);
+    lending.settle(&mut db, &compact, policy);
     let idle = db.wait_idle();
-    lending.settle(&mut db, &idle);
+    lending.settle(&mut db, &idle, policy);
     (0..700)
         .map(|i| {
             let ticket = db.get(key(i));
-            (key(i), lending.settle(&mut db, &ticket))
+            (key(i), lending.settle(&mut db, &ticket, policy))
         })
         .collect()
 }
@@ -315,7 +320,7 @@ fn test_decodes_lent_to_another_thread_produce_the_same_data() {
         }
         decodes
     });
-    let lent = lent_workload_with(&mut Lending::Thread(sink), true);
+    let lent = lent_workload_with(&mut Lending::Thread(sink), Policy::Everything);
     assert!(stepper.join().unwrap() > 0);
     assert_eq!(inline, lent);
 }
@@ -341,7 +346,7 @@ fn test_wait_takes_back_jobs_nobody_steps() {
 #[test]
 fn test_wait_takes_back_a_held_flush() {
     let mut db = open_ready(LevelDb::open_in_memory(small_options()).unwrap());
-    db.set_lending(true);
+    db.set_lending(Policy::JobsAndIo);
     let mut runner = None;
     let mut written = 0;
     while runner.is_none() && written < 2000 {
@@ -373,7 +378,7 @@ fn test_a_dropped_runner_gives_its_job_back() {
 #[test]
 fn test_dropping_the_database_takes_back_a_lent_job() {
     let mut db = open_ready(LevelDb::open_in_memory(small_options()).unwrap());
-    db.set_lending(true);
+    db.set_lending(Policy::JobsAndIo);
     let mut runner = None;
     for i in 0..2000 {
         let ticket = db.put(key(i), value(i));
@@ -397,7 +402,7 @@ fn test_dropping_the_database_takes_back_a_lent_job() {
 fn test_dropping_the_database_runs_a_lent_sync_and_releases_the_lock() {
     let dir = TempDir::new("lent-sync");
     let mut db = open_ready(LevelDb::open(dir.path(), small_options()).unwrap());
-    db.set_lending(true);
+    db.set_lending(Policy::JobsAndIo);
     let put = db.put_with(key(1), value(1), sync_options());
     let mut held = None;
     for _ in 0..100 {
@@ -440,4 +445,175 @@ fn test_wait_racing_a_thread_that_steps_the_same_runners_keeps_the_data() {
         assert_eq!(inline, lent_workload(&mut Lending::Racing(sink)));
         thread.join().unwrap();
     }
+}
+
+fn flushed_cold_db(name: &str, count: usize) -> (TempDir, LevelDb) {
+    let dir = TempDir::new(name);
+    let options = || small_options().inline_decode_limit(0);
+    let mut db = open_ready(LevelDb::open(dir.path(), options()).unwrap());
+    for i in 0..count {
+        put(&mut db, &key(i), &value(i));
+    }
+    let idle = db.wait_idle();
+    wait(&mut db, &idle).unwrap();
+    let close = db.close();
+    wait(&mut db, &close).unwrap();
+    drop(db);
+    let db = open_ready(LevelDb::open(dir.path(), options()).unwrap());
+    (dir, db)
+}
+
+fn drive_until_done<T: TicketValue>(db: &mut LevelDb, ticket: &Ticket<T>) -> T {
+    let started = Instant::now();
+    loop {
+        if let Some(result) = db.take(ticket) {
+            return result.unwrap();
+        }
+        db.drive(Instant::now() + Duration::from_millis(5));
+        assert!(started.elapsed() < Duration::from_secs(30), "stalled");
+    }
+}
+
+#[test]
+fn test_jobs_lending_never_stalls_reads() {
+    let (_dir, mut db) = flushed_cold_db("jobs-lending-reads", 300);
+    db.set_lending(Policy::Jobs);
+    assert_eq!(db.lending(), Policy::Jobs);
+    for i in (0..300).step_by(7) {
+        let ticket = db.get(key(i));
+        assert_eq!(drive_until_done(&mut db, &ticket), Some(value(i)));
+    }
+    assert!(db.lend_io().is_none());
+}
+
+#[test]
+fn test_jobs_lending_lends_flushes_but_not_io() {
+    let mut db = open_ready(LevelDb::open_in_memory(small_options()).unwrap());
+    db.set_lending(Policy::Jobs);
+    let mut runner = None;
+    for i in 0..2000 {
+        let ticket = db.put(key(i), value(i));
+        db.discard(ticket);
+        db.drive(Instant::now() + Duration::from_millis(5));
+        assert!(db.lend_io().is_none());
+        runner = db.lend_job();
+        if runner.is_some() {
+            break;
+        }
+    }
+    let runner = runner.expect("a flush to lend");
+    assert_eq!(runner.kind(), JobKind::Flush);
+}
+
+#[test]
+fn test_drive_jobs_steps_flushes_but_not_decodes() {
+    let (_dir, mut db) = flushed_cold_db("drive-jobs-decodes", 300);
+    let ticket = db.get(key(150));
+    for _ in 0..200 {
+        db.drive_jobs(Instant::now() + Duration::from_millis(5));
+    }
+    assert!(!db.is_done(&ticket));
+    assert_eq!(drive_until_done(&mut db, &ticket), Some(value(150)));
+}
+
+#[test]
+fn test_drive_jobs_runs_the_background_jobs() {
+    let mut db = open_ready(LevelDb::open_in_memory(small_options()).unwrap());
+    for i in 0..600 {
+        let ticket = db.put(key(i), value(i));
+        db.discard(ticket);
+        db.drive_requests(Instant::now() + Duration::from_millis(5));
+    }
+    let started = Instant::now();
+    while db.drive_jobs(Instant::now() + Duration::from_millis(5)) != Drive::Idle {
+        assert!(started.elapsed() < Duration::from_secs(30), "stalled");
+    }
+    let mut files = 0;
+    for level in 0..7 {
+        let count = db.property(bevy_leveldb::Property::NumFilesAtLevel(level));
+        files += drive_until_done(&mut db, &count)
+            .and_then(|count| count.parse::<usize>().ok())
+            .unwrap_or(0);
+    }
+    assert!(files > 0);
+}
+
+struct Wakes(std::sync::atomic::AtomicUsize);
+
+impl std::task::Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn lent_sync(dir: &TempDir, wakes: Option<&Arc<Wakes>>) -> (LevelDb, IoRunner) {
+    let mut db = open_ready(LevelDb::open(dir.path(), small_options()).unwrap());
+    db.set_lending(Policy::JobsAndIo);
+    if let Some(wakes) = wakes {
+        db.set_waker(Arc::clone(wakes).into());
+    }
+    let put = db.put_with(key(1), value(1), sync_options());
+    db.discard(put);
+    for _ in 0..100 {
+        db.drive(Instant::now() + Duration::from_millis(1));
+        if let Some(held) = db.lend_io() {
+            return (db, held);
+        }
+    }
+    panic!("a sync to lend");
+}
+
+#[test]
+fn test_a_lent_io_wakes_the_waker_and_drive_stops_hinting() {
+    let dir = TempDir::new("waker-io");
+    let wakes = Arc::new(Wakes(std::sync::atomic::AtomicUsize::new(0)));
+    let (mut db, held) = lent_sync(&dir, Some(&wakes));
+    assert_eq!(db.lent_io(), 1);
+    assert_eq!(db.drive(Instant::now()), Drive::Idle);
+    let before = wakes.0.load(std::sync::atomic::Ordering::SeqCst);
+    std::thread::spawn(move || held.run()).join().unwrap();
+    assert!(wakes.0.load(std::sync::atomic::Ordering::SeqCst) > before);
+    assert_eq!(db.drive(Instant::now()), Drive::Busy);
+}
+
+#[test]
+fn test_without_a_waker_drive_polls_while_io_is_lent() {
+    let dir = TempDir::new("no-waker-io");
+    let (mut db, held) = lent_sync(&dir, None);
+    assert!(matches!(db.drive(Instant::now()), Drive::At(_)));
+    held.run();
+}
+
+#[test]
+fn test_a_runner_dropped_unrun_wakes_the_waker() {
+    let dir = TempDir::new("waker-drop");
+    let wakes = Arc::new(Wakes(std::sync::atomic::AtomicUsize::new(0)));
+    let (_db, held) = lent_sync(&dir, Some(&wakes));
+    drop(held);
+    assert_eq!(wakes.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn test_a_stepped_job_wakes_the_waker() {
+    let wakes = Arc::new(Wakes(std::sync::atomic::AtomicUsize::new(0)));
+    let mut db = open_ready(LevelDb::open_in_memory(small_options()).unwrap());
+    db.set_lending(Policy::Jobs);
+    db.set_waker(Arc::clone(&wakes).into());
+    let mut runner = None;
+    for i in 0..2000 {
+        let ticket = db.put(key(i), value(i));
+        db.discard(ticket);
+        db.drive(Instant::now() + Duration::from_millis(5));
+        runner = db.lend_job();
+        if runner.is_some() {
+            break;
+        }
+    }
+    let mut runner = runner.expect("a flush to lend");
+    while runner.step() {}
+    assert!(wakes.0.load(std::sync::atomic::Ordering::SeqCst) > 0);
 }

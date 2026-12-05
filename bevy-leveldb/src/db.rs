@@ -16,6 +16,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::task::Waker;
 use std::time::{Duration, Instant};
 
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
@@ -23,16 +24,55 @@ static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 const WAIT_SLICE: Duration = Duration::from_millis(5);
 const OUTSTANDING_HINT: Duration = Duration::from_millis(1);
 
+/// What a [`LevelDb`] lends out instead of doing it inside the drive calls; see
+/// [`LevelDb::set_lending`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Lending {
+    /// Nothing is lent: the drive calls run every file operation and job step themselves.
+    #[default]
+    Off,
+    /// Flushes and compactions are left for [`LevelDb::lend_job`], even a flush writers wait for.
+    /// File operations and block decodes still run inside the drive calls, so reads never depend
+    /// on the host lending.
+    Jobs,
+    /// [`Jobs`](Lending::Jobs), and the file operations the engine marks pooled, a sync, an open,
+    /// a listing, a disk read or a table write, are held for [`LevelDb::lend_io`]. Block decodes
+    /// still run inside the drive calls. A host that picks this must call
+    /// [`lend_io`](LevelDb::lend_io), or every read stalls.
+    JobsAndIo,
+    /// [`JobsAndIo`](Lending::JobsAndIo), and block decodes are lent too, ahead of flushes and
+    /// compactions, so the drive calls step no job at all. For a host whose pool threads answer
+    /// sooner than its next drive would.
+    Everything,
+}
+
+impl Lending {
+    fn lends_jobs(self) -> bool {
+        self != Lending::Off
+    }
+
+    fn lends_io(self) -> bool {
+        matches!(self, Lending::JobsAndIo | Lending::Everything)
+    }
+
+    fn lends_decodes(self) -> bool {
+        self == Lending::Everything
+    }
+}
+
 /// What [`LevelDb::drive`] found left to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Drive {
-    /// Nothing is pending. Drive again after making a request.
+    /// Nothing is ready and no deadline is pending. Drive again after making a request, and, if a
+    /// waker was given to [`set_waker`](LevelDb::set_waker), when it fires for lent work that
+    /// came back.
     Idle,
     /// Work is ready: a file operation to run, a job step to take or a request to release. Drive
     /// again as soon as there is time.
     Busy,
     /// Nothing is ready to run. Drive again at this instant: the engine's deadline, a delay that
-    /// slows writers down or a database lock retry, or soon if a lent job is out.
+    /// slows writers down or a database lock retry. Without a waker, soon if lent work is out.
     At(Instant),
 }
 
@@ -68,8 +108,8 @@ pub struct LevelDb {
     continuing: bool,
     jobs: JobQueue,
     lent: Lent,
-    lending: bool,
-    lend_decodes: bool,
+    lending: Lending,
+    waker: Option<Waker>,
     ops: Ops<()>,
     results: FxHashMap<OpId, Result<Response>>,
     releases: Releases,
@@ -94,7 +134,7 @@ impl Drop for LevelDb {
         }
         loop {
             let now = Instant::now();
-            if self.step(JobLane::Everything, false, now) || self.reclaim(now) {
+            if self.step(JobLane::Everything, Lending::Off, now) || self.reclaim(now) {
                 continue;
             }
             if !self.has_outstanding() {
@@ -144,8 +184,8 @@ impl LevelDb {
             continuing: false,
             jobs: JobQueue::new(),
             lent: Lent::new(),
-            lending: false,
-            lend_decodes: false,
+            lending: Lending::Off,
+            waker: None,
             ops: Ops::new(),
             results: FxHashMap::default(),
             releases: Releases::default(),
@@ -304,27 +344,25 @@ impl LevelDb {
         }
     }
 
-    fn pick(&self, mode: JobLane, lend: bool) -> (JobLane, bool) {
-        if lend {
-            (JobLane::Requests, false)
-        } else {
-            (mode, self.engine.flush_urgent())
+    fn pick(&self, mode: JobLane, lending: Lending) -> Option<(JobLane, bool)> {
+        if lending.lends_decodes() {
+            return None;
         }
+        if lending.lends_jobs() {
+            return (mode != JobLane::Background).then_some((JobLane::Requests, false));
+        }
+        Some((mode, self.engine.flush_urgent()))
     }
 
-    fn has_job(&self, mode: JobLane, lend: bool) -> bool {
-        if lend && self.lend_decodes {
-            return false;
-        }
-        let (lane, urgent) = self.pick(mode, lend);
-        self.jobs.has_next(lane, urgent)
+    fn has_job(&self, mode: JobLane, lending: Lending) -> bool {
+        self.pick(mode, lending)
+            .is_some_and(|(lane, urgent)| self.jobs.has_next(lane, urgent))
     }
 
-    fn step_job(&mut self, mode: JobLane, lend: bool, now: Instant) -> bool {
-        if lend && self.lend_decodes {
+    fn step_job(&mut self, mode: JobLane, lending: Lending, now: Instant) -> bool {
+        let Some((lane, urgent)) = self.pick(mode, lending) else {
             return false;
-        }
-        let (lane, urgent) = self.pick(mode, lend);
+        };
         let Some((id, job)) = self.jobs.next(lane, urgent) else {
             return false;
         };
@@ -365,8 +403,9 @@ impl LevelDb {
     /// Lends the next file operation the engine marks pooled, a sync, an open, a listing, a disk
     /// read or a table write, to be run on any thread or task with the returned [`IoRunner`], or
     /// `None` if none is waiting. Operations are only held for lending while
-    /// [`set_lending`](LevelDb::set_lending) is on; log and MANIFEST appends, closes and the unlock
-    /// always run on the driving thread, and the unlock waits until every lent operation is back.
+    /// the [`Lending`] policy lends them ([`JobsAndIo`](Lending::JobsAndIo) or
+    /// [`Everything`](Lending::Everything)); log and MANIFEST appends, closes and the unlock always
+    /// run on the driving thread.
     pub fn lend_io(&mut self) -> Option<IoRunner> {
         self.exec.lend()
     }
@@ -385,37 +424,49 @@ impl LevelDb {
         self.lent.len()
     }
 
-    /// While `lending` is set, [`drive`](LevelDb::drive), [`drive_requests`](LevelDb::drive_requests)
-    /// and [`drive_jobs`](LevelDb::drive_jobs) step block decodes only and leave flushes and
-    /// compactions for [`lend_job`](LevelDb::lend_job), even a flush writers wait for, and hold
-    /// pooled file operations for [`lend_io`](LevelDb::lend_io). Work waiting to be lent does not
-    /// make `drive` answer [`Drive::Busy`], so lend it whenever
-    /// [`wants_drive`](LevelDb::wants_drive) says there is work. A host that lends jobs but never
-    /// file operations stalls every read, flush and compaction, with `drive` answering
-    /// [`Drive::At`] forever. [`wait`](LevelDb::wait) and dropping the database still step them.
-    /// Off by default.
-    pub fn set_lending(&mut self, lending: bool) {
+    /// Chooses what the drive calls leave for [`lend_job`](LevelDb::lend_job) and
+    /// [`lend_io`](LevelDb::lend_io) instead of doing themselves; see [`Lending`]. Work waiting to
+    /// be lent does not make [`drive`](LevelDb::drive) answer [`Drive::Busy`], so lend it whenever
+    /// [`wants_drive`](LevelDb::wants_drive) says there is work. A host that picks a policy lending
+    /// something must lend it, or that work never runs while it only drives:
+    /// [`wait`](LevelDb::wait) and dropping the database still run it. [`Lending::Off`] by
+    /// default.
+    pub fn set_lending(&mut self, lending: Lending) {
         self.lending = lending;
     }
 
-    /// While set together with [`set_lending`](LevelDb::set_lending), block decodes are lent as
-    /// well, ahead of flushes and compactions, and the drive calls step no job at all. For a host
-    /// whose pool threads answer sooner than its next drive would. Off by default.
-    pub fn set_lend_decodes(&mut self, lend_decodes: bool) {
-        self.lend_decodes = lend_decodes;
+    /// The current [`Lending`] policy.
+    #[must_use]
+    pub fn lending(&self) -> Lending {
+        self.lending
+    }
+
+    /// Gives the database a waker to wake when lent work comes back: every
+    /// [`JobRunner`] and [`IoRunner`] lent after this call wakes it once it has passed a result
+    /// to the database or given its work back. A host that sleeps between drives can then sleep
+    /// until the waker fires instead of polling: while a waker is set, [`drive`](LevelDb::drive)
+    /// no longer answers [`Drive::At`] just because lent work is out, only for the engine's own
+    /// deadlines, and answers [`Drive::Idle`] when nothing else is pending. Lend after every drive
+    /// call and before sleeping, since work waiting to be lent never makes `drive` answer
+    /// [`Drive::Busy`]. The waker is also woken when the driving thread itself runs a lent
+    /// operation, which is harmless.
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.exec.set_waker(waker.clone());
+        self.lent.set_waker(waker.clone());
+        self.waker = Some(waker);
     }
 
     /// Lends the next flush or compaction, flushes first, to be stepped on any thread or task with
-    /// the returned [`JobRunner`], or `None` if none is waiting. Block decodes are lent only after
-    /// [`set_lend_decodes`](LevelDb::set_lend_decodes), and then first; otherwise
-    /// [`drive`](LevelDb::drive) runs them.
+    /// the returned [`JobRunner`], or `None` if none is waiting. Block decodes are lent only under
+    /// [`Lending::Everything`], and then first; otherwise [`drive`](LevelDb::drive) runs them.
     ///
     /// What the runner produces reaches the engine the next time the database is driven, so keep
     /// driving while jobs are out: [`wants_drive`](LevelDb::wants_drive) stays `true` and
-    /// [`drive`](LevelDb::drive) answers [`Drive::At`] until they are back. See
-    /// [`set_lending`](LevelDb::set_lending) to keep `drive` from stepping the jobs itself.
+    /// [`drive`](LevelDb::drive) answers [`Drive::At`] until they are back, unless a waker is set
+    /// with [`set_waker`](LevelDb::set_waker). See [`set_lending`](LevelDb::set_lending) to keep
+    /// `drive` from stepping the jobs itself.
     pub fn lend_job(&mut self) -> Option<JobRunner> {
-        let lane = if self.lend_decodes {
+        let lane = if self.lending.lends_decodes() {
             JobLane::Everything
         } else {
             JobLane::Background
@@ -445,7 +496,7 @@ impl LevelDb {
             .is_some_and(|at| self.time_of(now) >= at)
     }
 
-    fn step(&mut self, mode: JobLane, lend: bool, now: Instant) -> bool {
+    fn step(&mut self, mode: JobLane, lending: Lending, now: Instant) -> bool {
         if self.release_dropped() {
             return true;
         }
@@ -462,47 +513,47 @@ impl LevelDb {
             return true;
         }
         if let Some((id, request, class)) = self.io.pop_front() {
-            self.exec.submit(id, request, class, lend);
+            self.exec.submit(id, request, class, lending.lends_io());
             return true;
         }
-        if !lend && self.exec.run_one() {
+        if !lending.lends_io() && self.exec.run_one() {
             return true;
         }
         if std::mem::take(&mut self.continuing) {
             self.handle(now, Input::Continue);
             return true;
         }
-        self.step_job(mode, lend, now)
+        self.step_job(mode, lending, now)
     }
 
-    fn status(&self, mode: JobLane, lend: bool) -> Drive {
+    fn status(&self, mode: JobLane, lending: Lending) -> Drive {
         if !self.releases.is_empty()
             || !self.io.is_empty()
             || self.continuing
             || self.lent.has_reports()
             || self.exec.has_completed()
-            || (!lend && self.exec.has_lendable())
-            || self.has_job(mode, lend)
+            || (!lending.lends_io() && self.exec.has_lendable())
+            || self.has_job(mode, lending)
             || self.deadline_due(Instant::now())
         {
             return Drive::Busy;
         }
         let deadline = self.engine.deadline().and_then(|at| self.instant_of(at));
-        if self.has_outstanding() {
+        if self.has_outstanding() && self.waker.is_none() {
             let poll = Instant::now() + OUTSTANDING_HINT;
             return Drive::At(deadline.map_or(poll, |at| at.min(poll)));
         }
         deadline.map_or(Drive::Idle, Drive::At)
     }
 
-    fn run(&mut self, deadline: Instant, mode: JobLane, lend: bool) -> Drive {
+    fn run(&mut self, deadline: Instant, mode: JobLane, lending: Lending) -> Drive {
         loop {
             let now = Instant::now();
-            if now >= deadline || !self.step(mode, lend, now) {
+            if now >= deadline || !self.step(mode, lending, now) {
                 break;
             }
         }
-        self.status(mode, lend)
+        self.status(mode, lending)
     }
 
     /// Makes progress on everything until `deadline`, on the calling thread: releases dropped
@@ -515,7 +566,7 @@ impl LevelDb {
     /// each. A call overruns the deadline by at most one item, and nothing runs once it has
     /// passed. See [`Drive`] for what the return value asks of the caller.
     /// [`drive_requests`](LevelDb::drive_requests) and [`drive_jobs`](LevelDb::drive_jobs) split
-    /// the work for hosts with two priorities.
+    /// the work for hosts with two priorities: use both, or this.
     pub fn drive(&mut self, deadline: Instant) -> Drive {
         self.run(deadline, JobLane::Everything, self.lending)
     }
@@ -528,10 +579,14 @@ impl LevelDb {
         self.run(deadline, JobLane::Requests, self.lending)
     }
 
-    /// Like [`drive`](LevelDb::drive), for the background side: it steps the jobs, decodes first and
-    /// then flushes, together with the file operations they cause.
+    /// Like [`drive`](LevelDb::drive), for the background side: it steps the flush and compaction
+    /// jobs, flushes first, never a block decode, and like every drive call it also releases,
+    /// runs file operations and ends delays. Block decodes, which requests wait for, are left to
+    /// [`drive_requests`](LevelDb::drive_requests), so a host that calls only this never answers
+    /// a read that needs a decode. Under a [`Lending`] policy other than [`Lending::Off`] the jobs
+    /// are lent, so it steps none.
     pub fn drive_jobs(&mut self, deadline: Instant) -> Drive {
-        self.run(deadline, JobLane::Everything, self.lending)
+        self.run(deadline, JobLane::Background, self.lending)
     }
 
     /// Drives the database until `ticket` has its answer and takes it, sleeping while only a
@@ -553,9 +608,14 @@ impl LevelDb {
                     .checked_add(WAIT_SLICE)
                     .unwrap_or_else(Instant::now),
                 JobLane::Everything,
-                false,
+                Lending::Off,
             ) {
                 Drive::Busy => {}
+                Drive::Idle if self.has_outstanding() => {
+                    if !self.reclaim(Instant::now()) {
+                        self.block(WAIT_SLICE);
+                    }
+                }
                 Drive::At(_) if self.reclaim(Instant::now()) => {}
                 Drive::At(due) => {
                     self.block(

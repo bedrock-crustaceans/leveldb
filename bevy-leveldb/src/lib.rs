@@ -76,16 +76,18 @@
 //! A game with a cooperative scheduler can skip the plugin and run the driver as its tasks: map
 //! [`Drive::Idle`] to "done", [`Drive::Busy`] to "run again now" and [`Drive::At`] to "run again at
 //! that instant", and call it again whenever a request was made.
-//! [`LevelDb::drive_requests`] answers requests and runs file operations, and steps the flush job
-//! when writers are about to stall; [`LevelDb::drive_jobs`] steps the other jobs. Register them as
-//! two tasks of different priority, or call [`LevelDb::drive`] for both together.
+//! [`LevelDb::drive_requests`] answers requests, runs file operations and steps block decodes, and
+//! steps the flush job when writers are about to stall; [`LevelDb::drive_jobs`] steps flushes and
+//! compactions, never decodes. Register them as two tasks of different priority, or call
+//! [`LevelDb::drive`] for both together.
 //!
 //! # Background jobs elsewhere
 //!
 //! Flushes, compactions and the slow file operations can run off the driving thread:
 //! [`LevelDb::lend_job`] hands out a job as a [`JobRunner`] to step anywhere, [`LevelDb::lend_io`]
 //! hands out a sync, open, listing or disk read as an [`IoRunner`], and [`LevelDb::set_lending`]
-//! keeps `drive` from doing that work itself. [`Offload::TaskPools`] makes the plugin spawn jobs
+//! with a [`Lending`] policy keeps `drive` from doing that work itself. A host that sleeps between
+//! drives gives [`LevelDb::set_waker`] a waker, which lent work wakes when it comes back. [`Offload::TaskPools`] makes the plugin spawn jobs
 //! on Bevy's `AsyncComputeTaskPool` and file operations on its `IoTaskPool`.
 //!
 //! # Choosing the thread
@@ -133,7 +135,7 @@ mod runner;
 mod scan;
 mod ticket;
 
-pub use db::{At, Drive, LevelDb};
+pub use db::{At, Drive, Lending, LevelDb};
 pub use exec::IoRunner;
 pub use files::{Files, MemFiles, StdFiles, StdHandle};
 pub use leveldb::compressor;

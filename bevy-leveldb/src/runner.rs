@@ -3,6 +3,7 @@ use leveldb::engine::{Job, JobKind, JobReport, JobStep, WorkId};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use rustc_hash::FxHashMap;
 use std::fmt;
+use std::task::Waker;
 
 pub(crate) enum Report {
     Job(WorkId, JobReport),
@@ -27,6 +28,7 @@ pub struct JobRunner {
     put: Sender<Job>,
     take: Receiver<Job>,
     sink: Sender<Report>,
+    waker: Option<Waker>,
 }
 
 impl JobRunner {
@@ -47,20 +49,29 @@ impl JobRunner {
             JobStep::Output(table) => Some(JobReport::Output(table)),
             JobStep::ReadAhead(ahead) => Some(JobReport::ReadAhead(ahead)),
             JobStep::Wait => {
-                let _ = self.sink.send(Report::Job(self.id, JobReport::Wait(job)));
+                self.report(JobReport::Wait(job));
                 return false;
             }
             JobStep::Done(output) => {
-                let _ = self
-                    .sink
-                    .send(Report::Job(self.id, JobReport::Done(output)));
+                self.report(JobReport::Done(output));
                 return false;
             }
         };
         if let Some(report) = report {
-            let _ = self.sink.send(Report::Job(self.id, report));
+            self.report(report);
         }
         self.put.send(job).is_ok()
+    }
+
+    fn report(&self, report: JobReport) {
+        let _ = self.sink.send(Report::Job(self.id, report));
+        self.notify();
+    }
+
+    fn notify(&self) {
+        if let Some(waker) = &self.waker {
+            waker.wake_by_ref();
+        }
     }
 
     /// Steps the job until the runner no longer holds it.
@@ -73,6 +84,7 @@ impl Drop for JobRunner {
     fn drop(&mut self) {
         if !self.take.is_empty() {
             let _ = self.sink.send(Report::Returned(self.id));
+            self.notify();
         }
     }
 }
@@ -90,6 +102,7 @@ pub(crate) struct Lent {
     slots: FxHashMap<WorkId, Receiver<Job>>,
     sink: Sender<Report>,
     reports: Receiver<Report>,
+    waker: Option<Waker>,
 }
 
 impl Lent {
@@ -99,6 +112,7 @@ impl Lent {
             slots: FxHashMap::default(),
             sink,
             reports,
+            waker: None,
         }
     }
 
@@ -113,7 +127,12 @@ impl Lent {
             put,
             take,
             sink: self.sink.clone(),
+            waker: self.waker.clone(),
         }
+    }
+
+    pub(crate) fn set_waker(&mut self, waker: Waker) {
+        self.waker = Some(waker);
     }
 
     pub(crate) fn len(&self) -> usize {

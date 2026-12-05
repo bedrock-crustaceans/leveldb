@@ -1,4 +1,4 @@
-use crate::db::LevelDb;
+use crate::db::{Lending, LevelDb};
 use crate::runner::JobRunner;
 use bevy_app::{App, Plugin, PreUpdate};
 use bevy_ecs::prelude::*;
@@ -91,7 +91,11 @@ impl LevelDbPlugin {
                 "Offload::TaskPools is set but the AsyncComputeTaskPool or IoTaskPool is not initialized; everything runs in the frame"
             );
         }
-        db.set_lending(pools.is_some());
+        db.set_lending(if pools.is_some() {
+            Lending::JobsAndIo
+        } else {
+            Lending::Off
+        });
         lend(&mut db, pools);
         let now = Instant::now();
         db.drive(now.checked_add(budget.0).unwrap_or(now));
