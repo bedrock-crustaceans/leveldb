@@ -9,6 +9,7 @@ use integer_encoding::{VarInt, VarIntReader};
 
 use std::collections::BTreeSet;
 
+/// The key at which the next compaction of a level starts.
 #[derive(PartialEq, Debug, Clone)]
 pub struct CompactionPointer {
     pub level: Level,
@@ -89,7 +90,7 @@ impl Level {
     }
 }
 
-/// Manages changes to the set of managed SSTables and logfiles.
+/// A change to the set of table files, log numbers and counters, stored as one MANIFEST record.
 pub struct VersionEdit {
     comparator: Option<String>,
     #[allow(clippy::option_option)]

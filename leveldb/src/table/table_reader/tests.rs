@@ -332,8 +332,11 @@ fn test_table_iterator_filter() {
     let filter_reader = table.filters.clone().unwrap();
     let mut iter = table.iter();
     while let Some((k, _)) = iter.next() {
-        assert!(filter_reader.key_may_match(iter.current_block_off, &k));
-        assert!(!filter_reader.key_may_match(iter.current_block_off, b"somerandomkey"));
+        assert!(filter_reader.key_may_match(iter.current_handle.as_ref().unwrap().offset(), &k));
+        assert!(!filter_reader.key_may_match(
+            iter.current_handle.as_ref().unwrap().offset(),
+            b"somerandomkey"
+        ));
     }
 }
 
@@ -715,8 +718,14 @@ fn test_table_internal_keys() {
         let lk = LookupKey::new(&k, SequenceNumber::of(123));
         let userkey = lk.user_key();
 
-        assert!(filter_reader.key_may_match(iter.current_block_off, userkey.as_bytes()));
-        assert!(!filter_reader.key_may_match(iter.current_block_off, b"somerandomkey"));
+        assert!(filter_reader.key_may_match(
+            iter.current_handle.as_ref().unwrap().offset(),
+            userkey.as_bytes()
+        ));
+        assert!(!filter_reader.key_may_match(
+            iter.current_handle.as_ref().unwrap().offset(),
+            b"somerandomkey"
+        ));
     }
 }
 

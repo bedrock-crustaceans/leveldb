@@ -13,7 +13,8 @@ use crate::versions::level::{Level, PerLevel};
 use std::cmp::Ordering;
 use std::fmt::Write as _;
 
-/// Contains statistics about seeks occurred in a file.
+/// The file a lookup consulted first when it consulted several, which is charged a seek.
+#[derive(Default)]
 pub struct GetStats {
     pub(crate) file: Option<(FileMetaHandle, Level)>,
 }
@@ -68,6 +69,15 @@ impl Version {
                 .is_le()
     }
 
+    fn file_covering(&self, level: Level, key: InternalKey<'_>) -> Option<&FileMetaHandle> {
+        let files = &self.files[level];
+        let file = find_file(&self.icmp, files, key).and_then(|ix| files.get(ix))?;
+        self.icmp
+            .user_compare(key.user_key(), file.smallest.as_key().user_key())
+            .is_ge()
+            .then_some(file)
+    }
+
     pub(crate) fn next_overlapping(
         &self,
         key: InternalKey<'_>,
@@ -89,13 +99,7 @@ impl Version {
         }
         while let Some(level) = Level::new(cursor.level) {
             cursor.level += 1;
-            let files = &self.files[level];
-            if let Some(file) = find_file(&self.icmp, files, key).and_then(|ix| files.get(ix))
-                && self
-                    .icmp
-                    .user_compare(ukey, file.smallest.as_key().user_key())
-                    .is_ge()
-            {
+            if let Some(file) = self.file_covering(level, key) {
                 return Some((level, file));
             }
         }
@@ -185,13 +189,7 @@ impl Version {
             }
         }
         for level in Level::all().skip(1) {
-            let files = &self.files[level];
-            if let Some(file) = find_file(&self.icmp, files, key).and_then(|ix| files.get(ix))
-                && self
-                    .icmp
-                    .user_compare(ukey, file.smallest.as_key().user_key())
-                    .is_ge()
-            {
+            if let Some(file) = self.file_covering(level, key) {
                 contained_in += 1;
                 first_file.get_or_insert((file, level));
             }
@@ -235,19 +233,9 @@ impl Version {
         largest: Option<UserKey<'a>>,
     ) -> bool {
         if level == Level::ZERO {
-            some_file_overlaps_range(
-                &InternalKeyCmp(self.user_cmp.clone()),
-                &self.files[level],
-                smallest,
-                largest,
-            )
+            some_file_overlaps_range(&self.icmp, &self.files[level], smallest, largest)
         } else {
-            some_file_overlaps_range_disjoint(
-                &InternalKeyCmp(self.user_cmp.clone()),
-                &self.files[level],
-                smallest,
-                largest,
-            )
+            some_file_overlaps_range_disjoint(&self.icmp, &self.files[level], smallest, largest)
         }
     }
 
@@ -260,25 +248,25 @@ impl Version {
         end: Option<InternalKey<'_>>,
     ) -> Vec<FileMetaHandle> {
         fn do_search(
-            myself: &Version,
+            version: &Version,
             level: Level,
             ubegin: Option<UserKeyBuf>,
             uend: Option<UserKeyBuf>,
         ) -> DoSearchResult {
             let mut inputs = vec![];
-            for f in &myself.files[level] {
+            for f in &version.files[level] {
                 let (fsmallest, flargest) = (
                     f.smallest.as_key().user_key(),
                     f.largest.as_key().user_key(),
                 );
                 let block_before_current = ubegin.as_ref().is_some_and(|b| {
-                    myself
+                    version
                         .user_cmp
                         .cmp(flargest.as_bytes(), b.as_key().as_bytes())
                         == Ordering::Less
                 });
                 let block_after_current = uend.as_ref().is_some_and(|e| {
-                    myself
+                    version
                         .user_cmp
                         .cmp(fsmallest.as_bytes(), e.as_key().as_bytes())
                         == Ordering::Greater
@@ -289,14 +277,14 @@ impl Version {
                 inputs.push(f.clone());
                 if level == Level::ZERO {
                     if ubegin.as_ref().is_some_and(|b| {
-                        myself
+                        version
                             .user_cmp
                             .cmp(fsmallest.as_bytes(), b.as_key().as_bytes())
                             == Ordering::Less
                     }) {
                         return DoSearchResult(Some((Some(fsmallest.to_owned()), uend)), inputs);
                     } else if uend.as_ref().is_some_and(|e| {
-                        myself
+                        version
                             .user_cmp
                             .cmp(flargest.as_bytes(), e.as_key().as_bytes())
                             == Ordering::Greater

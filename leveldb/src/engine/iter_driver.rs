@@ -193,15 +193,11 @@ impl Core {
         let op = iter.in_flight?;
         let samples = iter.take_samples();
         let stepped = iter.stepped(&self.memtables);
-        let candidates: Vec<_> = if samples.is_empty() {
-            Vec::new()
-        } else {
-            let version = self.versions.current();
-            samples
-                .iter()
-                .filter_map(|key| version.sample_read(key.as_key()))
-                .collect()
-        };
+        let version = self.versions.current();
+        let candidates: Vec<_> = samples
+            .iter()
+            .filter_map(|key| version.sample_read(key.as_key()))
+            .collect();
         let more = match stepped {
             Stepped::More(poll) => Some(poll),
             Stepped::Done(result) => {

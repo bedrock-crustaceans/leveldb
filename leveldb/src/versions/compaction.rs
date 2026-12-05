@@ -34,8 +34,8 @@ pub struct Compaction {
 }
 
 impl Compaction {
-    /// Plans a compaction of `inputs` from `level` of `input_version` into the level below.
-    /// `level` must not be the last level.
+    /// Plans a compaction of `inputs` from `level` into the level below, over the `base_files` of the
+    /// version it starts from. Returns `None` if `level` is the last level.
     pub fn new(
         opt: &Options,
         base_files: PerLevel<Vec<FileMetaHandle>>,
@@ -208,35 +208,29 @@ pub(crate) fn pick_compaction_in(
     compaction_ptrs: &mut PerLevel<Option<InternalKeyBuf>>,
     seek: Option<&(FileMetaHandle, Level)>,
 ) -> Option<Compaction> {
-    let (level, inputs) = {
-        let (level, inputs) =
-            if let Some((level, _)) = current.size_compaction.filter(|&(_, s)| s >= 1.0) {
-                level.next()?;
-                let first = current.files[level].iter().find(|f| {
-                    compaction_ptrs[level].as_ref().is_none_or(|ptr| {
-                        cmp.compare(f.largest.as_key(), ptr.as_key()) == Ordering::Greater
-                    })
-                });
-                let first = first.or(current.files[level].first())?;
-                (level, vec![first.clone()])
-            } else if let Some((ftc, ftc_level)) = seek {
-                (*ftc_level, vec![ftc.clone()])
-            } else {
-                return None;
-            };
-
-        if level == Level::ZERO {
-            let (smallest, largest) = get_range(cmp, inputs.iter())?;
-            let inputs =
-                current.overlapping_inputs(level, Some(smallest.as_key()), Some(largest.as_key()));
-            if inputs.is_empty() {
-                return None;
-            }
-            (level, inputs)
+    let (level, mut inputs) =
+        if let Some((level, _)) = current.size_compaction.filter(|&(_, s)| s >= 1.0) {
+            level.next()?;
+            let first = current.files[level].iter().find(|f| {
+                compaction_ptrs[level].as_ref().is_none_or(|ptr| {
+                    cmp.compare(f.largest.as_key(), ptr.as_key()) == Ordering::Greater
+                })
+            });
+            let first = first.or(current.files[level].first())?;
+            (level, vec![first.clone()])
+        } else if let Some((file, level)) = seek {
+            (*level, vec![file.clone()])
         } else {
-            (level, inputs)
+            return None;
+        };
+
+    if level == Level::ZERO {
+        let (smallest, largest) = get_range(cmp, inputs.iter())?;
+        inputs = current.overlapping_inputs(level, Some(smallest.as_key()), Some(largest.as_key()));
+        if inputs.is_empty() {
+            return None;
         }
-    };
+    }
     setup_other_inputs_in(opt, cmp, current, compaction_ptrs, level, inputs, false)
 }
 
@@ -383,17 +377,17 @@ fn get_range<'a, I: Iterator<Item = &'a FileMetaHandle>>(
 }
 
 fn find_largest_key(icmp: &InternalKeyCmp, files: &[FileMetaHandle]) -> Option<InternalKeyBuf> {
-    let mut largest: Option<InternalKeyBuf> = None;
-    for f in files {
-        match largest {
-            None => largest = Some(f.largest.clone()),
-            Some(ref l) if icmp.compare(f.largest.as_key(), l.as_key()) == Ordering::Greater => {
-                largest = Some(f.largest.clone());
+    files
+        .iter()
+        .map(|f| &f.largest)
+        .reduce(|largest, key| {
+            if icmp.compare(key.as_key(), largest.as_key()) == Ordering::Greater {
+                key
+            } else {
+                largest
             }
-            _ => {}
-        }
-    }
-    largest
+        })
+        .cloned()
 }
 
 fn find_smallest_boundary_file(

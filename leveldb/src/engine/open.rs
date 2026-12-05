@@ -5,7 +5,7 @@ use crate::engine::core::{
     Response, State, Waiting, WriteState,
 };
 use crate::engine::io::{
-    BufferPool, FileId, FileScript, IO_CHUNK, IoDone, IoRequest, IoResult, Syncs,
+    BufferPool, Chunks, FileId, FileScript, IO_CHUNK, IoDone, IoRequest, IoResult, Syncs,
 };
 use crate::engine::manifest::ManifestCommit;
 use crate::engine::memtable::MemTable;
@@ -23,14 +23,15 @@ use crate::versions::edit::VersionEdit;
 use crate::versions::filename::{ParsedName, parse_file_name};
 use crate::versions::files::NewFile;
 use crate::versions::level::{Level, PerLevel};
-use crate::versions::{Recovery, Versions};
+use crate::versions::{Recovery, Staged, Versions};
+
+use rustc_hash::FxHashSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
 
 const MAX_BACKLOG: usize = 1 << 16;
 const BACKLOG_SLICE: usize = 64;
-
-use std::collections::VecDeque;
-use std::sync::Arc;
-use std::time::Duration;
 
 pub(super) const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 
@@ -66,7 +67,7 @@ pub(super) struct Open {
     manifest_number: Option<FileNum>,
     manifest_bytes: Vec<u8>,
     manifest_writer: Option<LogWriter>,
-    pending_edit: Option<crate::versions::Staged>,
+    pending_edit: Option<Staged>,
     reuse_log: Option<(FileNum, usize)>,
     reuse_manifest: Option<usize>,
     recovered_pending: VecDeque<RecoveredTable>,
@@ -128,7 +129,7 @@ impl Replay {
     }
 }
 
-pub(super) type RecoveredTable = (InternalKeyBuf, InternalKeyBuf, crate::engine::io::Chunks);
+pub(super) type RecoveredTable = (InternalKeyBuf, InternalKeyBuf, Chunks);
 
 impl Open {
     pub(super) fn new(mem: MemTable, now: Time) -> Open {
@@ -220,7 +221,7 @@ fn recover_manifest(open: &mut Open, mut replay: Replay) -> Result<bool> {
         .ok_or_else(|| internal("a manifest replay is not recovering"))?;
     let clean = replay.decoder.last_record_end() == replay.offset;
     let versions = recovery.finish()?;
-    let listed: rustc_hash::FxHashSet<FileNum> = open
+    let listed: FxHashSet<FileNum> = open
         .listing
         .iter()
         .filter_map(|file| match file {
@@ -251,7 +252,7 @@ fn recover_manifest(open: &mut Open, mut replay: Replay) -> Result<bool> {
             _ => None,
         })
         .collect();
-    logs.sort();
+    logs.sort_unstable();
     open.logs = logs.into();
     open.versions = Some(versions);
     Ok(clean)
@@ -278,8 +279,7 @@ fn create_from_logs(open: &mut Open, opt: &Options) -> Result<()> {
 
 fn spill_replayed(open: &mut Open, opt: &Options, ox: &mut Outbox, resume: Resume) {
     let mem = std::mem::replace(&mut open.mem, MemTable::new(opt.cmp.clone()));
-    let id = WorkId(ox.next_work);
-    ox.next_work += 1;
+    let id = ox.next_work_id();
     open.building = Some((id, resume));
     ox.out
         .push_back(Output::Work(id, Job::flush(opt.clone(), Arc::new(mem))));
@@ -439,7 +439,7 @@ impl Engine {
     pub(super) fn fail_backlog(&mut self, e: &Error) {
         self.backlog_bytes = 0;
         for (op, _) in std::mem::take(&mut self.backlog) {
-            self.ox.out.push_back(Output::Done(op, Err(e.clone())));
+            self.ox.respond(op, Err(e.clone()));
         }
     }
 
@@ -903,7 +903,7 @@ impl Engine {
         };
         versions.install(staged);
         let manifest_number = versions.manifest_number();
-        let live: rustc_hash::FxHashSet<FileNum> = versions
+        let live: FxHashSet<FileNum> = versions
             .current()
             .files
             .iter()
@@ -958,7 +958,7 @@ impl Engine {
                 compaction: None,
                 manual: None,
                 manual_queue: VecDeque::new(),
-                obsolete: std::collections::BTreeSet::new(),
+                obsolete: BTreeSet::new(),
                 removing: 0,
             },
             commit: ManifestCommit::new(manifest),

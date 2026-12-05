@@ -13,6 +13,8 @@ use integer_encoding::FixedInt;
 
 pub use crate::engine::sansio::ReadRequest;
 
+/// The read that fetches the block at `location` and its trailer, or Corruption if it extends past
+/// `source_size`.
 pub fn plan_block_read(location: &BlockHandle, source_size: usize) -> Result<ReadRequest> {
     let len = usize::try_from(location.size()).ok().and_then(|data_size| {
         let total_read_size = data_size.checked_add(BLOCK_TRAILER_LEN)?;
@@ -37,6 +39,9 @@ pub fn plan_block_read(location: &BlockHandle, source_size: usize) -> Result<Rea
     })
 }
 
+/// Whether decoding the stored block `bytes` is heavy enough to run as a job instead of inline:
+/// it must be compressed or checksummed, and weigh more than `inline_limit`, a compressed block
+/// counting eight times its stored size.
 pub fn is_costly_decode(
     request: ReadRequest,
     bytes: &[u8],
@@ -78,12 +83,10 @@ fn decode_payload(
     if combined.len() != request.len {
         return err(ErrorKind::Io, "Failed to read complete block and trailer");
     }
-    let Some(data_size) = request.len.checked_sub(BLOCK_TRAILER_LEN) else {
+    let Some((payload, trailer)) = split_trailer(combined) else {
         return err(ErrorKind::Corruption, "block is shorter than its trailer");
     };
-    let Some((payload, trailer)) = combined.split_at_checked(data_size) else {
-        return err(ErrorKind::Corruption, "block is shorter than its trailer");
-    };
+    let data_size = payload.len();
     let Some(&compress_type) = trailer.first() else {
         return err(ErrorKind::Corruption, "block is shorter than its trailer");
     };
@@ -124,6 +127,7 @@ fn decode_payload(
         .map(Decoded::Inflated)
 }
 
+/// The payload of the stored block `combined`, checked and decompressed.
 pub fn decode_block_contents(
     compressors: &CompressorList,
     verify_checksums: bool,
@@ -172,6 +176,7 @@ pub fn decode_table_block_from(
     Block::new(cmp, contents)
 }
 
+/// The part of `src` that `request` names, clamped to its end.
 pub fn fetch(src: &Bytes, request: ReadRequest) -> Bytes {
     let start = usize::try_from(request.offset).map_or(src.len(), |off| off.min(src.len()));
     let end = start.saturating_add(request.len).min(src.len());
@@ -199,11 +204,7 @@ pub fn read_table_block(
 
 /// Whether a block as a table stores it, payload and trailer, carries the checksum of its payload.
 pub fn stored_checksum_matches(stored: &[u8]) -> bool {
-    let Some((payload, trailer)) = stored
-        .len()
-        .checked_sub(BLOCK_TRAILER_LEN)
-        .and_then(|at| stored.split_at_checked(at))
-    else {
+    let Some((payload, trailer)) = split_trailer(stored) else {
         return false;
     };
     let Some((&kind, checksum)) = trailer.split_first() else {
@@ -211,6 +212,11 @@ pub fn stored_checksum_matches(stored: &[u8]) -> bool {
     };
     u32::decode_fixed(checksum)
         .is_some_and(|checksum| verify_table_block(payload, kind, unmask_crc(checksum)))
+}
+
+fn split_trailer(stored: &[u8]) -> Option<(&[u8], &[u8])> {
+    let at = stored.len().checked_sub(BLOCK_TRAILER_LEN)?;
+    stored.split_at_checked(at)
 }
 
 fn verify_table_block(data: &[u8], compression: u8, want: u32) -> bool {

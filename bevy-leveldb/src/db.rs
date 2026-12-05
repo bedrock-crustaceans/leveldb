@@ -1,6 +1,5 @@
 use crate::exec::{Execute, Executor, IoRunner};
-use crate::files::MemFiles;
-use crate::files::{Files, StdFiles};
+use crate::files::{Files, MemFiles, StdFiles};
 use crate::runner::{JobRunner, Lent};
 use crate::ticket::{DbIterId, Kind, Release, Releases, Snapshot, Ticket, TicketValue};
 use bevy_ecs::resource::Resource;
@@ -364,10 +363,10 @@ impl LevelDb {
     }
 
     /// Lends the next file operation the engine marks pooled, a sync, an open, a listing, a disk
-    /// read or a table write, to be run on any thread or task with the returned [`IoRunner`], or `None` if
-    /// none is waiting. Operations are only held for lending while
-    /// [`set_lending`](LevelDb::set_lending) is on; log and MANIFEST appends, closes and the unlock always run on
-    /// the driving thread, and the unlock waits until every lent operation is back.
+    /// read or a table write, to be run on any thread or task with the returned [`IoRunner`], or
+    /// `None` if none is waiting. Operations are only held for lending while
+    /// [`set_lending`](LevelDb::set_lending) is on; log and MANIFEST appends, closes and the unlock
+    /// always run on the driving thread, and the unlock waits until every lent operation is back.
     pub fn lend_io(&mut self) -> Option<IoRunner> {
         self.exec.lend()
     }
@@ -508,7 +507,8 @@ impl LevelDb {
 
     /// Makes progress on everything until `deadline`, on the calling thread: releases dropped
     /// tickets, snapshots and iterators, ends writer delays that are due, runs the file operations
-    /// the engine asked for and steps the block decode, flush and compaction jobs, decodes first, then flushes.
+    /// the engine asked for and steps the block decode, flush and compaction jobs, decodes first,
+    /// then flushes.
     ///
     /// The work is taken one item at a time, an item being one file operation or one job step (a
     /// chunk of at most 64 KiB or about 64 entries of a merge), and the clock is read before
@@ -521,14 +521,15 @@ impl LevelDb {
     }
 
     /// Like [`drive`](LevelDb::drive), for the latency-sensitive side: it releases, runs file
-    /// operations and ends delays, steps block decode jobs, which requests wait for, and steps the flush job only while [`Engine::flush_urgent`]
-    /// says writers are stalled on it. Other jobs wait for [`drive_jobs`](LevelDb::drive_jobs).
+    /// operations and ends delays, steps block decode jobs, which requests wait for, and steps the
+    /// flush job only while [`Engine::flush_urgent`] says writers are stalled on it. Other jobs wait
+    /// for [`drive_jobs`](LevelDb::drive_jobs).
     pub fn drive_requests(&mut self, deadline: Instant) -> Drive {
         self.run(deadline, JobLane::Requests, self.lending)
     }
 
-    /// Like [`drive`](LevelDb::drive), for the background side: it steps the jobs, decodes first and then flushes,
-    /// together with the file operations they cause.
+    /// Like [`drive`](LevelDb::drive), for the background side: it steps the jobs, decodes first and
+    /// then flushes, together with the file operations they cause.
     pub fn drive_jobs(&mut self, deadline: Instant) -> Drive {
         self.run(deadline, JobLane::Everything, self.lending)
     }

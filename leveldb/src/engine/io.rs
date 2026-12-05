@@ -5,7 +5,7 @@ use crate::util::types::FileNum;
 use crate::versions::filename::ParsedName;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, VecDeque};
 
 /// A file of a database directory.
@@ -165,14 +165,10 @@ impl BufferPool {
     }
 
     pub(crate) fn absorb(&mut self, result: IoResult) -> Result<()> {
-        match result {
-            Ok(IoDone::Appended(buffer)) => {
-                self.give(buffer);
-                Ok(())
-            }
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
+        if let IoDone::Appended(buffer) = result? {
+            self.give(buffer);
         }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -537,13 +533,13 @@ impl PartialEq for Candidate {
 impl Eq for Candidate {}
 
 impl PartialOrd for Candidate {
-    fn partial_cmp(&self, other: &Candidate) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Candidate) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for Candidate {
-    fn cmp(&self, other: &Candidate) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Candidate) -> Ordering {
         self.seq.cmp(&other.seq)
     }
 }

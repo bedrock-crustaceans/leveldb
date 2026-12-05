@@ -19,9 +19,9 @@ pub enum LookupResult {
     NotFound,
 }
 
-fn encode_entry(ukey: &[u8], seq: SequenceNumber, t: ValueType, value: &[u8]) -> Box<[u8]> {
+fn encode_entry(ukey: &[u8], seq: SequenceNumber, kind: ValueType, value: &[u8]) -> Box<[u8]> {
     let mut data = Vec::with_capacity(ukey.len() + size_of::<u64>() + value.len());
-    append_internal_key(&mut data, ukey, seq, t);
+    append_internal_key(&mut data, ukey, seq, kind);
     data.extend_from_slice(value);
     data.into_boxed_slice()
 }

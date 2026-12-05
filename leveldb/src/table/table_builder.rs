@@ -146,10 +146,12 @@ impl<Dst: Write> TableBuilder<Dst> {
         }
     }
 
+    /// The number of entries added so far.
     pub fn entries(&self) -> usize {
         self.num_entries
     }
 
+    /// The size the table would have if finished now.
     pub fn size_estimate(&self) -> usize {
         self.data_block.size_estimate()
             + self.index_block.size_estimate()
@@ -301,10 +303,7 @@ impl<Dst: Write> TableBuilder<Dst> {
             .file
             .write_block(&contents, block_compressor(&self.opt)?)?;
 
-        let mut handle_enc = [0_u8; BlockHandle::MAX_ENCODED_LEN];
-        let encoded = handle.encode_to(&mut handle_enc);
-
-        self.index_block.add(sep, encoded);
+        self.add_index_entry(sep, handle);
         if let Some(filter_block) = &mut self.filter_block {
             filter_block.start_block(self.file.offset)?;
         }
@@ -324,11 +323,11 @@ impl<Dst: Write> TableBuilder<Dst> {
         if let Some(ref e) = self.failed {
             return Err(e.clone());
         }
-        self.append_unchecked(run)
+        self.write_run(run)
             .inspect_err(|e| self.failed = Some(e.clone()))
     }
 
-    fn append_unchecked(&mut self, run: Run) -> Result<()> {
+    fn write_run(&mut self, run: Run) -> Result<()> {
         if self.data_block.entries() > 0 {
             return err(
                 ErrorKind::Internal,
@@ -338,24 +337,15 @@ impl<Dst: Write> TableBuilder<Dst> {
         if run.entries == 0 {
             return Ok(());
         }
-        if let Some((last, handle)) = self.pending.take() {
-            if self.opt.cmp.cmp(&last, &run.first_key) != Ordering::Less {
-                return err(
-                    ErrorKind::InvalidArgument,
-                    "TableBuilder: runs must be appended in strictly increasing key order",
-                );
-            }
-            let sep = self.opt.cmp.find_shortest_sep(&last, &run.first_key);
-            if self.opt.cmp.cmp(&sep, &run.first_key) != Ordering::Less
-                || self.opt.cmp.cmp(&last, &sep) == Ordering::Greater
-            {
-                return err(
-                    ErrorKind::InvalidArgument,
-                    "TableBuilder: the index separator between runs is out of order",
-                );
-            }
-            self.add_index_entry(&sep, handle);
+        if let Some((last, _)) = &self.pending
+            && self.opt.cmp.cmp(last, &run.first_key) != Ordering::Less
+        {
+            return err(
+                ErrorKind::InvalidArgument,
+                "TableBuilder: runs must be appended in strictly increasing key order",
+            );
         }
+        self.settle_pending(&run.first_key)?;
         let base = self.file.offset;
         self.file.dst.write_all(&run.bytes)?;
         let mut key = 0;
@@ -388,8 +378,8 @@ impl<Dst: Write> TableBuilder<Dst> {
         Ok(())
     }
 
-    #[cfg(test)]
     /// Writes the remaining blocks and the footer, flushes `dst` and returns the table size.
+    #[cfg(test)]
     pub fn finish(self) -> Result<usize> {
         self.write_tail().map(|(size, _)| size)
     }

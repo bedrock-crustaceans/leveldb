@@ -3443,7 +3443,7 @@ fn regression_sim4_run_then_step_on_one_job_latches_corruption() {
 }
 
 #[test]
-fn control_run_only_and_step_only_jobs_are_fine() {
+fn test_run_and_step_job_policies_both_complete_cleanly() {
     for policy in [JobPolicy::Run, JobPolicy::Step] {
         let mut d = Direct::new(small_opts().max_file_size(300), policy);
         let e = churn(&mut d, 40);

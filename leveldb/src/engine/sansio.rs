@@ -12,6 +12,7 @@ pub struct ReadRequest {
     pub len: usize,
 }
 
+/// Data an iterator cannot continue without.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Need {
     Block {
@@ -25,11 +26,13 @@ pub enum Need {
     },
 }
 
+/// What answers a [`Need`].
 pub enum Supplied {
     Block(Block),
     Table(Arc<Table>),
 }
 
+/// `Ok` when the step finished, `Err` with the data it is waiting for.
 pub type Poll = std::result::Result<(), Need>;
 
 /// The data block an iterator just entered: it stands on the block's first entry.
@@ -48,6 +51,8 @@ pub fn mismatch() -> Error {
     )
 }
 
+/// An iterator that reports what it needs instead of reading it. [`PollIterator::drive`] feeds
+/// it from [`PollIterator::resolve`] for callers that can answer a need on the spot.
 pub trait PollIterator {
     fn poll_advance(&mut self) -> Poll;
     fn poll_seek(&mut self, key: &[u8]) -> Poll;

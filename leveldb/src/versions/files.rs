@@ -1,6 +1,5 @@
 use crate::util::cmp::InternalKeyCmp;
-use crate::util::key_types::InternalKeyBuf;
-use crate::util::key_types::{InternalKey, LookupKey, UserKey};
+use crate::util::key_types::{InternalKey, InternalKeyBuf, LookupKey, UserKey};
 use crate::util::types::{FileNum, SequenceNumber};
 
 use std::cmp::Ordering;
@@ -15,8 +14,7 @@ pub struct NewFile {
     pub largest: InternalKeyBuf,
 }
 
-/// Describes a table file of a Version.
-///
+/// A table file of a version.
 #[derive(Debug)]
 pub struct FileMetaData {
     /// The seeks the file allows before it becomes a seek-compaction candidate.
@@ -98,7 +96,7 @@ pub fn find_file(
     (ix < files.len()).then_some(ix)
 }
 
-/// Returns true if any of the given disjoint files (i.e. level > 1) contain keys in the range defined by the user keys [smallest; largest].
+/// Returns true if any of the given disjoint files (those of a level above 0) hold keys in the range of the user keys [smallest; largest].
 pub fn some_file_overlaps_range_disjoint(
     cmp: &InternalKeyCmp,
     files: &[FileMetaHandle],

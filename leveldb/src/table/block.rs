@@ -154,13 +154,11 @@ impl Block {
         })
     }
 
-    /// Return an iterator over this block.
-    /// Note that the iterator isn't bound to the block's lifetime; the iterator uses the same
-    /// refcounted block contents as this block, meaning that if the iterator isn't released,
-    /// the memory occupied by the block isn't, either)
+    /// Returns an iterator over this block. It is not bound to the block's lifetime: it shares
+    /// the block's refcounted contents, so the memory stays allocated until the iterator is
+    /// dropped.
     ///
-    /// Entry parsing is bounded by the data region (see `parse_entry_at`), so
-    /// reading a corrupt entry stops the iterator with a Corruption status instead of panicking.
+    /// Reading a corrupt entry stops the iterator with a Corruption status.
     #[allow(clippy::iter_not_returning_iterator)]
     pub fn iter(&self) -> BlockIter {
         BlockIter {
@@ -218,6 +216,8 @@ fn valid_restarts(block: &[u8]) -> Option<(usize, usize)> {
     Some((restarts_off, restarts))
 }
 
+/// A position in a block's entries. The block bytes are passed to each call, so a cursor can
+/// live apart from them.
 struct Cursor {
     restarts_off: usize,
     num_restarts: usize,
@@ -368,15 +368,14 @@ impl Cursor {
         };
         self.offset = restart;
 
-        let mut result;
-
         loop {
-            result = self.advance(block);
-            if !result || self.offset >= orig_offset {
-                break;
+            if !self.advance(block) {
+                return false;
+            }
+            if self.offset >= orig_offset {
+                return true;
             }
         }
-        result
     }
 
     fn seek(&mut self, block: &[u8], cmp: &Comparator, to: &[u8]) {
@@ -463,14 +462,18 @@ pub struct BlockIter {
 }
 
 impl BlockIter {
+    /// The contents this iterator reads, shared with the block.
     pub fn contents(&self) -> BlockContents {
         self.block.clone()
     }
 
+    /// Whether the iterator is on the first entry of the block.
     pub fn at_first_entry(&self) -> bool {
         self.cursor.valid() && self.cursor.current_entry_offset == 0
     }
 
+    /// The last key and the number of entries of the whole block, independent of the iterator's
+    /// position, or `None` if the block is empty or corrupt.
     pub fn last_key_and_entries(&self) -> Option<(Vec<u8>, usize)> {
         let mut scan = Cursor::new(
             self.cursor.restarts_off,

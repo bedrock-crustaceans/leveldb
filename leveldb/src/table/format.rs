@@ -3,11 +3,14 @@ use crate::table::blockhandle::BlockHandle;
 /// The footer without its magic number: the two block handles, zero-padded to their maximum
 /// encoded length.
 pub const FOOTER_LENGTH: usize = 2 * BlockHandle::MAX_ENCODED_LEN;
+/// The length of the whole footer, magic number included.
 pub const FULL_FOOTER_LENGTH: usize = FOOTER_LENGTH + 8;
 /// The magic number 0xdb4775248b80fb57, little-endian.
 pub const MAGIC_FOOTER_ENCODED: [u8; 8] = [0x57, 0xfb, 0x80, 0x8b, 0x24, 0x75, 0x47, 0xdb];
 
+/// The length of the compression type byte in a block trailer.
 pub const TABLE_BLOCK_COMPRESS_LEN: usize = 1;
+/// The length of the masked CRC in a block trailer.
 pub const TABLE_BLOCK_CKSUM_LEN: usize = 4;
 
 /// Footer is a helper for encoding/decoding a table footer.
@@ -64,4 +67,5 @@ impl Footer {
     }
 }
 
+/// The length of the trailer after every block: the compression type and the checksum.
 pub const BLOCK_TRAILER_LEN: usize = TABLE_BLOCK_COMPRESS_LEN + TABLE_BLOCK_CKSUM_LEN;

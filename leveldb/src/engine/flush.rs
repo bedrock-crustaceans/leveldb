@@ -1,9 +1,11 @@
 use crate::engine::Time;
-use crate::engine::core::{Core, Outbox, Output, Waiting};
+use crate::engine::core::{Core, Outbox, Output, Response, Waiting};
 use crate::engine::io::{FileScript, IoRequest, IoResult};
 use crate::engine::manifest::Committer;
 use crate::engine::memtable::MemTable;
 use crate::engine::work::{Job, JobOutput, WorkId};
+use crate::log::LogWriter;
+use crate::options::Durability;
 use crate::table::table_builder::Run;
 use crate::util::error::{Error, ErrorKind, Result};
 use crate::util::types::FileNum;
@@ -86,10 +88,7 @@ impl Core {
             .partition(|(_, target)| *target <= flushed);
         self.flush.flush_waiters = waiting;
         for (op, _) in done {
-            ox.out.push_back(crate::engine::core::Output::Done(
-                op,
-                Ok(crate::engine::core::Response::Flushed),
-            ));
+            ox.respond(op, Ok(Response::Flushed));
         }
         self.advance_manual(ox);
     }
@@ -115,20 +114,18 @@ impl Core {
                 self.write.old_wal =
                     std::mem::take(&mut self.write.wal_dirty).then_some(flush.old_wal);
                 self.write.wal_dir_synced = false;
-                self.write.wal = crate::log::LogWriter::new();
+                self.write.wal = LogWriter::new();
                 self.write.wal_number = flush.new_wal;
                 let frozen = self.memtables.freeze(MemTable::new(self.opt.cmp.clone()));
                 flush.step = Step::Building;
                 if self.opt.flush_parts > 1 {
                     for job in Job::flush_parts(&self.opt, &frozen, self.opt.flush_parts) {
-                        let id = WorkId(ox.next_work);
-                        ox.next_work += 1;
+                        let id = ox.next_work_id();
                         flush.parts.push((id, None));
                         ox.out.push_back(Output::Work(id, job));
                     }
                 } else {
-                    let id = WorkId(ox.next_work);
-                    ox.next_work += 1;
+                    let id = ox.next_work_id();
                     flush.work = Some(id);
                     ox.out
                         .push_back(Output::Work(id, Job::flush(self.opt.clone(), frozen)));
@@ -158,9 +155,9 @@ impl Core {
         if let Some((level, written)) = flush.output {
             let stats = &mut self.stats[level];
             stats.written += written;
-            if let (Some(start), Some(now)) = (flush.started, Some(ox.now())) {
-                stats.micros +=
-                    u64::try_from(now.saturating_since(start).as_micros()).unwrap_or(u64::MAX);
+            if let Some(start) = flush.started {
+                let elapsed = ox.now().saturating_since(start);
+                stats.micros += u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
             }
         }
         self.memtables.retire();
@@ -168,7 +165,7 @@ impl Core {
         self.versions.install(staged);
         tracing::info!("Flushed a memtable, log {}", flush.old_wal);
         self.write.old_wal = None;
-        self.write.wal_dir_synced |= self.opt.durability == crate::options::Durability::Full;
+        self.write.wal_dir_synced |= self.opt.durability == Durability::Full;
         if self
             .write
             .group
@@ -248,8 +245,7 @@ impl Core {
             .into_iter()
             .filter_map(|(_, run)| run)
             .collect();
-        let id = WorkId(ox.next_work);
-        ox.next_work += 1;
+        let id = ox.next_work_id();
         flush.work = Some(id);
         ox.out
             .push_back(Output::Work(id, Job::assemble(self.opt.clone(), runs)));

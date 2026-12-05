@@ -20,8 +20,9 @@
 //!   stepping, and the engine hands the data over at the next wait. `Input::Work(id, job.run())`
 //!   does all of this for you: `run` also comes back as a wait after each output table, so the
 //!   engine writes tables while the job keeps merging, and you may switch between `run` and
-//!   `step` on one job. The engine stays the only owner of the database's state. The flush or compaction waits until the job is
-//!   done. A [`Job`] is `Send`, so it may run on another thread while the engine keeps serving.
+//!   `step` on one job. The engine stays the only owner of the database's state, and the flush or
+//!   compaction waits until the job is done. A [`Job`] is `Send`, so it may run on another thread
+//!   while the engine keeps serving.
 //! - [`Output::Abandon`] says the engine no longer wants the result of a job: the database
 //!   closed without flushing, failed, or dropped a compaction. Stop and drop that job. You never
 //!   need to ask whether a job still matters, and a late report for it is ignored.

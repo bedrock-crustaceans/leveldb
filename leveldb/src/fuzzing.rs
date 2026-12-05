@@ -1,3 +1,5 @@
+//! Entry points and input builders for the fuzz targets, compiled only with `--cfg fuzzing`.
+
 use crate::WriteBatch;
 use crate::compressor::{RawDeflateCompressor, SnappyCompressor, ZlibCompressor, ZstdCompressor};
 use crate::log::{LogDecoder, LogWriter, Next};
@@ -8,6 +10,14 @@ use crate::util::iterator::LdbIterator;
 use crate::util::key_types::LookupKey;
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::edit::VersionEdit;
+
+fn internal_key(user_key: &[u8], sequence: u64) -> Vec<u8> {
+    let sequence = SequenceNumber::new(sequence).unwrap();
+    LookupKey::new(user_key, sequence)
+        .internal_key()
+        .as_bytes()
+        .to_vec()
+}
 
 pub fn table_options(mode: u8) -> Options {
     let mut o = Options::default().no_compression();
@@ -41,10 +51,7 @@ pub fn build_table(compressor: u8, entries: usize) -> Vec<u8> {
     let mut b = TableBuilder::new(o, &mut d);
     for i in 0..entries as u64 {
         let k = format!("key{i:05}");
-        let ik = LookupKey::new(k.as_bytes(), SequenceNumber::new(i + 1).unwrap())
-            .internal_key()
-            .as_bytes()
-            .to_vec();
+        let ik = internal_key(k.as_bytes(), i + 1);
         b.add(
             &ik,
             format!("value-{i}-{}", "x".repeat((i % 7) as usize * 9)).as_bytes(),
@@ -94,10 +101,7 @@ pub fn table(data: &[u8]) {
     }
     for i in [0u64, 1, 7, 33, 100, 199, 5000] {
         let k = format!("key{i:05}");
-        let ik = LookupKey::new(k.as_bytes(), SequenceNumber::new(1000).unwrap())
-            .internal_key()
-            .as_bytes()
-            .to_vec();
+        let ik = internal_key(k.as_bytes(), 1000);
         let mut it = t.iter();
         it.seek(&ik);
         it.prev();
@@ -226,10 +230,7 @@ pub fn forge_table(f: &Forge) -> Vec<u8> {
             .no_compression()
             .block_restart_interval(1),
     );
-    let key = LookupKey::new(b"zzzzzzzz", SequenceNumber::new(1).unwrap())
-        .internal_key()
-        .as_bytes()
-        .to_vec();
+    let key = internal_key(b"zzzzzzzz", 1);
     let mut enc = [0u8; BlockHandle::MAX_ENCODED_LEN];
     let encoded = BlockHandle::new(ho, hs).encode_to(&mut enc);
     ib.add(&key, encoded);
@@ -253,10 +254,7 @@ pub fn forge_table(f: &Forge) -> Vec<u8> {
 pub fn forged_block_contents_one_entry() -> Vec<u8> {
     use crate::table::block_builder::BlockBuilder;
     let mut b = BlockBuilder::new(Options::default().no_compression());
-    let key = LookupKey::new(b"key00001", SequenceNumber::new(1).unwrap())
-        .internal_key()
-        .as_bytes()
-        .to_vec();
+    let key = internal_key(b"key00001", 1);
     b.add(&key, b"v");
     b.finish().unwrap().to_vec()
 }

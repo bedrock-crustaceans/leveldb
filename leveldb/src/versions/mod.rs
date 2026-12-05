@@ -13,7 +13,7 @@ pub(crate) mod version;
 use crate::options::Options;
 use crate::util::cmp::InternalKeyCmp;
 use crate::util::error::{Error, ErrorKind, Result, err};
-use crate::util::key_types::InternalKeyBuf;
+use crate::util::key_types::{InternalKey, InternalKeyBuf};
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::builder::{Builder, FIRST_MANIFEST, finalize};
 use crate::versions::compaction::{Compaction, compact_range_in, pick_compaction_in};
@@ -25,6 +25,9 @@ use crate::versions::version::Version;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::{Arc, Weak};
 
+/// The versions of a database: the current one, the older ones iterators still hold, and the
+/// sequence number, file number and log bookkeeping the MANIFEST records. An edit is staged into a
+/// MANIFEST record and installed once the host has written that record.
 pub struct Versions {
     opt: Options,
     cmp: InternalKeyCmp,
@@ -40,6 +43,8 @@ pub struct Versions {
     seeks_charged: FxHashMap<FileNum, (FileMetaHandle, usize)>,
 }
 
+/// An edit applied to the current version but not yet installed, with the MANIFEST record that
+/// describes it.
 pub struct Staged {
     version: Version,
     record: Vec<u8>,
@@ -170,9 +175,9 @@ impl Versions {
 
     pub fn compact_range(
         &mut self,
-        level: crate::versions::level::Level,
-        from: Option<crate::util::key_types::InternalKey<'_>>,
-        to: Option<crate::util::key_types::InternalKey<'_>>,
+        level: Level,
+        from: Option<InternalKey<'_>>,
+        to: Option<InternalKey<'_>>,
     ) -> Option<Compaction> {
         compact_range_in(
             &self.opt,
@@ -276,6 +281,7 @@ enum Recorded {
     Value(Option<FileNum>),
 }
 
+/// Rebuilds [`Versions`] by replaying the records of a MANIFEST.
 pub struct Recovery {
     opt: Options,
     builder: Builder,
@@ -301,18 +307,17 @@ impl Recovery {
 
     pub fn feed(&mut self, record: &[u8]) -> Result<()> {
         let edit = VersionEdit::decode_from(record)?;
-        match edit.comparator_name() {
-            Some(name) if name != self.opt.cmp.id() => {
-                return err(
-                    ErrorKind::InvalidArgument,
-                    &format!(
-                        "comparator '{}' from MANIFEST does not match existing comparator '{}'",
-                        name,
-                        self.opt.cmp.id()
-                    ),
-                );
-            }
-            _ => {}
+        if let Some(name) = edit.comparator_name()
+            && name != self.opt.cmp.id()
+        {
+            return err(
+                ErrorKind::InvalidArgument,
+                &format!(
+                    "comparator '{}' from MANIFEST does not match existing comparator '{}'",
+                    name,
+                    self.opt.cmp.id()
+                ),
+            );
         }
         self.builder.apply(&edit, &mut self.compaction_ptrs);
         if let Some(n) = edit.log_number {

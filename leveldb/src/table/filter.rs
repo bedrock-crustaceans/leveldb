@@ -35,10 +35,6 @@ impl BloomPolicy {
     /// Returns a new `BloomPolicy` using `bits_per_key` bits of filter per key.
     #[must_use]
     pub fn new(bits_per_key: u32) -> BloomPolicy {
-        BloomPolicy::new_unwrapped(bits_per_key)
-    }
-
-    fn new_unwrapped(bits_per_key: u32) -> BloomPolicy {
         let k = (bits_per_key.saturating_mul(69) / 100).clamp(1, 30);
         let k = u8::try_from(k).unwrap_or(30);
 
@@ -136,10 +132,8 @@ impl FilterPolicy for BloomPolicy {
     }
 }
 
-/// A filter policy wrapping another policy; extracting the user key from internal keys for all
-/// operations.
-/// A User Key is u8*.
-/// An Internal Key is u8* u8{8} (where the second part encodes a tag and a sequence number).
+/// A filter policy wrapping another policy, which it applies to the user keys of internal keys. An
+/// internal key is a user key followed by 8 bytes that encode a tag and a sequence number.
 #[derive(Clone)]
 pub struct InternalFilterPolicy {
     user: SharedFilterPolicy,

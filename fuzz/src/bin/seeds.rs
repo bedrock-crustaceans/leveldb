@@ -89,7 +89,7 @@ fn main() {
                 _ => {}
             }
         }
-        let flags = if comp == 4 { 0 } else { 0 } | if bloom { 8 } else { 0 };
+        let flags = if bloom { 8 } else { 0 };
         let img = pack(
             flags,
             [manifest.0 as u8, log.0 as u8, table.0 as u8],

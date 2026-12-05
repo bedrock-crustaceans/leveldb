@@ -182,9 +182,8 @@ impl Default for ZipLimits {
 /// It also models what survives a power loss, see [`crash`](MemFiles::crash): a file is durable up
 /// to the length it had at its last [`sync`](Files::sync).
 ///
-/// The names that exist are durable the moment they change. This is a temporary rule: nothing
-/// syncs the directory yet, so a rename, create or remove cannot wait for one. When
-/// `IoRequest::SyncDir` lands, the durable names will change only on a directory sync.
+/// The names that exist are durable the moment they change, so [`sync_dir`](Files::sync_dir) does
+/// nothing.
 #[derive(Clone, Default)]
 pub struct MemFiles {
     shared: Arc<Shared>,
@@ -553,8 +552,8 @@ mod tests {
         let files = MemFiles::new();
         let name = FileId::Log(FileNum::new(3).unwrap());
         let handle = files.create(name).unwrap();
-        files.append(&handle, "hello ".as_bytes().to_vec()).unwrap();
-        files.append(&handle, "world".as_bytes().to_vec()).unwrap();
+        files.append(&handle, b"hello ".to_vec()).unwrap();
+        files.append(&handle, b"world".to_vec()).unwrap();
         assert_eq!(files.read(&handle, 6, 100).unwrap(), &b"world"[..]);
         assert_eq!(files.read(&handle, 3, 5).unwrap(), &b"lo wo"[..]);
         files.rename(name, FileId::Current).unwrap();

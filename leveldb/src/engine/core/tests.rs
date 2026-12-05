@@ -449,7 +449,7 @@ fn test_engine_batches_queued_writes_into_one_append() {
                 if matches!(request, IoRequest::Append(..)) {
                     appends += 1;
                 }
-                let result = driver_execute(&mut driver, request);
+                let result = host_execute(&mut driver, request);
                 engine.handle(Time::ZERO, Input::Completed(id, result));
             }
             Output::Done(_, result) => {
@@ -481,7 +481,7 @@ fn acked_groups(driver: &mut MemHost, engine: &mut Engine) -> Vec<Vec<OpId>> {
         match output {
             Output::Io(id, request, _) => {
                 open_group = false;
-                let result = driver_execute(driver, request);
+                let result = host_execute(driver, request);
                 engine.handle(Time::ZERO, Input::Completed(id, result));
             }
             Output::Done(op, result) => {
@@ -535,7 +535,7 @@ fn test_a_write_group_caps_its_record_count() {
     );
 }
 
-fn driver_execute(driver: &mut MemHost, request: IoRequest) -> IoResult {
+fn host_execute(driver: &mut MemHost, request: IoRequest) -> IoResult {
     driver.execute_for_test(request)
 }
 
@@ -612,7 +612,7 @@ fn test_a_request_after_the_open_waits_behind_the_queued_ones() {
     while let Some(output) = engine.poll() {
         match output {
             Output::Io(id, request, _) => {
-                let result = driver_execute(&mut driver, request);
+                let result = host_execute(&mut driver, request);
                 engine.handle(now, Input::Completed(id, result));
             }
             Output::Continue => {
@@ -731,14 +731,14 @@ fn test_a_duplicate_completion_is_ignored_without_disturbing_the_engine() {
             other => outputs.push(other),
         }
     }
-    assert!(is_written_ok(find_done(&outputs, 1)));
+    assert!(is_written(find_done(&outputs, 1)));
     assert_eq!(
         call(&mut driver, &mut engine, 2, get(b"a")).unwrap(),
         Response::Value(Some(b"1".to_vec()))
     );
 }
 
-fn is_written_ok(result: Option<&Result<Response>>) -> bool {
+fn is_written(result: Option<&Result<Response>>) -> bool {
     matches!(result, Some(Ok(Response::Written)))
 }
 
@@ -851,11 +851,11 @@ fn test_writes_backlogged_while_opening_are_refused_past_the_queue_limit() {
         engine.handle(Time::ZERO, Input::Request(OpId(id), put(b"a", &value)));
     }
     let outputs = driver.run(&mut engine);
-    assert!(is_written_ok(find_done(&outputs, 1)));
+    assert!(is_written(find_done(&outputs, 1)));
     for id in 2..=3 {
         assert!(matches!(find_done(&outputs, id), Some(Err(e)) if e.kind() == ErrorKind::Busy));
     }
-    assert!(is_written_ok(Some(&call(
+    assert!(is_written(Some(&call(
         &mut driver,
         &mut engine,
         4,

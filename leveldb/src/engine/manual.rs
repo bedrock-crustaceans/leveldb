@@ -1,4 +1,4 @@
-use crate::engine::core::{Core, OpId, Outbox, Output, Response};
+use crate::engine::core::{Core, OpId, Outbox, Response};
 use crate::util::error::{Error, ErrorKind};
 use crate::util::key_types::{InternalKeyBuf, UserKey, ValueType};
 use crate::util::types::SequenceNumber;
@@ -28,7 +28,7 @@ impl Core {
         to: Option<Vec<u8>>,
     ) {
         if let Some(e) = self.failed.clone() {
-            ox.out.push_back(Output::Done(op, Err(e)));
+            ox.respond(op, Err(e));
             return;
         }
         self.background.manual_queue.push_back((op, from, to));
@@ -96,9 +96,6 @@ impl Core {
                     Some(next) => manual.level = next,
                     None => break,
                 }
-                if manual.level > manual.last_level {
-                    break;
-                }
             }
             if let Some(compaction) = piece {
                 self.start_compaction(ox, compaction);
@@ -106,7 +103,7 @@ impl Core {
             }
             let op = manual.op;
             self.background.manual = None;
-            ox.out.push_back(Output::Done(op, Ok(Response::Compacted)));
+            ox.respond(op, Ok(Response::Compacted));
         }
     }
 }

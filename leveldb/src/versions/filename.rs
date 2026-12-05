@@ -69,41 +69,39 @@ pub fn parse_file_name<P: AsRef<Path>>(ff: P) -> Result<ParsedName> {
     let Some(f) = ff.as_ref().to_str() else {
         return err(ErrorKind::InvalidArgument, "file name is not valid UTF-8");
     };
-    if f == "CURRENT" {
-        return Ok(ParsedName::Current);
-    } else if f == "LOCK" {
-        return Ok(ParsedName::Lock);
-    } else if f == "LOG" || f == "LOG.old" {
-        return Ok(ParsedName::InfoLog);
-    } else if f.starts_with("MANIFEST-") {
-        if let Some(ix) = f.find('-') {
-            if let Some(num) = parse_file_number(&f[ix + 1..]) {
-                return Ok(ParsedName::Descriptor(num));
-            }
-            return err(
+    match f {
+        "CURRENT" => return Ok(ParsedName::Current),
+        "LOCK" => return Ok(ParsedName::Lock),
+        "LOG" | "LOG.old" => return Ok(ParsedName::InfoLog),
+        _ => {}
+    }
+    if let Some(number) = f.strip_prefix("MANIFEST-") {
+        return match parse_file_number(number) {
+            Some(num) => Ok(ParsedName::Descriptor(num)),
+            None => err(
                 ErrorKind::InvalidArgument,
                 "manifest file number is invalid",
-            );
-        }
-        return err(ErrorKind::InvalidArgument, "manifest file has no dash");
-    } else if let Some(ix) = f.find('.') {
-        if let Some(num) = parse_file_number(&f[0..ix]) {
-            return match &f[ix + 1..] {
-                "log" => Ok(ParsedName::Log(num)),
-                "sst" | "ldb" => Ok(ParsedName::Table(num)),
-                "dbtmp" => Ok(ParsedName::Temp(num)),
-                _ => err(
-                    ErrorKind::InvalidArgument,
-                    "unknown numbered file extension",
-                ),
-            };
-        }
+            ),
+        };
+    }
+    let Some((number, extension)) = f.split_once('.') else {
+        return err(ErrorKind::InvalidArgument, "unknown file type");
+    };
+    let Some(num) = parse_file_number(number) else {
         return err(
             ErrorKind::InvalidArgument,
             "invalid file number for table or temp file",
         );
+    };
+    match extension {
+        "log" => Ok(ParsedName::Log(num)),
+        "sst" | "ldb" => Ok(ParsedName::Table(num)),
+        "dbtmp" => Ok(ParsedName::Temp(num)),
+        _ => err(
+            ErrorKind::InvalidArgument,
+            "unknown numbered file extension",
+        ),
     }
-    err(ErrorKind::InvalidArgument, "unknown file type")
 }
 
 #[cfg(test)]

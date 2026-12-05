@@ -3,7 +3,6 @@ use leveldb_tokio::{Db, Options};
 
 use std::env::args;
 use std::io::{self, Write};
-use std::iter::FromIterator;
 
 async fn get(store: &Db, k: &str) {
     match store.get(k).await.unwrap() {
@@ -46,7 +45,7 @@ async fn compact(store: &Db, from: &str, to: &str) {
 
 #[tokio::main]
 async fn main() {
-    let args = Vec::from_iter(args());
+    let args: Vec<String> = args().collect();
 
     assert!(
         args.len() >= 2,

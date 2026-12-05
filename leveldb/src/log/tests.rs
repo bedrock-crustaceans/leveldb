@@ -341,7 +341,7 @@ fn test_cpp_port_log_fragmentation() {
 }
 
 #[test]
-fn test_cpp_port_log_marginal_trailer() {
+fn test_cpp_port_log_marginal_trailer_with_empty_record() {
     let n = BLOCK_SIZE - 2 * HEADER_SIZE;
     let first = big_string(b"foo", n);
     let mut lw = LogWriter::new();
@@ -356,7 +356,7 @@ fn test_cpp_port_log_marginal_trailer() {
 }
 
 #[test]
-fn test_cpp_port_log_marginal_trailer2() {
+fn test_cpp_port_log_marginal_trailer_without_empty_record() {
     let n = BLOCK_SIZE - 2 * HEADER_SIZE;
     let first = big_string(b"foo", n);
     let mut lw = LogWriter::new();

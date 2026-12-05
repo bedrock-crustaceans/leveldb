@@ -98,6 +98,24 @@ pub(super) fn table_slots(opt: &Options) -> usize {
 }
 
 impl Reads {
+    pub(super) fn new(opt: &Options) -> Reads {
+        let table_slots = table_slots(opt);
+        Reads {
+            tables: Cache::new(table_slots),
+            block_stats: BlockCacheStats::default(),
+            decoding: Arc::new(Table::internal_options(opt.clone())),
+            blocks: Cache::segmented(opt.block_cache_capacity),
+            opening: FxHashMap::default(),
+            reading: FxHashMap::default(),
+            decode_jobs: FxHashMap::default(),
+            gets: FxHashMap::default(),
+            iters: FxHashMap::default(),
+            sizes: FxHashMap::default(),
+            next_iter: 0,
+            next_read: 0,
+        }
+    }
+
     pub(super) fn next_read_id(&mut self) -> ReadId {
         self.next_read += 1;
         ReadId(self.next_read)
@@ -166,24 +184,6 @@ impl Reads {
                 len: request.len,
             },
         );
-    }
-
-    pub(super) fn new(opt: &Options) -> Reads {
-        let table_slots = table_slots(opt);
-        Reads {
-            tables: Cache::new(table_slots),
-            block_stats: BlockCacheStats::default(),
-            decoding: Arc::new(Table::internal_options(opt.clone())),
-            blocks: Cache::segmented(opt.block_cache_capacity),
-            opening: FxHashMap::default(),
-            reading: FxHashMap::default(),
-            decode_jobs: FxHashMap::default(),
-            gets: FxHashMap::default(),
-            iters: FxHashMap::default(),
-            sizes: FxHashMap::default(),
-            next_iter: 0,
-            next_read: 0,
-        }
     }
 }
 
@@ -417,8 +417,7 @@ impl Core {
             let block = Table::decode_block_with(&self.reads.decoding, request, bytes, verify);
             return self.block_decoded(ox, key, reading, block);
         }
-        let id = WorkId(ox.next_work);
-        ox.next_work += 1;
+        let id = ox.next_work_id();
         let job = Job::decode(self.reads.decoding.clone(), request, bytes, verify);
         ox.out.push_back(Output::Work(id, job));
         reading.work = Some(id);

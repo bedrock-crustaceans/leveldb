@@ -19,7 +19,7 @@ use crate::versions::Versions;
 use crate::versions::level::{Level, PerLevel};
 
 use rustc_hash::FxHashSet;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 pub use crate::engine::protocol::{
     Input, IterId, IterStep, MAX_STEP_ENTRIES, OpId, Output, Request, Response,
@@ -99,7 +99,7 @@ pub(super) struct Background {
     pub(super) compaction: Option<Compact>,
     pub(super) manual: Option<Manual>,
     pub(super) manual_queue: VecDeque<ManualRequest>,
-    pub(super) obsolete: std::collections::BTreeSet<FileNum>,
+    pub(super) obsolete: BTreeSet<FileNum>,
     pub(super) removing: usize,
 }
 
@@ -134,9 +134,7 @@ impl Core {
     pub(super) fn slowed(&self) -> bool {
         self.versions.current().files[Level::ZERO].len() >= self.opt.l0_slowdown_writes_trigger
     }
-}
 
-impl Core {
     pub(super) fn completed(&mut self, ox: &mut Outbox, waiting: Waiting, result: IoResult) {
         match waiting {
             Waiting::Write => self.write_progress(ox, result),
@@ -203,7 +201,7 @@ impl Core {
             Some(snapshot) => match self.snapshots.check_live(snapshot) {
                 Ok(()) => snapshot.sequence(),
                 Err(e) => {
-                    ox.out.push_back(Output::Done(op, Err(e)));
+                    ox.respond(op, Err(e));
                     return;
                 }
             },
@@ -231,12 +229,12 @@ impl Core {
             LookupResult::Value(value) => Ok(Response::Value(Some(value))),
             LookupResult::Deleted | LookupResult::NotFound => Ok(Response::Value(None)),
         };
-        ox.out.push_back(Output::Done(op, result));
+        ox.respond(op, result);
     }
 
     pub(super) fn serve(&mut self, ox: &mut Outbox, op: OpId, request: Request) {
         if self.closing.is_some() {
-            ox.out.push_back(Output::Done(op, Err(closed_status())));
+            ox.respond(op, Err(closed_status()));
             return;
         }
         let waits = match &request {
@@ -250,7 +248,7 @@ impl Core {
             waits || matches!(request, Request::Get { .. } | Request::ApproximateSizes(_));
         if cancellable && (self.parked.contains(op) || self.reads.is_live(op)) {
             let in_use = Error::new(ErrorKind::InvalidArgument, "the op id is in use");
-            ox.out.push_back(Output::Done(op, Err(in_use)));
+            ox.respond(op, Err(in_use));
             return;
         }
         if waits && self.write.accepted_writes > self.write.applied_writes {
@@ -271,8 +269,7 @@ impl Core {
             }
             let queued = iter.queued.into_iter().map(|(op, _)| op);
             for step_op in iter.in_flight.into_iter().chain(queued) {
-                ox.out
-                    .push_back(Output::Done(step_op, Err(step_error.clone())));
+                ox.respond(step_op, Err(step_error.clone()));
             }
         }
     }
@@ -326,12 +323,11 @@ impl Core {
             Request::GetSnapshot { .. } => {
                 if self.snapshots.len() >= self.opt.max_snapshots {
                     let busy = Error::new(ErrorKind::Busy, "too many snapshots are live");
-                    ox.out.push_back(Output::Done(op, Err(busy)));
+                    ox.respond(op, Err(busy));
                     return;
                 }
                 let snapshot = self.snapshots.new_snapshot(self.versions.last_sequence());
-                ox.out
-                    .push_back(Output::Done(op, Ok(Response::Snapshot(snapshot))));
+                ox.respond(op, Ok(Response::Snapshot(snapshot)));
             }
             Request::NewIterator {
                 snapshot,
@@ -343,12 +339,12 @@ impl Core {
             }
             Request::Flush => {
                 if let Some(e) = self.failed.clone() {
-                    ox.out.push_back(Output::Done(op, Err(e)));
+                    ox.respond(op, Err(e));
                     return;
                 }
                 let target = self.flush_target();
                 if self.flush.flushed >= target {
-                    ox.out.push_back(Output::Done(op, Ok(Response::Flushed)));
+                    ox.respond(op, Ok(Response::Flushed));
                 } else {
                     self.flush.flush_waiters.push((op, target));
                     self.maybe_freeze(ox);
@@ -358,7 +354,7 @@ impl Core {
             Request::ApproximateSizes(ranges) => self.begin_sizes(ox, op, ranges),
             Request::WaitIdle => {
                 if let Some(e) = self.failed.clone() {
-                    ox.out.push_back(Output::Done(op, Err(e)));
+                    ox.respond(op, Err(e));
                     return;
                 }
                 self.idle_waiters.push(op);
@@ -367,38 +363,37 @@ impl Core {
             }
             Request::Property(name) => {
                 let value = self.property(&name);
-                ox.out
-                    .push_back(Output::Done(op, Ok(Response::Property(value))));
+                ox.respond(op, Ok(Response::Property(value)));
             }
             Request::Close { flush } => self.begin_close(ox, op, flush),
             Request::CloseIterator(id) => {
                 let closed = Error::new(ErrorKind::InvalidArgument, "iterator closed");
                 self.remove_iterator(ox, id, &closed);
-                ox.out.push_back(Output::Done(op, Ok(Response::Closed)));
+                ox.respond(op, Ok(Response::Closed));
             }
             Request::ReleaseSnapshot(snapshot) => {
                 self.snapshots.release(snapshot);
-                ox.out.push_back(Output::Done(op, Ok(Response::Released)));
+                ox.respond(op, Ok(Response::Released));
             }
             Request::Cancel(target) => {
                 self.cancel(ox, target);
-                ox.out.push_back(Output::Done(op, Ok(Response::Cancelled)));
+                ox.respond(op, Ok(Response::Cancelled));
             }
             Request::Write { batch, sync } => {
                 if let Some(e) = &self.failed {
                     let e = e.clone();
-                    ox.out.push_back(Output::Done(op, Err(e)));
+                    ox.respond(op, Err(e));
                     return;
                 }
                 if batch.count() == u32::MAX {
                     let e =
                         Error::new(ErrorKind::InvalidArgument, "the batch has too many entries");
-                    ox.out.push_back(Output::Done(op, Err(e)));
+                    ox.respond(op, Err(e));
                     return;
                 }
                 if self.write_queue_full() {
                     let busy = Error::new(ErrorKind::Busy, "too many writes are queued");
-                    ox.out.push_back(Output::Done(op, Err(busy)));
+                    ox.respond(op, Err(busy));
                     return;
                 }
                 self.write.queued_bytes += batch.approximate_size();
@@ -422,7 +417,7 @@ impl Core {
             return;
         }
         for op in std::mem::take(&mut self.idle_waiters) {
-            ox.out.push_back(Output::Done(op, Ok(Response::Idle)));
+            ox.respond(op, Ok(Response::Idle));
         }
     }
 
@@ -451,7 +446,7 @@ impl Core {
         }
         ops.extend(self.background.manual_queue.drain(..).map(|(op, ..)| op));
         for op in ops {
-            ox.out.push_back(Output::Done(op, Err(e.clone())));
+            ox.respond(op, Err(e.clone()));
         }
     }
 }
@@ -497,7 +492,7 @@ pub(super) struct Outbox {
     pub(super) clock: Time,
     pub(super) out: VecDeque<Output>,
     next_io: u64,
-    pub(super) next_work: u64,
+    next_work: u64,
     pub(super) gate: IoGate<Waiting>,
     conts: VecDeque<Cont>,
     continuing: bool,
@@ -527,6 +522,12 @@ impl Outbox {
 
     pub(super) fn respond(&mut self, op: OpId, result: Result<Response>) {
         self.out.push_back(Output::Done(op, result));
+    }
+
+    pub(super) fn next_work_id(&mut self) -> WorkId {
+        let id = WorkId(self.next_work);
+        self.next_work += 1;
+        id
     }
 
     pub(super) fn issue(&mut self, waiting: Waiting, request: IoRequest) {
@@ -633,12 +634,10 @@ impl Engine {
                 self.request_while_opening(op, request);
             }
             (Input::Request(op, _), State::Failed(e)) => {
-                self.ox.out.push_back(Output::Done(op, Err(e.clone())));
+                self.ox.respond(op, Err(e.clone()));
             }
             (Input::Request(op, _), State::Closed) => {
-                self.ox
-                    .out
-                    .push_back(Output::Done(op, Err(closed_status())));
+                self.ox.respond(op, Err(closed_status()));
             }
             (Input::Request(op, request), State::Ready(_)) if !self.backlog.is_empty() => {
                 self.queue_backlog(op, request);
@@ -708,7 +707,7 @@ impl Engine {
             (Err(e), _) | (Ok(_), Some(e)) => Err(e),
             (Ok(_), None) => Ok(Response::Closed),
         };
-        self.ox.out.push_back(Output::Done(op, response));
+        self.ox.respond(op, response);
     }
 
     /// The instant at which the engine wants to be sent [`Input::Tick`], if it does. A host
@@ -739,14 +738,14 @@ impl Engine {
     #[cfg(test)]
     pub fn has_snapshots(&mut self) -> bool {
         match &mut self.state {
-            State::Ready(core) => !core.snapshots.empty(),
+            State::Ready(core) => !core.snapshots.is_empty(),
             _ => false,
         }
     }
 
+    /// The write buffers reused so far and the number waiting in the pool.
     #[cfg(test)]
     #[must_use]
-    #[allow(missing_docs)]
     pub fn pooled_buffers(&self) -> (u64, usize) {
         match &self.state {
             State::Ready(core) => (core.write.buffers.reused(), core.write.buffers.pooled()),
@@ -787,7 +786,7 @@ impl Engine {
     /// The numbers of the table files in the current version.
     #[cfg(test)]
     #[must_use]
-    pub fn version_files(&self) -> std::collections::BTreeSet<FileNum> {
+    pub fn version_files(&self) -> BTreeSet<FileNum> {
         match &self.state {
             State::Ready(core) => core
                 .versions
@@ -796,7 +795,7 @@ impl Engine {
                 .iter()
                 .flat_map(|level| level.iter().map(|f| f.num))
                 .collect(),
-            _ => std::collections::BTreeSet::new(),
+            _ => BTreeSet::new(),
         }
     }
 

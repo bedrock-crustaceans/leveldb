@@ -26,11 +26,12 @@ pub enum Offload {
     #[default]
     Frame,
     /// Flushes and compactions run as tasks on the [`AsyncComputeTaskPool`], each yielding after
-    /// every slice, lent with [`LevelDb::lend_job`]. Syncs, opens, listings, disk reads and table writes run as
-    /// tasks on the [`IoTaskPool`], lent with [`LevelDb::lend_io`]; each blocks its pool thread
-    /// for one file operation. The frame keeps log and MANIFEST appends, closes and block decodes. A disk read
-    /// then answers a frame or two later than in [`Frame`](Offload::Frame). Falls back to
-    /// [`Frame`](Offload::Frame) while either pool is not initialized.
+    /// every slice, lent with [`LevelDb::lend_job`]. Syncs, opens, listings, disk reads and table
+    /// writes run as tasks on the [`IoTaskPool`], lent with [`LevelDb::lend_io`]; each blocks its
+    /// pool thread for one file operation. The frame keeps log and MANIFEST appends, closes and
+    /// block decodes. A disk read then answers a frame or two later than in
+    /// [`Frame`](Offload::Frame). Falls back to [`Frame`](Offload::Frame) while either pool is not
+    /// initialized.
     TaskPools,
 }
 

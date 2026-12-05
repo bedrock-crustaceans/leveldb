@@ -3,7 +3,7 @@ use std::num::NonZeroU8;
 
 pub(crate) const NO_COMPRESSION: u8 = 0;
 
-/// Custom compression method
+/// A compression method for table blocks. A custom one:
 ///
 /// ```
 /// # use std::num::NonZeroU8;
@@ -101,9 +101,7 @@ impl std::fmt::Debug for Scratch {
 /// in bytes, a compressed block may decompress to.
 pub const DEFAULT_MAX_BLOCK_SIZE: usize = 128 * 1024 * 1024;
 
-/// A compressor that compress data with Google's Snappy
-///
-/// Its id is `1`, as in LevelDB.
+/// A compressor that compresses data with Google's Snappy. Its id is `1`, as in LevelDB.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SnappyCompressor;
 
@@ -135,12 +133,7 @@ impl Compressor for SnappyCompressor {
         }
         snap::raw::Decoder::new()
             .decompress_vec(block)
-            .map_err(|e| {
-                crate::Error::new(
-                    crate::ErrorKind::Corruption,
-                    &format!("corrupted compressed block contents: {e}"),
-                )
-            })
+            .map_err(|e| corrupt(&e.to_string()))
     }
 }
 

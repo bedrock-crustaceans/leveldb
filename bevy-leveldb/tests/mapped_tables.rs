@@ -6,7 +6,7 @@ use bevy_leveldb::{LevelDb, Property, StdFiles};
 use support::{TempDir, get, open_ready, put, small_options, wait};
 
 #[test]
-fn a_database_on_mapped_tables_compacts_removes_and_reopens() {
+fn test_a_database_on_mapped_tables_compacts_removes_and_reopens() {
     let dir = TempDir::new("mapped");
     for round in 0..2_u8 {
         let files = unsafe { StdFiles::new_mapped(dir.path()) };

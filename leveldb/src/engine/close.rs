@@ -1,4 +1,4 @@
-use crate::engine::core::{Core, OpId, Outbox, Output, Request, Waiting};
+use crate::engine::core::{Core, OpId, Outbox, Request, Response, Waiting};
 use crate::engine::flush::Flush;
 use crate::engine::io::IoRequest;
 use crate::util::error::{Error, ErrorKind};
@@ -32,9 +32,7 @@ impl Core {
         self.closing
             .is_some_and(|closing| !closing.flush || self.failed.is_some())
     }
-}
 
-impl Core {
     pub(super) fn begin_close(&mut self, ox: &mut Outbox, op: OpId, flush: bool) {
         self.closing = Some(Closing {
             op,
@@ -58,7 +56,7 @@ impl Core {
             ops.extend(self.flush.flush_waiters.drain(..).map(|(op, _)| op));
         }
         for op in ops {
-            ox.out.push_back(Output::Done(op, Err(closed_status())));
+            ox.respond(op, Err(closed_status()));
         }
         if !flush {
             self.abandon_flush_job(ox);
@@ -88,7 +86,7 @@ impl Core {
                     .sum(),
             );
             for (op, ..) in self.write.queue.drain(..) {
-                ox.out.push_back(Output::Done(op, Err(closed_status())));
+                ox.respond(op, Err(closed_status()));
             }
         }
         let Some(closing) = self.closing.as_mut() else {
@@ -122,9 +120,9 @@ impl Core {
         for (waiter, _) in self.flush.flush_waiters.drain(..) {
             let flushed = match &self.failed {
                 Some(e) => Err(e.clone()),
-                None => Ok(crate::engine::core::Response::Flushed),
+                None => Ok(Response::Flushed),
             };
-            ox.out.push_back(Output::Done(waiter, flushed));
+            ox.respond(waiter, flushed);
         }
         ox.close_open_handles();
         ox.issue(Waiting::Close(op), IoRequest::Unlock);

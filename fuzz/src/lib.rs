@@ -1,7 +1,6 @@
 use leveldb::cursor::{Bounds, IterReply, Scan, ScanInput, Scanned};
 use leveldb::engine::{
-    Bytes,
-    Engine, FileId, FromResponse, Input, IoDone, IoRequest, IoResult, IterId, OpId, Output,
+    Bytes, Engine, FileId, FromResponse, Input, IoDone, IoRequest, IoResult, IterId, OpId, Output,
     Request, Response, Time,
 };
 use leveldb::{
@@ -162,8 +161,7 @@ impl Host {
                     Output::Abandon(_) => {}
                     Output::Continue => cont = true,
                     Output::Work(id, job) => {
-                        self.engine
-                            .handle(clock(), Input::Work(id, job.run()));
+                        self.engine.handle(clock(), Input::Work(id, job.run()));
                     }
                 }
             }
@@ -175,8 +173,7 @@ impl Host {
             }
             for (id, request) in batch {
                 let result = self.mem.execute(request);
-                self.engine
-                    .handle(clock(), Input::Completed(id, result));
+                self.engine.handle(clock(), Input::Completed(id, result));
             }
         }
     }
@@ -184,8 +181,7 @@ impl Host {
     pub fn call(&mut self, request: Request) -> Option<Result<Response>> {
         let op = OpId(self.next_op);
         self.next_op += 1;
-        self.engine
-            .handle(clock(), Input::Request(op, request));
+        self.engine.handle(clock(), Input::Request(op, request));
         self.pump();
         self.answers.remove(&op)
     }

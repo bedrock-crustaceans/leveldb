@@ -52,6 +52,16 @@ enum Mode {
     },
 }
 
+impl Mode {
+    fn backward(key: UserKeyBuf, val: Vec<u8>) -> Mode {
+        Mode::Backward {
+            key,
+            val,
+            value_type: ValueType::TypeDeletion,
+        }
+    }
+}
+
 enum Move {
     Advance,
     Prev,
@@ -386,15 +396,7 @@ impl EngineIter {
             return self.start(mode, Some(Move::Seek(target)), mem);
         }
         let key = mem::take(&mut self.skip);
-        self.start(
-            Mode::Backward {
-                key,
-                val: Vec::new(),
-                value_type: ValueType::TypeDeletion,
-            },
-            Some(Move::Last),
-            mem,
-        )
+        self.start(Mode::backward(key, Vec::new()), Some(Move::Last), mem)
     }
 
     pub(super) fn poll_next(&mut self, mem: &Memtables) -> Poll {
@@ -438,15 +440,7 @@ impl EngineIter {
                 key.assign(InternalKey::from_bytes(current).user_key());
                 self.start(Mode::BeforeKey { key }, Some(Move::Prev), mem)
             }
-            State::Reverse { key, val } => self.start(
-                Mode::Backward {
-                    key,
-                    val,
-                    value_type: ValueType::TypeDeletion,
-                },
-                None,
-                mem,
-            ),
+            State::Reverse { key, val } => self.start(Mode::backward(key, val), None, mem),
             state => {
                 self.state = state;
                 Ok(())
@@ -491,21 +485,13 @@ impl EngineIter {
                         self.mode = Mode::BeforeKey { key };
                         self.do_move(Move::Prev, mem)?;
                     } else {
-                        self.mode = Mode::Backward {
-                            key: mem::take(&mut self.skip),
-                            val: Vec::new(),
-                            value_type: ValueType::TypeDeletion,
-                        };
+                        self.mode = Mode::backward(mem::take(&mut self.skip), Vec::new());
                         self.do_move(Move::Last, mem)?;
                     }
                 }
                 Mode::PastUpper { mut key } => {
                     let Some(current) = self.iter.key() else {
-                        self.mode = Mode::Backward {
-                            key: mem::take(&mut self.skip),
-                            val: Vec::new(),
-                            value_type: ValueType::TypeDeletion,
-                        };
+                        self.mode = Mode::backward(mem::take(&mut self.skip), Vec::new());
                         self.do_move(Move::Last, mem)?;
                         continue;
                     };
@@ -527,11 +513,7 @@ impl EngineIter {
                     };
                     let prev = InternalKey::from_bytes(prev).user_key();
                     if self.cmp.cmp(prev.as_bytes(), key.as_key().as_bytes()) == Ordering::Less {
-                        self.mode = Mode::Backward {
-                            key,
-                            val: Vec::new(),
-                            value_type: ValueType::TypeDeletion,
-                        };
+                        self.mode = Mode::backward(key, Vec::new());
                     } else {
                         self.mode = Mode::BeforeKey { key };
                         self.do_move(Move::Prev, mem)?;

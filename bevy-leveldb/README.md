@@ -8,7 +8,7 @@ The core owns all database logic and performs no IO. This crate owns the IO, lik
 
 It starts no thread. Every file operation runs on the thread that calls `drive`, so the caller decides where IO happens, unless it lends the slow work out:
 
-- `lend_job()` hands out a flush or compaction as a `JobRunner`, whose `step()` does one bounded slice (at most 64 entries or 256 KiB).
+- `lend_job()` hands out a flush or compaction as a `JobRunner`, whose `step()` does one bounded slice (at most 64 entries or 64 KiB).
 - `lend_io()` hands out a sync, open, listing, disk read or table write as an `IoRunner`, whose `run()` carries it out.
 - `set_lending(true)` makes `drive` leave that work for the two calls above; results come back the next time it is driven.
 - `set_lend_decodes(true)`, with lending on, lends block decodes too, ahead of flushes and compactions, for pool threads that answer sooner than the next `drive` would.

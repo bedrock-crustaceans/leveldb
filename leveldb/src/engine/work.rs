@@ -412,8 +412,8 @@ impl Job {
 
     /// Does one bounded unit of work, at most 64 entries or 64 KiB of keys and values, and
     /// returns [`JobStep::More`] if the job is not done, or [`JobStep::Wait`] if it needs data
-    /// first. It never reads the clock; a host that
-    /// wants a time budget loops over it with its own.
+    /// first. It never reads the clock; a host that wants a time budget loops over it with its
+    /// own.
     ///
     /// Do not step a job again after it returned [`JobStep::Done`]. A spent job answers with
     /// [`JobStep::Done`] again, carrying an `InvalidArgument` failure of its own kind, and
@@ -446,13 +446,12 @@ impl Job {
                 Error::new(ErrorKind::InvalidArgument, "the job already finished"),
             ))),
         }));
-        let stepped = match stepped {
-            Ok(stepped) => stepped,
-            Err(_) => Some(Stepped::Done(Product::failed(
+        let stepped = stepped.unwrap_or_else(|_| {
+            Some(Stepped::Done(Product::failed(
                 kind,
                 Error::new(ErrorKind::Internal, "the job panicked"),
-            ))),
-        };
+            )))
+        });
         match stepped {
             None => JobStep::More,
             Some(Stepped::Output(file)) => JobStep::Output(TableOutput { file }),
@@ -740,7 +739,7 @@ impl FlushPartJob {
             if self
                 .until
                 .as_deref()
-                .is_some_and(|until| self.cmp.cmp(key, until) == std::cmp::Ordering::Greater)
+                .is_some_and(|until| self.cmp.cmp(key, until) == Ordering::Greater)
             {
                 break;
             }
@@ -1296,7 +1295,6 @@ impl CompactJob {
                 return Ok(Merge::Finished);
             }
             let compaction = &*self.compaction;
-
             if self.passing.is_none()
                 && let Some(start) = self.input.clear_block_start()
             {
@@ -1306,7 +1304,6 @@ impl CompactJob {
                     self.passing = Some(Passing { block, left });
                 }
             }
-
             if self.cursor.should_stop_before(compaction, key) {
                 self.out.finish()?;
             }

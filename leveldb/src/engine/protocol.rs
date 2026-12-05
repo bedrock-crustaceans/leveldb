@@ -3,7 +3,7 @@ use crate::cursor::{Bounds, Page};
 use crate::engine::Engine;
 use crate::engine::io::{IoClass, IoId, IoRequest, IoResult};
 use crate::engine::snapshot::Snapshot;
-use crate::engine::work::{JobReport, WorkId};
+use crate::engine::work::{Job, JobReport, WorkId};
 use crate::engine::write_batch::WriteBatch;
 use crate::options::ReadOptions;
 use crate::util::error::Result;
@@ -11,9 +11,10 @@ use crate::util::error::Result;
 /// Identifies a [`Request`] so its [`Output::Done`] can be matched to it. The caller picks the
 /// ids and should keep them unique until each is answered. A [`Request::Get`],
 /// [`Request::ApproximateSizes`], or a request that waits for pending writes, whose id is still in
-/// use by one of those is answered at once with [`ErrorKind::InvalidArgument`](crate::ErrorKind::InvalidArgument), so a
-/// [`Request::Cancel`] never reaches the wrong operation. Other duplicates are echoed back as they
-/// are. An id is free again once its operation has been answered, cancellation included.
+/// use by one of those is answered at once with
+/// [`ErrorKind::InvalidArgument`](crate::ErrorKind::InvalidArgument), so a [`Request::Cancel`]
+/// never reaches the wrong operation. Other duplicates are echoed back as they are. An id is free
+/// again once its operation has been answered, cancellation included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OpId(pub u64);
 
@@ -101,8 +102,9 @@ pub enum Request {
     /// With bounds the iterator only ever yields keys within them, compared with the database's
     /// comparator: seeks and movements are clamped to them, and it stops at the first key outside
     /// instead of reading on, so tables that hold only keys beyond a bound are not opened. Bounds
-    /// with a prefix fail with [`ErrorKind::InvalidArgument`](crate::ErrorKind::InvalidArgument) unless the comparator says where the
-    /// keys of a prefix end, see [`Cmp::prefix_upper`](crate::Cmp::prefix_upper).
+    /// with a prefix fail with [`ErrorKind::InvalidArgument`](crate::ErrorKind::InvalidArgument)
+    /// unless the comparator says where the keys of a prefix end, see
+    /// [`Cmp::prefix_upper`](crate::Cmp::prefix_upper).
     NewIterator {
         /// The snapshot to iterate as of, or `None` for the latest data.
         snapshot: Option<Snapshot>,
@@ -113,10 +115,11 @@ pub enum Request {
     },
     /// Moves an iterator, answered with [`Response::Entry`] or [`Response::Entries`]. Steps sent
     /// while one is in flight wait for it and run in the order they were sent; more than 64
-    /// waiting steps fail with [`ErrorKind::Busy`](crate::ErrorKind::Busy). Fails if the iterator does not exist. A step
-    /// cannot be cancelled: a host that gives up on one lets it finish and discards the answer,
-    /// and the iterator is where that step left it. Once a step fails, the iterator is stopped:
-    /// every later step, seeks included, fails with the same error. Close it and open a new one.
+    /// waiting steps fail with [`ErrorKind::Busy`](crate::ErrorKind::Busy). Fails if the iterator
+    /// does not exist. A step cannot be cancelled: a host that gives up on one lets it finish and
+    /// discards the answer, and the iterator is where that step left it. Once a step fails, the
+    /// iterator is stopped: every later step, seeks included, fails with the same error. Close it
+    /// and open a new one.
     Iter {
         /// The iterator to move.
         id: IterId,
@@ -133,29 +136,31 @@ pub enum Request {
     /// Cancels a read, answered with [`Response::Cancelled`] whether or not there was anything to
     /// cancel. A request that is waiting for pending writes, or a [`Request::Get`] or
     /// [`Request::ApproximateSizes`] whose storage reads are in flight, is answered at once with
-    /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled) and never answered again, even when the storage reads finish. An
-    /// operation that was already answered, and any other kind of request, iterator steps
-    /// included, is left alone.
+    /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled) and never answered again, even when
+    /// the storage reads finish. An operation that was already answered, and any other kind of
+    /// request, iterator steps included, is left alone.
     Cancel(OpId),
     /// Closes the database, answered with [`Response::Closed`] once the database lock is
     /// released.
     ///
-    /// The engine stops accepting requests, which fail with [`ErrorKind::Closed`](crate::ErrorKind::Closed). Writes it
-    /// already accepted, in flight or queued, complete normally without the slowdown delay; only
-    /// a queued write stalled on a full level 0 (or, without `flush`, on a full memtable) fails
-    /// with [`ErrorKind::Closed`](crate::ErrorKind::Closed) together with the writes behind it, since a close does not
-    /// wait for a compaction. Waiting [`Request::WaitIdle`], manual compactions and iterator
-    /// steps fail with [`ErrorKind::Closed`](crate::ErrorKind::Closed), and so do [`Request::Flush`] requests unless
-    /// `flush` is set. With
-    /// `flush` the memtable is first written to a table and committed, and the answer is that
-    /// flush's error if it fails. The engine then waits for the storage requests in flight,
-    /// ignores the result of a running job, and only then releases the lock. Nothing is
-    /// requested from the caller after the lock is released. Closing a database that is still
-    /// opening stops the open at its next completion: requests queued behind the open fail with
-    /// [`ErrorKind::Closed`](crate::ErrorKind::Closed), [`Output::Ready`] reports the same error, a running recovery job is
-    /// abandoned, the lock is released if it was taken, and what the open had not yet logged stays
-    /// in the log files for the next open. Writes queued during an open are refused with
-    /// [`ErrorKind::Busy`](crate::ErrorKind::Busy) past [`Options::max_queued_write_bytes`](crate::Options::max_queued_write_bytes).
+    /// The engine stops accepting requests, which fail with
+    /// [`ErrorKind::Closed`](crate::ErrorKind::Closed). Writes it already accepted, in flight or
+    /// queued, complete normally without the slowdown delay; only a queued write stalled on a
+    /// full level 0 (or, without `flush`, on a full memtable) fails with
+    /// [`ErrorKind::Closed`](crate::ErrorKind::Closed) together with the writes behind it, since a
+    /// close does not wait for a compaction. Waiting [`Request::WaitIdle`], manual compactions and
+    /// iterator steps fail with [`ErrorKind::Closed`](crate::ErrorKind::Closed), and so do
+    /// [`Request::Flush`] requests unless `flush` is set. With `flush` the memtable is first
+    /// written to a table and committed, and the answer is that flush's error if it fails. The
+    /// engine then waits for the storage requests in flight, ignores the result of a running job,
+    /// and only then releases the lock. Nothing is requested from the caller after the lock is
+    /// released. Closing a database that is still opening stops the open at its next completion:
+    /// requests queued behind the open fail with
+    /// [`ErrorKind::Closed`](crate::ErrorKind::Closed), [`Output::Ready`] reports the same error,
+    /// a running recovery job is abandoned, the lock is released if it was taken, and what the
+    /// open had not yet logged stays in the log files for the next open. Writes queued during an
+    /// open are refused with [`ErrorKind::Busy`](crate::ErrorKind::Busy) past
+    /// [`Options::max_queued_write_bytes`](crate::Options::max_queued_write_bytes).
     Close {
         /// Whether to write the memtable to a table before closing. Without it the log keeps the
         /// unflushed writes recoverable.
@@ -283,7 +288,7 @@ pub enum Output {
     /// [`JobReport::Wait`](crate::engine::JobReport::Wait) because it needs data comes back here
     /// under the same id. The database makes no progress on the flush or compaction that waits
     /// for it until then, unless an [`Output::Abandon`] cancels it.
-    Work(WorkId, crate::engine::Job),
+    Work(WorkId, Job),
     /// The engine no longer wants the result of the job it handed out under this id: the database
     /// closed without flushing, failed, or dropped a compaction. Stop stepping it and drop it,
     /// and drop what you queued of it. It may name a job you no longer hold, which is ignored. A

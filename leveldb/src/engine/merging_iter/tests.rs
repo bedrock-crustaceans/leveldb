@@ -74,7 +74,6 @@ fn test_merging_forward_backward() {
     let first = miter.next();
     let second = miter.next();
     let third = miter.next();
-    eprintln!("{first:?} {second:?} {third:?}");
 
     assert_ne!(first, third);
     assert!(miter.prev());

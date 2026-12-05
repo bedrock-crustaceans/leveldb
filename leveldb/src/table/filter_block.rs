@@ -126,6 +126,7 @@ impl FilterBlockBuilder {
     }
 }
 
+/// Reads a filter block. A block that cannot be parsed has no filters, so every key may match.
 #[derive(Clone)]
 pub struct FilterBlockReader {
     policy: SharedFilterPolicy,
@@ -143,51 +144,24 @@ impl FilterBlockReader {
     }
 
     pub fn new(pol: SharedFilterPolicy, data: BlockContents) -> FilterBlockReader {
-        let n = data.len();
-
-        if n < 5 {
-            return FilterBlockReader {
-                policy: pol,
-                block: data,
-                offsets_offset: 0,
-                num: 0,
-                filter_base_lg2: 0,
-            };
-        }
-
-        let parsed = data.split_last().and_then(|(&fbase, rest)| {
-            let word = rest.get(rest.len().checked_sub(4)?..)?;
-            Some((fbase, u32::decode_fixed(word)? as usize))
-        });
-        let Some((fbase, last_word)) = parsed else {
-            return FilterBlockReader {
-                policy: pol,
-                block: data,
-                offsets_offset: 0,
-                num: 0,
-                filter_base_lg2: 0,
-            };
-        };
-
-        if last_word > n - 5 || u32::from(fbase) >= u64::BITS {
-            return FilterBlockReader {
-                policy: pol,
-                block: data,
-                offsets_offset: 0,
-                num: 0,
-                filter_base_lg2: 0,
-            };
-        }
-
-        let num = (n - 5 - last_word) / 4;
-
+        let (filter_base_lg2, offsets_offset, num) = Self::parse_trailer(&data).unwrap_or_default();
         FilterBlockReader {
             policy: pol,
             block: data,
-            filter_base_lg2: fbase,
-            offsets_offset: last_word,
+            offsets_offset,
             num,
+            filter_base_lg2,
         }
+    }
+
+    fn parse_trailer(data: &[u8]) -> Option<(u8, usize, usize)> {
+        let filters_len = data.len().checked_sub(5)?;
+        let (&base_lg2, rest) = data.split_last()?;
+        let offsets_offset = u32::decode_fixed(rest.get(filters_len..)?)? as usize;
+        if offsets_offset > filters_len || u32::from(base_lg2) >= u64::BITS {
+            return None;
+        }
+        Some((base_lg2, offsets_offset, (filters_len - offsets_offset) / 4))
     }
 
     /// Returns number of filters

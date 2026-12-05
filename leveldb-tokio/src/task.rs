@@ -203,7 +203,7 @@ impl<F: Files> Task<F> {
 
     fn route(&mut self, op: OpId, result: Result<Response>) {
         if let Some(bytes) = self.write_ops.remove(&op) {
-            self.write_bytes -= bytes;
+            self.write_bytes = self.write_bytes.saturating_sub(bytes);
             self.admit_held();
         }
         let release = match self.ops.route(op, result) {
@@ -270,7 +270,7 @@ impl<F: Files> Task<F> {
             self.cancellable.insert(tag, op);
         }
         if let Some(bytes) = write_bytes {
-            self.write_bytes += bytes;
+            self.write_bytes = self.write_bytes.saturating_add(bytes);
             self.write_ops.insert(op, bytes);
         }
         self.handle(Input::Request(op, request));

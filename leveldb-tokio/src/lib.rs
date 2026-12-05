@@ -5,9 +5,9 @@
 //! waits for commands, for the completion of the file operations the engine asks for, for the
 //! reports of its flush and compaction jobs and for the engine's deadline. The file operations run
 //! through a [`Files`](files::Files) implementation: log and MANIFEST appends, closes and unlocks
-//! inline in the task, everything else on long-lived io threads the database owns. The jobs, which build and
-//! compress tables, run in slices on tokio's blocking pool, so the database task keeps answering
-//! requests while a compaction runs. While earlier writes not yet answered hold more than
+//! inline in the task, everything else on long-lived io threads the database owns. The jobs, which
+//! build and compress tables, run in slices on tokio's blocking pool, so the database task keeps
+//! answering requests while a compaction runs. While earlier writes not yet answered hold more than
 //! [`Options::max_queued_write_bytes`], the task keeps every later request in call order and
 //! hands them to the engine as those are answered, so a write never fails with `Busy` and no
 //! request reaches the engine ahead of one called before it. A write that fills the

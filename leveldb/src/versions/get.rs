@@ -11,6 +11,7 @@ use crate::versions::version::{GetStats, LookupCursor, Version};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+/// What a lookup does next.
 pub enum GetStep {
     Done(Option<Vec<u8>>, GetStats),
     Need(Need),
@@ -37,24 +38,25 @@ impl GetOp {
     /// Starts a search for `key`. Every later call must pass the same `Version`, which the caller
     /// keeps alive until the search is done, or its files may be deleted as obsolete.
     ///
-    /// The returned `GetStats` records the first file that was read if at least two files were
-    /// consulted, whether the key was found, deleted or missing. `DBImpl::do_get` charges that
-    /// file a seek, which is what drives seek-compaction.
+    /// The `GetStats` the search ends with records the first file consulted if at least two files
+    /// were, whether the key was found, deleted or missing. The engine charges that file a seek,
+    /// which is what drives seek compaction.
     pub fn start(key: LookupKey) -> GetOp {
         GetOp {
             key,
             cursor: LookupCursor::default(),
-            stats: GetStats { file: None },
+            stats: GetStats::default(),
             first_file: None,
             stage: GetStage::Next,
             scratch: Vec::new(),
         }
     }
 
+    /// Moves to the next file that may hold the key, or ends the search without a value.
     pub fn poll(&mut self, version: &Version) -> GetStep {
         let Some((level, f)) = version.next_overlapping(self.key.internal_key(), &mut self.cursor)
         else {
-            let stats = std::mem::replace(&mut self.stats, GetStats { file: None });
+            let stats = std::mem::take(&mut self.stats);
             return GetStep::Done(None, stats);
         };
         if self.stats.file.is_none() {
@@ -71,6 +73,7 @@ impl GetOp {
         })
     }
 
+    /// Resumes the search with what the last [`GetStep::Need`] asked for.
     pub fn supply(&mut self, supplied: Result<Supplied>, version: &Version) -> Result<GetStep> {
         match std::mem::replace(&mut self.stage, GetStage::Next) {
             GetStage::Next => Ok(self.poll(version)),
@@ -134,7 +137,7 @@ impl GetOp {
         })?;
         match found {
             Some(value) => {
-                let stats = std::mem::replace(&mut self.stats, GetStats { file: None });
+                let stats = std::mem::take(&mut self.stats);
                 Ok(Some(GetStep::Done(value?, stats)))
             }
             None => Ok(None),

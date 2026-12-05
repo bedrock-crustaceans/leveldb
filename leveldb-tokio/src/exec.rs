@@ -52,7 +52,7 @@ impl<F: Files> Executor<F> {
                 self.ready.push_back((id, result));
             }
             Prepared::Run(work) => {
-                self.in_flight += 1;
+                self.in_flight = self.in_flight.saturating_add(1);
                 let sink = self.completions.clone();
                 self.pool.run(self.files.clone(), work, move |completed| {
                     let _ = sink.send((id, completed));
@@ -66,7 +66,7 @@ impl<F: Files> Executor<F> {
             return Some(done);
         }
         let (id, completed) = self.finished.recv().await?;
-        self.in_flight -= 1;
+        self.in_flight = self.in_flight.saturating_sub(1);
         self.handles.absorb(completed.gained);
         if self.in_flight == 0
             && let Some(unlock) = self.unlock.take()

@@ -1,5 +1,6 @@
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use crate::util::error::{ErrorKind, Result, err};
 use crate::util::types::SequenceNumber;
@@ -71,7 +72,7 @@ impl SnapshotList {
     }
 
     fn delete(&mut self, seq: SequenceNumber) {
-        if let std::collections::btree_map::Entry::Occupied(mut e) = self.snapshots.entry(seq) {
+        if let Entry::Occupied(mut e) = self.snapshots.entry(seq) {
             *e.get_mut() -= 1;
             if *e.get() == 0 {
                 e.remove();
@@ -79,8 +80,7 @@ impl SnapshotList {
         }
     }
 
-    /// oldest returns the lowest sequence number of all snapshots. It returns 0 if no snapshots
-    /// are present.
+    /// The lowest sequence number of all snapshots, or 0 if there are none.
     pub fn oldest(&self) -> SequenceNumber {
         self.snapshots
             .keys()
@@ -89,8 +89,7 @@ impl SnapshotList {
             .unwrap_or(SequenceNumber::ZERO)
     }
 
-    /// newest returns the newest sequence number of all snapshots. If no snapshots are present, it
-    /// returns 0.
+    /// The highest sequence number of all snapshots, or 0 if there are none.
     #[cfg(test)]
     pub fn newest(&self) -> SequenceNumber {
         self.snapshots
@@ -104,21 +103,22 @@ impl SnapshotList {
         self.live.len()
     }
 
-    pub fn empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.snapshots.is_empty()
     }
 
-    /// Fails with `InvalidArgument` unless `ss` was taken from this list and is not released yet.
+    /// Fails with `InvalidArgument` unless `snapshot` was taken from this list and is not released
+    /// yet.
     /// This list pins neither a foreign nor a released snapshot, so compaction could drop the
     /// entries a read as of it would need.
-    pub fn check_live(&self, ss: &Snapshot) -> Result<()> {
-        if self.owner != ss.owner {
+    pub fn check_live(&self, snapshot: &Snapshot) -> Result<()> {
+        if self.owner != snapshot.owner {
             return err(
                 ErrorKind::InvalidArgument,
                 "snapshot belongs to a different database",
             );
         }
-        if self.live.get(&ss.id) != Some(&ss.seq) {
+        if self.live.get(&snapshot.id) != Some(&snapshot.seq) {
             return err(ErrorKind::InvalidArgument, "snapshot was released");
         }
         Ok(())
@@ -132,11 +132,11 @@ mod tests {
     #[test]
     fn test_snapshot_list() {
         let mut l = SnapshotList::new(1);
-        assert!(l.empty());
+        assert!(l.is_empty());
         let a = l.new_snapshot(SequenceNumber::of(1));
         let b = l.new_snapshot(SequenceNumber::of(2));
         let c = l.new_snapshot(SequenceNumber::of(3));
-        assert!(!l.empty());
+        assert!(!l.is_empty());
         assert_eq!(l.oldest(), SequenceNumber::of(1));
         assert_eq!(l.newest(), SequenceNumber::of(3));
         l.release(c);
@@ -163,11 +163,11 @@ mod tests {
     #[test]
     fn test_empty_resets_after_all_released() {
         let mut l = SnapshotList::new(1);
-        assert!(l.empty());
+        assert!(l.is_empty());
         let a = l.new_snapshot(SequenceNumber::of(7));
-        assert!(!l.empty());
+        assert!(!l.is_empty());
         l.release(a);
-        assert!(l.empty());
+        assert!(l.is_empty());
         assert_eq!(l.oldest(), SequenceNumber::of(0));
         assert_eq!(l.newest(), SequenceNumber::of(0));
     }
@@ -179,10 +179,10 @@ mod tests {
         let b = l.new_snapshot(SequenceNumber::of(42));
         assert_eq!(l.oldest(), SequenceNumber::of(42));
         l.release(a);
-        assert!(!l.empty());
+        assert!(!l.is_empty());
         assert_eq!(l.oldest(), SequenceNumber::of(42));
         l.release(b);
-        assert!(l.empty());
+        assert!(l.is_empty());
     }
 
     #[test]
@@ -191,7 +191,7 @@ mod tests {
         let a = l.new_snapshot(SequenceNumber::of(3));
         l.release(a);
         l.release(a);
-        assert!(l.empty());
+        assert!(l.is_empty());
     }
 
     #[test]
@@ -204,7 +204,7 @@ mod tests {
         assert_eq!(l.oldest(), SequenceNumber::of(42));
         assert!(l.check_live(&b).is_ok());
         l.release(b);
-        assert!(l.empty());
+        assert!(l.is_empty());
     }
 
     #[test]
@@ -241,7 +241,7 @@ mod tests {
         let _a = l.new_snapshot(SequenceNumber::of(1));
         let b = other.new_snapshot(SequenceNumber::of(1));
         l.release(b);
-        assert!(!l.empty());
+        assert!(!l.is_empty());
     }
 
     #[test]
@@ -252,6 +252,6 @@ mod tests {
         let b = other.new_snapshot(SequenceNumber::of(5));
         assert!(l.check_live(&b).is_err());
         l.release(b);
-        assert!(!l.empty());
+        assert!(!l.is_empty());
     }
 }

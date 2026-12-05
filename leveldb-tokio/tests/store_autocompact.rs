@@ -25,10 +25,6 @@ async fn size(store: &Db, start: &[u8], limit: &[u8]) -> u64 {
         .remove(0)
 }
 
-fn mib(bytes: u64) -> f64 {
-    f64::from(u32::try_from(bytes).unwrap_or(u32::MAX)) / 1_048_576.0
-}
-
 async fn do_reads(store: &Db, n: usize) {
     let value = vec![b'x'; VALUE_SIZE];
 
@@ -64,12 +60,6 @@ async fn do_reads(store: &Db, n: usize) {
         store.wait_idle().await.unwrap();
 
         let sz = size(store, &key(0), &key(n)).await;
-        eprintln!(
-            "iter {:3} => {:.3} MB [other {:.3} MB]",
-            read + 1,
-            mib(sz),
-            mib(size(store, &key(n), &key(COUNT)).await)
-        );
         if sz <= initial_size / 10 {
             break;
         }

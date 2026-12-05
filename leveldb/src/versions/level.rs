@@ -5,6 +5,7 @@ pub const NUM_LEVELS: usize = 7;
 pub struct Level(u8);
 
 impl Level {
+    /// The first level, whose files may overlap.
     pub const ZERO: Level = Level(0);
 
     /// Returns `level` if it is below `NUM_LEVELS`.
@@ -23,6 +24,7 @@ impl Level {
         Level::new(level).expect("level out of range")
     }
 
+    /// The level as a number.
     pub const fn as_usize(self) -> usize {
         self.0 as usize
     }
@@ -54,6 +56,7 @@ impl std::fmt::Display for Level {
 pub struct PerLevel<T>([T; NUM_LEVELS]);
 
 impl<T> PerLevel<T> {
+    /// Iterates over the values, from level 0 down.
     pub fn iter(&self) -> std::slice::Iter<'_, T> {
         self.0.iter()
     }

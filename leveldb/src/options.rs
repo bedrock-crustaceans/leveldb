@@ -183,7 +183,7 @@ impl Options {
         self
     }
 
-    /// The bytes of queued writes as set by [`max_queued_write_bytes`](Options::max_queued_write_bytes).
+    /// The queued write byte limit as set by [`max_queued_write_bytes`](Options::max_queued_write_bytes).
     #[must_use]
     pub fn max_queued_write_bytes_limit(&self) -> usize {
         self.max_queued_write_bytes
@@ -437,7 +437,7 @@ impl Options {
     }
 
     /// Names the database in the `db` field of the `leveldb` tracing span, so several databases
-    /// in one process stay distinguishable. The drivers that open a path use the path unless a
+    /// in one process stay distinguishable. The hosts that open a path use the path unless a
     /// label is set.
     #[must_use]
     pub fn label(mut self, label: impl AsRef<str>) -> Options {
@@ -445,7 +445,7 @@ impl Options {
         self
     }
 
-    /// Sets the label unless one is already set. The drivers that open a path call it with the
+    /// Sets the label unless one is already set. The hosts that open a path call it with the
     /// path.
     #[must_use]
     pub fn default_label(self, label: impl AsRef<str>) -> Options {
@@ -457,7 +457,7 @@ impl Options {
 
     /// Tags the database instance, so a snapshot taken from one database is refused by another
     /// with `InvalidArgument` instead of reading at a sequence number the other never pinned.
-    /// Give each database open in the process its own nonzero tag; the drivers do. Defaults to
+    /// Give each database open in the process its own nonzero tag; the hosts do. Defaults to
     /// 0, which tells databases apart only by the snapshots each has live.
     #[must_use]
     pub fn instance_tag(mut self, tag: u64) -> Options {
@@ -465,7 +465,7 @@ impl Options {
         self
     }
 
-    /// Sets the instance tag unless one is already set. The drivers call it with a tag of their
+    /// Sets the instance tag unless one is already set. The hosts call it with a tag of their
     /// own for each database they open.
     #[must_use]
     pub fn default_instance_tag(self, tag: u64) -> Options {

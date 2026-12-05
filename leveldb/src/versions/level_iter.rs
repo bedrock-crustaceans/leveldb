@@ -4,17 +4,14 @@ use crate::util::cmp::{Comparator, InternalKeyCmp};
 use crate::util::error::{Error, ErrorKind, Result};
 use crate::util::iterator::LdbIterator;
 use crate::util::key_types::InternalKey;
-use crate::versions::files::FileMetaHandle;
-use crate::versions::files::find_file;
-
+use crate::versions::files::{FileMetaHandle, find_file};
 use crate::versions::level::Level;
 use crate::versions::version::Version;
 
 use std::ops::Range;
 use std::sync::Arc;
 
-/// Returns an iterator over the entries in the specified ordered list of table
-/// files.
+/// Returns an iterator over the entries of the ordered list of table `files`.
 pub fn new_level_iter(files: Vec<FileMetaHandle>, ucmp: Comparator) -> LevelIter {
     LevelIter::with_files(LevelFiles::Owned(files), ucmp)
 }
@@ -85,10 +82,8 @@ enum How {
     Last,
 }
 
-/// Iterates over the entries in an ordered list of table files (specifically, for
-/// example, the tables in a level).
-///
-/// Note that `LevelIter` returns entries of type Deletion.
+/// Iterates over the entries of an ordered, non-overlapping list of table files, such as the
+/// tables of a level. Deletion entries are returned like any other.
 pub struct LevelIter {
     files: LevelFiles,
     cmp: InternalKeyCmp,

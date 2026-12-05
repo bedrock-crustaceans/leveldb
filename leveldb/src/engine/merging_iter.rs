@@ -100,7 +100,7 @@ pub struct MergingIter {
     iters: Vec<Child>,
     pos: Position,
     cmp: Comparator,
-    job: Option<Job>,
+    motion: Option<Motion>,
     waiting: Option<usize>,
 }
 
@@ -120,7 +120,7 @@ enum Call {
     Prev,
 }
 
-struct Job {
+struct Motion {
     kind: Kind,
     key: Vec<u8>,
     child: usize,
@@ -128,9 +128,9 @@ struct Job {
     settle_forward: bool,
 }
 
-impl Job {
-    fn new(kind: Kind, key: Vec<u8>, settle_forward: bool) -> Job {
-        Job {
+impl Motion {
+    fn new(kind: Kind, key: Vec<u8>, settle_forward: bool) -> Motion {
+        Motion {
             kind,
             key,
             child: 0,
@@ -160,7 +160,7 @@ impl MergingIter {
             iters: children,
             pos: Position::BeforeFirst,
             cmp,
-            job: None,
+            motion: None,
             waiting: None,
         }
     }
@@ -201,15 +201,15 @@ impl MergingIter {
 
     fn next_call(&mut self) -> Option<(usize, Call)> {
         let n = self.iters.len();
-        let job = self.job.as_mut()?;
-        match job.kind {
+        let motion = self.motion.as_mut()?;
+        match motion.kind {
             Kind::Reset | Kind::Seek | Kind::SeekLast => {
-                let i = job.child;
+                let i = motion.child;
                 if i >= n {
                     return None;
                 }
-                job.child += 1;
-                let call = match job.kind {
+                motion.child += 1;
+                let call = match motion.kind {
                     Kind::Reset => Call::ResetAdvance,
                     Kind::Seek => Call::Seek,
                     _ => Call::SeekLast,
@@ -217,37 +217,37 @@ impl MergingIter {
                 Some((i, call))
             }
             Kind::Step { ix, forward } => {
-                if job.phase > 0 {
+                if motion.phase > 0 {
                     return None;
                 }
-                job.phase = 1;
+                motion.phase = 1;
                 Some((ix, if forward { Call::Advance } else { Call::Prev }))
             }
             Kind::Turn { current, forward } => loop {
-                if job.child >= n {
-                    if job.phase == 2 {
+                if motion.child >= n {
+                    if motion.phase == 2 {
                         return None;
                     }
-                    job.phase = 2;
+                    motion.phase = 2;
                     return Some((current, if forward { Call::Advance } else { Call::Prev }));
                 }
-                let i = job.child;
+                let i = motion.child;
                 if i == current {
-                    job.child += 1;
+                    motion.child += 1;
                     continue;
                 }
-                if job.phase == 0 {
-                    job.phase = 1;
+                if motion.phase == 0 {
+                    motion.phase = 1;
                     return Some((i, Call::Seek));
                 }
-                job.phase = 0;
-                job.child += 1;
+                motion.phase = 0;
+                motion.child += 1;
                 let Some(it) = self.iters.get(i) else {
                     continue;
                 };
                 if forward {
                     if let Some(child_key) = it.key()
-                        && self.cmp.cmp(child_key, &job.key) == Ordering::Equal
+                        && self.cmp.cmp(child_key, &motion.key) == Ordering::Equal
                     {
                         return Some((i, Call::Advance));
                     }
@@ -271,11 +271,11 @@ impl MergingIter {
                     it.poll_advance(mem)
                 }
                 Call::Seek => {
-                    let Some(job) = &self.job else {
+                    let Some(motion) = &self.motion else {
                         self.pos = Position::Failed(internal("a merge seek has no key"));
                         return Ok(());
                     };
-                    it.poll_seek(mem, &job.key)
+                    it.poll_seek(mem, &motion.key)
                 }
                 Call::SeekLast => it.poll_seek_to_last(mem),
                 Call::Advance => it.poll_advance(mem),
@@ -286,17 +286,17 @@ impl MergingIter {
                 return Err(need);
             }
         }
-        match self.job.take() {
-            Some(job) => {
-                self.settle(job.settle_forward);
+        match self.motion.take() {
+            Some(motion) => {
+                self.settle(motion.settle_forward);
             }
             None => self.pos = Position::Failed(internal("a merge finished without a job")),
         }
         Ok(())
     }
 
-    fn start(&mut self, job: Job, mem: &Memtables) -> Poll {
-        self.job = Some(job);
+    fn start(&mut self, motion: Motion, mem: &Memtables) -> Poll {
+        self.motion = Some(motion);
         self.waiting = None;
         self.run(mem)
     }
@@ -327,12 +327,12 @@ impl MergingIter {
             .map(<[u8]>::to_vec)
     }
 
-    fn turn(&mut self, ix: usize, forward: bool) -> Option<Job> {
+    fn turn(&mut self, ix: usize, forward: bool) -> Option<Motion> {
         let Some(key) = self.current_key(ix) else {
             self.pos = Position::Failed(internal("the merge is on a child without a key"));
             return None;
         };
-        Some(Job::new(
+        Some(Motion::new(
             Kind::Turn {
                 current: ix,
                 forward,
@@ -345,50 +345,50 @@ impl MergingIter {
 
 impl MergingIter {
     pub(super) fn advance_in(&mut self, mem: &Memtables) -> Poll {
-        self.job = None;
+        self.motion = None;
         self.waiting = None;
-        let job = match self.pos {
-            Position::BeforeFirst => Job::new(Kind::Reset, Vec::new(), true),
-            Position::Fwd(ix) => Job::new(Kind::Step { ix, forward: true }, Vec::new(), true),
+        let motion = match self.pos {
+            Position::BeforeFirst => Motion::new(Kind::Reset, Vec::new(), true),
+            Position::Fwd(ix) => Motion::new(Kind::Step { ix, forward: true }, Vec::new(), true),
             Position::Rev(ix) => match self.turn(ix, true) {
-                Some(job) => job,
+                Some(motion) => motion,
                 None => return Ok(()),
             },
             Position::Exhausted | Position::Failed(_) => return Ok(()),
         };
-        self.start(job, mem)
+        self.start(motion, mem)
     }
 
     pub(super) fn seek_in(&mut self, mem: &Memtables, key: &[u8]) -> Poll {
-        self.job = None;
+        self.motion = None;
         self.waiting = None;
         if let Position::Failed(_) = self.pos {
             return Ok(());
         }
-        self.start(Job::new(Kind::Seek, key.to_vec(), true), mem)
+        self.start(Motion::new(Kind::Seek, key.to_vec(), true), mem)
     }
 
     pub(super) fn prev_in(&mut self, mem: &Memtables) -> Poll {
-        self.job = None;
+        self.motion = None;
         self.waiting = None;
-        let job = match self.pos {
+        let motion = match self.pos {
             Position::Fwd(ix) => match self.turn(ix, false) {
-                Some(job) => job,
+                Some(motion) => motion,
                 None => return Ok(()),
             },
-            Position::Rev(ix) => Job::new(Kind::Step { ix, forward: false }, Vec::new(), false),
+            Position::Rev(ix) => Motion::new(Kind::Step { ix, forward: false }, Vec::new(), false),
             _ => return Ok(()),
         };
-        self.start(job, mem)
+        self.start(motion, mem)
     }
 
     pub(super) fn seek_to_last_in(&mut self, mem: &Memtables) -> Poll {
-        self.job = None;
+        self.motion = None;
         self.waiting = None;
         if let Position::Failed(_) = self.pos {
             return Ok(());
         }
-        self.start(Job::new(Kind::SeekLast, Vec::new(), false), mem)
+        self.start(Motion::new(Kind::SeekLast, Vec::new(), false), mem)
     }
 
     pub(super) fn supply_in(&mut self, mem: &Memtables, supplied: Result<Supplied>) -> Poll {
@@ -426,7 +426,7 @@ impl PollIterator for MergingIter {
         matches!(self.pos, Position::Fwd(_) | Position::Rev(_))
     }
     fn rewind(&mut self) {
-        self.job = None;
+        self.motion = None;
         self.waiting = None;
         if let Position::Failed(_) = self.pos {
             return;

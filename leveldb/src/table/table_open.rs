@@ -13,17 +13,21 @@ use crate::util::iterator::LdbIterator;
 use bytes::Bytes;
 use std::sync::Arc;
 
+/// What opening a table yields: its footer, index and filter.
 pub struct TableMeta {
     pub footer: Footer,
     pub index: Block,
     pub filters: Option<FilterBlockReader>,
 }
 
+/// The result of one step of opening a table.
 pub enum Opening {
     Pending(TableOpen),
     Done(TableMeta),
 }
 
+/// How much of the end of a table the first read fetches, so the footer, the index and usually
+/// the filter need no further read.
 pub const TAIL_READ_LEN: usize = 64 * 1024;
 
 enum Stage {
@@ -42,6 +46,9 @@ enum Stage {
     },
 }
 
+/// Opens a table as a sans-io state machine: [`request`](TableOpen::request) names the next read
+/// and [`supply`](TableOpen::supply) takes its bytes. Reads that the first tail read covers are
+/// answered without asking.
 pub struct TableOpen {
     opt: Arc<Options>,
     file_size: usize,
@@ -261,6 +268,7 @@ impl TableOpen {
     }
 }
 
+/// The read that fetches the footer of a table of `file_size` bytes.
 pub fn plan_footer_read(file_size: usize) -> Result<ReadRequest> {
     if file_size < FULL_FOOTER_LENGTH {
         return err(ErrorKind::Corruption, "file is too short to be an sstable");
@@ -271,6 +279,7 @@ pub fn plan_footer_read(file_size: usize) -> Result<ReadRequest> {
     })
 }
 
+/// Decodes the footer from the last bytes of a table.
 pub fn parse_footer(data: &[u8]) -> Result<Footer> {
     if data.len() != FULL_FOOTER_LENGTH {
         return err(ErrorKind::Corruption, "truncated table footer");

@@ -17,7 +17,7 @@ use crate::versions::Staged;
 use crate::versions::compaction::Compaction;
 use crate::versions::edit::VersionEdit;
 use crate::versions::filename::ParsedName;
-use crate::versions::files::NewFile;
+use crate::versions::files::{FileMetaHandle, NewFile};
 use crate::versions::level::Level;
 use crate::versions::version::Version;
 
@@ -37,7 +37,7 @@ struct Part {
     parked: Option<Job>,
     blocking: Option<JobRead>,
     inflight: Vec<JobRead>,
-    arrived: Vec<(JobRead, crate::util::error::Result<JobData>)>,
+    arrived: Vec<(JobRead, Result<JobData>)>,
     received: usize,
     done: bool,
 }
@@ -68,7 +68,7 @@ pub(super) struct Compact {
     finished: Vec<NewFile>,
     writing: Option<FileScript>,
     inputs: Vec<FileNum>,
-    began: Option<Time>,
+    started: Option<Time>,
     read_bytes: usize,
     written_bytes: usize,
     output_level: Option<Level>,
@@ -103,7 +103,7 @@ impl Compact {
             finished: Vec::new(),
             writing: None,
             inputs: Vec::new(),
-            began: started,
+            started,
             read_bytes: 0,
             written_bytes: 0,
             output_level: None,
@@ -134,9 +134,13 @@ impl Compact {
     }
 }
 
-fn part_ranges(opt: &Options, compaction: &Compaction) -> Vec<UserKeyRange> {
+fn input_files(compaction: &Compaction) -> impl Iterator<Item = &FileMetaHandle> {
     let inputs = compaction.inputs();
-    let files = || inputs.level.iter().chain(&inputs.next);
+    inputs.level.iter().chain(&inputs.next)
+}
+
+fn part_ranges(opt: &Options, compaction: &Compaction) -> Vec<UserKeyRange> {
+    let files = || input_files(compaction);
     let total: usize = files().map(|f| f.size).sum();
     let wanted = opt
         .compaction_parts
@@ -312,7 +316,7 @@ impl Core {
             self.submit_compaction_manifest(ox);
             return;
         }
-        let smallest = if self.snapshots.empty() {
+        let smallest = if self.snapshots.is_empty() {
             self.versions.last_sequence()
         } else {
             self.snapshots.oldest()
@@ -421,7 +425,7 @@ impl Core {
         ox: &mut Outbox,
         id: WorkId,
         file: FileNum,
-        data: crate::util::error::Result<JobData>,
+        data: Result<JobData>,
     ) {
         let Some(c) = self.running_work(id) else {
             return;
@@ -437,13 +441,7 @@ impl Core {
         self.work_arrived(ox, id, read, data);
     }
 
-    fn work_arrived(
-        &mut self,
-        ox: &mut Outbox,
-        id: WorkId,
-        read: JobRead,
-        data: crate::util::error::Result<JobData>,
-    ) {
+    fn work_arrived(&mut self, ox: &mut Outbox, id: WorkId, read: JobRead, data: Result<JobData>) {
         let Some(c) = self.running_work(id) else {
             return;
         };
@@ -482,8 +480,7 @@ impl Core {
         };
         c.stage = Stage::Merging;
         for range in part_ranges(&self.opt, &compaction) {
-            let id = WorkId(ox.next_work);
-            ox.next_work += 1;
+            let id = ox.next_work_id();
             c.parts.push(Part::new(id));
             let job = Job::compact(self.opt.clone(), compaction.clone(), c.smallest_seq, range);
             ox.out.push_back(Output::Work(id, job));
@@ -534,13 +531,14 @@ impl Core {
             self.latch_failure(ox, &e);
             return;
         }
-        let failed = self.failed.is_some();
-        let Some(c) = self.background.compaction.as_mut() else {
+        if self.failed.is_some() {
+            return;
+        }
+        let Some(c) = self.background.compaction.as_ref() else {
             return;
         };
-        match c.stage {
-            Stage::Merging if !failed => self.output_write_done(ox),
-            Stage::Merging | Stage::Committing => {}
+        if matches!(c.stage, Stage::Merging) {
+            self.output_write_done(ox);
         }
     }
 
@@ -593,24 +591,10 @@ impl Core {
         c.read_bytes = if trivial {
             0
         } else {
-            let inputs = compaction.inputs();
-            inputs
-                .level
-                .iter()
-                .chain(&inputs.next)
-                .map(|f| f.size)
-                .sum()
+            input_files(&compaction).map(|f| f.size).sum()
         };
         c.output_level = Some(output_level);
-        c.inputs = {
-            let inputs = compaction.inputs();
-            inputs
-                .level
-                .iter()
-                .chain(&inputs.next)
-                .map(|f| f.num)
-                .collect()
-        };
+        c.inputs = input_files(&compaction).map(|f| f.num).collect();
         Ok(Some(edit))
     }
 
@@ -622,14 +606,14 @@ impl Core {
             let stats = &mut self.stats[level];
             stats.read += c.read_bytes;
             stats.written += c.written_bytes;
-            if let (Some(start), Some(now)) = (c.began, Some(ox.now())) {
-                stats.micros +=
-                    u64::try_from(now.saturating_since(start).as_micros()).unwrap_or(u64::MAX);
+            if let Some(start) = c.started {
+                let elapsed = ox.now().saturating_since(start);
+                stats.micros += u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
             }
         }
         self.versions.install(staged);
         tracing::info!("Compaction installed");
-        let live: rustc_hash::FxHashSet<FileNum> = self
+        let live: FxHashSet<FileNum> = self
             .versions
             .current()
             .files

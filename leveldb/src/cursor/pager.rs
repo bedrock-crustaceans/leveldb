@@ -240,9 +240,9 @@ pub enum Scanned {
 /// The state of a scan that turns a seekable cursor into a standard iterator over all entries,
 /// forward or in reverse, fetching a page at a time.
 ///
-/// Build it with [`new`](Scan::new) and the builder methods, [`poll`](Scan::poll) with
-/// [`ScanInput::Next`], open the iterator or perform the step it asks for, and poll again with the
-/// result, until it yields an item or ends. Poll with [`ScanInput::Next`] to begin each item.
+/// Build it with [`new`](Scan::new) and the builder methods, then [`poll`](Scan::poll) it with
+/// [`ScanInput::Next`] to begin each item. Open the iterator or perform the step each poll asks
+/// for, and poll again with the result, until the poll yields an item or ends.
 ///
 /// The iterator it opens belongs to the host, which learns its id from the
 /// [`Response::Iterator`](crate::engine::Response::Iterator) answer and closes it with
@@ -374,7 +374,7 @@ mod tests {
     use crate::util::types::SequenceNumber;
 
     #[test]
-    fn test_scan_opens_its_iterator_with_its_spec_first() {
+    fn test_scan_opens_its_iterator_with_its_bounds_first() {
         let snapshot = SnapshotList::new(1).new_snapshot(SequenceNumber::of(7));
         let options = ReadOptions {
             wait_for_pending_writes: true,

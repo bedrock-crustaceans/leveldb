@@ -44,6 +44,8 @@ fn key_of(bound: &Bound<Vec<u8>>) -> Option<&[u8]> {
     }
 }
 
+/// The tighter of two bounds on the same side of a range. `wanted` is how a compares to b when a is
+/// the tighter one.
 fn tighter(
     cmp: &Comparator,
     a: Bound<Vec<u8>>,

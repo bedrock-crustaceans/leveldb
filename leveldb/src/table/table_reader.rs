@@ -67,6 +67,8 @@ impl Table {
         Ok(Table::from_open(file_num, opt, size, meta, Some(file)))
     }
 
+    /// Builds a reader from the parts of an opened table. Without a `source`, blocks must be
+    /// supplied by the owner, as the engine does.
     pub fn from_open(
         file_num: FileNum,
         opt: Arc<Options>,
@@ -98,6 +100,7 @@ impl Table {
         opt
     }
 
+    /// Opens the table in `file` of `size` bytes, reading internal keys.
     pub fn new(file_num: FileNum, opt: Options, file: Bytes, size: usize) -> Result<Arc<Table>> {
         Table::new_raw(file_num, Table::internal_options(opt), file, size)
     }
@@ -114,10 +117,12 @@ impl Table {
         self.opt.verify_checksums
     }
 
+    /// The read that fetches the data block at `location`.
     pub fn plan_block(&self, location: &BlockHandle) -> Result<ReadRequest> {
         table_block::plan_block_read(location, self.file_size)
     }
 
+    /// Decodes the bytes read for `request` into a block.
     pub fn decode_block(
         &self,
         request: ReadRequest,
@@ -127,6 +132,7 @@ impl Table {
         Table::decode_block_with(&self.opt, request, bytes, verify_checksums)
     }
 
+    /// Whether decoding `bytes` is heavy enough to run as a job instead of inline.
     pub fn is_costly_decode(
         opt: &Options,
         request: ReadRequest,
@@ -136,6 +142,7 @@ impl Table {
         table_block::is_costly_decode(request, bytes, verify_checksums, opt.inline_decode_limit)
     }
 
+    /// Decodes the block for `request` out of a larger `window` of file bytes, at `start`.
     pub fn decode_block_from(
         &self,
         request: ReadRequest,
@@ -153,6 +160,7 @@ impl Table {
         )
     }
 
+    /// Decodes a block without a table, under the comparator and compressors of `opt`.
     pub fn decode_block_with(
         opt: &Options,
         request: ReadRequest,
@@ -168,6 +176,7 @@ impl Table {
         )
     }
 
+    /// Reads and decodes the block for `request` from the table's own source.
     pub fn load_block(&self, request: ReadRequest, verify_checksums: bool) -> Result<Block> {
         let Some(source) = &self.source else {
             return err(
@@ -215,7 +224,6 @@ impl Table {
     pub fn iter_with(self: &Arc<Self>, read_opts: TableReadOptions) -> TableIterator {
         TableIterator {
             current_block: None,
-            current_block_off: 0,
             current_handle: None,
             index_block: self.indexblock.iter(),
             table: self.clone(),
@@ -251,14 +259,8 @@ impl Table {
         })
     }
 
-    /// Looks `key` up, as LevelDB's `Table::InternalGet`: finds the first entry at or after `key`
-    /// in the block that would hold `key`, and returns what `saver` makes of that entry's key and
-    /// value. Returns `None` without calling `saver` if there is no such entry, or if the filter
-    /// rules `key` out.
-    ///
-    /// The entry need not match `key`: with internal keys it is the newest version of `key`'s
-    /// user key at or below its sequence number, if there is one, but may be another user key.
-    /// Only the caller's comparator can tell whether it is acceptable, so `saver` decides.
+    /// Finds the data block that may hold `key`, or `None` if the index places `key` after every
+    /// block or the filter rules it out. `scratch` is a reusable buffer for the index seek.
     pub fn locate_block(&self, key: &[u8], scratch: &mut Vec<u8>) -> Result<Option<BlockHandle>> {
         let located = self
             .indexblock
@@ -286,6 +288,10 @@ impl Table {
         Ok(Some(handle))
     }
 
+    /// Returns what `saver` makes of the first entry at or after `key` in `block`, or `None` if
+    /// there is no such entry or `saver` declines it. The entry need not match `key`: with internal
+    /// keys it is the newest version of the user key at or below the sequence number, if there
+    /// is one, but may be another user key, so `saver` decides.
     pub fn get_in_block<R>(
         &self,
         block: &Block,
@@ -301,15 +307,10 @@ impl Table {
         Ok(found.flatten())
     }
 
+    /// Looks `key` up, as LevelDB's `Table::InternalGet`: returns what `saver` makes of the first
+    /// entry at or after `key` in the block that would hold it, or `None` if there is none or the
+    /// filter rules `key` out.
     #[cfg(test)]
-    /// Looks `key` up, as LevelDB's `Table::InternalGet`: finds the first entry at or after `key`
-    /// in the block that would hold `key`, and returns what `saver` makes of that entry's key and
-    /// value. Returns `None` without calling `saver` if there is no such entry, or if the filter
-    /// rules `key` out.
-    ///
-    /// The entry need not match `key`: with internal keys it is the newest version of `key`'s
-    /// user key at or below its sequence number, if there is one, but may be another user key.
-    /// Only the caller's comparator can tell whether it is acceptable, so `saver` decides.
     pub fn get_with<R>(
         &self,
         key: &[u8],
@@ -330,7 +331,6 @@ pub struct TableIterator {
     table: Arc<Table>,
     read_opts: TableReadOptions,
     current_block: Option<BlockIter>,
-    current_block_off: u64,
     current_handle: Option<BlockHandle>,
     index_block: BlockIter,
     err: Option<Error>,
@@ -398,7 +398,6 @@ impl TableIterator {
                 }
                 self.current_block = Some(iter);
                 if let Some(handle) = handle {
-                    self.current_block_off = handle.offset();
                     self.current_handle = Some(handle);
                 }
             }
@@ -530,12 +529,15 @@ impl PollIterator for TableIterator {
         self.index_block.reset();
         self.release_block();
     }
+
     fn is_valid(&self) -> bool {
         self.current_block.as_ref().is_some_and(LdbIterator::valid)
     }
+
     fn entry(&self) -> Option<(&[u8], &[u8])> {
         self.current_block.as_ref()?.current_entry()
     }
+
     fn block_start(&self) -> Option<BlockStart> {
         let block = self
             .current_block
@@ -551,6 +553,7 @@ impl PollIterator for TableIterator {
             entries,
         })
     }
+
     fn failure(&self) -> Result<()> {
         self.index_block.status()?;
         if let Some(e) = &self.err {

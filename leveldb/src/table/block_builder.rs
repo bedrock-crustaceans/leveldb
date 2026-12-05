@@ -18,6 +18,7 @@ pub struct BlockBuilder {
 }
 
 impl BlockBuilder {
+    /// An empty builder that cuts restart points as `o` says.
     pub fn new(o: Options) -> BlockBuilder {
         let mut restarts = vec![0];
         restarts.reserve(1023);
@@ -32,14 +33,17 @@ impl BlockBuilder {
         }
     }
 
+    /// The number of entries added.
     pub fn entries(&self) -> usize {
         self.counter
     }
 
+    /// The last key added, empty if none.
     pub fn last_key(&self) -> &[u8] {
         &self.last_key
     }
 
+    /// The size the block would have if finished now.
     pub fn size_estimate(&self) -> usize {
         self.buffer.len() + 4 * self.restarts.len() + 4
     }
@@ -55,7 +59,7 @@ impl BlockBuilder {
     }
 
     pub fn add(&mut self, key: &[u8], val: &[u8]) {
-        assert!(self.restart_counter <= self.opt.block_restart_interval);
+        debug_assert!(self.restart_counter <= self.opt.block_restart_interval);
         debug_assert!(
             self.buffer.is_empty()
                 || self.opt.cmp.cmp(self.last_key.as_slice(), key) == Ordering::Less,

@@ -88,14 +88,15 @@ impl Emitter {
     }
 }
 
-struct Ctl {
+/// Holds back requests so that only one is outstanding at a time.
+struct SerialIo {
     emit: Emitter,
     gate: IoGate<()>,
 }
 
-impl Ctl {
-    fn new() -> Ctl {
-        Ctl {
+impl SerialIo {
+    fn new() -> SerialIo {
+        SerialIo {
             emit: Emitter::new(),
             gate: IoGate::new(1),
         }
@@ -144,7 +145,7 @@ enum DestroyStage {
 /// lock error if the database is open and otherwise the first error of deleting a file. The
 /// machine performs no I/O itself.
 pub struct Destroy {
-    ctl: Ctl,
+    io: SerialIo,
     stage: DestroyStage,
 }
 
@@ -164,10 +165,10 @@ impl Destroy {
     /// Starts destroying the database; the first request is ready to be polled.
     #[must_use]
     pub fn new() -> Destroy {
-        let mut ctl = Ctl::new();
-        let lock = ctl.issue(IoRequest::Lock);
+        let mut io = SerialIo::new();
+        let lock = io.issue(IoRequest::Lock);
         Destroy {
-            ctl,
+            io,
             stage: DestroyStage::Locking(lock),
         }
     }
@@ -175,21 +176,21 @@ impl Destroy {
 
 impl Maintenance for Destroy {
     fn poll(&mut self) -> Option<MaintenanceOutput> {
-        self.ctl.emit.out.pop_front()
+        self.io.emit.out.pop_front()
     }
 
     fn handle(&mut self, input: MaintenanceInput) {
         let MaintenanceInput::Completed(id, result) = input;
-        if !self.ctl.finish(id, result.is_ok()) {
+        if !self.io.finish(id, result.is_ok()) {
             tracing::warn!("Ignored a completion for {id:?}, which is not an outstanding request");
             return;
         }
         let stage = std::mem::replace(&mut self.stage, DestroyStage::Done);
         self.stage = match stage {
             DestroyStage::Locking(lock) if lock == id => match result {
-                Ok(_) => DestroyStage::Listing(self.ctl.issue(IoRequest::List)),
+                Ok(_) => DestroyStage::Listing(self.io.issue(IoRequest::List)),
                 Err(e) => {
-                    self.ctl.finished(Err(e));
+                    self.io.finished(Err(e));
                     DestroyStage::Done
                 }
             },
@@ -205,16 +206,16 @@ impl Maintenance for Destroy {
             } => self.removed(id, result, pending, first_error),
             DestroyStage::Unlocking(unlock, outcome) if unlock == id => match result {
                 Ok(_) => DestroyStage::RemovingLock(
-                    self.ctl.issue(IoRequest::Remove(FileId::Lock)),
+                    self.io.issue(IoRequest::Remove(FileId::Lock)),
                     outcome,
                 ),
                 Err(e) => {
-                    self.ctl.finished(Err(e));
+                    self.io.finished(Err(e));
                     DestroyStage::Done
                 }
             },
             DestroyStage::RemovingLock(remove, outcome) if remove == id => {
-                self.ctl.finished(outcome);
+                self.io.finished(outcome);
                 DestroyStage::Done
             }
             other => other,
@@ -255,7 +256,7 @@ impl Destroy {
         let mut pending = FxHashSet::default();
         for file in files {
             if file != FileId::Lock {
-                pending.insert(self.ctl.issue(IoRequest::Remove(file)));
+                pending.insert(self.io.issue(IoRequest::Remove(file)));
             }
         }
         if pending.is_empty() {
@@ -268,10 +269,11 @@ impl Destroy {
     }
 
     fn unlock(&mut self, outcome: Result<()>) -> DestroyStage {
-        DestroyStage::Unlocking(self.ctl.issue(IoRequest::Unlock), outcome)
+        DestroyStage::Unlocking(self.io.issue(IoRequest::Unlock), outcome)
     }
 }
 
+/// Hands out file numbers above every number seen so far.
 struct Numbers {
     next: FileNum,
 }
@@ -289,6 +291,7 @@ impl Numbers {
     }
 }
 
+/// A table whose entries were all read: its manifest entry and its highest sequence number.
 struct Scanned {
     meta: NewFile,
     max_sequence: SequenceNumber,
@@ -566,7 +569,7 @@ impl RebuildJob {
     }
 }
 
-enum Stage {
+enum RepairStage {
     Locking,
     Listing,
     ReadingLog(FileNum),
@@ -584,6 +587,7 @@ enum Stage {
     Done,
 }
 
+/// The files a repair still has to convert, scan or archive, and the tables it has recovered.
 #[derive(Default)]
 struct Plan {
     logs: VecDeque<FileNum>,
@@ -618,7 +622,7 @@ pub struct Repair {
     scan_opt: Options,
     span: tracing::Span,
     emit: Emitter,
-    stage: Stage,
+    stage: RepairStage,
     script: Option<FileScript>,
     inflight: Option<IoId>,
     plan: Plan,
@@ -649,7 +653,7 @@ impl Repair {
             scan_opt,
             span,
             emit: Emitter::new(),
-            stage: Stage::Locking,
+            stage: RepairStage::Locking,
             script: None,
             inflight: None,
             plan: Plan::default(),
@@ -675,7 +679,7 @@ impl Maintenance for Repair {
         }
         if !matches!(
             self.stage,
-            Stage::Decoding(_) | Stage::Scanning(_) | Stage::Rebuilding(_)
+            RepairStage::Decoding(_) | RepairStage::Scanning(_) | RepairStage::Rebuilding(_)
         ) {
             return None;
         }
@@ -703,22 +707,22 @@ impl Maintenance for Repair {
 
 impl Repair {
     fn finish(&mut self, result: Result<()>) {
-        self.stage = Stage::Done;
+        self.stage = RepairStage::Done;
         self.emit.finished(result);
     }
 
     fn finish_unlocking(&mut self, result: Result<()>) {
-        self.stage = Stage::Unlocking(result);
+        self.stage = RepairStage::Unlocking(result);
         self.issue(IoRequest::Unlock);
     }
 
-    fn write(&mut self, stage: Stage, script: FileScript) {
+    fn write(&mut self, stage: RepairStage, script: FileScript) {
         self.script = Some(script);
         self.stage = stage;
         self.next_scripted();
     }
 
-    fn archive(&mut self, stage: Stage, file: FileId) {
+    fn archive(&mut self, stage: RepairStage, file: FileId) {
         self.stage = stage;
         self.issue(IoRequest::Archive(file));
     }
@@ -735,7 +739,7 @@ impl Repair {
     fn abort_write(&mut self, e: Error) {
         match self.script.take().and_then(|mut script| script.abort()) {
             Some(close) => {
-                self.stage = Stage::Aborting(e);
+                self.stage = RepairStage::Aborting(e);
                 self.issue(close);
             }
             None => self.finish_unlocking(Err(e)),
@@ -743,55 +747,55 @@ impl Repair {
     }
 
     fn script_drained(&mut self) {
-        match std::mem::replace(&mut self.stage, Stage::Done) {
-            Stage::WritingLog => self.next_log(),
-            Stage::WritingRebuild(scanned, entries, original) => {
+        match std::mem::replace(&mut self.stage, RepairStage::Done) {
+            RepairStage::WritingLog => self.next_log(),
+            RepairStage::WritingRebuild(scanned, entries, original) => {
                 tracing::info!("Table #{}: {} entries repaired", original, entries);
                 self.plan.cleanup.push_back(ParsedName::Table(original));
                 self.plan.scanned.push(scanned);
                 self.next_table();
             }
-            Stage::WritingDescriptor(manifest) => {
+            RepairStage::WritingDescriptor(manifest) => {
                 let script = FileScript::current(manifest, true);
-                self.write(Stage::WritingCurrent, script);
+                self.write(RepairStage::WritingCurrent, script);
             }
-            Stage::WritingCurrent => self.next_cleanup(),
+            RepairStage::WritingCurrent => self.next_cleanup(),
             other => self.stage = other,
         }
     }
 
     fn completed(&mut self, result: IoResult) {
-        match std::mem::replace(&mut self.stage, Stage::Done) {
-            Stage::Locking => match result {
+        match std::mem::replace(&mut self.stage, RepairStage::Done) {
+            RepairStage::Locking => match result {
                 Ok(_) => {
-                    self.stage = Stage::Listing;
+                    self.stage = RepairStage::Listing;
                     self.issue(IoRequest::List);
                 }
                 Err(e) => self.finish(Err(e)),
             },
-            Stage::Listing => match result {
+            RepairStage::Listing => match result {
                 Ok(IoDone::Listing(listing)) => self.plan_listing(&listing),
                 Ok(_) => self.plan_listing(&[]),
                 Err(e) => self.finish_unlocking(Err(e)),
             },
-            Stage::ReadingLog(number) => self.log_read(number, result),
-            Stage::ReadingTable(number) => self.table_read(number, result),
-            stage @ (Stage::WritingLog
-            | Stage::WritingRebuild(..)
-            | Stage::WritingDescriptor(_)
-            | Stage::WritingCurrent) => match result {
+            RepairStage::ReadingLog(number) => self.log_read(number, result),
+            RepairStage::ReadingTable(number) => self.table_read(number, result),
+            stage @ (RepairStage::WritingLog
+            | RepairStage::WritingRebuild(..)
+            | RepairStage::WritingDescriptor(_)
+            | RepairStage::WritingCurrent) => match result {
                 Ok(_) => {
                     self.stage = stage;
                     self.next_scripted();
                 }
                 Err(e) => self.abort_write(e),
             },
-            Stage::Cleaning => match result {
+            RepairStage::Cleaning => match result {
                 Ok(_) => self.next_cleanup(),
                 Err(e) => self.finish_unlocking(Err(e)),
             },
-            Stage::Aborting(e) => self.finish_unlocking(Err(e)),
-            Stage::Unlocking(outcome) => self.finish(outcome),
+            RepairStage::Aborting(e) => self.finish_unlocking(Err(e)),
+            RepairStage::Unlocking(outcome) => self.finish(outcome),
             other => self.stage = other,
         }
     }
@@ -803,7 +807,7 @@ impl Repair {
         }
         let mut logs = Vec::new();
         for file in listing {
-            if let ParsedName::Descriptor(_) | ParsedName::Log(_) = file {
+            if matches!(file, ParsedName::Descriptor(_) | ParsedName::Log(_)) {
                 self.plan.cleanup.push_back(*file);
             }
             if let Some(num) = file.number()
@@ -827,7 +831,7 @@ impl Repair {
     fn next_log(&mut self) {
         match self.plan.logs.pop_front() {
             Some(number) => {
-                self.stage = Stage::ReadingLog(number);
+                self.stage = RepairStage::ReadingLog(number);
                 self.issue(IoRequest::ReadAll(ParsedName::Log(number)));
             }
             None => self.next_table(),
@@ -836,7 +840,7 @@ impl Repair {
 
     fn next_cleanup(&mut self) {
         match self.plan.cleanup.pop_front() {
-            Some(file) => self.archive(Stage::Cleaning, file),
+            Some(file) => self.archive(RepairStage::Cleaning, file),
             None => self.finish_unlocking(Ok(())),
         }
     }
@@ -844,7 +848,7 @@ impl Repair {
     fn log_read(&mut self, number: FileNum, result: IoResult) {
         match result {
             Ok(IoDone::Data(data)) => {
-                self.stage = Stage::Decoding(Box::new(LogJob::new(&self.opt, number, &data)));
+                self.stage = RepairStage::Decoding(Box::new(LogJob::new(&self.opt, number, &data)));
             }
             Err(e) if e.kind() != ErrorKind::Corruption => self.finish_unlocking(Err(e)),
             Ok(_) | Err(_) => {
@@ -872,13 +876,13 @@ impl Repair {
         };
         self.plan.tables.push_back(table);
         let script = synced_script(ParsedName::Table(table), bytes);
-        self.write(Stage::WritingLog, script);
+        self.write(RepairStage::WritingLog, script);
     }
 
     fn next_table(&mut self) {
         match self.plan.tables.pop_front() {
             Some(number) => {
-                self.stage = Stage::ReadingTable(number);
+                self.stage = RepairStage::ReadingTable(number);
                 self.issue(IoRequest::ReadAll(ParsedName::Table(number)));
             }
             None => self.write_descriptor(),
@@ -907,18 +911,20 @@ impl Repair {
         };
         let size = bytes.len();
         match Table::new(number, self.scan_opt.clone(), bytes, size) {
-            Ok(table) => self.stage = Stage::Scanning(Box::new(ScanJob::new(number, size, table))),
+            Ok(table) => {
+                self.stage = RepairStage::Scanning(Box::new(ScanJob::new(number, size, table)));
+            }
             Err(e) => self.table_failed(number, e),
         }
     }
 
     fn step(&mut self) {
-        match std::mem::replace(&mut self.stage, Stage::Done) {
-            Stage::Decoding(mut job) => match job.step(&self.opt) {
+        match std::mem::replace(&mut self.stage, RepairStage::Done) {
+            RepairStage::Decoding(mut job) => match job.step(&self.opt) {
                 Some(built) => self.log_decoded(job.number, built),
-                None => self.stage = Stage::Decoding(job),
+                None => self.stage = RepairStage::Decoding(job),
             },
-            Stage::Scanning(mut job) => {
+            RepairStage::Scanning(mut job) => {
                 if job.step() {
                     let number = job.number;
                     match job.finish() {
@@ -930,12 +936,12 @@ impl Repair {
                         Err(e) => self.table_failed(number, e),
                     }
                 } else {
-                    self.stage = Stage::Scanning(job);
+                    self.stage = RepairStage::Scanning(job);
                 }
             }
-            Stage::Rebuilding(mut job) => match job.step() {
+            RepairStage::Rebuilding(mut job) => match job.step() {
                 Some(built) => self.rebuilt(&job, built),
-                None => self.stage = Stage::Rebuilding(job),
+                None => self.stage = RepairStage::Rebuilding(job),
             },
             other => self.stage = other,
         }
@@ -944,7 +950,7 @@ impl Repair {
     fn start_rebuild(&mut self, number: FileNum, table: &Arc<Table>) {
         match self.numbers.allocate() {
             Ok(copy) => {
-                self.stage = Stage::Rebuilding(Box::new(RebuildJob {
+                self.stage = RepairStage::Rebuilding(Box::new(RebuildJob {
                     number,
                     copy,
                     builder: Some(TableBuilder::new(
@@ -970,7 +976,7 @@ impl Repair {
         };
         let script = synced_script(ParsedName::Table(job.copy), built.bytes);
         self.write(
-            Stage::WritingRebuild(built.scanned, built.entries, number),
+            RepairStage::WritingRebuild(built.scanned, built.entries, number),
             script,
         );
     }
@@ -1007,7 +1013,7 @@ impl Repair {
             from: temp,
             to: ParsedName::Descriptor(manifest),
         });
-        self.write(Stage::WritingDescriptor(manifest), script);
+        self.write(RepairStage::WritingDescriptor(manifest), script);
     }
 }
 

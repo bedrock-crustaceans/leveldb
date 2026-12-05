@@ -4,8 +4,7 @@ use crate::engine::io::{FileId, IoDone, IoId, IoRequest, IoResult};
 use crate::engine::work::{Job, JobKind, JobReport, JobStep, WorkId};
 use crate::engine::write_batch::WriteBatch;
 use crate::options::{self, Options};
-use crate::util::error::Result;
-use crate::util::error::{Error, ErrorKind, err};
+use crate::util::error::{Error, ErrorKind, Result, err};
 use bytes::Bytes;
 
 use std::collections::{HashMap, HashSet, VecDeque};

@@ -1,4 +1,4 @@
-use crate::engine::core::{Core, OpId, Outbox, Output, Response};
+use crate::engine::core::{Core, OpId, Outbox, Response};
 use crate::engine::needs::{Awaited, ReadId, Waiter};
 use crate::engine::sansio::{Need, Supplied, mismatch};
 use crate::options::ReadOptions;
@@ -154,7 +154,7 @@ impl Core {
             .is_some_and(|sizes| sizes.id == id)
         {
             self.reads.sizes.remove(&op);
-            ox.out.push_back(Output::Done(op, Err(e.clone())));
+            ox.respond(op, Err(e.clone()));
         }
     }
 
@@ -187,8 +187,7 @@ impl Core {
         {
             let cmp = InternalKeyCmp(self.opt.cmp.clone());
             let result = sizes.compute(&cmp);
-            ox.out
-                .push_back(Output::Done(op, Ok(Response::Sizes(result))));
+            ox.respond(op, Ok(Response::Sizes(result)));
         }
     }
 }

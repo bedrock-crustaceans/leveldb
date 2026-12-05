@@ -4,9 +4,13 @@ use crate::util::error::{Error, ErrorKind};
 
 const COMPACT_THRESHOLD: usize = 64 * 1024;
 
+/// What a [`LogDecoder`] has for the caller.
 pub enum Next<'a> {
+    /// The next complete record.
     Record(&'a [u8]),
+    /// The bytes fed so far end inside a record: feed more, or call `finish`.
     NeedMore,
+    /// Every byte was decoded and the input is finished.
     Eof,
 }
 
@@ -30,12 +34,14 @@ struct Resync {
     drained: usize,
 }
 
+/// Decodes a write-ahead log or MANIFEST from bytes fed in chunks of any size, skipping stretches
+/// that hold no valid record and reporting them as [`Dropped`].
 #[allow(clippy::struct_excessive_bools)]
 pub struct LogDecoder {
     buf: Vec<u8>,
     pos: usize,
     finished: bool,
-    blk_off: usize,
+    block_offset: usize,
     pub(super) block_size: usize,
     checksums: bool,
     offset_in_file: usize,
@@ -53,7 +59,7 @@ impl LogDecoder {
             buf: Vec::new(),
             pos: 0,
             finished: false,
-            blk_off: 0,
+            block_offset: 0,
             block_size: BLOCK_SIZE,
             checksums,
             offset_in_file: 0,
@@ -81,10 +87,12 @@ impl LogDecoder {
         self.finished = true;
     }
 
+    /// Takes the stretches skipped so far.
     pub fn take_dropped(&mut self) -> Vec<Dropped> {
         std::mem::take(&mut self.dropped)
     }
 
+    /// The offset in the log just past the last record returned.
     pub fn last_record_end(&self) -> usize {
         self.last_record_end
     }
@@ -170,10 +178,10 @@ impl LogDecoder {
     fn start_resync(&mut self, reason: ResyncReason) {
         self.resync = Some(Resync {
             reason,
-            wanted: self.block_size - self.blk_off,
+            wanted: self.block_size - self.block_offset,
             drained: 0,
         });
-        self.blk_off = 0;
+        self.block_offset = 0;
     }
 
     fn advance_resync(&mut self) -> Option<Physical> {
@@ -217,14 +225,14 @@ impl LogDecoder {
             return outcome;
         }
 
-        if self.block_size - self.blk_off < HEADER_SIZE {
-            let trailer = self.block_size - self.blk_off;
+        if self.block_size - self.block_offset < HEADER_SIZE {
+            let trailer = self.block_size - self.block_offset;
             if self.available() < trailer {
                 return self.short();
             }
             self.pos += trailer;
             self.offset_in_file += trailer;
-            self.blk_off = 0;
+            self.block_offset = 0;
         }
 
         if self.available() < HEADER_SIZE {
@@ -237,7 +245,7 @@ impl LogDecoder {
         let checksum = u32::from_le_bytes([c0, c1, c2, c3]);
         let length = usize::from(u16::from_le_bytes([l0, l1]));
 
-        if length > self.block_size - self.blk_off - HEADER_SIZE {
+        if length > self.block_size - self.block_offset - HEADER_SIZE {
             self.consume_header();
             self.start_resync(ResyncReason::BadLength);
             return self.next_physical();
@@ -255,7 +263,7 @@ impl LogDecoder {
         self.consume_header();
         let payload_start = self.pos;
         self.pos += length;
-        self.blk_off += length;
+        self.block_offset += length;
         self.offset_in_file += length;
 
         if self.checksums
@@ -276,7 +284,7 @@ impl LogDecoder {
 
     fn consume_header(&mut self) {
         self.pos += HEADER_SIZE;
-        self.blk_off += HEADER_SIZE;
+        self.block_offset += HEADER_SIZE;
         self.offset_in_file += HEADER_SIZE;
     }
 }

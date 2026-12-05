@@ -287,6 +287,12 @@ pub struct Db {
     inner: Arc<Inner>,
 }
 
+impl std::fmt::Debug for Db {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Db").finish_non_exhaustive()
+    }
+}
+
 impl Db {
     /// Opens the database in the directory `path`, creating it if `options` allow it.
     ///
@@ -749,6 +755,14 @@ pub struct Cursor {
     id: IterId,
 }
 
+impl std::fmt::Debug for Cursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cursor")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
 enum Phase {
     Idle,
     Opening(Pending<Cursor>),
@@ -768,20 +782,6 @@ pub struct Entries {
     scan: Scan,
     _lease: Option<Arc<Lease>>,
     phase: Phase,
-}
-
-impl std::fmt::Debug for Db {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Db").finish_non_exhaustive()
-    }
-}
-
-impl std::fmt::Debug for Cursor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Cursor")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
 }
 
 impl std::fmt::Debug for Entries {

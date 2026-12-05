@@ -1,8 +1,7 @@
 use leveldb_tokio::compressor::{DEFAULT_ZLIB_LEVEL, RawDeflateCompressor, ZlibCompressor};
 use leveldb_tokio::{Db, Options};
 
-#[must_use]
-pub fn mcpe_options(compression_level: u8) -> Options {
+fn mcpe_options(compression_level: u8) -> Options {
     Options::default()
         .register_compressor(ZlibCompressor::new(compression_level))
         .compressor(RawDeflateCompressor::new(compression_level))

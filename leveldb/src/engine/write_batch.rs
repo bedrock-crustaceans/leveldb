@@ -46,10 +46,9 @@ impl WriteBatch {
     /// Returns an empty batch.
     #[must_use]
     pub fn new() -> WriteBatch {
-        let mut v = Vec::with_capacity(128);
-        v.resize(HEADER_SIZE, 0);
-
-        WriteBatch { entries: v }
+        let mut entries = Vec::with_capacity(128);
+        entries.resize(HEADER_SIZE, 0);
+        WriteBatch { entries }
     }
 
     /// Parses a serialized batch, such as one returned by [`as_bytes`](WriteBatch::as_bytes).
@@ -83,34 +82,22 @@ impl WriteBatch {
 
     /// Adds an entry to a `WriteBatch`, to be added to the database. A batch holds fewer than
     /// `u32::MAX` entries; a write of one that reaches it fails with `InvalidArgument`.
-    pub fn put(&mut self, k: &[u8], v: &[u8]) {
+    pub fn put(&mut self, key: &[u8], value: &[u8]) {
         self.entries.push(ValueType::TypeValue as u8);
-        push_length_prefixed(&mut self.entries, k);
-        push_length_prefixed(&mut self.entries, v);
-
-        let c = self.count();
-        self.set_count(c.saturating_add(1));
+        push_length_prefixed(&mut self.entries, key);
+        push_length_prefixed(&mut self.entries, value);
+        self.set_count(self.count().saturating_add(1));
     }
 
     /// Marks an entry to be deleted from the database.
-    pub fn delete(&mut self, k: &[u8]) {
+    pub fn delete(&mut self, key: &[u8]) {
         self.entries.push(ValueType::TypeDeletion as u8);
-        push_length_prefixed(&mut self.entries, k);
-
-        let c = self.count();
-        self.set_count(c.saturating_add(1));
+        push_length_prefixed(&mut self.entries, key);
+        self.set_count(self.count().saturating_add(1));
     }
 
-    /// Clear the contents of a `WriteBatch`, resetting it back to an empty (header-only) batch
-    /// that can be reused for further `put`/`delete`/`append` calls.
-    ///
-    /// NOTE: must resize back to `HEADER_SIZE` rather than just clearing the buffer.
-    /// `put`/`delete`/`count`/`set_count` all assume the header is always present (indices 0..12
-    /// exist); clearing without restoring it would make a subsequent `put`/`delete` panic in
-    /// `set_count` once the header-less buffer stayed shorter than `HEADER_SIZE`, or silently
-    /// mis-set the count at the wrong offset for a large enough put/delete. This matters for
-    /// callers (such as group commit) that reuse a batch via `clear()` followed by further
-    /// `put`/`delete` calls.
+    /// Empties the batch back to its 12-byte header, so it can be reused for further `put`,
+    /// `delete` and `append` calls.
     pub fn clear(&mut self) {
         self.entries.clear();
         self.entries.resize(HEADER_SIZE, 0);
@@ -123,9 +110,9 @@ impl WriteBatch {
         self.entries.len()
     }
 
-    fn set_count(&mut self, c: u32) {
+    fn set_count(&mut self, count: u32) {
         if let Some(slot) = self.entries.get_mut(COUNT_OFFSET..COUNT_OFFSET + 4) {
-            slot.copy_from_slice(&c.to_le_bytes());
+            slot.copy_from_slice(&count.to_le_bytes());
         }
     }
 
@@ -138,9 +125,9 @@ impl WriteBatch {
             .unwrap_or_default()
     }
 
-    pub(crate) fn set_sequence(&mut self, s: SequenceNumber) {
+    pub(crate) fn set_sequence(&mut self, sequence: SequenceNumber) {
         if let Some(slot) = self.entries.get_mut(SEQNUM_OFFSET..SEQNUM_OFFSET + 8) {
-            slot.copy_from_slice(&s.get().to_le_bytes());
+            slot.copy_from_slice(&sequence.get().to_le_bytes());
         }
     }
 
@@ -193,12 +180,12 @@ impl WriteBatch {
     pub(crate) fn insert_into_memtable(
         &self,
         first: SequenceNumber,
-        mt: &mut MemTable,
+        memtable: &mut MemTable,
     ) -> Result<u32> {
         let mut found: u32 = 0;
         let mut duplicates: u32 = 0;
         for entry in self.records() {
-            let (k, v) = entry?;
+            let (key, value) = entry?;
             let Some(seq) = first.checked_add(found.into()) else {
                 return err(
                     ErrorKind::Corruption,
@@ -206,15 +193,14 @@ impl WriteBatch {
                 );
             };
             found += 1;
-            let inserted = match v {
-                Some(v_) => mt.add(seq, ValueType::TypeValue, k, v_),
-                None => mt.add(seq, ValueType::TypeDeletion, k, b""),
+            let inserted = match value {
+                Some(value) => memtable.add(seq, ValueType::TypeValue, key, value),
+                None => memtable.add(seq, ValueType::TypeDeletion, key, b""),
             };
             if !inserted {
                 duplicates += 1;
             }
         }
-
         if found != self.count() {
             return err(ErrorKind::Corruption, "WriteBatch has wrong count");
         }
@@ -263,11 +249,11 @@ pub(crate) struct WriteBatchIter<'a> {
 impl<'a> WriteBatchIter<'a> {
     fn read_length_prefixed(&mut self) -> Result<&'a [u8]> {
         let buf = &self.batch.entries;
-        let Some((len, l)) = buf.get(self.ix..).and_then(usize::decode_var) else {
+        let Some((len, width)) = buf.get(self.ix..).and_then(usize::decode_var) else {
             return err(ErrorKind::Corruption, "bad WriteBatch length prefix");
         };
-        self.ix += l;
-        let Some(s) = self
+        self.ix += width;
+        let Some(bytes) = self
             .ix
             .checked_add(len)
             .and_then(|end| buf.get(self.ix..end))
@@ -275,45 +261,35 @@ impl<'a> WriteBatchIter<'a> {
             return err(ErrorKind::Corruption, "truncated WriteBatch record");
         };
         self.ix += len;
-        Ok(s)
+        Ok(bytes)
+    }
+}
+
+impl<'a> WriteBatchIter<'a> {
+    fn read_record(&mut self, tag: u8) -> Result<(&'a [u8], Option<&'a [u8]>)> {
+        if tag == ValueType::TypeValue as u8 {
+            let key = self.read_length_prefixed()?;
+            let value = self.read_length_prefixed()?;
+            Ok((key, Some(value)))
+        } else if tag == ValueType::TypeDeletion as u8 {
+            Ok((self.read_length_prefixed()?, None))
+        } else {
+            err(ErrorKind::Corruption, "unknown WriteBatch tag")
+        }
     }
 }
 
 impl<'a> Iterator for WriteBatchIter<'a> {
     type Item = Result<(&'a [u8], Option<&'a [u8]>)>;
+
     fn next(&mut self) -> Option<Self::Item> {
         let &tag = self.batch.entries.get(self.ix)?;
         self.ix += 1;
-
-        if tag == ValueType::TypeValue as u8 {
-            let k = match self.read_length_prefixed() {
-                Ok(k) => k,
-                Err(e) => {
-                    self.ix = self.batch.entries.len();
-                    return Some(Err(e));
-                }
-            };
-            let v = match self.read_length_prefixed() {
-                Ok(v) => v,
-                Err(e) => {
-                    self.ix = self.batch.entries.len();
-                    return Some(Err(e));
-                }
-            };
-            Some(Ok((k, Some(v))))
-        } else if tag == ValueType::TypeDeletion as u8 {
-            let k = match self.read_length_prefixed() {
-                Ok(k) => k,
-                Err(e) => {
-                    self.ix = self.batch.entries.len();
-                    return Some(Err(e));
-                }
-            };
-            Some(Ok((k, None)))
-        } else {
+        let record = self.read_record(tag);
+        if record.is_err() {
             self.ix = self.batch.entries.len();
-            Some(err(ErrorKind::Corruption, "unknown WriteBatch tag"))
         }
+        Some(record)
     }
 }
 

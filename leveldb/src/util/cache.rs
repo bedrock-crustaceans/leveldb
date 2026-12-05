@@ -154,7 +154,7 @@ pub struct Cache<K, T> {
 const PROTECTED_PERCENT: usize = 80;
 
 impl<K: Copy + Eq + Hash, T> Cache<K, T> {
-    /// Creates a plain LRU cache with the given capacity, expressed as a BYTE budget. The cache
+    /// Creates a plain LRU cache with the given capacity, expressed as a byte budget. The cache
     /// evicts the least-recently-used entries while the total charge of cached entries exceeds
     /// `capacity`. A zero capacity disables caching: nothing is ever retained.
     pub fn new(capacity: usize) -> Cache<K, T> {
@@ -179,7 +179,6 @@ impl<K: Copy + Eq + Hash, T> Cache<K, T> {
     }
 
     /// How many entries the cache currently contains.
-    #[cfg(test)]
     pub fn count(&self) -> usize {
         self.probation.count() + self.protected.count()
     }
@@ -189,7 +188,7 @@ impl<K: Copy + Eq + Hash, T> Cache<K, T> {
         self.usage
     }
 
-    /// The capacity of this cache, expressed as a BYTE budget.
+    /// The capacity of this cache, expressed as a byte budget.
     pub fn cap(&self) -> usize {
         self.cap
     }
@@ -229,7 +228,7 @@ impl<K: Copy + Eq + Hash, T> Cache<K, T> {
         );
         self.usage += charge;
 
-        while self.usage > self.cap && self.probation.count() + self.protected.count() > 1 {
+        while self.usage > self.cap && self.count() > 1 {
             let victim = if self.probation.count() > 0 {
                 self.probation.remove_last()
             } else {

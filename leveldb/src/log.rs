@@ -35,13 +35,15 @@ impl TryFrom<u8> for RecordType {
     }
 }
 
-/// A stretch of the log that `LogReader` skipped because it did not hold a valid record.
+/// A stretch of the log that the decoder skipped because it did not hold a valid record.
 #[derive(Debug)]
 pub struct Dropped {
     pub bytes: usize,
     pub reason: Error,
 }
 
+/// Frames records into 32 KiB blocks of a write-ahead log or MANIFEST, buffering the bytes until
+/// they are taken.
 pub struct LogWriter {
     dst: Vec<u8>,
     current_block_offset: usize,
@@ -57,6 +59,7 @@ impl Default for LogWriter {
 }
 
 impl LogWriter {
+    /// A writer for a new, empty log.
     pub fn new() -> LogWriter {
         LogWriter {
             dst: Vec::new(),
@@ -65,14 +68,15 @@ impl LogWriter {
         }
     }
 
-    /// `new_with_off` opens a writer that appends at `off` in an existing log file. The file must
-    /// have the default block size.
+    /// A writer that appends at `off` in an existing log file, which must have the default block
+    /// size.
     pub fn new_with_off(off: usize) -> LogWriter {
         let mut w = LogWriter::new();
         w.current_block_offset = off % BLOCK_SIZE;
         w
     }
 
+    /// Appends `record`, split into fragments where it crosses a block boundary.
     pub fn add_record(&mut self, mut record: &[u8]) {
         let mut first_frag = true;
         loop {
@@ -125,10 +129,12 @@ impl LogWriter {
         self.current_block_offset += HEADER_SIZE + data.len();
     }
 
+    /// Takes the buffered bytes, leaving `spare` as the empty buffer.
     pub fn swap_buffer(&mut self, spare: Vec<u8>) -> Vec<u8> {
         std::mem::replace(&mut self.dst, spare)
     }
 
+    /// Takes the buffered bytes, leaving an empty buffer of the same capacity.
     pub fn take_buffered(&mut self) -> Vec<u8> {
         let capacity = self.dst.len();
         std::mem::replace(&mut self.dst, Vec::with_capacity(capacity))

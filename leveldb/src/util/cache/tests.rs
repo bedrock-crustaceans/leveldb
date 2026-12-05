@@ -142,7 +142,7 @@ fn test_blockcache_lru_remove() {
 }
 
 #[test]
-fn test_blockcache_lru_1() {
+fn test_blockcache_lru_remove_last_evicts_oldest_first() {
     let mut lru = LRUList::<usize>::new();
 
     lru.insert(56);
@@ -193,7 +193,7 @@ fn test_blockcache_lru_reinsert() {
 }
 
 #[test]
-fn test_blockcache_lru_reinsert_2() {
+fn test_blockcache_lru_reinsert_every_handle_in_turn() {
     let mut lru = LRUList::<usize>::new();
 
     let handles = [

@@ -12,6 +12,8 @@ use rustc_hash::FxHashSet;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+/// Scores the levels of `v` and records the one most in need of a size compaction. Level 0 is
+/// scored by file count and the others by bytes against their target size.
 #[allow(clippy::cast_precision_loss)]
 pub(crate) fn finalize(v: &mut Version, opt: &Options) {
     let mut best: Option<(Level, f64)> = None;
@@ -33,6 +35,7 @@ pub(crate) fn finalize(v: &mut Version, opt: &Options) {
     v.size_compaction = best;
 }
 
+/// Accumulates the edits applied to a version, then builds the next version from a base version.
 pub(crate) struct Builder {
     deleted: PerLevel<FxHashSet<FileNum>>,
     added: PerLevel<Vec<FileMetaHandle>>,
@@ -79,17 +82,14 @@ impl Builder {
                 "a file has a smallest key above its largest key",
             );
         }
+        if level > Level::ZERO
+            && let Some(last) = v.files[level].last()
+            && cmp.compare(last.largest.as_key(), f.smallest.as_key()) != Ordering::Less
         {
-            let files = &v.files[level];
-            if level > Level::ZERO
-                && let Some(last) = files.last()
-                && cmp.compare(last.largest.as_key(), f.smallest.as_key()) != Ordering::Less
-            {
-                return err(
-                    ErrorKind::Corruption,
-                    "files at the same level are not in order or overlap",
-                );
-            }
+            return err(
+                ErrorKind::Corruption,
+                "files at the same level are not in order or overlap",
+            );
         }
         v.files[level].push(f);
         Ok(())

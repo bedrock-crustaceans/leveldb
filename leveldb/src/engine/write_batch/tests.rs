@@ -22,7 +22,6 @@ fn test_write_batch() {
         }
     }
 
-    eprintln!("{:?}", b.entries);
     assert_eq!(b.approximate_size(), 49);
     assert_eq!(b.records().count(), 5);
 

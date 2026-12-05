@@ -9,8 +9,8 @@ pub(crate) enum Report {
     Returned(WorkId),
 }
 
-/// A block decode, flush or compaction lent out by [`LevelDb::lend_job`](crate::LevelDb::lend_job), to be
-/// stepped on any thread or task.
+/// A block decode, flush or compaction lent out by
+/// [`LevelDb::lend_job`](crate::LevelDb::lend_job), to be stepped on any thread or task.
 ///
 /// Each [`step`](JobRunner::step) does one bounded slice of the job, at most 64 entries or
 /// 64 KiB of keys and values, and passes what the job produced back to the database, which picks

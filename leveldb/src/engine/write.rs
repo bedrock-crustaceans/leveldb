@@ -1,5 +1,5 @@
 use crate::engine::Time;
-use crate::engine::core::{Core, OpId, Outbox, Output, Response, Waiting};
+use crate::engine::core::{Core, OpId, Outbox, Response, Waiting};
 use crate::engine::io::{BufferPool, FileScript, IoRequest, IoResult, Syncs};
 use crate::engine::write_batch::WriteBatch;
 use crate::log::LogWriter;
@@ -92,18 +92,14 @@ impl Core {
             let Some((op, mut batch, wants_sync)) = self.write.queue.pop_front() else {
                 break;
             };
-            let Some(first) = seq.checked_add(1) else {
-                failure = Some((
-                    op,
-                    Error::new(ErrorKind::InvalidArgument, "sequence numbers exhausted"),
-                ));
-                break;
-            };
-            let last = match u64::from(batch.count()).checked_sub(1) {
-                Some(extra) => first.checked_add(extra),
-                None => Some(seq),
-            };
-            let Some(last) = last else {
+            let range = seq.checked_add(1).and_then(|first| {
+                let last = match u64::from(batch.count()).checked_sub(1) {
+                    Some(extra) => first.checked_add(extra),
+                    None => Some(seq),
+                };
+                last.map(|last| (first, last))
+            });
+            let Some((first, last)) = range else {
                 failure = Some((
                     op,
                     Error::new(ErrorKind::InvalidArgument, "sequence numbers exhausted"),
@@ -117,9 +113,9 @@ impl Core {
             ops.push((op, batch, first));
         }
         if let Some((op, e)) = failure {
-            ox.out.push_back(Output::Done(op, Err(e.clone())));
+            ox.respond(op, Err(e.clone()));
             for (op, ..) in ops {
-                ox.out.push_back(Output::Done(op, Err(e.clone())));
+                ox.respond(op, Err(e.clone()));
             }
             self.latch_failure(ox, &e);
             return;
@@ -165,7 +161,7 @@ impl Core {
             self.latch_failure(ox, &e);
             let first = self.failed.clone().unwrap_or(e);
             for (op, ..) in failed.into_iter().flat_map(|group| group.ops) {
-                ox.out.push_back(Output::Done(op, Err(first.clone())));
+                ox.respond(op, Err(first.clone()));
             }
             return;
         }
@@ -192,7 +188,7 @@ impl Core {
             let applied = batch.insert_into_memtable(first, &mut self.memtables.active);
             total += u64::from(batch.count());
             let response = applied.map(|_| Response::Written);
-            ox.out.push_back(Output::Done(op, response));
+            ox.respond(op, response);
         }
         self.write.spare_ops = group.ops;
         if let Err(e) = self.versions.advance_last_sequence(total) {
