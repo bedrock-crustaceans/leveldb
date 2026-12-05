@@ -43,7 +43,7 @@ pub fn is_costly_decode(
     verify_checksums: bool,
     inline_limit: usize,
 ) -> bool {
-    if bytes.len() <= inline_limit || bytes.len() != request.len {
+    if bytes.len() != request.len {
         return false;
     }
     let Some(kind) = bytes
@@ -53,8 +53,16 @@ pub fn is_costly_decode(
     else {
         return false;
     };
-    *kind != NO_COMPRESSION || verify_checksums
+    let compressed = *kind != NO_COMPRESSION;
+    let weight = if compressed {
+        COMPRESSED_DECODE_WEIGHT
+    } else {
+        1
+    };
+    bytes.len().saturating_mul(weight) > inline_limit && (compressed || verify_checksums)
 }
+
+const COMPRESSED_DECODE_WEIGHT: usize = 8;
 
 enum Decoded {
     Stored(usize),
@@ -305,5 +313,25 @@ mod tests {
             backing.len(),
         );
         assert!(res.is_err());
+    }
+
+    fn stored(len: usize, kind: u8) -> (ReadRequest, Vec<u8>) {
+        let mut bytes = vec![0; len];
+        bytes[len - BLOCK_TRAILER_LEN] = kind;
+        (ReadRequest { offset: 0, len }, bytes)
+    }
+
+    #[test]
+    fn test_a_compressed_block_counts_more_than_its_stored_size() {
+        let limit = 8 * 1024;
+        let (request, small) = stored(2 * 1024, 4);
+        assert!(is_costly_decode(request, &small, false, limit));
+        let (request, tiny) = stored(512, 4);
+        assert!(!is_costly_decode(request, &tiny, false, limit));
+        let (request, plain) = stored(2 * 1024, NO_COMPRESSION);
+        assert!(!is_costly_decode(request, &plain, true, limit));
+        let (request, plain) = stored(16 * 1024, NO_COMPRESSION);
+        assert!(!is_costly_decode(request, &plain, false, limit));
+        assert!(is_costly_decode(request, &plain, true, limit));
     }
 }

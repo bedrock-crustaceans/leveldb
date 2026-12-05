@@ -4,8 +4,8 @@ use leveldb::engine::Bytes;
 
 use bevy_leveldb::files::{FileId, MemHandle};
 use bevy_leveldb::{
-    Drive, Files, IoRunner, JobRunner, LevelDb, MemFiles, Result, Ticket, TicketValue, WriteBatch,
-    WriteOptions,
+    Drive, Files, IoRunner, JobKind, JobRunner, LevelDb, MemFiles, Result, Ticket, TicketValue,
+    WriteBatch, WriteOptions,
 };
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{ThreadId, current, sleep};
@@ -224,7 +224,22 @@ impl Lending {
 }
 
 fn lent_workload(lending: &mut Lending) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
-    let mut db = open_ready(LevelDb::open_in_memory(small_options()).unwrap());
+    lent_workload_with(lending, false)
+}
+
+fn lent_workload_with(
+    lending: &mut Lending,
+    lend_decodes: bool,
+) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let mut db = open_ready(
+        LevelDb::open_in_memory(
+            small_options()
+                .inline_decode_limit(0)
+                .verify_checksums(true),
+        )
+        .unwrap(),
+    );
+    db.set_lend_decodes(lend_decodes);
     let mut state = 0x2545_F491_4F6C_DD1D_u64;
     for round in 0..8 {
         let mut batch = WriteBatch::new();
@@ -275,6 +290,28 @@ fn test_jobs_stepped_on_another_thread_produce_the_same_data() {
     let lent = lent_workload(&mut Lending::Thread(sink));
     let (jobs, io) = stepper.join().unwrap();
     assert!(jobs > 0 && io > 0);
+    assert_eq!(inline, lent);
+}
+
+#[test]
+fn test_decodes_lent_to_another_thread_produce_the_same_data() {
+    let inline = lent_workload(&mut Lending::Inline);
+    let (sink, runners) = mpsc::channel::<Lent>();
+    let stepper = std::thread::spawn(move || {
+        let mut decodes = 0;
+        for runner in runners {
+            match runner {
+                Lent::Job(runner) => {
+                    decodes += usize::from(runner.kind() == JobKind::Decode);
+                    runner.run();
+                }
+                Lent::Io(runner) => runner.run(),
+            }
+        }
+        decodes
+    });
+    let lent = lent_workload_with(&mut Lending::Thread(sink), true);
+    assert!(stepper.join().unwrap() > 0);
     assert_eq!(inline, lent);
 }
 

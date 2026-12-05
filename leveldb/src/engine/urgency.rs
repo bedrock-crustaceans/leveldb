@@ -66,12 +66,17 @@ impl Engine {
         }
     }
 
-    /// Whether the flush job should run ahead of everything else: a frozen memtable is waiting,
-    /// so writers stall as soon as the active one fills.
+    /// Whether the flush job should run ahead of everything else: writes are queued behind a full
+    /// memtable while a frozen one waits to be written.
     #[must_use]
     pub fn flush_urgent(&self) -> bool {
         match &self.state {
-            State::Ready(core) => core.failed.is_none() && core.memtables.immutable().is_some(),
+            State::Ready(core) => {
+                core.failed.is_none()
+                    && core.memtables.immutable().is_some()
+                    && core.memtables.active.approx_mem_usage() >= core.buffer_size
+                    && !core.write.queue.is_empty()
+            }
             _ => false,
         }
     }

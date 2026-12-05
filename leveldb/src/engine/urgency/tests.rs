@@ -46,7 +46,7 @@ fn test_an_idle_engine_needs_no_progress() {
 }
 
 #[test]
-fn test_a_waiting_memtable_is_urgent_until_its_flush_commits() {
+fn test_a_waiting_memtable_is_urgent_once_writers_stall_on_it() {
     let mut driver = MemHost::new();
     driver.hold = Some(JobKind::Flush);
     let mut engine = open(&mut driver, small_buffer());
@@ -57,7 +57,13 @@ fn test_a_waiting_memtable_is_urgent_until_its_flush_commits() {
         round += 1;
     }
     assert_eq!(engine.needs_progress(), Some(Urgency::MemtableWaiting));
-    assert!(engine.flush_urgent());
+    assert!(!engine.flush_urgent());
+    while !engine.flush_urgent() {
+        engine.handle(Time::ZERO, Input::Request(OpId(round), write(round)));
+        driver.run(&mut engine);
+        round += 1;
+        assert!(round < 100_000, "writers never stalled");
+    }
     driver.release_jobs(&mut engine);
     assert_eq!(engine.needs_progress(), None);
     assert!(!engine.flush_urgent());

@@ -157,12 +157,12 @@ pub struct ZlibCompressor {
 impl ZlibCompressor {
     pub(crate) const ID: NonZeroU8 = NonZeroU8::new(2).unwrap();
 
-    /// A zlib compressor at `level`, from 0 (store) to 10 (smallest); larger levels are capped at
-    /// 10.
+    /// A zlib compressor at `level`, from 0 (store) to 9 (smallest); larger levels are capped at
+    /// 9.
     #[must_use]
     pub fn new(level: u8) -> Self {
         Self {
-            level: level.min(10),
+            level: level.min(9),
         }
     }
 }
@@ -181,14 +181,11 @@ impl Compressor for ZlibCompressor {
     }
 
     fn encode(&self, block: &[u8]) -> crate::Result<Vec<u8>> {
-        Ok(miniz_oxide::deflate::compress_to_vec_zlib(
-            block, self.level,
-        ))
+        deflate(block, self.level, true, "zlib")
     }
 
     fn decode(&self, block: &[u8], limit: usize) -> crate::Result<Vec<u8>> {
-        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(block, limit)
-            .map_err(|e| inflate_error("zlib", &e))
+        inflate(block, limit, true, "zlib")
     }
 }
 
@@ -206,12 +203,12 @@ pub struct RawDeflateCompressor {
 impl RawDeflateCompressor {
     pub(crate) const ID: NonZeroU8 = NonZeroU8::new(4).unwrap();
 
-    /// A raw deflate compressor at `level`, from 0 (store) to 10 (smallest); larger levels are
-    /// capped at 10.
+    /// A raw deflate compressor at `level`, from 0 (store) to 9 (smallest); larger levels are
+    /// capped at 9.
     #[must_use]
     pub fn new(level: u8) -> Self {
         Self {
-            level: level.min(10),
+            level: level.min(9),
         }
     }
 }
@@ -230,26 +227,110 @@ impl Compressor for RawDeflateCompressor {
     }
 
     fn encode(&self, block: &[u8]) -> crate::Result<Vec<u8>> {
-        Ok(miniz_oxide::deflate::compress_to_vec(block, self.level))
+        deflate(block, self.level, false, "raw deflate")
     }
 
     fn decode(&self, block: &[u8], limit: usize) -> crate::Result<Vec<u8>> {
-        miniz_oxide::inflate::decompress_to_vec_with_limit(block, limit)
-            .map_err(|e| inflate_error("raw deflate", &e))
+        inflate(block, limit, false, "raw deflate")
     }
 }
 
 #[cfg(feature = "zlib")]
-fn inflate_error(codec: &str, error: &miniz_oxide::inflate::DecompressError) -> crate::Error {
+fn deflate(block: &[u8], level: u8, zlib_header: bool, codec: &str) -> crate::Result<Vec<u8>> {
+    use flate2::{Compress, Compression, FlushCompress, Status};
+    let mut compress = Compress::new(Compression::new(u32::from(level)), zlib_header);
+    let mut out = Vec::with_capacity(block.len() + block.len() / 1000 + 64);
+    loop {
+        let consumed = usize::try_from(compress.total_in()).unwrap_or(block.len());
+        let status = compress
+            .compress_vec(
+                block.get(consumed..).unwrap_or_default(),
+                &mut out,
+                FlushCompress::Finish,
+            )
+            .map_err(|e| codec_error(codec, "compress", &e))?;
+        if status == Status::StreamEnd {
+            return Ok(out);
+        }
+        out.reserve(out.capacity().max(64));
+    }
+}
+
+#[cfg(feature = "zlib")]
+fn inflate(block: &[u8], limit: usize, zlib_header: bool, codec: &str) -> crate::Result<Vec<u8>> {
+    use flate2::{Decompress, FlushDecompress, Status};
+    let mut decompress = Decompress::new(zlib_header);
+    let mut out = Vec::with_capacity(block.len().saturating_mul(4).clamp(64, limit.max(64)));
+    loop {
+        let consumed = usize::try_from(decompress.total_in()).unwrap_or(block.len());
+        let rest = block.get(consumed..).unwrap_or_default();
+        let status = decompress
+            .decompress_vec(rest, &mut out, FlushDecompress::Finish)
+            .map_err(|e| codec_error(codec, "corrupted", &e))?;
+        if status == Status::StreamEnd {
+            return if out.len() > limit {
+                Err(too_large(codec))
+            } else {
+                Ok(out)
+            };
+        }
+        if out.len() < out.capacity() {
+            return Err(crate::Error::new(
+                crate::ErrorKind::Corruption,
+                &format!("corrupted {codec} block contents: truncated stream"),
+            ));
+        }
+        if out.len() >= limit {
+            return Err(too_large(codec));
+        }
+        out.reserve(out.capacity().min(limit - out.len()).max(1));
+    }
+}
+
+#[cfg(feature = "zlib")]
+fn too_large(codec: &str) -> crate::Error {
     crate::Error::new(
         crate::ErrorKind::Corruption,
-        &format!("corrupted {codec} block contents: {error}"),
+        &format!("corrupted {codec} block contents: larger than the block size limit"),
+    )
+}
+
+#[cfg(feature = "zlib")]
+fn codec_error(codec: &str, what: &str, error: &dyn std::fmt::Display) -> crate::Error {
+    crate::Error::new(
+        crate::ErrorKind::Corruption,
+        &format!("{what} {codec} block contents: {error}"),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "zlib")]
+    #[test]
+    fn test_zlib_decode_enforces_the_limit_and_rejects_truncation() {
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        for compressor in [
+            &ZlibCompressor::default() as &dyn Compressor,
+            &RawDeflateCompressor::default(),
+        ] {
+            let encoded = compressor.encode(&data).unwrap();
+            assert_eq!(compressor.decode(&encoded, data.len()).unwrap(), data);
+            let over = compressor.decode(&encoded, data.len() - 1).unwrap_err();
+            assert_eq!(over.kind(), crate::ErrorKind::Corruption);
+            let cut = compressor
+                .decode(&encoded[..encoded.len() / 2], DEFAULT_MAX_BLOCK_SIZE)
+                .unwrap_err();
+            assert_eq!(cut.kind(), crate::ErrorKind::Corruption);
+            assert_eq!(
+                compressor
+                    .decode(&compressor.encode(&[]).unwrap(), 0)
+                    .unwrap(),
+                b""
+            );
+        }
+    }
 
     #[cfg(feature = "zlib")]
     #[test]

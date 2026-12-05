@@ -9,11 +9,11 @@ pub(crate) enum Report {
     Returned(WorkId),
 }
 
-/// A flush or compaction lent out by [`LevelDb::lend_job`](crate::LevelDb::lend_job), to be
+/// A block decode, flush or compaction lent out by [`LevelDb::lend_job`](crate::LevelDb::lend_job), to be
 /// stepped on any thread or task.
 ///
 /// Each [`step`](JobRunner::step) does one bounded slice of the job, at most 64 entries or
-/// 256 KiB of keys and values, and passes what the job produced back to the database, which picks
+/// 64 KiB of keys and values, and passes what the job produced back to the database, which picks
 /// it up the next time it is driven. Keep stepping while `step` returns `true`; yield between
 /// steps to share the thread.
 ///
@@ -30,7 +30,7 @@ pub struct JobRunner {
 }
 
 impl JobRunner {
-    /// What the job is: a flush or a compaction.
+    /// What the job is: a block decode, a flush or a compaction.
     #[must_use]
     pub fn kind(&self) -> JobKind {
         self.kind

@@ -21,11 +21,11 @@ snap = "1.1"
 tracing.workspace = true
 
 zstd = { optional = true, version = "0.14" }
-miniz_oxide = { optional = true, version = "0.9" }
+flate2 = { optional = true, version = "1.1", default-features = false, features = ["zlib-rs"] }
 
 [features]
 zstd = ["dep:zstd"]
-zlib = ["dep:miniz_oxide"]
+zlib = ["dep:flate2"]
 
 [dev-dependencies]
 rand = "0.10"

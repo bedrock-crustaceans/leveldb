@@ -6,8 +6,8 @@ use std::collections::VecDeque;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobLane {
     /// Only what requests are waiting for: block decodes, and the flush while
-    /// [`Engine::flush_urgent`](crate::engine::Engine::flush_urgent) says writers are about to
-    /// stall.
+    /// [`Engine::flush_urgent`](crate::engine::Engine::flush_urgent) says writers are stalled
+    /// on it.
     Requests,
     /// Every job: decodes first, then flushes, then compactions.
     Everything,

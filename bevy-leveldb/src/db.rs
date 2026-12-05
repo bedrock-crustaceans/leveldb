@@ -70,6 +70,7 @@ pub struct LevelDb {
     jobs: JobQueue,
     lent: Lent,
     lending: bool,
+    lend_decodes: bool,
     ops: Ops<()>,
     results: FxHashMap<OpId, Result<Response>>,
     releases: Releases,
@@ -145,6 +146,7 @@ impl LevelDb {
             jobs: JobQueue::new(),
             lent: Lent::new(),
             lending: false,
+            lend_decodes: false,
             ops: Ops::new(),
             results: FxHashMap::default(),
             releases: Releases::default(),
@@ -312,11 +314,17 @@ impl LevelDb {
     }
 
     fn has_job(&self, mode: JobLane, lend: bool) -> bool {
+        if lend && self.lend_decodes {
+            return false;
+        }
         let (lane, urgent) = self.pick(mode, lend);
         self.jobs.has_next(lane, urgent)
     }
 
     fn step_job(&mut self, mode: JobLane, lend: bool, now: Instant) -> bool {
+        if lend && self.lend_decodes {
+            return false;
+        }
         let (lane, urgent) = self.pick(mode, lend);
         let Some((id, job)) = self.jobs.next(lane, urgent) else {
             return false;
@@ -389,16 +397,29 @@ impl LevelDb {
         self.lending = lending;
     }
 
+    /// While set together with [`set_lending`](LevelDb::set_lending), block decodes are lent as
+    /// well, ahead of flushes and compactions, and the drive calls step no job at all. For a host
+    /// whose pool threads answer sooner than its next drive would. Off by default.
+    pub fn set_lend_decodes(&mut self, lend_decodes: bool) {
+        self.lend_decodes = lend_decodes;
+    }
+
     /// Lends the next flush or compaction, flushes first, to be stepped on any thread or task with
-    /// the returned [`JobRunner`], or `None` if none is waiting. Block decodes are never lent:
-    /// requests wait for them, so [`drive`](LevelDb::drive) runs them.
+    /// the returned [`JobRunner`], or `None` if none is waiting. Block decodes are lent only after
+    /// [`set_lend_decodes`](LevelDb::set_lend_decodes), and then first; otherwise
+    /// [`drive`](LevelDb::drive) runs them.
     ///
     /// What the runner produces reaches the engine the next time the database is driven, so keep
     /// driving while jobs are out: [`wants_drive`](LevelDb::wants_drive) stays `true` and
     /// [`drive`](LevelDb::drive) answers [`Drive::At`] until they are back. See
     /// [`set_lending`](LevelDb::set_lending) to keep `drive` from stepping the jobs itself.
     pub fn lend_job(&mut self) -> Option<JobRunner> {
-        let (id, job) = self.jobs.next(JobLane::Background, false)?;
+        let lane = if self.lend_decodes {
+            JobLane::Everything
+        } else {
+            JobLane::Background
+        };
+        let (id, job) = self.jobs.next(lane, false)?;
         Some(self.lent.lend(id, job))
     }
 
@@ -488,7 +509,7 @@ impl LevelDb {
     /// the engine asked for and steps the block decode, flush and compaction jobs, decodes first, then flushes.
     ///
     /// The work is taken one item at a time, an item being one file operation or one job step (a
-    /// chunk of at most 256 KiB or about 64 entries of a merge), and the clock is read before
+    /// chunk of at most 64 KiB or about 64 entries of a merge), and the clock is read before
     /// each. A call overruns the deadline by at most one item, and nothing runs once it has
     /// passed. See [`Drive`] for what the return value asks of the caller.
     /// [`drive_requests`](LevelDb::drive_requests) and [`drive_jobs`](LevelDb::drive_jobs) split
@@ -499,7 +520,7 @@ impl LevelDb {
 
     /// Like [`drive`](LevelDb::drive), for the latency-sensitive side: it releases, runs file
     /// operations and ends delays, steps block decode jobs, which requests wait for, and steps the flush job only while [`Engine::flush_urgent`]
-    /// says writers are about to stall. Other jobs wait for [`drive_jobs`](LevelDb::drive_jobs).
+    /// says writers are stalled on it. Other jobs wait for [`drive_jobs`](LevelDb::drive_jobs).
     pub fn drive_requests(&mut self, deadline: Instant) -> Drive {
         self.run(deadline, JobLane::Requests, self.lending)
     }

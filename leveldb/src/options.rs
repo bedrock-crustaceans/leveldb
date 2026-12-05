@@ -215,7 +215,8 @@ impl Options {
     }
 
     /// Sets the stored block size below which decoding runs inline in the engine instead of as a
-    /// [`Job`](crate::engine::Job); see the field documentation for the default.
+    /// [`Job`](crate::engine::Job), 8 KiB by default. A compressed block counts eight times its
+    /// stored size, as inflating it costs about as much as the larger block it expands to.
     #[must_use]
     pub fn inline_decode_limit(mut self, inline_decode_limit: usize) -> Options {
         self.inline_decode_limit = inline_decode_limit;

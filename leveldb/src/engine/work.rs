@@ -342,7 +342,7 @@ impl Job {
         }
     }
 
-    /// Does one bounded unit of work, at most 64 entries or 256 KiB of keys and values, and
+    /// Does one bounded unit of work, at most 64 entries or 64 KiB of keys and values, and
     /// returns [`JobStep::More`] if the job is not done, or [`JobStep::Wait`] if it needs data
     /// first. It never reads the clock; a host that
     /// wants a time budget loops over it with its own.
@@ -517,7 +517,7 @@ impl JobOutput {
 }
 
 const STEP_ENTRIES: u64 = 64;
-const STEP_BYTES: usize = 256 * 1024;
+const STEP_BYTES: usize = 64 * 1024;
 
 enum Limit {
     Bounded,
