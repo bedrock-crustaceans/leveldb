@@ -6,7 +6,7 @@ use crate::engine::sampler::ReadSampler;
 use crate::engine::sansio::{Poll, PollIterator, Supplied};
 use crate::options::{Options, ReadOptions};
 use crate::util::cmp::Comparator;
-use crate::util::error::{Error, Result};
+use crate::util::error::{Error, ErrorKind, Result};
 use crate::util::iterator::LdbIterator;
 use crate::util::key_types::{
     InternalKey, InternalKeyBuf, LookupKey, UserKey, UserKeyBuf, ValueType,
@@ -182,8 +182,9 @@ impl EngineIter {
         }
     }
 
-    pub(super) fn abandon_batch(&mut self) {
+    pub(super) fn stop_with(&mut self, e: Error) {
         self.batch = None;
+        self.state = State::Stopped(e);
     }
 
     pub(super) fn stepped(&mut self, mem: &Memtables) -> Stepped {
@@ -338,10 +339,10 @@ impl EngineIter {
                 self.start(Mode::Forward { skipping: false }, Some(first), mem)
             }
             State::Forward => {
-                let key = self
-                    .iter
-                    .key()
-                    .expect("the merged iterator is on the entry");
+                let Some(key) = self.iter.key() else {
+                    self.state = State::Stopped(lost_position());
+                    return Ok(());
+                };
                 self.skip.assign(InternalKey::from_bytes(key).user_key());
                 self.start(Mode::Forward { skipping: true }, Some(Move::Advance), mem)
             }
@@ -364,11 +365,11 @@ impl EngineIter {
     pub(super) fn poll_prev(&mut self, mem: &Memtables) -> Poll {
         match mem::replace(&mut self.state, State::Exhausted) {
             State::Forward => {
+                let Some(current) = self.iter.key() else {
+                    self.state = State::Stopped(lost_position());
+                    return Ok(());
+                };
                 let mut key = mem::take(&mut self.skip);
-                let current = self
-                    .iter
-                    .key()
-                    .expect("the merged iterator is on the entry");
                 key.assign(InternalKey::from_bytes(current).user_key());
                 self.start(Mode::BeforeKey { key }, Some(Move::Prev), mem)
             }
@@ -554,6 +555,13 @@ impl EngineIter {
             State::Reverse { key, val }
         };
     }
+}
+
+fn lost_position() -> Error {
+    Error::new(
+        ErrorKind::Internal,
+        "the iterator lost its position after an interrupted step",
+    )
 }
 
 #[cfg(test)]
@@ -1280,5 +1288,103 @@ mod tests {
         }
         call(&mut driver, &mut engine, 5, Request::ReleaseSnapshot(held)).unwrap();
         assert!(!engine.has_snapshots());
+    }
+
+    fn cold_engine(driver: &mut MemHost) -> Engine {
+        let mut engine = open(driver, small_buffer());
+        populate(driver, &mut engine);
+        drop(engine);
+        driver.locked = false;
+        open(driver, small_buffer())
+    }
+
+    fn fail_step(driver: &mut MemHost, engine: &mut Engine, id: IterId, step: IterStep) -> bool {
+        use crate::engine::core::{Input, OpId, Output};
+        use crate::versions::filename::ParsedName;
+        driver.defer = true;
+        engine.handle(
+            std::time::Instant::now(),
+            Input::Request(OpId(7), Request::Iter { id, step }),
+        );
+        let mut outputs = driver.run(engine);
+        let tables = driver.files.clone();
+        driver
+            .files
+            .retain(|name, _| !matches!(name, ParsedName::Table(_)));
+        outputs.extend(driver.complete_all_deferred(engine));
+        driver.files = tables;
+        driver.defer = false;
+        outputs
+            .iter()
+            .any(|output| matches!(output, Output::Done(OpId(7), Err(_))))
+    }
+
+    fn next(driver: &mut MemHost, engine: &mut Engine, id: IterId) -> Result<Option<Entry>> {
+        step(
+            driver,
+            engine,
+            id,
+            IterStep::Next {
+                max_entries: 3,
+                max_bytes: 1 << 20,
+            },
+        )
+    }
+
+    #[test]
+    fn test_a_failed_seek_stops_the_iterator_for_good() {
+        let mut driver = MemHost::new();
+        let mut engine = cold_engine(&mut driver);
+        let id = new_iter(&mut driver, &mut engine);
+        assert!(fail_step(&mut driver, &mut engine, id, IterStep::SeekFirst));
+        assert!(next(&mut driver, &mut engine, id).is_err());
+        assert!(step(&mut driver, &mut engine, id, IterStep::SeekFirst).is_err());
+        assert!(next(&mut driver, &mut engine, id).is_err());
+    }
+
+    #[test]
+    fn test_a_failed_seek_from_a_valid_position_does_not_resume_the_old_one() {
+        let mut driver = MemHost::new();
+        let mut options = small_buffer();
+        options.block_size = 128;
+        let mut engine = open(&mut driver, options.clone());
+        for i in 0..400 {
+            write(&mut driver, &mut engine, i as u64, &[(i, Some(b'v'))]);
+        }
+        drop(engine);
+        driver.locked = false;
+        let mut engine = open(&mut driver, options);
+        let id = new_iter(&mut driver, &mut engine);
+        step(&mut driver, &mut engine, id, IterStep::SeekFirst).unwrap();
+        assert!(fail_step(
+            &mut driver,
+            &mut engine,
+            id,
+            IterStep::Seek(key(390))
+        ));
+        assert!(next(&mut driver, &mut engine, id).is_err());
+        let backwards = IterStep::Prev {
+            max_entries: 3,
+            max_bytes: 1 << 20,
+        };
+        assert!(step(&mut driver, &mut engine, id, backwards).is_err());
+    }
+
+    #[test]
+    fn test_a_failed_next_is_not_reported_as_the_end() {
+        let mut driver = MemHost::new();
+        let mut engine = cold_engine(&mut driver);
+        let id = new_iter(&mut driver, &mut engine);
+        step(&mut driver, &mut engine, id, IterStep::SeekFirst).unwrap();
+        let far = IterStep::Next {
+            max_entries: 1000,
+            max_bytes: 1 << 20,
+        };
+        assert!(fail_step(&mut driver, &mut engine, id, far));
+        for _ in 0..3 {
+            assert!(next(&mut driver, &mut engine, id).is_err());
+        }
+        call(&mut driver, &mut engine, 8, Request::CloseIterator(id)).unwrap();
+        assert!(call(&mut driver, &mut engine, 9, get(&key(0))).is_ok());
     }
 }

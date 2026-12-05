@@ -12,6 +12,7 @@ members = [
   "examples/tokio-basic",
   "examples/bevy-scheduler",
 ]
+exclude = ["fuzz"]
 resolver = "3"
 
 [workspace.dependencies]

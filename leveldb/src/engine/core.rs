@@ -115,7 +115,8 @@ pub enum Request {
         options: ReadOptions,
     },
     /// Moves an iterator, answered with [`Response::Entry`] or [`Response::Entries`]. Fails if the iterator does not
-    /// exist or already has a step in flight.
+    /// exist or already has a step in flight. Once a step fails, the iterator is stopped: every later step, seeks
+    /// included, fails with the same error. Close it and open a new one.
     Iter {
         /// The iterator to move.
         id: IterId,
@@ -413,8 +414,14 @@ impl Core {
     pub(super) fn tick(&mut self, ox: &mut Outbox) {
         if self.write.delay_until.is_some_and(|at| ox.now() >= at) {
             self.write.delay_until = None;
-            self.pump_writes(ox);
         }
+    }
+
+    fn settle(&mut self, ox: &mut Outbox) {
+        self.maybe_freeze(ox);
+        self.pump_writes(ox);
+        self.release_parked(ox, false);
+        self.release_idle_waiters(ox);
     }
 
     pub(super) fn serve_get(
@@ -712,9 +719,6 @@ impl Core {
         }
         self.write.spare_ops = group.ops;
         self.versions.advance_last_sequence(total);
-        self.release_parked(ox, false);
-        self.maybe_freeze(ox);
-        self.pump_writes(ox);
     }
 
     pub(super) fn release_idle_waiters(&mut self, ox: &mut Outbox) {
@@ -934,6 +938,7 @@ impl Engine {
             (Input::Work(..) | Input::Tick, _) => {}
         }
         if let State::Ready(core) = &mut self.state {
+            core.settle(&mut self.ox);
             core.advance_close(&mut self.ox);
         }
         self.ox.release_io();
@@ -1100,6 +1105,7 @@ mod tests {
     use crate::engine::driver::{MemHost, call, get, open, opts, put};
     use crate::engine::io::{IO_CHUNK, IoDone};
     use crate::engine::open::LOCK_RETRY_INTERVAL;
+    use crate::engine::work::JobKind;
 
     fn locked_open(lock_retry: Duration) -> (MemHost, Engine, Instant) {
         let mut driver = MemHost::new();
@@ -1793,5 +1799,70 @@ mod tests {
         let error = engine.open_error().cloned().unwrap();
         assert_eq!(error.kind(), ErrorKind::Corruption);
         assert!(error.to_string().contains("CURRENT was listed"), "{error}");
+    }
+
+    #[test]
+    fn test_wait_idle_is_answered_once_the_write_slowdown_delay_ends() {
+        let mut opt = opts();
+        opt.write_buffer_size = 1 << 20;
+        opt.l0_compaction_trigger = 1;
+        opt.l0_slowdown_writes_trigger = 1;
+        opt.l0_stop_writes_trigger = 8;
+        let mut driver = MemHost::new();
+        let mut engine = open(&mut driver, opt);
+        for (id, value) in [(1, b"1"), (3, b"2")] {
+            call(&mut driver, &mut engine, id, put(b"a", value)).unwrap();
+            call(&mut driver, &mut engine, id + 1, Request::Flush).unwrap();
+        }
+        driver.hold = Some(JobKind::Compaction);
+        driver.ticks = false;
+        call(&mut driver, &mut engine, 7, put(b"a", b"3")).unwrap();
+        call(&mut driver, &mut engine, 8, Request::Flush).unwrap();
+        assert_eq!(driver.held.len(), 1);
+        let now = Instant::now();
+        engine.handle(now, Input::Request(OpId(5), Request::WaitIdle));
+        engine.handle(now, Input::Request(OpId(6), put(b"b", b"3")));
+        let mut outputs = driver.run(&mut engine);
+        assert!(engine.deadline().is_some());
+        driver.hold = None;
+        outputs.extend(driver.release_jobs(&mut engine));
+        assert!(find_done(&outputs, 5).is_none());
+        driver.ticks = true;
+        outputs.extend(driver.run(&mut engine));
+        assert!(matches!(find_done(&outputs, 6), Some(Ok(_))));
+        assert!(matches!(find_done(&outputs, 5), Some(Ok(Response::Idle))));
+    }
+
+    #[test]
+    fn test_wait_idle_behind_a_filling_write_waits_for_the_flush_it_starts() {
+        let mut opt = opts();
+        opt.write_buffer_size = 4096;
+        let mut driver = MemHost::new();
+        let mut engine = open(&mut driver, opt);
+        driver.defer = true;
+        let now = Instant::now();
+        engine.handle(now, Input::Request(OpId(1), put(b"big", &[b'x'; 6000])));
+        engine.handle(now, Input::Request(OpId(2), Request::WaitIdle));
+        let mut outputs = driver.run(&mut engine);
+        while find_done(&outputs, 2).is_none() && !driver.deferred.is_empty() {
+            let creating_log = matches!(
+                driver.deferred.front(),
+                Some((_, IoRequest::Create(ParsedName::Log(_))))
+            );
+            outputs.extend(driver.complete_deferred(&mut engine, 0));
+            if creating_log {
+                assert!(
+                    find_done(&outputs, 2).is_none(),
+                    "idle while a flush starts"
+                );
+            }
+        }
+        assert!(matches!(find_done(&outputs, 2), Some(Ok(Response::Idle))));
+        assert!(
+            driver
+                .files
+                .keys()
+                .any(|f| matches!(f, ParsedName::Table(_)))
+        );
     }
 }

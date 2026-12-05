@@ -1,4 +1,4 @@
-//! A sans-io LevelDB engine in pure Rust, built for Minecraft Bedrock worlds. It reads and writes
+//! A sans-io LevelDB engine in pure Rust. It reads and writes
 //! the same files as the C++ implementation and follows its design closely.
 //!
 //! This is the core of a family of crates. It reasons about I/O but never performs it, never
@@ -58,6 +58,9 @@ extern crate time_test;
 
 pub mod cursor;
 pub mod engine;
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzzing;
 mod log;
 mod options;
 mod property;

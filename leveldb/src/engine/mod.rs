@@ -106,6 +106,8 @@ mod get;
 pub(crate) mod io;
 mod iter;
 mod iter_driver;
+#[cfg(test)]
+mod known_bugs;
 pub(crate) mod manifest;
 mod manual;
 pub(crate) mod memtable;

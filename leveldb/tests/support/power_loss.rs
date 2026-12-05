@@ -1,0 +1,172 @@
+use super::{Host, Mem, Order};
+use leveldb::engine::{
+    Engine, FileId, Input, IoRequest, IoResult, OpId, Output, Request, Response,
+};
+use leveldb::{Options, WriteBatch};
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+pub struct Disk {
+    pub mem: Mem,
+    dir_model: bool,
+    synced: HashMap<FileId, usize>,
+    durable: HashSet<FileId>,
+    ghost: HashMap<FileId, Vec<u8>>,
+}
+
+impl Disk {
+    pub fn new(dir_model: bool) -> Disk {
+        Disk {
+            mem: Mem::new(),
+            dir_model,
+            synced: HashMap::new(),
+            durable: HashSet::new(),
+            ghost: HashMap::new(),
+        }
+    }
+    pub fn dir_sync(&mut self) {
+        for f in self.mem.files().keys() {
+            self.durable.insert(*f);
+        }
+        self.durable.retain(|f| self.mem.files().contains_key(f));
+        self.ghost.clear();
+    }
+    pub fn execute(&mut self, request: IoRequest) -> IoResult {
+        match &request {
+            IoRequest::Create(f) => {
+                let f = *f;
+                let r = self.mem.execute(request);
+                self.synced.insert(f, 0);
+                if !self.dir_model {
+                    self.durable.insert(f);
+                }
+                r
+            }
+            IoRequest::Sync(f) => {
+                let f = *f;
+                let len = self.mem.files().get(&f).map_or(0, Vec::len);
+                let r = self.mem.execute(request);
+                self.synced.insert(f, len);
+                r
+            }
+            IoRequest::Rename { from, to } => {
+                let (from, to) = (*from, *to);
+                let r = self.mem.execute(request);
+                let s = self.synced.remove(&from).unwrap_or(0);
+                self.synced.insert(to, s);
+                self.dir_sync();
+                r
+            }
+            IoRequest::Remove(f) | IoRequest::Archive(f) => {
+                let f = *f;
+                if self.dir_model && self.durable.contains(&f) {
+                    let s = self.synced.get(&f).copied().unwrap_or(0);
+                    let data = self.mem.files().get(&f).cloned().unwrap_or_default();
+                    self.ghost.insert(f, data[..s.min(data.len())].to_vec());
+                }
+                let r = self.mem.execute(request);
+                if !self.dir_model {
+                    self.durable.remove(&f);
+                }
+                self.synced.remove(&f);
+                r
+            }
+            _ => self.mem.execute(request),
+        }
+    }
+    pub fn crash_image(&self) -> Mem {
+        let mut files = HashMap::new();
+        for (f, data) in self.mem.files() {
+            if !self.durable.contains(f) {
+                continue;
+            }
+            let s = self.synced.get(f).copied().unwrap_or(0);
+            files.insert(*f, data[..s.min(data.len())].to_vec());
+        }
+        for (f, data) in &self.ghost {
+            files.insert(*f, data.clone());
+        }
+
+        Mem::from_files(files)
+    }
+}
+
+pub struct Run {
+    pub engine: Engine,
+    pub disk: Disk,
+    pub held: Vec<(leveldb::engine::WorkId, leveldb::engine::Job)>,
+    pub hold_work: bool,
+    pub answers: HashMap<OpId, leveldb::Result<Response>>,
+    next: u64,
+}
+
+impl Run {
+    pub fn new(dir_model: bool) -> Run {
+        let opt = Options::default().create_if_missing(true);
+        let mut r = Run {
+            engine: Engine::open(opt, Instant::now()).unwrap(),
+            disk: Disk::new(dir_model),
+            held: Vec::new(),
+            hold_work: false,
+            answers: HashMap::new(),
+            next: 0,
+        };
+        r.pump();
+        r
+    }
+    pub fn pump(&mut self) {
+        loop {
+            let Some(out) = self.engine.poll() else {
+                match self.engine.deadline() {
+                    Some(at) => {
+                        self.engine.handle(at.max(Instant::now()), Input::Tick);
+                        continue;
+                    }
+                    None => return,
+                }
+            };
+            match out {
+                Output::Io(id, req) => {
+                    let res = self.disk.execute(req);
+                    self.engine
+                        .handle(Instant::now(), Input::Completed(id, res));
+                }
+                Output::Work(id, job) => {
+                    if self.hold_work {
+                        self.held.push((id, job));
+                    } else {
+                        self.engine
+                            .handle(Instant::now(), Input::Work(id, job.run()));
+                    }
+                }
+                Output::Done(op, r) => {
+                    self.answers.insert(op, r);
+                }
+                Output::Ready(r) => r.unwrap(),
+                Output::Abandon(_) => {}
+            }
+        }
+    }
+    pub fn call(&mut self, req: Request) -> Option<leveldb::Result<Response>> {
+        let op = OpId(self.next);
+        self.next += 1;
+        self.engine.handle(Instant::now(), Input::Request(op, req));
+        self.pump();
+        self.answers.remove(&op)
+    }
+    pub fn put(&mut self, k: &[u8], v: &[u8], sync: bool) -> leveldb::Result<Response> {
+        let mut b = WriteBatch::new();
+        b.put(k, v);
+        self.call(Request::Write { batch: b, sync })
+            .expect("answered")
+    }
+}
+
+pub fn reopen(image: Mem) -> Result<Host, String> {
+    let opt = Options::default();
+    let host = Host::start(image, opt, Order::Forward);
+    match &host.ready {
+        Some(Ok(())) => Ok(host),
+        other => Err(format!("{other:?}")),
+    }
+}

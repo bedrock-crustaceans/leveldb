@@ -155,7 +155,7 @@ impl Core {
 
     pub(super) fn fail_iter_step(&mut self, ox: &mut Outbox, id: IterId, e: &Error) {
         if let Some(op) = self.reads.iters.get_mut(&id).and_then(|iter| {
-            iter.abandon_batch();
+            iter.stop_with(e.clone());
             iter.in_flight.take()
         }) {
             ox.respond(op, Err(e.clone()));

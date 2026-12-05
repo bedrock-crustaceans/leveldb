@@ -8,18 +8,30 @@ env:
 
 jobs:
   test:
-    name: test (${{ matrix.os }}, ${{ matrix.features }})
+    name: test (${{ matrix.os }}, ${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        features: ["", "--features zstd"]
+        include:
+          - name: default
+            args: --workspace
+          - name: zstd
+            args: --workspace --features zstd
+          - name: zlib
+            args: --workspace --features zlib
+          - name: tokio host features
+            args: -p leveldb-tokio --features mmap,zip,log-file
+          - name: bevy host features
+            args: -p bevy-leveldb --features mmap,zip
+          - name: all features
+            args: --workspace --all-features
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace ${{ matrix.features }}
+      - run: cargo test ${{ matrix.args }}
 
   lint:
     name: fmt, clippy, docs
@@ -31,9 +43,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets
-      - run: cargo clippy --workspace --all-targets --features zstd
-      - run: cargo doc --workspace --no-deps
+      - run: cargo clippy --workspace --all-targets --all-features
+      - run: cargo doc --workspace --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -46,6 +57,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace --all-targets
       - run: cargo bench --workspace --no-run
+
+  fuzz:
+    name: fuzz targets build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --locked
+      - run: cargo fuzz build
+        working-directory: fuzz
 
   msrv:
     name: minimum supported Rust

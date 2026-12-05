@@ -6,8 +6,8 @@ use leveldb::engine::{
 use leveldb::{Error, ErrorKind, Options, Result};
 
 use rustc_hash::FxHashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant as TokioInstant, sleep_until};
@@ -40,7 +40,6 @@ const COMMANDS_PER_TURN: usize = 1024;
 
 struct RunningJob {
     stop: Arc<AtomicBool>,
-    resume: std_mpsc::Sender<Job>,
 }
 
 struct JobEvent {
@@ -235,36 +234,22 @@ impl<F: Files> Task<F> {
     }
 
     fn spawn_job(&mut self, id: WorkId, job: Job) {
-        let job = match self.jobs.get(&id) {
-            Some(running) => match running.resume.send(job) {
-                Ok(()) => return,
-                Err(std_mpsc::SendError(job)) => job,
-            },
-            None => job,
-        };
+        let stop = self
+            .jobs
+            .entry(id)
+            .or_insert_with(|| RunningJob {
+                stop: Arc::new(AtomicBool::new(false)),
+            })
+            .stop
+            .clone();
         let reports = self.report_sender.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let (resume, resumed) = std_mpsc::channel();
-        self.jobs.insert(
-            id,
-            RunningJob {
-                stop: stop.clone(),
-                resume,
-            },
-        );
         drop(tokio::task::spawn_blocking(move || {
-            run_job(id, job, &stop, &reports, &resumed);
+            run_job(id, job, &stop, &reports);
         }));
     }
 }
 
-fn run_job(
-    id: WorkId,
-    mut job: Job,
-    stop: &AtomicBool,
-    reports: &mpsc::Sender<JobEvent>,
-    resumed: &std_mpsc::Receiver<Job>,
-) {
+fn run_job(id: WorkId, mut job: Job, stop: &AtomicBool, reports: &mpsc::Sender<JobEvent>) {
     loop {
         if stop.load(Ordering::Acquire) {
             return;
@@ -273,16 +258,8 @@ fn run_job(
             JobStep::More => continue,
             JobStep::Wait => {
                 let report = JobReport::Wait(job);
-                if reports.blocking_send(JobEvent { id, report }).is_err() {
-                    return;
-                }
-                match resumed.recv() {
-                    Ok(next) => {
-                        job = next;
-                        continue;
-                    }
-                    Err(_) => return,
-                }
+                let _ = reports.blocking_send(JobEvent { id, report });
+                return;
             }
             JobStep::ReadAhead(ahead) => JobReport::ReadAhead(ahead),
             JobStep::Output(table) => JobReport::Output(table),

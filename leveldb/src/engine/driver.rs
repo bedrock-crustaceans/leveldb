@@ -8,6 +8,7 @@ use crate::util::error::{Error, ErrorKind, err};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct MemHost {
     pub files: HashMap<FileId, Vec<u8>>,
     pub locked: bool,
@@ -24,6 +25,7 @@ pub struct MemHost {
     pub sequence: Vec<(FileId, bool)>,
     pub read_alls: Vec<FileId>,
     pub defer: bool,
+    pub ticks: bool,
     pub deferred: VecDeque<(IoId, IoRequest)>,
     pub io_after_unlock: Vec<String>,
     pub trace: Vec<String>,
@@ -55,6 +57,7 @@ impl MemHost {
             sequence: Vec::new(),
             read_alls: Vec::new(),
             defer: false,
+            ticks: true,
             deferred: VecDeque::new(),
             io_after_unlock: Vec::new(),
             trace: Vec::new(),
@@ -244,7 +247,7 @@ impl MemHost {
         let mut finished = Vec::new();
         loop {
             let Some(output) = engine.poll() else {
-                match engine.deadline() {
+                match engine.deadline().filter(|_| self.ticks) {
                     Some(at) => {
                         engine.handle(at.max(std::time::Instant::now()), Input::Tick);
                         continue;

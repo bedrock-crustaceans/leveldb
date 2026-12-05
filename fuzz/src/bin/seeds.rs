@@ -1,0 +1,113 @@
+use leveldb::engine::FileId as F;
+use leveldb::engine::Request;
+use leveldb::{Options, ReadOptions, WriteBatch};
+use leveldb_fuzz::{Host, Mem, pack};
+use std::fs;
+
+fn main() {
+    let out = std::env::args().nth(1).unwrap();
+    for d in ["table", "log", "edit_batch", "engine"] {
+        fs::create_dir_all(format!("{out}/{d}")).unwrap();
+    }
+    for (i, c) in [0u8, 1, 2, 3, 4].into_iter().enumerate() {
+        for (j, mode) in [0u8, 2, 4, 6].into_iter().enumerate() {
+            let mut t = leveldb::fuzzing::build_table(c, 200);
+            let mode = if c == 3 { mode | 1 } else { mode };
+            t.insert(0, mode);
+            fs::write(format!("{out}/table/c{c}_m{j}_{i}"), &t).unwrap();
+        }
+    }
+    let mut log = leveldb::fuzzing::seed_log();
+    log.insert(0, 1);
+    fs::write(format!("{out}/log/s1"), &log).unwrap();
+    log[0] = 0;
+    fs::write(format!("{out}/log/s0"), &log).unwrap();
+    let mut e = leveldb::fuzzing::seed_edit();
+    e.insert(0, 0);
+    fs::write(format!("{out}/edit_batch/edit"), &e).unwrap();
+    let mut b = leveldb::fuzzing::seed_batch();
+    b.insert(0, 1);
+    fs::write(format!("{out}/edit_batch/batch"), &b).unwrap();
+
+    for (name, comp, bloom) in [
+        ("snappy", 1u8, true),
+        ("zstd", 2, false),
+        ("raw", 4, true),
+        ("none", 0, false),
+    ] {
+        let mut o = Options::default()
+            .create_if_missing(true)
+            .write_buffer_size(64 * 1024)
+            .block_size(512);
+        o = match comp {
+            1 => o.compressor(leveldb::compressor::SnappyCompressor),
+            2 => o.compressor(leveldb::compressor::ZstdCompressor),
+            4 => o.compressor(leveldb::compressor::RawDeflateCompressor::new(6)),
+            _ => o.no_compression(),
+        };
+        if bloom {
+            o = o.bloom_filter(10);
+        }
+        let mut host = Host::start(Mem::default(), o).unwrap();
+        let mut b = WriteBatch::new();
+        for i in 0..300 {
+            b.put(
+                format!("key{i:05}").as_bytes(),
+                format!("value-{i}-{}", "y".repeat(i % 40)).as_bytes(),
+            );
+        }
+        host.call(Request::Write {
+            batch: b,
+            sync: true,
+        })
+        .unwrap()
+        .unwrap();
+        host.call(Request::Flush).unwrap().unwrap();
+        let mut b = WriteBatch::new();
+        for i in 300..320 {
+            b.put(format!("key{i:05}").as_bytes(), b"tail");
+        }
+        b.delete(b"key00003");
+        host.call(Request::Write {
+            batch: b,
+            sync: true,
+        })
+        .unwrap()
+        .unwrap();
+        let _ = host.call(Request::get(b"key00001", None, ReadOptions::default()));
+        let files = host.mem.files.clone();
+        let mut manifest = (0, vec![]);
+        let mut log = (0, vec![]);
+        let mut table = (0, vec![]);
+        let mut current = vec![];
+        for (id, bytes) in files {
+            match id {
+                F::Descriptor(n) if n.get() >= manifest.0 => manifest = (n.get(), bytes),
+                F::Log(n) if n.get() >= log.0 => log = (n.get(), bytes),
+                F::Table(n) if n.get() >= table.0 => table = (n.get(), bytes),
+                F::Current => current = bytes,
+                _ => {}
+            }
+        }
+        let flags = if comp == 4 { 0 } else { 0 } | if bloom { 8 } else { 0 };
+        let img = pack(
+            flags,
+            [manifest.0 as u8, log.0 as u8, table.0 as u8],
+            &manifest.1,
+            &current,
+            &log.1,
+            &table.1,
+        );
+        fs::write(format!("{out}/engine/{name}"), &img).unwrap();
+        eprintln!(
+            "{name}: m={} l={} t={} sizes {} {} {} {}",
+            manifest.0,
+            log.0,
+            table.0,
+            manifest.1.len(),
+            current.len(),
+            log.1.len(),
+            table.1.len()
+        );
+    }
+}

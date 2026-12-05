@@ -1,8 +1,8 @@
 [package]
 name = "leveldb"
-description = "A sans-io LevelDB engine in pure Rust, built for Minecraft Bedrock worlds"
+description = "A sans-io LevelDB engine in pure Rust"
 readme = "README.md"
-keywords = ["LevelDB", "key-value", "database", "minecraft", "bedrock"]
+keywords = ["LevelDB", "key-value", "database", "sans-io", "storage"]
 publish = true
 version.workspace = true
 authors.workspace = true
@@ -30,6 +30,9 @@ zlib = ["dep:miniz_oxide"]
 rand = "0.10"
 time-test = "0.3"
 proptest = "1.11"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

@@ -705,6 +705,9 @@ impl Snapshot {
 /// The movements act on the engine iterator one entry at a time, which costs a round trip each.
 /// [`advance_page`](Cursor::advance_page) and [`retreat_page`](Cursor::retreat_page) move over
 /// many entries in one. To stream, use [`Db::range`], [`Db::prefix`] or [`Db::iter`].
+///
+/// Once a movement fails, every later movement fails with the same error. Open a new cursor to
+/// read on.
 pub struct Cursor {
     inner: Arc<Inner>,
     id: IterId,

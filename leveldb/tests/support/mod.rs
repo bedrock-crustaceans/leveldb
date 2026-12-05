@@ -12,6 +12,8 @@ use leveldb::{
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+pub mod power_loss;
+
 #[derive(Clone, Debug, Default)]
 pub struct Mem {
     files: HashMap<FileId, Vec<u8>>,
@@ -31,6 +33,13 @@ fn unheld(file: FileId) -> Error {
 impl Mem {
     pub fn new() -> Mem {
         Mem::default()
+    }
+
+    pub fn from_files(files: HashMap<FileId, Vec<u8>>) -> Mem {
+        Mem {
+            files,
+            ..Mem::default()
+        }
     }
 
     pub fn files(&self) -> &HashMap<FileId, Vec<u8>> {

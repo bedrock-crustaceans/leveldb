@@ -1,6 +1,6 @@
 # leveldb
 
-The sans-io core of a LevelDB implementation in pure Rust, built for Minecraft Bedrock worlds. It reads and writes the on-disk format of [Google's LevelDB](https://github.com/google/leveldb). Part of the [bedrock-crustaceans](https://github.com/bedrock-crustaceans) ecosystem; see the [repository README](https://github.com/bedrock-crustaceans/leveldb) for the whole family.
+The sans-io core of a LevelDB implementation in pure Rust, with no I/O, threads or clock of its own. It reads and writes the on-disk format of [Google's LevelDB](https://github.com/google/leveldb). Part of the [bedrock-crustaceans](https://github.com/bedrock-crustaceans) ecosystem; see the [repository README](https://github.com/bedrock-crustaceans/leveldb) for the whole family.
 
 ## Role
 

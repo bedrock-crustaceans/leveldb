@@ -141,7 +141,7 @@ pub const DEFAULT_ZLIB_LEVEL: u8 = 6;
 
 /// A compressor that writes zlib streams (deflate with the zlib header and checksum).
 ///
-/// Its id is `2`, the id Minecraft Bedrock's LevelDB fork stores zlib blocks under. Canonical
+/// Its id is `2`, the id some LevelDB forks store zlib blocks under. Canonical
 /// LevelDB uses `2` for zstd, so it is not registered by default: register it with
 /// [`Options::register_compressor`](crate::Options::register_compressor) or select it with
 /// [`Options::compressor`](crate::Options::compressor), and not together with
@@ -193,7 +193,7 @@ impl Compressor for ZlibCompressor {
 
 /// A compressor that writes raw deflate streams, with no zlib header or checksum.
 ///
-/// Its id is `4`, the id Minecraft Bedrock's LevelDB fork stores raw deflate blocks under. It is
+/// Its id is `4`, the id some LevelDB forks store raw deflate blocks under. It is
 /// not registered by default. Only available when the `zlib` feature is enabled.
 #[cfg(feature = "zlib")]
 #[derive(Debug, Clone, Copy)]
@@ -252,7 +252,7 @@ mod tests {
 
     #[cfg(feature = "zlib")]
     #[test]
-    fn test_zlib_compressors_roundtrip_under_their_bedrock_ids() {
+    fn test_zlib_compressors_roundtrip_under_their_fork_ids() {
         let data = b"zlib zlib zlib zlib zlib zlib zlib zlib zlib zlib zlib".repeat(20);
         let zlib = ZlibCompressor::default();
         let raw = RawDeflateCompressor::new(9);
