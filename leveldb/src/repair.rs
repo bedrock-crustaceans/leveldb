@@ -8,9 +8,10 @@ use crate::log::{LogDecoder, LogWriter, Next};
 use crate::options::Options;
 use crate::table::table_builder::TableBuilder;
 use crate::table::table_reader::{Table, TableIterator};
+use crate::util::cmp::Comparator;
 use crate::util::error::{Error, ErrorKind, Result, err};
 use crate::util::iterator::LdbIterator;
-use crate::util::key_types::InternalKeyBuf;
+use crate::util::key_types::{InternalKey, InternalKeyBuf};
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::builder::FIRST_MANIFEST;
 use crate::versions::edit::VersionEdit;
@@ -19,6 +20,7 @@ use crate::versions::files::NewFile;
 use crate::versions::level::Level;
 use rustc_hash::FxHashSet;
 
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -102,7 +104,7 @@ impl Ctl {
     fn release(&mut self) {
         let out = &mut self.emit.out;
         self.gate
-            .release_with(|id, request| out.push_back(MaintenanceOutput::Io(id, request)));
+            .release_with(|id, request, _| out.push_back(MaintenanceOutput::Io(id, request)));
     }
 
     fn issue(&mut self, request: IoRequest) -> IoId {
@@ -400,7 +402,7 @@ struct ScanJob {
 
 enum Scan {
     Whole(Scanned),
-    Damaged(Scanned, Arc<Table>),
+    Damaged(Arc<Table>),
 }
 
 impl ScanJob {
@@ -468,37 +470,75 @@ impl ScanJob {
                 self.entries,
                 e
             );
-            return Ok(Scan::Damaged(scanned, self.table));
+            return Ok(Scan::Damaged(self.table));
         }
         Ok(Scan::Whole(scanned))
     }
 }
 
 struct RebuildJob {
-    scanned: Scanned,
+    number: FileNum,
     copy: FileNum,
     builder: Option<TableBuilder<ChunkSink>>,
     iter: TableIterator,
+    cmp: Comparator,
+    smallest: Option<InternalKeyBuf>,
+    largest: Option<InternalKeyBuf>,
+    max_sequence: SequenceNumber,
 }
 
 struct Rebuilt {
-    size: usize,
+    scanned: Scanned,
     bytes: Chunks,
     entries: usize,
 }
 
+fn unusable(e: &Error) -> Error {
+    tracing::warn!("Rebuilding failed: {}", e);
+    Error::new(ErrorKind::Corruption, "the table could not be rebuilt")
+}
+
 impl RebuildJob {
     fn step(&mut self) -> Option<Result<Rebuilt>> {
-        let builder = self.builder.as_mut()?;
         for _ in 0..STEP_ENTRIES {
             let Some((k, v)) = self.iter.next() else {
-                return Some(self.finish());
+                return Some(self.finish().map_err(|e| unusable(&e)));
             };
-            if let Err(e) = builder.add(&k, &v) {
-                return Some(Err(e));
+            if let Err(e) = self.add(&k, &v) {
+                return Some(Err(unusable(&e)));
             }
         }
         None
+    }
+
+    fn add(&mut self, k: &[u8], v: &[u8]) -> Result<()> {
+        let Some(builder) = self.builder.as_mut() else {
+            return err(ErrorKind::Corruption, "the table was already rebuilt");
+        };
+        let key = InternalKey::from_bytes(k);
+        let seq = match key.parse() {
+            Ok(parsed) => parsed.seq,
+            Err(e) => {
+                tracing::warn!("Table #{}: skipping unparsable key: {}", self.number, e);
+                return Ok(());
+            }
+        };
+        if let Some(last) = &self.largest
+            && self.cmp.cmp(last.as_key().as_bytes(), k) != Ordering::Less
+        {
+            tracing::warn!("Table #{}: skipping an out-of-order key", self.number);
+            return Ok(());
+        }
+        builder.add(k, v)?;
+        if self.smallest.is_none() {
+            self.smallest = Some(key.to_owned());
+        }
+        match &mut self.largest {
+            Some(largest) => largest.assign(key),
+            None => self.largest = Some(key.to_owned()),
+        }
+        self.max_sequence = self.max_sequence.max(seq);
+        Ok(())
     }
 
     fn finish(&mut self) -> Result<Rebuilt> {
@@ -506,12 +546,20 @@ impl RebuildJob {
             return err(ErrorKind::Corruption, "the table was already rebuilt");
         };
         let entries = builder.entries();
-        if entries == 0 {
+        let (Some(smallest), Some(largest)) = (self.smallest.take(), self.largest.take()) else {
             return err(ErrorKind::Corruption, "no entries could be salvaged");
-        }
+        };
         let (size, sink) = builder.finish_with_dst()?;
         Ok(Rebuilt {
-            size,
+            scanned: Scanned {
+                meta: NewFile {
+                    num: self.copy,
+                    size,
+                    smallest,
+                    largest,
+                },
+                max_sequence: self.max_sequence,
+            },
             bytes: sink.into_chunks(),
             entries,
         })
@@ -527,10 +575,10 @@ enum Stage {
     ReadingTable(FileNum),
     Scanning(Box<ScanJob>),
     Rebuilding(Box<RebuildJob>),
-    WritingRebuild(Scanned, usize),
-    ArchivingTable,
-    WritingDescriptor,
+    WritingRebuild(Scanned, usize, FileNum),
+    WritingDescriptor(FileNum),
     WritingCurrent,
+    Cleaning,
     Aborting(Error),
     Unlocking(Result<()>),
     Done,
@@ -540,17 +588,20 @@ enum Stage {
 struct Plan {
     logs: VecDeque<FileNum>,
     tables: VecDeque<FileNum>,
-    manifests: Vec<FileId>,
+    cleanup: VecDeque<FileId>,
+    max_log: Option<FileNum>,
     scanned: Vec<Scanned>,
 }
 
 /// Repairs a database, recovering as much data as possible, as a state machine.
 ///
-/// Every log is converted into a table and archived. Every table is scanned for its key range
-/// and rebuilt from its readable entries if some blocks are damaged; tables that cannot be read
-/// at all are archived. A new MANIFEST then lists all recovered tables at level 0. Archived
-/// files are moved aside, never deleted. Afterwards the database opens normally; data in
-/// irrecoverably damaged files is lost.
+/// Every log is converted into a table. Every table is scanned, always verifying checksums, for
+/// its key range and rebuilt under a new number from its readable entries if some blocks are
+/// damaged. A new MANIFEST with a fresh number then lists all recovered tables at level 0 and is
+/// installed as CURRENT. Only afterwards are the logs, damaged tables and old MANIFESTs archived,
+/// so a crash before CURRENT leaves the old database intact. Archived files are moved aside,
+/// never deleted. Afterwards the database opens normally; data in irrecoverably damaged files is
+/// lost.
 ///
 /// Drive it like the engine: take messages with [`poll`](Maintenance::poll), report each completed
 /// request with [`handle`](Maintenance::handle), and stop at [`MaintenanceOutput::Finished`]. Scanning
@@ -591,7 +642,7 @@ impl Repair {
     pub fn new(options: Options) -> Result<Repair> {
         let opt = options.sanitized()?;
         let mut scan_opt = opt.clone();
-        scan_opt.verify_checksums = opt.verify_checksums || opt.paranoid_checks;
+        scan_opt.verify_checksums = true;
         let span = crate::options::database_span(&opt);
         let mut repair = Repair {
             opt,
@@ -616,8 +667,6 @@ impl Repair {
 }
 
 impl Maintenance for Repair {
-    /// Takes the next message, doing one bounded unit of CPU work first if nothing is queued and
-    /// some remains. `None` means the machine waits for a completion.
     fn poll(&mut self) -> Option<MaintenanceOutput> {
         let span = self.span.clone();
         let _entered = span.enter();
@@ -696,17 +745,17 @@ impl Repair {
     fn script_drained(&mut self) {
         match std::mem::replace(&mut self.stage, Stage::Done) {
             Stage::WritingLog => self.next_log(),
-            Stage::WritingRebuild(scanned, entries) => {
-                tracing::info!("Table #{}: {} entries repaired", scanned.meta.num, entries);
+            Stage::WritingRebuild(scanned, entries, original) => {
+                tracing::info!("Table #{}: {} entries repaired", original, entries);
+                self.plan.cleanup.push_back(ParsedName::Table(original));
                 self.plan.scanned.push(scanned);
                 self.next_table();
             }
-            Stage::ArchivingTable => self.next_table(),
-            Stage::WritingDescriptor => {
-                let script = FileScript::current(FIRST_MANIFEST, true);
+            Stage::WritingDescriptor(manifest) => {
+                let script = FileScript::current(manifest, true);
                 self.write(Stage::WritingCurrent, script);
             }
-            Stage::WritingCurrent => self.finish_unlocking(Ok(())),
+            Stage::WritingCurrent => self.next_cleanup(),
             other => self.stage = other,
         }
     }
@@ -729,14 +778,17 @@ impl Repair {
             Stage::ReadingTable(number) => self.table_read(number, result),
             stage @ (Stage::WritingLog
             | Stage::WritingRebuild(..)
-            | Stage::ArchivingTable
-            | Stage::WritingDescriptor
+            | Stage::WritingDescriptor(_)
             | Stage::WritingCurrent) => match result {
                 Ok(_) => {
                     self.stage = stage;
                     self.next_scripted();
                 }
                 Err(e) => self.abort_write(e),
+            },
+            Stage::Cleaning => match result {
+                Ok(_) => self.next_cleanup(),
+                Err(e) => self.finish_unlocking(Err(e)),
             },
             Stage::Aborting(e) => self.finish_unlocking(Err(e)),
             Stage::Unlocking(outcome) => self.finish(outcome),
@@ -751,9 +803,8 @@ impl Repair {
         }
         let mut logs = Vec::new();
         for file in listing {
-            if let ParsedName::Descriptor(_) = file {
-                self.plan.manifests.push(*file);
-                continue;
+            if let ParsedName::Descriptor(_) | ParsedName::Log(_) = file {
+                self.plan.cleanup.push_back(*file);
             }
             if let Some(num) = file.number()
                 && let Err(e) = self.numbers.mark_used(num)
@@ -768,6 +819,7 @@ impl Repair {
             }
         }
         logs.sort();
+        self.plan.max_log = logs.last().copied();
         self.plan.logs = logs.into();
         self.next_log();
     }
@@ -782,8 +834,11 @@ impl Repair {
         }
     }
 
-    fn archive_log(&mut self, number: FileNum) {
-        self.archive(Stage::WritingLog, ParsedName::Log(number));
+    fn next_cleanup(&mut self) {
+        match self.plan.cleanup.pop_front() {
+            Some(file) => self.archive(Stage::Cleaning, file),
+            None => self.finish_unlocking(Ok(())),
+        }
     }
 
     fn log_read(&mut self, number: FileNum, result: IoResult) {
@@ -794,7 +849,7 @@ impl Repair {
             Err(e) if e.kind() != ErrorKind::Corruption => self.finish_unlocking(Err(e)),
             Ok(_) | Err(_) => {
                 tracing::warn!("Log #{}: ignoring conversion error", number);
-                self.archive_log(number);
+                self.next_log();
             }
         }
     }
@@ -808,16 +863,15 @@ impl Repair {
             }
             Err(e) => return self.finish_unlocking(Err(e)),
         };
-        let archived = IoRequest::Archive(ParsedName::Log(number));
         let Some(bytes) = bytes else {
-            return self.archive(Stage::WritingLog, ParsedName::Log(number));
+            return self.next_log();
         };
         let table = match self.numbers.allocate() {
             Ok(table) => table,
             Err(e) => return self.finish_unlocking(Err(e)),
         };
         self.plan.tables.push_back(table);
-        let script = synced_script(ParsedName::Table(table), bytes).then(archived);
+        let script = synced_script(ParsedName::Table(table), bytes);
         self.write(Stage::WritingLog, script);
     }
 
@@ -836,7 +890,8 @@ impl Repair {
             return self.finish_unlocking(Err(e));
         }
         tracing::warn!("Table #{}: dropped: {}", number, e);
-        self.archive(Stage::ArchivingTable, ParsedName::Table(number));
+        self.plan.cleanup.push_back(ParsedName::Table(number));
+        self.next_table();
     }
 
     fn table_read(&mut self, number: FileNum, result: IoResult) {
@@ -851,7 +906,7 @@ impl Repair {
             Err(e) => return self.table_failed(number, e),
         };
         let size = bytes.len();
-        match Table::new(number, self.scan_opt.clone(), Arc::new(bytes), size) {
+        match Table::new(number, self.scan_opt.clone(), bytes, size) {
             Ok(table) => self.stage = Stage::Scanning(Box::new(ScanJob::new(number, size, table))),
             Err(e) => self.table_failed(number, e),
         }
@@ -871,7 +926,7 @@ impl Repair {
                             self.plan.scanned.push(scanned);
                             self.next_table();
                         }
-                        Ok(Scan::Damaged(scanned, table)) => self.start_rebuild(scanned, &table),
+                        Ok(Scan::Damaged(table)) => self.start_rebuild(number, &table),
                         Err(e) => self.table_failed(number, e),
                     }
                 } else {
@@ -879,51 +934,56 @@ impl Repair {
                 }
             }
             Stage::Rebuilding(mut job) => match job.step() {
-                Some(built) => self.rebuilt(job, built),
+                Some(built) => self.rebuilt(&job, built),
                 None => self.stage = Stage::Rebuilding(job),
             },
             other => self.stage = other,
         }
     }
 
-    fn start_rebuild(&mut self, scanned: Scanned, table: &Arc<Table>) {
+    fn start_rebuild(&mut self, number: FileNum, table: &Arc<Table>) {
         match self.numbers.allocate() {
             Ok(copy) => {
                 self.stage = Stage::Rebuilding(Box::new(RebuildJob {
-                    scanned,
+                    number,
                     copy,
                     builder: Some(TableBuilder::new(
                         self.opt.clone(),
                         ChunkSink::new(IO_CHUNK),
                     )),
                     iter: table.salvage_iter(),
+                    cmp: Comparator::internal(self.opt.cmp.clone()),
+                    smallest: None,
+                    largest: None,
+                    max_sequence: SequenceNumber::ZERO,
                 }));
             }
             Err(e) => self.finish_unlocking(Err(e)),
         }
     }
 
-    fn rebuilt(&mut self, job: Box<RebuildJob>, built: Result<Rebuilt>) {
-        let RebuildJob {
-            mut scanned, copy, ..
-        } = *job;
-        let number = scanned.meta.num;
+    fn rebuilt(&mut self, job: &RebuildJob, built: Result<Rebuilt>) {
+        let number = job.number;
         let built = match built {
             Ok(built) => built,
             Err(e) => return self.table_failed(number, e),
         };
-        scanned.meta.size = built.size;
-        let copy = ParsedName::Table(copy);
-        let script = synced_script(copy, built.bytes)
-            .then(IoRequest::Archive(ParsedName::Table(number)))
-            .then(IoRequest::Rename {
-                from: copy,
-                to: ParsedName::Table(number),
-            });
-        self.write(Stage::WritingRebuild(scanned, built.entries), script);
+        let script = synced_script(ParsedName::Table(job.copy), built.bytes);
+        self.write(
+            Stage::WritingRebuild(built.scanned, built.entries, number),
+            script,
+        );
     }
 
     fn write_descriptor(&mut self) {
+        let manifest = match self.numbers.allocate() {
+            Ok(manifest) => manifest,
+            Err(e) => return self.finish_unlocking(Err(e)),
+        };
+        let log_number = match self.plan.max_log.map(FileNum::next).transpose() {
+            Ok(log_number) => log_number,
+            Err(e) => return self.finish_unlocking(Err(e)),
+        };
         let max_sequence = self
             .plan
             .scanned
@@ -933,7 +993,7 @@ impl Repair {
             .unwrap_or(SequenceNumber::ZERO);
         let mut edit = VersionEdit::new();
         edit.set_comparator_name(self.opt.cmp.id());
-        edit.set_log_num(None);
+        edit.set_log_num(log_number);
         edit.set_next_file(self.numbers.next);
         edit.set_last_seq(max_sequence);
         for table in &self.plan.scanned {
@@ -942,16 +1002,12 @@ impl Repair {
 
         let mut writer = LogWriter::new();
         writer.add_record(&edit.encode());
-        let temp = ParsedName::Temp(FIRST_MANIFEST);
-        let mut script = synced_script(temp, writer.take_buffered());
-        for manifest in &self.plan.manifests {
-            script = script.then(IoRequest::Archive(*manifest));
-        }
-        let script = script.then(IoRequest::Rename {
+        let temp = ParsedName::Temp(manifest);
+        let script = synced_script(temp, writer.take_buffered()).then(IoRequest::Rename {
             from: temp,
-            to: ParsedName::Descriptor(FIRST_MANIFEST),
+            to: ParsedName::Descriptor(manifest),
         });
-        self.write(Stage::WritingDescriptor, script);
+        self.write(Stage::WritingDescriptor(manifest), script);
     }
 }
 

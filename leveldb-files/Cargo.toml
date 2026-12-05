@@ -1,0 +1,31 @@
+[package]
+name = "leveldb-files"
+description = "The file backends shared by the leveldb hosts: std files, in-memory files and the handle table that carries out engine IO requests"
+keywords = ["LevelDB", "key-value", "database", "minecraft", "bedrock"]
+publish = true
+version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+include = ["src/**/*", "Cargo.toml"]
+
+[dependencies]
+leveldb = { path = "../leveldb", version = "0.1.0" }
+arc-swap = "1"
+boxcar = "0.2"
+crossbeam-channel = "0.5"
+rustc-hash.workspace = true
+memmap2 = { version = "0.9", optional = true }
+zip = { version = "=9.7.0", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[features]
+mmap = ["dep:memmap2"]
+zip = ["dep:zip"]
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

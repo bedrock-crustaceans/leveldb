@@ -1,3 +1,4 @@
+use leveldb::engine::Bytes;
 use leveldb_tokio::files::{FileId, Files, MemFiles};
 use leveldb_tokio::{Db, ErrorKind, Options, Result};
 use std::time::Duration;
@@ -282,14 +283,14 @@ impl Files for FailingReads {
         self.inner.open_append(file)
     }
 
-    fn read_all(&self, file: FileId) -> Result<Vec<u8>> {
+    fn read_all(&self, file: FileId) -> Result<Bytes> {
         if file == self.fail {
             return Err(leveldb_tokio::Error::new(ErrorKind::Io, "disk read failed"));
         }
         self.inner.read_all(file)
     }
 
-    fn read(&self, handle: &Self::Handle, offset: u64, len: usize) -> Result<Vec<u8>> {
+    fn read(&self, handle: &Self::Handle, offset: u64, len: usize) -> Result<Bytes> {
         self.inner.read(handle, offset, len)
     }
 
@@ -311,6 +312,10 @@ impl Files for FailingReads {
 
     fn archive(&self, file: FileId) -> Result<()> {
         self.inner.archive(file)
+    }
+
+    fn sync_dir(&self) -> Result<()> {
+        self.inner.sync_dir()
     }
 }
 

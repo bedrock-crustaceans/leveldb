@@ -1,14 +1,21 @@
 use leveldb::cursor::{Bounds, IterReply, Scan, ScanInput, Scanned};
 use leveldb::engine::{
+    Bytes,
     Engine, FileId, FromResponse, Input, IoDone, IoRequest, IoResult, IterId, OpId, Output,
-    Request, Response,
+    Request, Response, Time,
 };
 use leveldb::{
     Error, ErrorKind, FileNum, Options, ReadOptions, Result, WriteBatch,
     compressor::{RawDeflateCompressor, SnappyCompressor, ZlibCompressor, ZstdCompressor},
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use std::time::Instant;
+
+fn clock() -> Time {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    Time::from_duration(EPOCH.get_or_init(Instant::now).elapsed())
+}
 
 #[derive(Default)]
 pub struct Mem {
@@ -59,7 +66,7 @@ impl Mem {
             IoRequest::ReadAll(file) => self
                 .files
                 .get(&file)
-                .map(|d| IoDone::Data(d.clone()))
+                .map(|d| IoDone::Data(Bytes::copy_from_slice(d)))
                 .ok_or_else(|| missing(file)),
             IoRequest::Read { file, offset, len } => {
                 assert!(self.open.contains(&file), "read of unopened {file:?}");
@@ -69,7 +76,7 @@ impl Mem {
                     .unwrap_or(usize::MAX)
                     .min(data.len());
                 let end = start.saturating_add(len).min(data.len());
-                Ok(IoDone::Data(data[start..end].to_vec()))
+                Ok(IoDone::Data(Bytes::copy_from_slice(&data[start..end])))
             }
             IoRequest::Create(file) => {
                 assert!(self.open.insert(file), "{file:?} is opened twice");
@@ -88,6 +95,7 @@ impl Mem {
                 assert!(self.open.contains(&file), "sync of unopened {file:?}");
                 Ok(IoDone::Done)
             }
+            IoRequest::SyncDir => Ok(IoDone::Done),
             IoRequest::Rename { from, to } => {
                 assert!(
                     !self.open.contains(&from) && !self.open.contains(&to),
@@ -116,7 +124,7 @@ pub struct Host {
 
 impl Host {
     pub fn start(mem: Mem, options: Options) -> Option<Host> {
-        let engine = Engine::open(options, Instant::now()).ok()?;
+        let engine = Engine::open(options, clock()).ok()?;
         let mut h = Host {
             mem,
             engine,
@@ -132,38 +140,43 @@ impl Host {
         let mut ticks = 0usize;
         loop {
             let mut batch = Vec::new();
+            let mut cont = false;
             loop {
                 let Some(output) = self.engine.poll() else {
                     match self.engine.deadline() {
                         Some(at) => {
                             ticks += 1;
                             assert!(ticks < 100_000, "tick budget exceeded");
-                            self.engine.handle(at.max(Instant::now()), Input::Tick);
+                            self.engine.handle(at.max(clock()), Input::Tick);
                             continue;
                         }
                         None => break,
                     }
                 };
                 match output {
-                    Output::Io(id, request) => batch.push((id, request)),
+                    Output::Io(id, request, _) => batch.push((id, request)),
                     Output::Ready(r) => self.ready = Some(r),
                     Output::Done(op, r) => {
                         self.answers.insert(op, r);
                     }
                     Output::Abandon(_) => {}
+                    Output::Continue => cont = true,
                     Output::Work(id, job) => {
                         self.engine
-                            .handle(Instant::now(), Input::Work(id, job.run()));
+                            .handle(clock(), Input::Work(id, job.run()));
                     }
                 }
             }
-            if batch.is_empty() {
+            if batch.is_empty() && !cont {
                 return;
+            }
+            if cont {
+                self.engine.handle(clock(), Input::Continue);
             }
             for (id, request) in batch {
                 let result = self.mem.execute(request);
                 self.engine
-                    .handle(Instant::now(), Input::Completed(id, result));
+                    .handle(clock(), Input::Completed(id, result));
             }
         }
     }
@@ -172,7 +185,7 @@ impl Host {
         let op = OpId(self.next_op);
         self.next_op += 1;
         self.engine
-            .handle(Instant::now(), Input::Request(op, request));
+            .handle(clock(), Input::Request(op, request));
         self.pump();
         self.answers.remove(&op)
     }

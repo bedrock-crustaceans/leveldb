@@ -154,17 +154,6 @@ pub fn err<T>(kind: ErrorKind, msg: &str) -> Result<T> {
     Err(Error::new(kind, msg))
 }
 
-/// Converts an `io::Error` by its [`io::ErrorKind`], keeping its text as the message and the
-/// `io::Error` as the source:
-///
-/// | `io::ErrorKind`    | `ErrorKind`        |
-/// |--------------------|--------------------|
-/// | `NotFound`         | `NotFound`         |
-/// | `AlreadyExists`    | `AlreadyExists`    |
-/// | `InvalidData`      | `Corruption`       |
-/// | `InvalidInput`     | `InvalidArgument`  |
-/// | `PermissionDenied` | `PermissionDenied` |
-/// | anything else      | `Io`               |
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Error {
         let kind = match e.kind() {

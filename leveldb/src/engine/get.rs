@@ -1,5 +1,5 @@
 use crate::engine::core::{Core, OpId, Outbox, Response};
-use crate::engine::needs::{Awaited, Waiter};
+use crate::engine::needs::{Awaited, PendingGet, ReadId, Waiter};
 use crate::engine::sansio::Supplied;
 use crate::options::ReadOptions;
 use crate::util::error::Result;
@@ -7,9 +7,6 @@ use crate::util::key_types::LookupKey;
 use crate::versions::files::FileMetaHandle;
 use crate::versions::get::{GetOp, GetStep};
 use crate::versions::level::Level;
-use crate::versions::version::Version;
-
-use std::sync::Arc;
 
 impl Core {
     pub(super) fn begin_table_get(
@@ -22,7 +19,14 @@ impl Core {
         let version = self.versions.current().clone();
         let mut get = GetOp::start(lookup_key);
         let step = Ok(get.poll(&version));
-        self.drive_get(ox, op, (get, version, read), step);
+        let id = self.reads.next_read_id();
+        let pending = PendingGet {
+            id,
+            get,
+            version,
+            read,
+        };
+        self.drive_get(ox, op, pending, step);
     }
 
     pub(super) fn note_seek(
@@ -39,32 +43,33 @@ impl Core {
     fn drive_get(
         &mut self,
         ox: &mut Outbox,
-        id: OpId,
-        (mut get, version, read): (GetOp, Arc<Version>, ReadOptions),
+        op: OpId,
+        mut pending: PendingGet,
         mut step: Result<GetStep>,
     ) {
         loop {
             match step {
                 Err(e) => {
-                    ox.respond(id, Err(e));
+                    ox.respond(op, Err(e));
                     return;
                 }
                 Ok(GetStep::Done(value, stats)) => {
-                    ox.respond(id, Ok(Response::Value(value)));
+                    ox.respond(op, Ok(Response::Value(value)));
                     self.note_seek(ox, stats.file);
                     return;
                 }
                 Ok(GetStep::Need(need)) => {
-                    match self.await_need(ox, Waiter::Get(id), &need, read) {
+                    let waiter = Waiter::Get(op, pending.id);
+                    match self.await_need(ox, waiter, &need, pending.read) {
                         Ok(Awaited::Ready(supplied)) => {
-                            step = get.supply(Ok(supplied), &version);
+                            step = pending.get.supply(Ok(supplied), &pending.version);
                         }
                         Ok(Awaited::Parked) => {
-                            self.reads.gets.insert(id, (get, version, read));
+                            self.reads.gets.insert(op, pending);
                             return;
                         }
                         Err(e) => {
-                            ox.respond(id, Err(e));
+                            ox.respond(op, Err(e));
                             return;
                         }
                     }
@@ -73,11 +78,17 @@ impl Core {
         }
     }
 
-    pub(super) fn resume_get(&mut self, ox: &mut Outbox, id: OpId, supplied: Result<Supplied>) {
-        let Some((mut get, version, read)) = self.reads.gets.remove(&id) else {
+    pub(super) fn resume_get(
+        &mut self,
+        ox: &mut Outbox,
+        op: OpId,
+        id: ReadId,
+        supplied: Result<Supplied>,
+    ) {
+        let Some(mut pending) = self.reads.take_get(op, id) else {
             return;
         };
-        let step = get.supply(supplied, &version);
-        self.drive_get(ox, id, (get, version, read), step);
+        let step = pending.get.supply(supplied, &pending.version);
+        self.drive_get(ox, op, pending, step);
     }
 }

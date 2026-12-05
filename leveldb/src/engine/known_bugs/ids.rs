@@ -1,4 +1,5 @@
 use super::{answer, key, small_buffer, submit};
+use crate::engine::Time;
 use crate::engine::core::{Engine, Output, Request, Response};
 use crate::engine::driver::{MemHost, call, get, open, opts, put};
 use crate::engine::io::IoRequest;
@@ -44,8 +45,7 @@ fn snapshot_of(driver: &mut MemHost, engine: &mut Engine, id: u64) -> Snapshot {
 }
 
 #[test]
-#[ignore = "known bug ENG-2"]
-fn known_bug_eng2_opid_reuse_after_cancel() {
+fn regression_eng2_opid_reuse_after_cancel() {
     let mut driver = MemHost::new();
     let mut engine = cold_distinct(&mut driver, 400);
     driver.defer = true;
@@ -72,8 +72,7 @@ fn known_bug_eng2_opid_reuse_after_cancel() {
 }
 
 #[test]
-#[ignore = "known bug ENG-2"]
-fn known_bug_eng2_dup_opid_concurrent_gets() {
+fn regression_eng2_dup_opid_concurrent_gets() {
     let mut driver = MemHost::new();
     let mut engine = cold_distinct(&mut driver, 400);
     driver.defer = true;
@@ -99,8 +98,7 @@ fn known_bug_eng2_dup_opid_concurrent_gets() {
 }
 
 #[test]
-#[ignore = "known bug SEM-2"]
-fn known_bug_sem2_snapshot_double_release_unpins_other() {
+fn regression_sem2_snapshot_double_release_unpins_other() {
     let mut driver = MemHost::new();
     let mut engine = open(&mut driver, opts());
     call(&mut driver, &mut engine, 1, put(b"k", b"1")).unwrap();
@@ -116,8 +114,7 @@ fn known_bug_sem2_snapshot_double_release_unpins_other() {
 }
 
 #[test]
-#[ignore = "known bug SEM-2"]
-fn known_bug_sem2_read_at_released_snapshot_is_rejected() {
+fn regression_sem2_read_at_released_snapshot_is_rejected() {
     let mut driver = MemHost::new();
     let mut engine = open(&mut driver, opts());
     call(&mut driver, &mut engine, 1, put(b"k", b"1")).unwrap();
@@ -170,7 +167,7 @@ fn open_failure_scenario(fail_first_open: bool) -> (usize, usize, usize) {
             .unwrap();
         let (id, _) = driver.deferred.remove(idx).unwrap();
         engine.handle(
-            std::time::Instant::now(),
+            Time::ZERO,
             crate::engine::Input::Completed(
                 id,
                 Err(crate::util::error::Error::new(ErrorKind::Io, "EMFILE")),

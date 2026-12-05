@@ -8,7 +8,6 @@ use crate::util::iterator::LdbIterator;
 use crate::util::key_types::LookupKey;
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::edit::VersionEdit;
-use std::sync::Arc;
 
 pub fn table_options(mode: u8) -> Options {
     let mut o = Options::default().no_compression();
@@ -62,7 +61,12 @@ pub fn table(data: &[u8]) {
     };
     let o = table_options(mode);
     let size = rest.len();
-    let Ok(t) = Table::new(FileNum::new(1).unwrap(), o, Arc::new(rest.to_vec()), size) else {
+    let Ok(t) = Table::new(
+        FileNum::new(1).unwrap(),
+        o,
+        bytes::Bytes::copy_from_slice(rest),
+        size,
+    ) else {
         return;
     };
     let mut it = t.iter();
@@ -225,8 +229,8 @@ pub fn forge_table(f: &Forge) -> Vec<u8> {
         .as_bytes()
         .to_vec();
     let mut enc = [0u8; BlockHandle::MAX_ENCODED_LEN];
-    let n = BlockHandle::new(ho, hs).encode_to(&mut enc);
-    ib.add(&key, &enc[..n]);
+    let encoded = BlockHandle::new(ho, hs).encode_to(&mut enc);
+    ib.add(&key, encoded);
     let index = ib.finish().unwrap();
     let (ioff, isize_) = raw_block(&mut out, &index, 0);
     let meta = BlockBuilder::new(Options::default().no_compression())
@@ -235,12 +239,11 @@ pub fn forge_table(f: &Forge) -> Vec<u8> {
     let (moff, msize) = raw_block(&mut out, &meta, 0);
     let (ioff, isize_) = f.footer_index.unwrap_or((ioff, isize_));
     let (moff, msize) = f.footer_meta.unwrap_or((moff, msize));
-    let mut foot = [0u8; 48];
-    Footer::new(
+    let foot = Footer::new(
         BlockHandle::new(moff, msize),
         BlockHandle::new(ioff, isize_),
     )
-    .encode(&mut foot);
+    .encode();
     out.extend_from_slice(&foot);
     out
 }

@@ -79,7 +79,8 @@ impl Page {
     fn start(&self, index: usize) -> usize {
         index
             .checked_sub(1)
-            .map_or(0, |before| self.ends.as_slice()[before].1)
+            .and_then(|before| self.ends.as_slice().get(before))
+            .map_or(0, |end| end.1)
     }
 
     /// The key and value of entry `index`, if there is one.
@@ -87,22 +88,27 @@ impl Page {
     pub fn get(&self, index: usize) -> Option<(&[u8], &[u8])> {
         let &(key_end, value_end) = self.ends.as_slice().get(index)?;
         let start = self.start(index);
-        Some((&self.bytes[start..key_end], &self.bytes[key_end..value_end]))
+        Some((
+            self.bytes.get(start..key_end)?,
+            self.bytes.get(key_end..value_end)?,
+        ))
+    }
+
+    fn entry(&self, index: usize) -> (&[u8], &[u8]) {
+        let entry = self.get(index);
+        debug_assert!(entry.is_some(), "page entry {index} out of its bytes");
+        entry.unwrap_or_default()
     }
 
     /// The entries, in order, borrowed from the page.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&[u8], &[u8])> + '_ {
-        (0..self.len()).map(|index| {
-            let (key_end, value_end) = self.ends.as_slice()[index];
-            let start = self.start(index);
-            (&self.bytes[start..key_end], &self.bytes[key_end..value_end])
-        })
+        (0..self.len()).map(|index| self.entry(index))
     }
 
     /// The entries, in order, each copied into its own key and value.
     pub fn into_entries(self) -> impl ExactSizeIterator<Item = Entry> {
         (0..self.len()).map(move |index| {
-            let (key, value) = self.get(index).unwrap_or_default();
+            let (key, value) = self.entry(index);
             (key.to_vec(), value.to_vec())
         })
     }

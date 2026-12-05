@@ -79,3 +79,15 @@ fn test_drive_overruns_a_100_microsecond_budget_by_little() {
     }
     panic!("p99 overrun was not under {BOUND:?} in {ATTEMPTS} attempts: {p99s:?}");
 }
+
+#[test]
+fn regression_a_completion_left_by_an_expired_drive_keeps_wants_drive_true() {
+    let mut db = LevelDb::open_in_memory(Options::default()).unwrap();
+    let put = db.put(b"k", b"v");
+    let started = Instant::now();
+    while !db.is_done(&put) {
+        assert!(db.wants_drive(), "work is left but wants_drive is false");
+        let _ = db.drive(Instant::now() + Duration::from_nanos(1));
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+}

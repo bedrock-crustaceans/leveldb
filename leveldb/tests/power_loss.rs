@@ -4,8 +4,7 @@ use leveldb::engine::Request;
 use support::power_loss::{Run, reopen};
 
 #[test]
-#[ignore = "known bug DUR-2"]
-fn known_bug_dur2_sync_write_after_log_switch_covers_earlier_unsynced_writes() {
+fn regression_dur2_sync_write_after_log_switch_covers_earlier_unsynced_writes() {
     let mut run = Run::new(false);
     run.put(b"a", b"1", false).unwrap();
     run.hold_work = true;
@@ -22,8 +21,7 @@ fn known_bug_dur2_sync_write_after_log_switch_covers_earlier_unsynced_writes() {
 }
 
 #[test]
-#[ignore = "known bug DUR-1"]
-fn known_bug_dur1_new_table_dir_entry_is_synced_before_manifest_commit() {
+fn regression_dur1_new_table_dir_entry_is_synced_before_manifest_commit() {
     let mut run = Run::new(true);
     run.put(b"a", b"1", true).unwrap();
     run.call(Request::Flush).unwrap().unwrap();

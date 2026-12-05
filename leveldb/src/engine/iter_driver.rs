@@ -1,4 +1,5 @@
-use crate::engine::core::{Core, IterId, IterStep, OpId, Outbox, Response};
+use crate::cursor::Bounds;
+use crate::engine::core::{Cont, Core, IterId, IterStep, OpId, Outbox, Response};
 use crate::engine::iter::{EngineIter, Stepped};
 use crate::engine::needs::{Awaited, Waiter};
 use crate::engine::sansio::{Poll, Supplied};
@@ -6,17 +7,31 @@ use crate::engine::snapshot::Snapshot;
 use crate::options::ReadOptions;
 use crate::util::error::{Error, ErrorKind, Result};
 
+const MAX_QUEUED_STEPS: usize = 64;
+
 impl Core {
     pub(super) fn new_iterator(
         &mut self,
         ox: &mut Outbox,
         op: OpId,
         snapshot: Option<Snapshot>,
-        bounds: (Option<Vec<u8>>, Option<Vec<u8>>),
+        bounds: Bounds,
         read: ReadOptions,
     ) {
+        if self.reads.iters.len() >= self.opt.max_iterators {
+            let busy = Error::new(ErrorKind::Busy, "too many iterators are open");
+            ox.respond(op, Err(busy));
+            return;
+        }
+        let bounds = match bounds.resolve(&self.opt.cmp) {
+            Ok(bounds) => bounds,
+            Err(e) => {
+                ox.respond(op, Err(e));
+                return;
+            }
+        };
         let seq = match &snapshot {
-            Some(snapshot) => match self.snapshots.check_owned(snapshot) {
+            Some(snapshot) => match self.snapshots.check_live(snapshot) {
                 Ok(()) => snapshot.sequence(),
                 Err(e) => {
                     ox.respond(op, Err(e));
@@ -61,14 +76,35 @@ impl Core {
             ox.respond(op, Err(e));
             return;
         };
-        if iter.in_flight.is_some() {
-            let e = Error::new(
-                ErrorKind::InvalidArgument,
-                "the iterator has a step in flight",
-            );
+        if iter.queued.len() >= MAX_QUEUED_STEPS {
+            let e = Error::new(ErrorKind::Busy, "too many steps are queued on the iterator");
             ox.respond(op, Err(e));
             return;
         }
+        iter.queued.push_back((op, step));
+        self.run_iter_steps(ox, id);
+    }
+
+    pub(super) fn run_iter_steps(&mut self, ox: &mut Outbox, id: IterId) {
+        loop {
+            let Some(iter) = self.reads.iters.get_mut(&id) else {
+                return;
+            };
+            if iter.in_flight.is_some() {
+                return;
+            }
+            let Some((op, step)) = iter.queued.pop_front() else {
+                return;
+            };
+            self.start_iter_step(ox, op, id, step);
+        }
+    }
+
+    fn start_iter_step(&mut self, ox: &mut Outbox, op: OpId, id: IterId, step: IterStep) {
+        let Some(iter) = self.reads.iters.get_mut(&id) else {
+            return;
+        };
+        iter.refill();
         let polled = match step {
             IterStep::SeekFirst => iter.poll_seek_first(&self.memtables),
             IterStep::SeekLast => iter.poll_seek_last(&self.memtables),
@@ -81,6 +117,8 @@ impl Core {
                 max_entries,
                 max_bytes,
             } => iter.begin_batch(max_entries, max_bytes, false, &self.memtables),
+            IterStep::Next1 => iter.begin_single(true, &self.memtables),
+            IterStep::Prev1 => iter.begin_single(false, &self.memtables),
         };
         iter.in_flight = Some(op);
         self.drive_iter(ox, id, polled);
@@ -89,6 +127,7 @@ impl Core {
     fn drive_iter(&mut self, ox: &mut Outbox, id: IterId, mut poll: Poll) {
         loop {
             match poll {
+                Ok(()) if self.iter_yielded(ox, id) => return,
                 Ok(()) => match self.finish_iter_step(ox, id) {
                     Some(next) => poll = next,
                     None => return,
@@ -115,12 +154,38 @@ impl Core {
         }
     }
 
+    fn iter_yielded(&mut self, ox: &mut Outbox, id: IterId) -> bool {
+        let Some(iter) = self.reads.iters.get_mut(&id) else {
+            return false;
+        };
+        if !iter.take_yield() {
+            return false;
+        }
+        if let Some(op) = iter.in_flight {
+            ox.defer(Cont::Iter(id, op));
+        }
+        true
+    }
+
+    pub(super) fn continue_iter(&mut self, ox: &mut Outbox, id: IterId, op: OpId) {
+        let Some(iter) = self.reads.iters.get_mut(&id) else {
+            return;
+        };
+        if iter.in_flight != Some(op) {
+            return;
+        }
+        let poll = iter.resume(&self.memtables);
+        self.drive_iter(ox, id, poll);
+        self.run_iter_steps(ox, id);
+    }
+
     pub(super) fn resume_iter(&mut self, ox: &mut Outbox, id: IterId, supplied: Result<Supplied>) {
         let Some(iter) = self.reads.iters.get_mut(&id) else {
             return;
         };
         let poll = iter.supply(supplied, &self.memtables);
         self.drive_iter(ox, id, poll);
+        self.run_iter_steps(ox, id);
     }
 
     fn finish_iter_step(&mut self, ox: &mut Outbox, id: IterId) -> Option<Poll> {

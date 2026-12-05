@@ -6,19 +6,12 @@ use std::path::Path;
 /// A file of a database directory, as [`parse_file_name`] recognises it from its name.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ParsedName {
-    /// A write-ahead log, `NNNNNN.log`.
     Log(FileNum),
-    /// A table, `NNNNNN.ldb` or the legacy `NNNNNN.sst`.
     Table(FileNum),
-    /// A temporary file, `NNNNNN.dbtmp`.
     Temp(FileNum),
-    /// A MANIFEST, `MANIFEST-NNNNNN`.
     Descriptor(FileNum),
-    /// `CURRENT`, naming the live MANIFEST.
     Current,
-    /// `LOCK`.
     Lock,
-    /// The informational log, `LOG` or `LOG.old`.
     InfoLog,
 }
 
@@ -59,10 +52,6 @@ impl ParsedName {
     }
 }
 
-/// Parses a file number consisting solely of ASCII digits. Unlike `from_str_radix`, a leading
-/// sign is rejected, so a foreign file like `+7.log` is not mistaken for a DB file. 0 is not a
-/// file number, and neither is `u64::MAX`: a database never allocates a number it cannot
-/// advance past.
 fn parse_file_number(s: &str) -> Option<FileNum> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -98,7 +87,6 @@ pub fn parse_file_name<P: AsRef<Path>>(ff: P) -> Result<ParsedName> {
         }
         return err(ErrorKind::InvalidArgument, "manifest file has no dash");
     } else if let Some(ix) = f.find('.') {
-        // 00012345.log 00123.sst ...
         if let Some(num) = parse_file_number(&f[0..ix]) {
             return match &f[ix + 1..] {
                 "log" => Ok(ParsedName::Log(num)),
@@ -163,10 +151,8 @@ mod tests {
         assert_eq!(ParsedName::Log(FileNum::of(7)).file_name(), "000007.log");
     }
 
-    // Parses a range of well-formed file names, then checks that malformed variants are rejected.
     #[test]
     fn test_cpp_port_filename_parse() {
-        // Successful parses.
         let cases: &[(&str, ParsedName)] = &[
             ("100.log", ParsedName::Log(FileNum::of(100))),
             ("CURRENT", ParsedName::Current),
@@ -185,18 +171,6 @@ mod tests {
             assert_eq!(p, *parsed, "mismatch for {fname}");
         }
 
-        // Errors.
-        //
-        //  - "" (empty) and "100" and "100." are rejected via the generic "unknown file type" /
-        //    no-dot-found path.
-        //  - "MANIFEST-" (empty number) and "MANIFEST-3x" (trailing garbage) are rejected because
-        //    file numbers must be non-empty runs of ASCII digits.
-        //  - "0.log" etc. are rejected because file numbers start at 1.
-        //  - "18446744073709551615.log" (u64::MAX) is rejected because no number follows it, so a
-        //    database never allocates it.
-        //  - "18446744073709551616.log" (2^64, one past u64::MAX) and
-        //    "184467440737095516150.log" (overflows even more) are rejected because
-        //    they do not fit in a u64.
         let errors = [
             "",
             "foo",
@@ -220,7 +194,6 @@ mod tests {
             "100",
             "100.",
             "100.lop",
-            // 0 is not a file number.
             "0.log",
             "0.sst",
             "0.ldb",

@@ -8,8 +8,8 @@ use crate::util::crc;
 use crate::util::crc::unmask_crc;
 use crate::util::error::{Error, ErrorKind, Result, err};
 
+use bytes::Bytes;
 use integer_encoding::FixedInt;
-use std::sync::Arc;
 
 pub use crate::engine::sansio::ReadRequest;
 
@@ -73,13 +73,23 @@ fn decode_payload(
     let Some(data_size) = request.len.checked_sub(BLOCK_TRAILER_LEN) else {
         return err(ErrorKind::Corruption, "block is shorter than its trailer");
     };
-    let compress_type = combined[data_size];
+    let Some((payload, trailer)) = combined.split_at_checked(data_size) else {
+        return err(ErrorKind::Corruption, "block is shorter than its trailer");
+    };
+    let Some(&compress_type) = trailer.first() else {
+        return err(ErrorKind::Corruption, "block is shorter than its trailer");
+    };
 
     if verify_checksums {
-        let cksum_slice = &combined[data_size + TABLE_BLOCK_COMPRESS_LEN..];
-        let expected_cksum = unmask_crc(u32::decode_fixed(cksum_slice).unwrap());
+        let Some(stored_cksum) = trailer
+            .get(TABLE_BLOCK_COMPRESS_LEN..)
+            .and_then(u32::decode_fixed)
+        else {
+            return err(ErrorKind::Corruption, "block trailer has no checksum");
+        };
+        let expected_cksum = unmask_crc(stored_cksum);
 
-        if !verify_table_block(&combined[0..data_size], compress_type, expected_cksum) {
+        if !verify_table_block(payload, compress_type, expected_cksum) {
             return err(
                 ErrorKind::Corruption,
                 &format!(
@@ -102,7 +112,7 @@ fn decode_payload(
         );
     };
     compressor
-        .decode(&combined[0..data_size])
+        .decode(payload, compressors.max_block_size())
         .map(Decoded::Inflated)
 }
 
@@ -110,14 +120,14 @@ pub fn decode_block_contents(
     compressors: &CompressorList,
     verify_checksums: bool,
     request: ReadRequest,
-    mut combined_buf: Vec<u8>,
-) -> Result<Vec<u8>> {
-    match decode_payload(compressors, verify_checksums, request, &combined_buf)? {
+    mut combined: Bytes,
+) -> Result<Bytes> {
+    match decode_payload(compressors, verify_checksums, request, &combined)? {
         Decoded::Stored(data_size) => {
-            combined_buf.truncate(data_size);
-            Ok(combined_buf)
+            combined.truncate(data_size);
+            Ok(combined)
         }
-        Decoded::Inflated(bytes) => Ok(bytes),
+        Decoded::Inflated(bytes) => Ok(Bytes::from(bytes)),
     }
 }
 
@@ -126,10 +136,10 @@ pub fn decode_table_block(
     compressors: &CompressorList,
     verify_checksums: bool,
     request: ReadRequest,
-    raw: Vec<u8>,
+    raw: Bytes,
 ) -> Result<Block> {
     let contents = decode_block_contents(compressors, verify_checksums, request, raw)?;
-    Block::new(cmp, BlockContents::new(contents))
+    Block::new(cmp, BlockContents::from_bytes(contents))
 }
 
 pub fn decode_table_block_from(
@@ -137,7 +147,7 @@ pub fn decode_table_block_from(
     compressors: &CompressorList,
     verify_checksums: bool,
     request: ReadRequest,
-    window: &Arc<Vec<u8>>,
+    window: &Bytes,
     start: usize,
 ) -> Result<Block> {
     let Some(combined) = start
@@ -154,10 +164,10 @@ pub fn decode_table_block_from(
     Block::new(cmp, contents)
 }
 
-pub fn fetch(src: &[u8], request: ReadRequest) -> Vec<u8> {
+pub fn fetch(src: &Bytes, request: ReadRequest) -> Bytes {
     let start = usize::try_from(request.offset).map_or(src.len(), |off| off.min(src.len()));
     let end = start.saturating_add(request.len).min(src.len());
-    src[start..end].to_vec()
+    src.slice(start..end)
 }
 
 #[cfg(test)]
@@ -175,11 +185,10 @@ pub fn read_table_block(
         compressors,
         verify_checksums,
         request,
-        fetch(src, request),
+        fetch(&Bytes::copy_from_slice(src), request),
     )
 }
 
-/// Verify checksum of block
 fn verify_table_block(data: &[u8], compression: u8, want: u32) -> bool {
     let mut digest = crc::digest();
     digest.update(data);
@@ -193,10 +202,6 @@ mod tests {
     use crate::options;
     use crate::table::blockhandle::BlockHandle;
 
-    // A corrupt on-disk footer/index/metaindex entry can claim a `BlockHandle` size near
-    // `u64::MAX`. `read_table_block` must reject this with `Err(Corruption)` rather than
-    // overflowing the `data_size + trailer_size` addition (panicking in debug, wrapping silently
-    // in release and then slicing out of bounds).
     #[test]
     fn test_decoding_from_a_window_shares_the_window_and_matches_decoding_a_copy() {
         use crate::table::block_builder::BlockBuilder;
@@ -217,7 +222,7 @@ mod tests {
         let mut padded = vec![9_u8; 10];
         padded.extend_from_slice(&bytes);
         padded.extend_from_slice(&[9; 10]);
-        let window = Arc::new(padded);
+        let window = Bytes::from(padded);
 
         let shared = decode_table_block_from(
             opt.cmp.clone(),
@@ -228,10 +233,15 @@ mod tests {
             10,
         )
         .unwrap();
-        let copied =
-            decode_table_block(opt.cmp, &opt.compressor_list, false, request, bytes).unwrap();
+        let copied = decode_table_block(
+            opt.cmp,
+            &opt.compressor_list,
+            false,
+            request,
+            Bytes::from(bytes),
+        )
+        .unwrap();
 
-        assert_eq!(Arc::strong_count(&window), 2);
         assert_eq!(shared.len(), data_size);
         let (mut a, mut b) = (shared.iter(), copied.iter());
         while let (Some(x), Some(y)) = (a.next(), b.next()) {
@@ -241,10 +251,8 @@ mod tests {
 
     #[test]
     fn test_read_table_block_huge_size_errors() {
-        let backing: Vec<u8> = vec![0u8; 64];
+        let backing = Bytes::from(vec![0u8; 64]);
         let opt = options::for_test();
-        // A BlockHandle whose size is astronomically large, as if decoded from a corrupt footer
-        // or index entry.
         let handle = BlockHandle::new(0, u64::MAX - 2);
 
         let res = read_table_block(
@@ -282,15 +290,10 @@ mod tests {
         assert_eq!(res.err().map(|e| e.kind()), Some(ErrorKind::Corruption));
     }
 
-    // A corrupt handle can also claim a size that is large but doesn't overflow the
-    // `data_size + trailer_size` addition; it must still be rejected up front instead of driving
-    // an unbounded allocation (which would abort the process rather than return an error) or
-    // slicing past the actual source length.
     #[test]
     fn test_read_table_block_oversize_non_overflowing_errors() {
-        let backing: Vec<u8> = vec![0u8; 64];
+        let backing = Bytes::from(vec![0u8; 64]);
         let opt = options::for_test();
-        // Doesn't overflow when adding the trailer size, but is far larger than `backing`.
         let handle = BlockHandle::new(0, 10_000_000_000);
 
         let res = read_table_block(

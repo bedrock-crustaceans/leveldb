@@ -1,6 +1,3 @@
-//! Fixture for the `store_db_test_*` files, the counterpart of the C++ `DBTest` fixture: a store
-//! on a shared in-memory storage wrapped in a [`SpecialIo`], reopenable with changed options.
-
 #![allow(dead_code)]
 
 use leveldb_tokio::Property;

@@ -1,0 +1,367 @@
+use leveldb::engine::parse_file_name;
+use leveldb::{Error, ErrorKind, Result};
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
+
+use leveldb::engine::{Bytes, FileId};
+
+use crate::lock::{LockFile, lock_dir};
+
+/// Carries out the file operations of a database.
+///
+/// Every method takes `&self` and may be called from several threads at once, in any order: the
+/// engine only issues operations that may overlap. The state a database keeps between operations
+/// is not in the implementation but in its [`Handle`](Files::Handle)s, which the host owns in a
+/// [`Handles`](crate::Handles) table: it passes the handle of a file along with each read, append
+/// or sync, and drops it when the engine closes the file or releases the lock. An implementation
+/// holds no locks of its own for handles.
+pub trait Files: Send + Sync + 'static {
+    /// An open file, or the lock on the database. Dropping the lock handle releases the lock.
+    type Handle: Send + Sync + 'static;
+
+    /// Takes the exclusive lock on the database, creating its directory if needed. The lock is
+    /// held until the returned handle is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`ErrorKind::Locked`] if another process or handle holds it.
+    fn lock(&self) -> Result<Self::Handle>;
+
+    /// Lists the database files present.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the error of the listing, `NotFound` if the database has no directory.
+    fn list(&self) -> Result<Vec<FileId>>;
+
+    /// Opens `file` for reading.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file cannot be opened.
+    fn open(&self, file: FileId) -> Result<Self::Handle>;
+
+    /// Creates an empty `file`, replacing any existing one, and opens it for appending.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file cannot be created.
+    fn create(&self, file: FileId) -> Result<Self::Handle>;
+
+    /// Opens an existing `file` for appending.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file does not exist or cannot be opened.
+    fn open_append(&self, file: FileId) -> Result<Self::Handle>;
+
+    /// Reads all of `file`, without a handle.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file cannot be read.
+    fn read_all(&self, file: FileId) -> Result<Bytes>;
+
+    /// Reads up to `len` bytes from `offset` of the file `handle` opened; fewer if the file ends
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the read fails.
+    fn read(&self, handle: &Self::Handle, offset: u64, len: usize) -> Result<Bytes>;
+
+    /// Appends `data` to the end of the file `handle` opened, taking the buffer by value so an
+    /// in-memory host can keep it as is. A host that only writes it returns `Some(data)` once
+    /// written, and the engine clears and reuses it for later writes; a host that keeps the
+    /// bytes returns `None`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the write fails.
+    fn append(&self, handle: &Self::Handle, data: Vec<u8>) -> Result<Option<Vec<u8>>>;
+
+    /// Makes everything appended through `handle` durable.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the sync fails.
+    fn sync(&self, handle: &Self::Handle) -> Result<()>;
+
+    /// Renames a file, replacing the target.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the rename fails.
+    fn rename(&self, from: FileId, to: FileId) -> Result<()>;
+
+    /// Deletes a file.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file cannot be deleted.
+    fn remove(&self, file: FileId) -> Result<()>;
+
+    /// Moves a file out of the way into a `lost` directory instead of deleting it.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file cannot be moved.
+    fn archive(&self, file: FileId) -> Result<()>;
+
+    /// Makes the names of the files created, renamed and removed so far durable. Files with no
+    /// directory to sync, such as files in memory, do nothing.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the directory cannot be synced.
+    fn sync_dir(&self) -> Result<()>;
+}
+
+/// Files in a directory of the file system. The directory is created when the lock is taken.
+///
+/// [`StdFiles::new`] reads table files with a system call per block. With the `mmap` feature,
+/// [`StdFiles::new_mapped`] memory-maps them instead, as `LevelDB` does on 64-bit platforms, and
+/// hands out reads as shared slices of the mapping without copying.
+#[derive(Clone, Debug)]
+pub struct StdFiles {
+    dir: PathBuf,
+    #[cfg(feature = "mmap")]
+    mapped: bool,
+}
+
+impl StdFiles {
+    /// Creates files in `dir`.
+    pub fn new(dir: impl Into<PathBuf>) -> StdFiles {
+        StdFiles {
+            dir: dir.into(),
+            #[cfg(feature = "mmap")]
+            mapped: false,
+        }
+    }
+
+    /// Creates files in `dir` whose table files are memory-mapped when opened for reading.
+    ///
+    /// # Safety
+    ///
+    /// The database never changes a table file after writing it, but anything else that writes
+    /// to or truncates a table file while it is mapped (another process, a sync tool) is
+    /// undefined behavior, and truncation can crash the process. The caller promises that nothing
+    /// outside this database touches the directory while it is open. File systems that cannot
+    /// map files, such as some network shares, fail the open of a table instead.
+    #[cfg(feature = "mmap")]
+    #[must_use]
+    pub unsafe fn new_mapped(dir: impl Into<PathBuf>) -> StdFiles {
+        StdFiles {
+            dir: dir.into(),
+            mapped: true,
+        }
+    }
+}
+
+/// An open file of [`StdFiles`], or its lock.
+#[derive(Debug)]
+pub struct StdHandle(Opened);
+
+#[derive(Debug)]
+enum Opened {
+    File(File),
+    Lock(#[allow(dead_code)] LockFile),
+    #[cfg(feature = "mmap")]
+    Mapped(Bytes),
+}
+
+impl StdHandle {
+    #[cfg_attr(not(feature = "mmap"), allow(clippy::unnecessary_wraps))]
+    fn file(&self) -> Result<&File> {
+        match &self.0 {
+            Opened::File(file) => Ok(file),
+            Opened::Lock(_) => Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "the lock is not a file",
+            )),
+            #[cfg(feature = "mmap")]
+            Opened::Mapped(_) => Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "a mapped table is read only",
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "mmap")]
+#[allow(unsafe_code)]
+fn map(file: &File) -> io::Result<Bytes> {
+    unsafe { memmap2::Mmap::map(file) }.map(Bytes::from_owner)
+}
+
+fn read_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while let Some(rest) = buf.get_mut(filled..).filter(|rest| !rest.is_empty()) {
+        #[cfg(unix)]
+        let read = file.read_at(rest, offset + filled as u64);
+        #[cfg(windows)]
+        let read = file.seek_read(rest, offset + filled as u64);
+        match read {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+fn file_path(dir: &Path, file: FileId) -> PathBuf {
+    let path = dir.join(file.file_name());
+    if let Some(legacy) = file.legacy_file_name()
+        && !path.exists()
+    {
+        let legacy = dir.join(legacy);
+        if legacy.exists() {
+            return legacy;
+        }
+    }
+    path
+}
+
+#[cfg(unix)]
+fn open_dir(dir: &Path) -> std::io::Result<File> {
+    File::open(dir)
+}
+
+#[cfg(windows)]
+fn open_dir(dir: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    fs::OpenOptions::new()
+        .access_mode(GENERIC_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_dir(dir: &Path) -> std::io::Result<File> {
+    File::open(dir)
+}
+
+fn unsupported(e: &std::io::Error) -> bool {
+    const EINVAL: i32 = 22;
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    let code = if cfg!(windows) {
+        ERROR_INVALID_FUNCTION
+    } else {
+        EINVAL
+    };
+    e.kind() == std::io::ErrorKind::Unsupported || e.raw_os_error() == Some(code)
+}
+
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    match open_dir(dir).and_then(|dir| dir.sync_all()) {
+        Ok(()) => Ok(()),
+        Err(e) if unsupported(&e) => Ok(()),
+        Err(e) => Err(Error::from(e)),
+    }
+}
+
+impl Files for StdFiles {
+    type Handle = StdHandle;
+
+    fn lock(&self) -> Result<StdHandle> {
+        Ok(StdHandle(Opened::Lock(lock_dir(&self.dir)?)))
+    }
+
+    fn list(&self) -> Result<Vec<FileId>> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let name = entry?.file_name();
+            if let Ok(parsed) = parse_file_name(Path::new(&name)) {
+                files.push(parsed);
+            }
+        }
+        Ok(files)
+    }
+
+    fn open(&self, file: FileId) -> Result<StdHandle> {
+        let opened = File::open(file_path(&self.dir, file))?;
+        #[cfg(feature = "mmap")]
+        if self.mapped && matches!(file, FileId::Table(_)) && opened.metadata()?.len() > 0 {
+            return Ok(StdHandle(Opened::Mapped(map(&opened)?)));
+        }
+        Ok(StdHandle(Opened::File(opened)))
+    }
+
+    fn create(&self, file: FileId) -> Result<StdHandle> {
+        Ok(StdHandle(Opened::File(File::create(
+            self.dir.join(file.file_name()),
+        )?)))
+    }
+
+    fn open_append(&self, file: FileId) -> Result<StdHandle> {
+        Ok(StdHandle(Opened::File(
+            OpenOptions::new()
+                .append(true)
+                .open(file_path(&self.dir, file))?,
+        )))
+    }
+
+    fn read_all(&self, file: FileId) -> Result<Bytes> {
+        Ok(Bytes::from(fs::read(file_path(&self.dir, file))?))
+    }
+
+    fn read(&self, handle: &StdHandle, offset: u64, len: usize) -> Result<Bytes> {
+        #[cfg(feature = "mmap")]
+        if let Opened::Mapped(map) = &handle.0 {
+            let start = usize::try_from(offset).unwrap_or(usize::MAX).min(map.len());
+            let end = start.saturating_add(len).min(map.len());
+            return Ok(map.slice(start..end));
+        }
+        let mut buf = vec![0; len];
+        let filled = read_at(handle.file()?, offset, &mut buf)?;
+        buf.truncate(filled);
+        Ok(Bytes::from(buf))
+    }
+
+    fn append(&self, handle: &StdHandle, data: Vec<u8>) -> Result<Option<Vec<u8>>> {
+        handle.file()?.write_all(&data)?;
+        Ok(Some(data))
+    }
+
+    fn sync(&self, handle: &StdHandle) -> Result<()> {
+        handle.file()?.sync_data()?;
+        Ok(())
+    }
+
+    fn rename(&self, from: FileId, to: FileId) -> Result<()> {
+        fs::rename(
+            self.dir.join(from.file_name()),
+            self.dir.join(to.file_name()),
+        )?;
+        Ok(())
+    }
+
+    fn remove(&self, file: FileId) -> Result<()> {
+        Ok(fs::remove_file(file_path(&self.dir, file))?)
+    }
+
+    fn archive(&self, file: FileId) -> Result<()> {
+        let source = file_path(&self.dir, file);
+        let lost = self.dir.join("lost");
+        fs::create_dir_all(&lost)?;
+        if let Some(name) = source.file_name() {
+            fs::rename(&source, lost.join(name))?;
+        }
+        Ok(())
+    }
+
+    fn sync_dir(&self) -> Result<()> {
+        sync_dir(&self.dir)
+    }
+}

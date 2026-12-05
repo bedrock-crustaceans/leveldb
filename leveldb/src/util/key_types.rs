@@ -1,20 +1,12 @@
 use crate::util::cmp::Cmp;
+use crate::util::coding::put_varint;
 use crate::util::error::{ErrorKind, Result, err};
 use crate::util::types::SequenceNumber;
 
 use std::cmp::Ordering;
 use std::fmt;
-use std::io::Write;
 
-use integer_encoding::{FixedIntWriter, VarInt, VarIntWriter};
-
-// LevelDB handles two key formats, which are kept apart by type:
-//
-// - `UserKey`: the key as the application supplied it.
-// - `InternalKey`: [user key, tag], the key format of tables and of the merged iterators.
-//
-// The borrowed forms are `Copy` wrappers around a byte slice, so they cost nothing at runtime; the owned
-// `*Buf` forms lend them through `as_key`.
+use integer_encoding::VarInt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValueType {
@@ -23,7 +15,6 @@ pub enum ValueType {
 }
 
 impl TryFrom<u8> for ValueType {
-    /// The unknown type byte.
     type Error = u8;
 
     fn try_from(b: u8) -> std::result::Result<ValueType, u8> {
@@ -58,18 +49,16 @@ impl Tag {
     pub const fn seq(self) -> SequenceNumber {
         match SequenceNumber::new(self.0 >> 8) {
             Some(seq) => seq,
-            None => unreachable!(),
+            None => SequenceNumber::MAX,
         }
     }
 
     /// The value type, or `None` if the type byte is unknown (a corrupt entry).
     pub fn value_type(self) -> Option<ValueType> {
-        // The type is the lowest byte.
         ValueType::try_from(self.0.to_le_bytes()[0]).ok()
     }
 }
 
-/// Length of the tag that ends an internal key.
 const U64_SPACE: usize = 8;
 
 macro_rules! byte_key {
@@ -96,20 +85,10 @@ macro_rules! byte_key {
     };
 }
 
-byte_key!(
-    /// A key as supplied by the application, without any internal decoration.
-    UserKey,
-    UserKeyBuf
-);
+byte_key!(UserKey, UserKeyBuf);
 
-byte_key!(
-    /// A key in table format: the user key followed by an 8-byte tag holding the sequence number
-    /// and the value type. Byte order is not key order: compare with `InternalKeyCmp`.
-    InternalKey,
-    InternalKeyBuf
-);
+byte_key!(InternalKey, InternalKeyBuf);
 
-// Any byte string is a valid user key.
 impl<'a> From<&'a [u8]> for UserKey<'a> {
     fn from(bytes: &'a [u8]) -> Self {
         UserKey(bytes)
@@ -181,7 +160,6 @@ impl<'a> InternalKey<'a> {
         }
     }
 
-    /// Splits the key into user key and tag, or `None` if it is too short to hold a tag.
     fn split(self) -> Option<(UserKey<'a>, Tag)> {
         let ukey_len = self.0.len().checked_sub(U64_SPACE)?;
         let (ukey, tag) = self.0.split_at(ukey_len);
@@ -211,7 +189,6 @@ impl<'a> InternalKey<'a> {
     }
 }
 
-/// Appends the internal key of `ukey` at `seq` with type `t` to `dst`.
 pub(crate) fn append_internal_key(
     dst: &mut Vec<u8>,
     ukey: &[u8],
@@ -320,20 +297,11 @@ impl LookupKey {
 
     pub fn new_full<'a>(k: impl Into<UserKey<'a>>, s: SequenceNumber, t: ValueType) -> LookupKey {
         let k = k.into().as_bytes();
-        let mut key = Vec::new();
         let internal_keylen = k.len() + U64_SPACE;
-        key.resize(k.len() + internal_keylen.required_space() + U64_SPACE, 0);
-
-        {
-            let mut writer = key.as_mut_slice();
-            writer
-                .write_varint(internal_keylen)
-                .expect("write to slice failed");
-            writer.write_all(k).expect("write to slice failed");
-            writer
-                .write_fixedint(Tag::pack(s, t).to_u64())
-                .expect("write to slice failed");
-        }
+        let mut key = Vec::with_capacity(k.len() + internal_keylen.required_space() + U64_SPACE);
+        put_varint(&mut key, internal_keylen);
+        key.extend_from_slice(k);
+        key.extend_from_slice(&Tag::pack(s, t).to_u64().to_le_bytes());
 
         LookupKey {
             key,
@@ -343,12 +311,16 @@ impl LookupKey {
 
     /// Returns only the user key portion.
     pub fn user_key(&self) -> UserKey<'_> {
-        UserKey::from_bytes(&self.key[self.key_offset..self.key.len() - 8])
+        UserKey::from_bytes(
+            self.key
+                .get(self.key_offset..self.key.len().saturating_sub(8))
+                .unwrap_or_default(),
+        )
     }
 
     /// Returns key and tag.
     pub fn internal_key(&self) -> InternalKey<'_> {
-        InternalKey::from_bytes(&self.key[self.key_offset..])
+        InternalKey::from_bytes(self.key.get(self.key_offset..).unwrap_or_default())
     }
 }
 
@@ -359,19 +331,13 @@ pub fn cmp_internal_key<C: Cmp + ?Sized>(
     a: InternalKey<'_>,
     b: InternalKey<'_>,
 ) -> Ordering {
-    // Invoked from a comparator, so it can't surface Corruption. Guard against keys shorter than
-    // the 8-byte tag (which would underflow) by falling back to a raw byte comparison.
-    let (Some((ukey_a, atag)), Some((ukey_b, btag))) = (a.split(), b.split()) else {
-        return a.as_bytes().cmp(b.as_bytes());
-    };
-    match ucmp.cmp(ukey_a.as_bytes(), ukey_b.as_bytes()) {
-        Ordering::Less => Ordering::Less,
-        Ordering::Greater => Ordering::Greater,
-        Ordering::Equal => {
-            // Only the sequence number is needed for tie-breaking; read it directly so a corrupt
-            // type byte doesn't matter.
-            (btag.to_u64() >> 8).cmp(&(atag.to_u64() >> 8))
-        }
+    match (a.split(), b.split()) {
+        (Some((ukey_a, atag)), Some((ukey_b, btag))) => ucmp
+            .cmp(ukey_a.as_bytes(), ukey_b.as_bytes())
+            .then_with(|| btag.to_u64().cmp(&atag.to_u64())),
+        (None, None) => a.as_bytes().cmp(b.as_bytes()),
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
     }
 }
 
@@ -391,7 +357,6 @@ pub fn debug_internal_key(ikey: InternalKey<'_>) -> String {
     format!("(bad){}", escape(ikey.as_bytes()))
 }
 
-/// Escapes non-printable bytes as `\xNN` (LevelDB's `EscapeString`).
 fn escape(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
 
@@ -400,7 +365,7 @@ fn escape(bytes: &[u8]) -> String {
         if (b' '..=b'~').contains(&b) {
             s.push(char::from(b));
         } else {
-            write!(s, "\\x{b:02x}").expect("writing to a String cannot fail");
+            let _ = write!(s, "\\x{b:02x}");
         }
     }
     s
@@ -444,7 +409,6 @@ mod tests {
         let lk1 = LookupKey::new("abcde".as_bytes(), SequenceNumber::of(123));
         let lk2 = LookupKey::new("xyabxy".as_bytes(), SequenceNumber::of(97));
 
-        // Assert correct allocation strategy
         assert_eq!(lk1.key.len(), 14);
         assert_eq!(lk1.key.capacity(), 14);
 
@@ -455,13 +419,11 @@ mod tests {
         );
     }
 
-    // Bug B: a tag's unknown type byte is corruption, not coerced to TypeValue.
     #[test]
     fn test_tag_unknown_type_is_corruption() {
         let tag = |raw: u64| Tag::from_u64(raw).value_type();
         assert_eq!(tag(5 << 8), Some(ValueType::TypeDeletion));
         assert_eq!(tag((5 << 8) | 1), Some(ValueType::TypeValue));
-        // Any other type byte -> None (corruption), not a silent TypeValue.
         assert_eq!(tag((5 << 8) | 2), None);
         assert_eq!(tag((5 << 8) | 0xff), None);
         assert_eq!(Tag::from_u64((5 << 8) | 0xff).seq(), SequenceNumber::of(5));
@@ -486,7 +448,6 @@ mod tests {
 
     #[test]
     fn test_parse_internal_key_corrupt_tag_is_corruption() {
-        // user key "ab" + tag with bogus type byte 0x42.
         let mut ikey = b"ab".to_vec();
         ikey.extend_from_slice(&((7u64 << 8) | 0x42).encode_fixed_vec());
         let ikey = InternalKey::from_bytes(&ikey);
@@ -498,26 +459,22 @@ mod tests {
 
     #[test]
     fn test_parse_internal_key_truncated() {
-        // Shorter than the 8-byte tag: corruption, not a seek-to-first tombstone.
         let ikey = InternalKey::from_bytes(&[1, 2, 3]);
         assert_eq!(ikey.parse().unwrap_err().kind(), ErrorKind::Corruption);
         assert_eq!(ikey.tag(), None);
         assert_eq!(ikey.user_key().as_bytes().len(), 0);
     }
 
-    // Bug C: the maximum sequence number (2^56 - 1) packs without clobbering the type byte.
     #[test]
     fn test_max_sequence_number_packs_cleanly() {
         let ikey = InternalKeyBuf::new("k".as_bytes(), SequenceNumber::MAX, ValueType::TypeValue);
         let tag = ikey.as_key().tag().unwrap();
-        // The type byte must be preserved and the sequence intact.
         assert_eq!(tag.value_type(), Some(ValueType::TypeValue));
         assert_eq!(tag.seq(), SequenceNumber::MAX);
     }
 
     #[test]
     fn test_sequence_number_over_max_rejected() {
-        // One past the maximum would overflow into the type byte, so it is not a sequence number.
         let max = SequenceNumber::MAX.get();
         assert_eq!(SequenceNumber::new(max), Some(SequenceNumber::MAX));
         assert_eq!(SequenceNumber::new(max + 1), None);
@@ -538,15 +495,12 @@ mod proptests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
-        /// Arbitrary u64 read as a tag must never panic.
         #[test]
         fn tag_arbitrary_no_panic(tag in any::<u64>()) {
             let tag = Tag::from_u64(tag);
             let _ = (tag.seq(), tag.value_type());
         }
 
-        /// Arbitrary bytes parsed as an internal key must never panic or
-        /// underflow.
         #[test]
         fn parse_internal_key_arbitrary_no_panic(
             data in proptest::collection::vec(any::<u8>(), 0..256),
@@ -554,7 +508,6 @@ mod proptests {
             let _ = InternalKey::from_bytes(&data).parse();
         }
 
-        /// Arbitrary bytes fed to cmp_internal_key must never panic.
         #[test]
         fn cmp_internal_key_arbitrary_no_panic(
             a in proptest::collection::vec(any::<u8>(), 0..128),
@@ -565,7 +518,6 @@ mod proptests {
             let _ = cmp_internal_key(&cmp, InternalKey::from_bytes(&a), InternalKey::from_bytes(&b));
         }
 
-        /// Building an internal key then parsing it must recover the original parts.
         #[test]
         fn internal_key_roundtrip(
             key in proptest::collection::vec(any::<u8>(), 0..64),

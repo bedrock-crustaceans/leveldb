@@ -2,16 +2,14 @@ use std::cmp::Ordering;
 
 use crate::options::Options;
 use crate::table::block::BlockContents;
+use crate::util::coding::put_varint;
 use crate::util::error::{ErrorKind, Result, err};
-
-use integer_encoding::{FixedIntWriter, VarIntWriter};
 
 /// `BlockBuilder` contains functionality for building a block consisting of consecutive key-value
 /// entries.
 pub struct BlockBuilder {
     opt: Options,
     buffer: Vec<u8>,
-    /// Offsets of the restart points in `buffer`; `finish` encodes them as u32s.
     restarts: Vec<usize>,
 
     last_key: Vec<u8>,
@@ -58,10 +56,6 @@ impl BlockBuilder {
 
     pub fn add(&mut self, key: &[u8], val: &[u8]) {
         assert!(self.restart_counter <= self.opt.block_restart_interval);
-        // Keys must be added in strictly increasing order. This is an internal invariant (the DB
-        // always feeds keys in sorted order); an out-of-order key is a programming bug, not corrupt
-        // external data, so a debug_assert! catches misuse in debug/test builds without panicking
-        // in release.
         debug_assert!(
             self.buffer.is_empty()
                 || self.opt.cmp.cmp(self.last_key.as_slice(), key) == Ordering::Less,
@@ -71,15 +65,12 @@ impl BlockBuilder {
         let mut shared = 0;
 
         if self.restart_counter < self.opt.block_restart_interval {
-            let smallest = if self.last_key.len() < key.len() {
-                self.last_key.len()
-            } else {
-                key.len()
-            };
-
-            while shared < smallest && self.last_key[shared] == key[shared] {
-                shared += 1;
-            }
+            shared = self
+                .last_key
+                .iter()
+                .zip(key)
+                .take_while(|(a, b)| a == b)
+                .count();
         } else {
             self.restarts.push(self.buffer.len());
             self.last_key.clear();
@@ -88,21 +79,16 @@ impl BlockBuilder {
 
         let non_shared = key.len() - shared;
 
-        self.buffer
-            .write_varint(shared)
-            .expect("write to buffer failed");
-        self.buffer
-            .write_varint(non_shared)
-            .expect("write to buffer failed");
-        self.buffer
-            .write_varint(val.len())
-            .expect("write to buffer failed");
-        self.buffer.extend_from_slice(&key[shared..]);
+        let suffix = key.get(shared..).unwrap_or_default();
+
+        put_varint(&mut self.buffer, shared);
+        put_varint(&mut self.buffer, non_shared);
+        put_varint(&mut self.buffer, val.len());
+        self.buffer.extend_from_slice(suffix);
         self.buffer.extend_from_slice(val);
 
-        // Update key
         self.last_key.resize(shared, 0);
-        self.last_key.extend_from_slice(&key[shared..]);
+        self.last_key.extend_from_slice(suffix);
 
         self.restart_counter += 1;
         self.counter += 1;
@@ -121,26 +107,18 @@ impl BlockBuilder {
         };
         self.buffer.reserve(self.restarts.len() * 4 + 4);
 
-        // 1. Append RESTARTS
         for &r in &self.restarts {
             let Ok(r) = u32::try_from(r) else {
                 return too_large();
             };
-            self.buffer
-                .write_fixedint(r)
-                .expect("write to buffer failed");
+            self.buffer.extend_from_slice(&r.to_le_bytes());
         }
 
-        // 2. Append N_RESTARTS. Each entry takes at least 3 bytes, so with every restart offset
-        // below 4 GiB, their count is, too.
         let Ok(num_restarts) = u32::try_from(self.restarts.len()) else {
             return too_large();
         };
-        self.buffer
-            .write_fixedint(num_restarts)
-            .expect("write to buffer failed");
+        self.buffer.extend_from_slice(&num_restarts.to_le_bytes());
 
-        // done
         Ok(BlockContents::new(self.buffer))
     }
 }
@@ -202,7 +180,6 @@ mod tests {
         assert_eq!(d.len(), builder.entries());
         builder.reset();
         assert_eq!(0, builder.entries());
-        // An empty builder holds restart point 0 plus the restart count.
         assert_eq!(8, builder.size_estimate());
     }
 
@@ -215,7 +192,6 @@ mod tests {
         builder.add(b"x", b"1");
         builder.add(b"y", b"2");
 
-        // Without restart point 0 the block's restart array is wrong and the block unreadable.
         let block = Block::new(o.cmp, builder.finish().unwrap()).unwrap();
         let mut it = block.iter();
         it.seek(b"y");
@@ -229,7 +205,6 @@ mod tests {
     #[cfg(debug_assertions)]
     fn test_block_builder_panics() {
         let mut d = get_data();
-        // Identical key as d[3].
         d[4].0 = b"prefix_key1";
 
         let mut builder = BlockBuilder::new(options::for_test());
@@ -238,5 +213,4 @@ mod tests {
             assert_eq!(k, builder.last_key());
         }
     }
-    // Additional test coverage is provided by tests in block.rs.
 }

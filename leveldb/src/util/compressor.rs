@@ -1,7 +1,5 @@
 use std::num::NonZeroU8;
 
-/// The on-disk compression type of a block stored uncompressed. It is part of the table format, so
-/// no compressor can be registered under it.
 pub(crate) const NO_COMPRESSION: u8 = 0;
 
 /// Custom compression method
@@ -13,18 +11,15 @@ pub(crate) const NO_COMPRESSION: u8 = 0;
 /// pub struct CustomCompressor;
 ///
 /// impl Compressor for CustomCompressor {
-///     // The compression type stored with each block this compressor writes.
 ///     fn id(&self) -> NonZeroU8 {
 ///         NonZeroU8::new(42).unwrap()
 ///     }
 ///
 ///     fn encode(&self, block: &[u8]) -> leveldb::Result<Vec<u8>> {
-///         // Do something
 ///         Ok(block.to_vec())
 ///     }
 ///
-///     fn decode(&self, block: &[u8]) -> leveldb::Result<Vec<u8>> {
-///         // Do something
+///     fn decode(&self, block: &[u8], limit: usize) -> leveldb::Result<Vec<u8>> {
 ///         Ok(block.to_vec())
 ///     }
 /// }
@@ -49,16 +44,22 @@ pub trait Compressor: Send + Sync {
     /// writing the table fails.
     fn encode(&self, block: &[u8]) -> crate::Result<Vec<u8>>;
 
-    /// Decompresses a block that `encode` produced.
+    /// Decompresses a block that `encode` produced, into at most `limit` bytes. The table builder
+    /// never compresses a block longer than the limit, so a longer result means the block is
+    /// damaged or was written with a larger limit; see
+    /// [`Options::max_block_size`](crate::Options::max_block_size).
     ///
     /// # Errors
     ///
-    /// Returns an error if `block` is not valid compressed data, which reading the table reports
-    /// for that block. The built-in compressors return `ErrorKind::Corruption`.
-    fn decode(&self, block: &[u8]) -> crate::Result<Vec<u8>>;
+    /// Returns an error if `block` is not valid compressed data or would decompress to more than
+    /// `limit` bytes, which reading the table reports for that block. The built-in compressors
+    /// return `ErrorKind::Corruption`.
+    fn decode(&self, block: &[u8], limit: usize) -> crate::Result<Vec<u8>>;
 }
 
-const MAX_DECOMPRESSED_BLOCK: usize = 128 * 1024 * 1024;
+/// The default for [`Options::max_block_size`](crate::Options::max_block_size): the largest size,
+/// in bytes, a compressed block may decompress to.
+pub const DEFAULT_MAX_BLOCK_SIZE: usize = 128 * 1024 * 1024;
 
 /// A compressor that compress data with Google's Snappy
 ///
@@ -81,7 +82,7 @@ impl Compressor for SnappyCompressor {
             .map_err(|e| crate::Error::with_source(crate::ErrorKind::Io, "snappy encode failed", e))
     }
 
-    fn decode(&self, block: &[u8]) -> crate::Result<Vec<u8>> {
+    fn decode(&self, block: &[u8], limit: usize) -> crate::Result<Vec<u8>> {
         let corrupt = |detail: &str| {
             crate::Error::new(
                 crate::ErrorKind::Corruption,
@@ -89,7 +90,7 @@ impl Compressor for SnappyCompressor {
             )
         };
         let declared = snap::raw::decompress_len(block).map_err(|e| corrupt(&e.to_string()))?;
-        if declared > MAX_DECOMPRESSED_BLOCK {
+        if declared > limit {
             return Err(corrupt("declared length is too large"));
         }
         snap::raw::Decoder::new()
@@ -106,7 +107,9 @@ impl Compressor for SnappyCompressor {
 /// A compressor that compresses data with Zstandard (zstd).
 ///
 /// Its id is `2`, matching the on-disk compression type used by
-/// canonical LevelDB for zstd. Only available when the `zstd` feature is enabled.
+/// canonical LevelDB for zstd. Only available when the `zstd` feature is enabled, and not
+/// registered by default, since zlib shares its id: register it with `Options::compressor`
+/// or `Options::register_compressor`.
 #[cfg(feature = "zstd")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ZstdCompressor;
@@ -127,10 +130,8 @@ impl Compressor for ZstdCompressor {
             .map_err(|e| crate::Error::with_source(crate::ErrorKind::Io, "zstd encode failed", e))
     }
 
-    fn decode(&self, block: &[u8]) -> crate::Result<Vec<u8>> {
-        // Use a generous capacity limit; zstd embeds the original size in the
-        // frame header so the decompressor knows the exact output length.
-        zstd::bulk::decompress(block, 128 * 1024 * 1024)
+    fn decode(&self, block: &[u8], limit: usize) -> crate::Result<Vec<u8>> {
+        zstd::bulk::decompress(block, limit)
             .map_err(|e| crate::Error::new(crate::ErrorKind::Corruption, &e.to_string()))
     }
 }
@@ -185,8 +186,8 @@ impl Compressor for ZlibCompressor {
         ))
     }
 
-    fn decode(&self, block: &[u8]) -> crate::Result<Vec<u8>> {
-        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(block, MAX_DECOMPRESSED_BLOCK)
+    fn decode(&self, block: &[u8], limit: usize) -> crate::Result<Vec<u8>> {
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(block, limit)
             .map_err(|e| inflate_error("zlib", &e))
     }
 }
@@ -232,8 +233,8 @@ impl Compressor for RawDeflateCompressor {
         Ok(miniz_oxide::deflate::compress_to_vec(block, self.level))
     }
 
-    fn decode(&self, block: &[u8]) -> crate::Result<Vec<u8>> {
-        miniz_oxide::inflate::decompress_to_vec_with_limit(block, MAX_DECOMPRESSED_BLOCK)
+    fn decode(&self, block: &[u8], limit: usize) -> crate::Result<Vec<u8>> {
+        miniz_oxide::inflate::decompress_to_vec_with_limit(block, limit)
             .map_err(|e| inflate_error("raw deflate", &e))
     }
 }
@@ -260,7 +261,10 @@ mod tests {
         for compressor in [&zlib as &dyn Compressor, &raw] {
             let encoded = compressor.encode(&data).unwrap();
             assert!(encoded.len() < data.len());
-            assert_eq!(compressor.decode(&encoded).unwrap(), data);
+            assert_eq!(
+                compressor.decode(&encoded, DEFAULT_MAX_BLOCK_SIZE).unwrap(),
+                data
+            );
         }
         let zlib_stream = zlib.encode(&data).unwrap();
         assert_eq!(zlib_stream[0] & 0x0f, 8, "a zlib header names deflate");
@@ -273,7 +277,7 @@ mod tests {
             &ZlibCompressor::default() as &dyn Compressor,
             &RawDeflateCompressor::default(),
         ] {
-            let res = compressor.decode(&[0xff; 11]);
+            let res = compressor.decode(&[0xff; 11], DEFAULT_MAX_BLOCK_SIZE);
             assert_eq!(
                 res.err().map(|e| e.kind()),
                 Some(crate::ErrorKind::Corruption)
@@ -286,14 +290,13 @@ mod tests {
     fn test_zlib_compressors_are_not_registered_by_default() {
         let list = crate::options::CompressorList::default();
         assert!(!list.contains(RawDeflateCompressor::ID));
-        #[cfg(not(feature = "zstd"))]
         assert!(!list.contains(ZlibCompressor::ID));
     }
 
     #[test]
     fn test_snappy_decode_rejects_huge_declared_length() {
         let block = [0xff, 0xff, 0xff, 0xff, 0x0f, 0x00];
-        let res = SnappyCompressor.decode(&block);
+        let res = SnappyCompressor.decode(&block, DEFAULT_MAX_BLOCK_SIZE);
         assert_eq!(
             res.err().map(|e| e.kind()),
             Some(crate::ErrorKind::Corruption)
@@ -302,7 +305,7 @@ mod tests {
 
     #[test]
     fn test_snappy_decode_garbage_is_corruption() {
-        let res = SnappyCompressor.decode(&[0xff; 11]);
+        let res = SnappyCompressor.decode(&[0xff; 11], DEFAULT_MAX_BLOCK_SIZE);
         assert_eq!(
             res.err().map(|e| e.kind()),
             Some(crate::ErrorKind::Corruption)
@@ -323,9 +326,8 @@ mod tests {
                      This is a test of the round-trip encode/decode path."
             .to_vec();
         let encoded = compressor.encode(&data).unwrap();
-        // Encoded output should differ from the input (it has a zstd frame header).
         assert_ne!(encoded, data);
-        let decoded = compressor.decode(&encoded).unwrap();
+        let decoded = compressor.decode(&encoded, DEFAULT_MAX_BLOCK_SIZE).unwrap();
         assert_eq!(decoded, data);
     }
 
@@ -335,27 +337,15 @@ mod tests {
         let compressor = ZstdCompressor;
         let data = Vec::new();
         let encoded = compressor.encode(&data).unwrap();
-        let decoded = compressor.decode(&encoded).unwrap();
+        let decoded = compressor.decode(&encoded, DEFAULT_MAX_BLOCK_SIZE).unwrap();
         assert_eq!(decoded, data);
     }
 
     #[cfg(feature = "zstd")]
     #[test]
-    fn test_zstd_registered_in_default_compressor_list() {
+    fn test_zstd_is_not_registered_by_default() {
         let list = crate::options::CompressorList::default();
-        assert!(
-            list.contains(SnappyCompressor::ID),
-            "SnappyCompressor should be at id 1"
-        );
-        assert!(
-            list.contains(ZstdCompressor::ID),
-            "ZstdCompressor should be at id 2"
-        );
-        // Verify decode dispatch resolves for id 2.
-        let compressor = list.get(2).unwrap();
-        let data = b"test data for compressor list dispatch".to_vec();
-        let encoded = compressor.encode(&data).unwrap();
-        let decoded = compressor.decode(&encoded).unwrap();
-        assert_eq!(decoded, data);
+        assert!(list.contains(SnappyCompressor::ID));
+        assert!(!list.contains(ZstdCompressor::ID));
     }
 }

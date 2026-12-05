@@ -1,14 +1,3 @@
-//! Ports of the upstream C++ LevelDB `issues/*_test.cc` regression tests.
-//!
-//!   * issue178: a manual compaction must not resurrect deleted data.
-//!   * issue200: an iterator switching from backward to forward must not yield a mutation added
-//!     after the iterator was created.
-//!   * issue320: randomized put/delete/overwrite churn with live snapshots must always return the
-//!     last-written value.
-//!
-//! The C++ tests use iteration counts meant for a disk-backed database; these run on `MemFiles` with
-//! a small write buffer so the same level-crossing behavior shows up with far fewer keys.
-
 use leveldb_tokio::files::MemFiles;
 use leveldb_tokio::{Db, Options, Snapshot, WriteBatch};
 

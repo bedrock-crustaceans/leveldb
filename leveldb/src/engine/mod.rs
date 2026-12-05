@@ -17,8 +17,10 @@
 //!   you hand it back as [`JobReport::Wait`], and the engine reads the data and hands it out
 //!   again as [`Output::Work`]. When it has used about half a range it returns
 //!   [`JobStep::ReadAhead`] without stopping; forward it as [`JobReport::ReadAhead`] and keep
-//!   stepping, and the engine hands the data over at the next wait. `Input::Work(id, job.run())` does all of this for you. The engine stays
-//!   the only owner of the database's state. The flush or compaction waits until the job is
+//!   stepping, and the engine hands the data over at the next wait. `Input::Work(id, job.run())`
+//!   does all of this for you: `run` also comes back as a wait after each output table, so the
+//!   engine writes tables while the job keeps merging, and you may switch between `run` and
+//!   `step` on one job. The engine stays the only owner of the database's state. The flush or compaction waits until the job is
 //!   done. A [`Job`] is `Send`, so it may run on another thread while the engine keeps serving.
 //! - [`Output::Abandon`] says the engine no longer wants the result of a job: the database
 //!   closed without flushing, failed, or dropped a compaction. Stop and drop that job. You never
@@ -52,7 +54,7 @@
 //! they are handed out never leaves a write waiting.
 //!
 //! ```no_run
-//! use leveldb::engine::{Engine, Input, IoRequest, IoResult, OpId, Output, Request, Response};
+//! use leveldb::engine::{Engine, Input, IoRequest, IoResult, OpId, Output, Request, Response, Time};
 //! use leveldb::{Options, WriteBatch};
 //!
 //! fn execute(request: IoRequest) -> IoResult {
@@ -60,13 +62,14 @@
 //! }
 //!
 //! fn drive(engine: &mut Engine) -> Vec<(OpId, Response)> {
-//!     let now = std::time::Instant::now();
+//!     let now = Time::ZERO;
 //!     let mut answers = Vec::new();
 //!     while let Some(output) = engine.poll() {
 //!         match output {
-//!             Output::Io(id, request) => engine.handle(now, Input::Completed(id, execute(request))),
+//!             Output::Io(id, request, _) => engine.handle(now, Input::Completed(id, execute(request))),
 //!             Output::Done(op, result) => answers.push((op, result.unwrap())),
 //!             Output::Abandon(_) => {}
+//!             Output::Continue => engine.handle(now, Input::Continue),
 //!             Output::Ready(result) => result.unwrap(),
 //!             Output::Work(id, job) => engine.handle(now, Input::Work(id, job.run())),
 //!         }
@@ -74,7 +77,7 @@
 //!     answers
 //! }
 //!
-//! let now = std::time::Instant::now();
+//! let now = Time::ZERO;
 //! let mut engine = Engine::open(Options::default().create_if_missing(true), now).unwrap();
 //! drive(&mut engine);
 //!
@@ -87,13 +90,16 @@
 pub use self::core::{
     Engine, Input, IterId, IterStep, MAX_STEP_ENTRIES, OpId, Output, Request, Response,
 };
-pub use self::io::{FileId, IoDone, IoId, IoRequest, IoResult};
+pub use self::io::{FileId, IoClass, IoDone, IoId, IoRequest, IoResult};
+pub use self::job_queue::{JobLane, JobQueue};
 pub use self::ops::{Ops, Routed};
 pub use self::reply::FromResponse;
 pub use self::snapshot::Snapshot;
+pub use self::time::Time;
 pub use self::urgency::Urgency;
 pub use self::work::{Job, JobKind, JobOutput, JobReport, JobStep, ReadAhead, TableOutput, WorkId};
 pub use crate::versions::filename::parse_file_name;
+pub use bytes::Bytes;
 
 mod close;
 mod compact;
@@ -106,6 +112,7 @@ mod get;
 pub(crate) mod io;
 mod iter;
 mod iter_driver;
+mod job_queue;
 #[cfg(test)]
 mod known_bugs;
 pub(crate) mod manifest;
@@ -117,12 +124,15 @@ mod needs;
 mod open;
 mod ops;
 mod props;
+mod protocol;
 mod reply;
 mod request;
 mod sampler;
 pub(crate) mod sansio;
 mod sizes;
 pub(crate) mod snapshot;
+mod time;
 mod urgency;
 mod work;
+mod write;
 pub(crate) mod write_batch;

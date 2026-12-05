@@ -62,7 +62,7 @@ struct Harness {
 impl Harness {
     fn open(io: Mem, fault_at: usize, fault: Fault, torn_percent: usize) -> Harness {
         let mut harness = Harness {
-            engine: Engine::open(options(), std::time::Instant::now()).unwrap(),
+            engine: Engine::open(options(), support::clock()).unwrap(),
             io,
             requests: 0,
             fault_at: usize::MAX,
@@ -108,18 +108,17 @@ impl Harness {
             let Some(output) = self.engine.poll() else {
                 match self.engine.deadline() {
                     Some(at) => {
-                        self.engine
-                            .handle(at.max(std::time::Instant::now()), Input::Tick);
+                        self.engine.handle(at.max(support::clock()), Input::Tick);
                         continue;
                     }
                     None => break,
                 }
             };
             match output {
-                Output::Io(id, request) => match self.execute(request) {
+                Output::Io(id, request, _) => match self.execute(request) {
                     Some(result) => self
                         .engine
-                        .handle(std::time::Instant::now(), Input::Completed(id, result)),
+                        .handle(support::clock(), Input::Completed(id, result)),
                     None => return answers,
                 },
                 Output::Done(op, result) => answers.push((op, result)),
@@ -129,9 +128,10 @@ impl Harness {
                     }
                 }
                 Output::Abandon(_) => {}
+                Output::Continue => self.engine.handle(support::clock(), Input::Continue),
                 Output::Work(id, job) => {
                     self.engine
-                        .handle(std::time::Instant::now(), Input::Work(id, job.run()));
+                        .handle(support::clock(), Input::Work(id, job.run()));
                 }
             }
         }
@@ -142,7 +142,7 @@ impl Harness {
         let op = OpId(self.next_op);
         self.next_op += 1;
         self.engine
-            .handle(std::time::Instant::now(), Input::Request(op, request));
+            .handle(support::clock(), Input::Request(op, request));
         self.drive()
             .into_iter()
             .find(|(id, _)| *id == op)

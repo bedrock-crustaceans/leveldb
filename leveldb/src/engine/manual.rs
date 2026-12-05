@@ -1,4 +1,5 @@
 use crate::engine::core::{Core, OpId, Outbox, Output, Response};
+use crate::util::error::{Error, ErrorKind};
 use crate::util::key_types::{InternalKeyBuf, UserKey, ValueType};
 use crate::util::types::SequenceNumber;
 use crate::versions::level::Level;
@@ -73,11 +74,11 @@ impl Core {
                 self.maybe_freeze(ox);
                 continue;
             }
-            let manual = self
-                .background
-                .manual
-                .as_mut()
-                .expect("a manual compaction is running");
+            let Some(manual) = self.background.manual.as_mut() else {
+                let e = Error::new(ErrorKind::Internal, "a manual compaction is not running");
+                self.latch_failure(ox, &e);
+                return;
+            };
             if self.flush.flushed < manual.flush_target || self.background.compaction.is_some() {
                 return;
             }
@@ -112,6 +113,7 @@ impl Core {
 
 #[cfg(test)]
 mod tests {
+    use crate::engine::Time;
     use crate::engine::core::{Engine, Input, OpId, Output, Request, Response};
     use crate::engine::driver::{MemHost, call, get, open, opts};
     use crate::engine::write_batch::WriteBatch;
@@ -229,7 +231,7 @@ mod tests {
                 from: None,
                 to: None,
             };
-            engine.handle(std::time::Instant::now(), Input::Request(OpId(op), request));
+            engine.handle(Time::ZERO, Input::Request(OpId(op), request));
         }
         let outputs = driver.run(&mut engine);
         let answered: Vec<u64> = outputs

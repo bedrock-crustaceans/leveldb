@@ -1,8 +1,7 @@
 use leveldb_tokio::files::{Files, MemFiles};
 
 #[test]
-#[ignore = "known bug HOST-11"]
-fn known_bug_host11_stale_lock_handle_drop_keeps_new_holders_lock() {
+fn regression_host11_stale_lock_handle_drop_keeps_new_holders_lock() {
     let files = MemFiles::new();
     let old = files.lock().unwrap();
     files.unlock();

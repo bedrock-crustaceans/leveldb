@@ -1,5 +1,5 @@
 use crate::files::Files;
-use leveldb::engine::{FileId, parse_file_name};
+use leveldb::engine::{Bytes, FileId, parse_file_name};
 use leveldb::{Error, ErrorKind, Result};
 
 use arc_swap::ArcSwap;
@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 struct Chunk {
     start: usize,
@@ -18,6 +18,7 @@ struct Chunk {
 struct MemFile {
     chunks: boxcar::Vec<Chunk>,
     len: AtomicUsize,
+    durable: AtomicUsize,
 }
 
 impl MemFile {
@@ -25,6 +26,7 @@ impl MemFile {
         let file = MemFile::default();
         if !contents.is_empty() {
             file.len.store(contents.len(), Ordering::Release);
+            file.durable.store(contents.len(), Ordering::Release);
             file.chunks.push(Chunk {
                 start: 0,
                 data: contents,
@@ -43,8 +45,17 @@ impl MemFile {
         self.len.store(end, Ordering::Release);
     }
 
+    fn sync(&self) {
+        let len = self.len.load(Ordering::Acquire);
+        self.durable.fetch_max(len, Ordering::AcqRel);
+    }
+
     fn contents(&self) -> Vec<u8> {
         self.read(0, self.len.load(Ordering::Acquire))
+    }
+
+    fn durable_contents(&self) -> Vec<u8> {
+        self.read(0, self.durable.load(Ordering::Acquire))
     }
 
     fn read(&self, offset: u64, len: usize) -> Vec<u8> {
@@ -68,8 +79,8 @@ impl MemFile {
             };
             let from = (start + out.len()).saturating_sub(chunk.start);
             let to = (end - chunk.start).min(chunk.data.len());
-            if from < to {
-                out.extend_from_slice(&chunk.data[from..to]);
+            if let Some(piece) = chunk.data.get(from..to) {
+                out.extend_from_slice(piece);
             }
             index += 1;
         }
@@ -81,12 +92,13 @@ impl MemFile {
 struct Shared {
     files: ArcSwap<HashMap<FileId, Arc<MemFile>>>,
     lost: boxcar::Vec<(FileId, Vec<u8>)>,
-    locked: AtomicBool,
+    holder: AtomicU64,
+    issued: AtomicU64,
     open: AtomicUsize,
 }
 
 enum Kind {
-    Lock(Arc<Shared>),
+    Lock(Arc<Shared>, u64),
     Reader(Arc<MemFile>, Arc<Shared>),
     Writer(Arc<MemFile>),
 }
@@ -106,7 +118,7 @@ impl MemHandle {
     fn file(&self) -> Result<&MemFile> {
         match &self.kind {
             Kind::Reader(file, _) | Kind::Writer(file) => Ok(file),
-            Kind::Lock(_) => Err(Error::new(
+            Kind::Lock(..) => Err(Error::new(
                 ErrorKind::Internal,
                 "the lock handle is not a file",
             )),
@@ -117,7 +129,14 @@ impl MemHandle {
 impl Drop for MemHandle {
     fn drop(&mut self) {
         match &self.kind {
-            Kind::Lock(shared) => shared.locked.store(false, Ordering::Release),
+            Kind::Lock(shared, generation) => {
+                let _ = shared.holder.compare_exchange(
+                    *generation,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
             Kind::Reader(_, shared) => {
                 shared.open.fetch_sub(1, Ordering::AcqRel);
             }
@@ -126,11 +145,46 @@ impl Drop for MemHandle {
     }
 }
 
+/// Bounds on what [`MemFiles::from_zip_with`] inflates, so a small archive cannot claim
+/// unbounded memory. Sizes count the bytes actually inflated, not the sizes the archive declares.
+#[cfg(feature = "zip")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZipLimits {
+    max_entry: usize,
+    max_total: usize,
+}
+
+#[cfg(feature = "zip")]
+impl ZipLimits {
+    /// At most `max_entry` bytes for one database file and `max_total` for all of them.
+    #[must_use]
+    pub fn new(max_entry: usize, max_total: usize) -> ZipLimits {
+        ZipLimits {
+            max_entry,
+            max_total,
+        }
+    }
+}
+
+#[cfg(feature = "zip")]
+impl Default for ZipLimits {
+    fn default() -> ZipLimits {
+        ZipLimits::new(256 << 20, 4 << 30)
+    }
+}
+
 /// Files that live in memory only. Clones share the same files, so a test can keep one to look at
 /// or change what the database wrote.
 ///
 /// It holds no locks: the set of files is replaced atomically and a file is an append-only list
 /// of chunks.
+///
+/// It also models what survives a power loss, see [`crash`](MemFiles::crash): a file is durable up
+/// to the length it had at its last [`sync`](Files::sync).
+///
+/// The names that exist are durable the moment they change. This is a temporary rule: nothing
+/// syncs the directory yet, so a rename, create or remove cannot wait for one. When
+/// `IoRequest::SyncDir` lands, the durable names will change only on a directory sync.
 #[derive(Clone, Default)]
 pub struct MemFiles {
     shared: Arc<Shared>,
@@ -140,7 +194,7 @@ impl std::fmt::Debug for MemFiles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MemFiles")
             .field("files", &self.shared.files.load().len())
-            .field("locked", &self.shared.locked.load(Ordering::Acquire))
+            .field("locked", &(self.shared.holder.load(Ordering::Acquire) != 0))
             .finish()
     }
 }
@@ -250,32 +304,43 @@ impl MemFiles {
             drop(out);
             std::fs::rename(&temporary, dir.join(&name))?;
         }
-        crate::files::sync_dir(dir);
-        Ok(())
+        crate::files::sync_dir(dir)
     }
 
-    /// Reads the database stored under `prefix` in the zip archive `bytes`, such as `"db/"` in a
-    /// Minecraft `.mcworld`; an empty prefix means the archive root. Only files directly in that
-    /// directory are read.
+    /// Reads the database stored under `prefix` in the zip archive `bytes`, such as `"db/"`;
+    /// an empty prefix means the archive root. Only files directly in that directory whose
+    /// names are database files are read, within [`ZipLimits::default`].
     ///
     /// ```ignore
-    /// let files = MemFiles::from_zip(include_bytes!("world.mcworld"), "db/")?;
-    /// let db = Db::open_with(files, Options::default()).await?;
+    /// let files = MemFiles::from_zip(include_bytes!("archive.zip"), "db/")?;
     /// ```
     ///
     /// # Errors
     ///
-    /// Fails with `Corruption` if `bytes` is not a readable zip archive.
+    /// Fails with `Corruption` if `bytes` is not a readable zip archive, and with
+    /// `InvalidArgument` if the files inflate past the limits.
     #[cfg(feature = "zip")]
     pub fn from_zip(bytes: &[u8], prefix: &str) -> Result<MemFiles> {
+        MemFiles::from_zip_with(bytes, prefix, ZipLimits::default())
+    }
+
+    /// Like [`from_zip`](MemFiles::from_zip), within `limits`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `Corruption` if `bytes` is not a readable zip archive, and with
+    /// `InvalidArgument` if the files inflate past `limits`.
+    #[cfg(feature = "zip")]
+    pub fn from_zip_with(bytes: &[u8], prefix: &str, limits: ZipLimits) -> Result<MemFiles> {
         use std::io::Read;
         let corrupt = |e: zip::result::ZipError| {
             Error::new(ErrorKind::Corruption, &format!("bad zip archive: {e}"))
         };
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(corrupt)?;
         let mut entries = Vec::new();
+        let mut total = 0_usize;
         for index in 0..archive.len() {
-            let mut entry = archive.by_index(index).map_err(corrupt)?;
+            let entry = archive.by_index(index).map_err(corrupt)?;
             if !entry.is_file() {
                 continue;
             }
@@ -283,11 +348,24 @@ impl MemFiles {
             let Some(name) = full.strip_prefix(prefix) else {
                 continue;
             };
-            if name.contains('/') {
+            if name.contains('/')
+                || matches!(
+                    parse_file_name(name),
+                    Ok(FileId::Lock | FileId::InfoLog) | Err(_)
+                )
+            {
                 continue;
             }
+            let budget = limits.max_entry.min(limits.max_total - total);
             let mut contents = Vec::new();
-            entry.read_to_end(&mut contents)?;
+            entry.take(budget as u64 + 1).read_to_end(&mut contents)?;
+            if contents.len() > budget {
+                return Err(Error::new(
+                    ErrorKind::InvalidArgument,
+                    &format!("{full} inflates past the zip limits"),
+                ));
+            }
+            total += contents.len();
             entries.push((name.to_owned(), contents));
         }
         MemFiles::from_named(entries)
@@ -309,7 +387,8 @@ impl MemFiles {
         self.shared.files.load().get(&file).cloned()
     }
 
-    /// Returns a copy of every file, as a crash at this moment would leave them.
+    /// Returns a copy of every file with everything written so far, synced or not. For what a
+    /// power loss keeps, see [`crash`](MemFiles::crash).
     #[must_use]
     pub fn files(&self) -> HashMap<FileId, Vec<u8>> {
         self.shared
@@ -355,9 +434,24 @@ impl MemFiles {
         self.shared.open.load(Ordering::Acquire)
     }
 
-    /// Releases the lock, as a process that died while holding it would.
+    /// Releases the lock, as a process that died while holding it would. The handle of the dead
+    /// holder does nothing when dropped later, so it cannot release a lock taken since.
     pub fn unlock(&self) {
-        self.shared.locked.store(false, Ordering::Release);
+        self.shared.holder.store(0, Ordering::Release);
+    }
+
+    /// Returns the files as a power loss at this moment would leave them: the names that exist,
+    /// each holding only what was synced. Nothing is open and the lock is free.
+    #[must_use]
+    pub fn crash(&self) -> MemFiles {
+        let files = self
+            .shared
+            .files
+            .load()
+            .iter()
+            .map(|(id, file)| (*id, file.durable_contents()))
+            .collect();
+        MemFiles::from_files(files)
     }
 }
 
@@ -365,11 +459,13 @@ impl Files for MemFiles {
     type Handle = MemHandle;
 
     fn lock(&self) -> Result<MemHandle> {
-        if self.shared.locked.swap(true, Ordering::AcqRel) {
-            return Err(Error::new(ErrorKind::Locked, "the database is locked"));
-        }
+        let generation = self.shared.issued.fetch_add(1, Ordering::AcqRel) + 1;
+        self.shared
+            .holder
+            .compare_exchange(0, generation, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| Error::new(ErrorKind::Locked, "the database is locked"))?;
         Ok(MemHandle {
-            kind: Kind::Lock(self.shared.clone()),
+            kind: Kind::Lock(self.shared.clone(), generation),
         })
     }
 
@@ -400,12 +496,14 @@ impl Files for MemFiles {
         })
     }
 
-    fn read_all(&self, file: FileId) -> Result<Vec<u8>> {
-        self.read_file(file).ok_or_else(|| missing(file))
+    fn read_all(&self, file: FileId) -> Result<Bytes> {
+        self.read_file(file)
+            .map(Bytes::from)
+            .ok_or_else(|| missing(file))
     }
 
-    fn read(&self, handle: &MemHandle, offset: u64, len: usize) -> Result<Vec<u8>> {
-        Ok(handle.file()?.read(offset, len))
+    fn read(&self, handle: &MemHandle, offset: u64, len: usize) -> Result<Bytes> {
+        Ok(Bytes::from(handle.file()?.read(offset, len)))
     }
 
     fn append(&self, handle: &MemHandle, data: Vec<u8>) -> Result<Option<Vec<u8>>> {
@@ -414,7 +512,8 @@ impl Files for MemFiles {
     }
 
     fn sync(&self, handle: &MemHandle) -> Result<()> {
-        handle.file().map(drop)
+        handle.file()?.sync();
+        Ok(())
     }
 
     fn rename(&self, from: FileId, to: FileId) -> Result<()> {
@@ -438,6 +537,10 @@ impl Files for MemFiles {
         self.shared.lost.push((file, data.contents()));
         Ok(())
     }
+
+    fn sync_dir(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -452,8 +555,8 @@ mod tests {
         let handle = files.create(name).unwrap();
         files.append(&handle, "hello ".as_bytes().to_vec()).unwrap();
         files.append(&handle, "world".as_bytes().to_vec()).unwrap();
-        assert_eq!(files.read(&handle, 6, 100).unwrap(), b"world");
-        assert_eq!(files.read(&handle, 3, 5).unwrap(), b"lo wo");
+        assert_eq!(files.read(&handle, 6, 100).unwrap(), &b"world"[..]);
+        assert_eq!(files.read(&handle, 3, 5).unwrap(), &b"lo wo"[..]);
         files.rename(name, FileId::Current).unwrap();
         assert_eq!(
             files.read_file(FileId::Current),
@@ -509,5 +612,58 @@ mod tests {
         drop(handle);
         assert_eq!(files.open_handles(), 0);
         assert!(files.open(FileId::Table(FileNum::new(6).unwrap())).is_err());
+    }
+
+    #[test]
+    fn test_a_stale_lock_handle_dropping_keeps_the_new_holders_lock() {
+        let files = MemFiles::new();
+        let old = files.lock().unwrap();
+        files.unlock();
+        let new = files.lock().unwrap();
+        drop(old);
+        assert!(files.lock().is_err());
+        drop(new);
+        files.lock().unwrap();
+    }
+
+    #[test]
+    fn test_crash_drops_the_unsynced_tail_and_keeps_the_synced_prefix() {
+        let files = MemFiles::new();
+        let name = FileId::Log(FileNum::new(3).unwrap());
+        let handle = files.create(name).unwrap();
+        files.append(&handle, b"synced ".to_vec()).unwrap();
+        files.sync(&handle).unwrap();
+        files.append(&handle, b"tail".to_vec()).unwrap();
+        assert_eq!(files.read_file(name), Some(b"synced tail".to_vec()));
+        let crashed = files.crash();
+        assert_eq!(crashed.read_file(name), Some(b"synced ".to_vec()));
+        assert_eq!(files.read_file(name), Some(b"synced tail".to_vec()));
+        files.sync(&handle).unwrap();
+        assert_eq!(files.crash().read_file(name), Some(b"synced tail".to_vec()));
+    }
+
+    #[test]
+    fn test_crash_keeps_a_file_created_but_never_synced_empty() {
+        let files = MemFiles::new();
+        let name = FileId::Table(FileNum::new(7).unwrap());
+        let handle = files.create(name).unwrap();
+        files.append(&handle, b"lost".to_vec()).unwrap();
+        assert_eq!(files.crash().read_file(name), Some(Vec::new()));
+    }
+
+    #[test]
+    fn test_crash_keeps_the_durable_length_across_a_rename_and_frees_the_lock() {
+        let files = MemFiles::new();
+        let name = FileId::Table(FileNum::new(8).unwrap());
+        let _lock = files.lock().unwrap();
+        let handle = files.create(name).unwrap();
+        files.append(&handle, b"ab".to_vec()).unwrap();
+        files.sync(&handle).unwrap();
+        files.append(&handle, b"cd".to_vec()).unwrap();
+        files.rename(name, FileId::Current).unwrap();
+        let crashed = files.crash();
+        assert_eq!(crashed.read_file(FileId::Current), Some(b"ab".to_vec()));
+        assert_eq!(crashed.read_file(name), None);
+        crashed.lock().unwrap();
     }
 }

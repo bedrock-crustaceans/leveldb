@@ -1,18 +1,25 @@
 #![allow(dead_code)]
 
+use bytes::Bytes;
 use leveldb::cursor::{Bounds, Entry, IterReply, Scan, ScanInput, Scanned};
 use leveldb::engine::{
     Engine, FileId, FromResponse, Input, IoDone, IoId, IoRequest, IoResult, IterId, OpId, Output,
-    Request, Response, Snapshot,
+    Request, Response, Snapshot, Time,
 };
 use leveldb::{
     Destroy, Error, ErrorKind, Maintenance, MaintenanceInput, MaintenanceOutput, Options,
     ReadOptions, Repair, Result, WriteBatch,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 pub mod power_loss;
+
+pub fn clock() -> Time {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    Time::from_duration(EPOCH.get_or_init(Instant::now).elapsed())
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Mem {
@@ -97,7 +104,7 @@ impl Mem {
             IoRequest::ReadAll(file) => self
                 .files
                 .get(&file)
-                .map(|data| IoDone::Data(data.clone()))
+                .map(|data| IoDone::Data(Bytes::copy_from_slice(data)))
                 .ok_or_else(|| missing(file)),
             IoRequest::Read { file, offset, len } => {
                 if !self.open.contains(&file) {
@@ -108,7 +115,7 @@ impl Mem {
                     .unwrap_or(usize::MAX)
                     .min(data.len());
                 let end = start.saturating_add(len).min(data.len());
-                Ok(IoDone::Data(data[start..end].to_vec()))
+                Ok(IoDone::Data(Bytes::copy_from_slice(&data[start..end])))
             }
             IoRequest::Create(file) => {
                 assert!(self.open.insert(file), "{file:?} is opened twice");
@@ -158,6 +165,7 @@ impl Mem {
                 self.lost.push((file, data));
                 Ok(IoDone::Done)
             }
+            IoRequest::SyncDir => Ok(IoDone::Done),
         }
     }
 }
@@ -184,7 +192,7 @@ impl Host {
     pub fn start(mem: Mem, options: Options, order: Order) -> Host {
         let mut host = Host {
             mem,
-            engine: Engine::open(options, Instant::now()).unwrap(),
+            engine: Engine::open(options, clock()).unwrap(),
             order,
             log: Vec::new(),
             ready: None,
@@ -212,23 +220,23 @@ impl Host {
                 let Some(output) = self.engine.poll() else {
                     match self.engine.deadline() {
                         Some(at) => {
-                            self.engine.handle(at.max(Instant::now()), Input::Tick);
+                            self.engine.handle(at.max(clock()), Input::Tick);
                             continue;
                         }
                         None => break,
                     }
                 };
                 match output {
-                    Output::Io(id, request) => batch.push((id, request)),
+                    Output::Io(id, request, _) => batch.push((id, request)),
                     Output::Ready(result) => self.ready = Some(result),
                     Output::Done(op, result) => {
                         self.answered.push(op);
                         self.answers.insert(op, result);
                     }
                     Output::Abandon(_) => {}
+                    Output::Continue => self.engine.handle(clock(), Input::Continue),
                     Output::Work(id, job) => {
-                        self.engine
-                            .handle(Instant::now(), Input::Work(id, job.run()));
+                        self.engine.handle(clock(), Input::Work(id, job.run()));
                     }
                 }
             }
@@ -242,8 +250,7 @@ impl Host {
             for (id, request) in batch {
                 self.log.push(format!("{request:?}"));
                 let result = self.mem.execute(request);
-                self.engine
-                    .handle(Instant::now(), Input::Completed(id, result));
+                self.engine.handle(clock(), Input::Completed(id, result));
             }
         }
     }
@@ -251,8 +258,7 @@ impl Host {
     pub fn submit(&mut self, request: Request) -> OpId {
         let op = OpId(self.next_op);
         self.next_op += 1;
-        self.engine
-            .handle(Instant::now(), Input::Request(op, request));
+        self.engine.handle(clock(), Input::Request(op, request));
         op
     }
 

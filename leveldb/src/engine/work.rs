@@ -8,13 +8,14 @@ use crate::table::block::Block;
 use crate::table::table_builder::TableBuilder;
 use crate::table::table_reader::Table;
 use crate::util::cmp::Comparator;
-use crate::util::error::{Error, ErrorKind, Result};
+use crate::util::error::{Error, ErrorKind, Result, err};
 use crate::util::iterator::LdbIterator;
 use crate::util::key_types::{InternalKey, InternalKeyBuf};
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::compaction::{Compaction, OutputCursor};
 use crate::versions::level::Level;
 use crate::versions::level_iter::new_level_iter;
+use bytes::Bytes;
 use rustc_hash::FxHashMap;
 
 use std::collections::VecDeque;
@@ -195,7 +196,7 @@ pub(crate) struct Wants {
 
 pub(crate) enum JobData {
     Table(Arc<Table>),
-    Bytes(Vec<u8>),
+    Bytes(Bytes),
 }
 
 enum Kind {
@@ -221,6 +222,14 @@ impl fmt::Debug for Job {
 }
 
 impl Job {
+    #[cfg(test)]
+    pub(crate) fn spent(kind: JobKind) -> Job {
+        Job {
+            kind: Kind::Spent(kind),
+            held: Vec::new(),
+        }
+    }
+
     pub(crate) fn flush(opt: Options, mem: Arc<MemTable>) -> Job {
         Job {
             kind: Kind::Flush(Box::new(FlushJob {
@@ -237,7 +246,7 @@ impl Job {
     pub(crate) fn decode(
         opt: Arc<Options>,
         request: ReadRequest,
-        bytes: Vec<u8>,
+        bytes: Bytes,
         verify: bool,
     ) -> Job {
         Job {
@@ -284,6 +293,15 @@ impl Job {
             })),
             held: Vec::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_tables(&self) -> usize {
+        self.held.len()
+    }
+
+    pub(crate) fn take_held(&mut self) -> Vec<TableFile> {
+        std::mem::take(&mut self.held)
     }
 
     pub(crate) fn wants(&mut self) -> Wants {
@@ -375,16 +393,20 @@ impl Job {
         }
     }
 
-    /// Runs the job until it is done or waits for data. The tables a compaction streams out stay
-    /// with the job and arrive in its final output, so handing the report to the engine with
-    /// [`Input::Work`](crate::engine::Input::Work) is all a
-    /// caller using `run` has to do.
+    /// Runs the job until it is done, waits for data or has written a compaction output table.
+    /// The table stays with the job, which comes back as [`JobReport::Wait`] so the engine can
+    /// write it out and hand the job back at once. Handing the report to the engine with
+    /// [`Input::Work`](crate::engine::Input::Work) is all a caller using `run` has to do, and it
+    /// may switch between `run` and [`step`](Job::step) on one job.
     #[must_use]
     pub fn run(mut self) -> JobReport {
         loop {
             match self.step_paced(Pace::never()) {
                 JobStep::More | JobStep::ReadAhead(_) => {}
-                JobStep::Output(table) => self.held.push(table.into_file()),
+                JobStep::Output(table) => {
+                    self.held.push(table.into_file());
+                    return JobReport::Wait(self);
+                }
                 JobStep::Wait => return JobReport::Wait(self),
                 JobStep::Done(output) => {
                     return JobReport::Done(output.with_tables(std::mem::take(&mut self.held)));
@@ -551,7 +573,7 @@ impl Pace {
 struct DecodeJob {
     opt: Arc<Options>,
     request: ReadRequest,
-    bytes: Vec<u8>,
+    bytes: Bytes,
     verify: bool,
 }
 
@@ -593,7 +615,9 @@ impl FlushJob {
                 return None;
             }
         }
-        let builder = self.builder.take().expect("a builder is running");
+        let Some(builder) = self.builder.take() else {
+            return Some(err(ErrorKind::Internal, "a table builder is not running"));
+        };
         let Some(first) = self.first.take() else {
             return Some(Ok(None));
         };
@@ -613,7 +637,7 @@ pub(crate) const WINDOWS: usize = 32;
 struct Window {
     file: FileNum,
     offset: u64,
-    bytes: Arc<Vec<u8>>,
+    bytes: Bytes,
 }
 
 impl Window {
@@ -744,7 +768,7 @@ impl Source {
         })
     }
 
-    fn splice(&self, file: FileNum, request: ReadRequest) -> Option<Vec<u8>> {
+    fn splice(&self, file: FileNum, request: ReadRequest) -> Option<Bytes> {
         let head = self.head_window(file, request)?;
         let tail_start = head.end();
         let end = request.offset.checked_add(request.len as u64)?;
@@ -756,7 +780,7 @@ impl Source {
         let mut bytes = Vec::with_capacity(request.len);
         bytes.extend_from_slice(head.bytes.get(from..)?);
         bytes.extend_from_slice(tail.bytes.get(..to)?);
-        Some(bytes)
+        Some(Bytes::from(bytes))
     }
 
     fn tail_request(&self, file: FileNum, request: ReadRequest) -> Option<JobRead> {
@@ -813,14 +837,16 @@ impl Source {
             self.demand = None;
         }
         match (read, data) {
-            (JobRead::Table { file, .. }, Ok(JobData::Table(table))) => {
+            (JobRead::Table { file, .. }, Ok(JobData::Table(table)))
+                if table.file_num() == file =>
+            {
                 self.tables.insert(file, table);
             }
             (JobRead::Range { file, request }, Ok(JobData::Bytes(bytes))) => {
                 self.windows.push_back(Window {
                     file,
                     offset: request.offset,
-                    bytes: Arc::new(bytes),
+                    bytes,
                 });
             }
             (_, Err(e)) if wanted => self.failed = Some(e),
@@ -988,11 +1014,14 @@ impl CompactJob {
             return Some(Stepped::Output(table));
         }
         (self.resume == Resume::Merged).then(|| {
-            Stepped::Done(Product::Compact(Ok(Box::new(Merged {
-                compaction: self.compaction.take().expect("a compaction is running"),
-                tables: Vec::new(),
-                produced: self.produced,
-            }))))
+            Stepped::Done(Product::Compact(match self.compaction.take() {
+                Some(compaction) => Ok(Box::new(Merged {
+                    compaction,
+                    tables: Vec::new(),
+                    produced: self.produced,
+                })),
+                None => err(ErrorKind::Internal, "a compaction is not running"),
+            }))
         })
     }
 
@@ -1020,12 +1049,16 @@ impl CompactJob {
                 self.out.finish()?;
                 return Ok(Merge::Finished);
             }
-            let (key, val) = self
-                .input
-                .current_entry()
-                .expect("the iterator is on an entry");
+            let Some((key, val)) = self.input.current_entry() else {
+                return err(
+                    ErrorKind::Internal,
+                    "the merging iterator is not on an entry",
+                );
+            };
             let key = InternalKey::from_bytes(key);
-            let compaction = self.compaction.as_ref().expect("a compaction is running");
+            let Some(compaction) = self.compaction.as_ref() else {
+                return err(ErrorKind::Internal, "a compaction is not running");
+            };
 
             if self.cursor.should_stop_before(compaction, key) {
                 self.out.finish()?;

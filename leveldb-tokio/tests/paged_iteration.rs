@@ -145,3 +145,21 @@ async fn db_iterator_and_pages_match_the_model() {
     backward.reverse();
     assert_eq!(backward, expected);
 }
+
+#[tokio::test]
+async fn a_scan_over_many_deleted_entries_finds_the_live_one() {
+    let db = Db::open_in_memory(Options::default().create_if_missing(true))
+        .await
+        .unwrap();
+    let mut puts = leveldb_tokio::WriteBatch::new();
+    let mut deletes = leveldb_tokio::WriteBatch::new();
+    for i in 0..20_000 {
+        puts.put(&key(i), b"v");
+        deletes.delete(&key(i));
+    }
+    deletes.put(&key(20_000), b"live");
+    db.write(puts).await.unwrap();
+    db.write(deletes).await.unwrap();
+    let found = collect(db.iter()).await;
+    assert_eq!(found, vec![(key(20_000), b"live".to_vec())]);
+}

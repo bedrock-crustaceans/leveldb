@@ -4,7 +4,16 @@ The Bevy wrapper of the sans-io [`leveldb`](../leveldb) engine: a LevelDB databa
 
 ## Role
 
-The core owns all database logic and performs no IO. This crate owns the IO, like `bevy-raknet` does for its engine: `LevelDb` is a Bevy resource that holds the engine, a file executor over `std::fs` (or memory), the open file handles, the pending tickets and the in-flight flush and compaction jobs, all with plain `&mut self` and no locks, pools or threads.
+The core owns all database logic and performs no IO. This crate owns the IO, like `bevy-raknet` does for its engine: `LevelDb` is a Bevy resource that holds the engine, a file executor over `std::fs` (or memory), the open file handles, the pending tickets and the in-flight flush and compaction jobs, all with plain `&mut self` and no locks.
+
+It starts no thread. Every file operation runs on the thread that calls `drive`, so the caller decides where IO happens, unless it lends the slow work out:
+
+- `lend_job()` hands out a flush or compaction as a `JobRunner`, whose `step()` does one bounded slice (at most 64 entries or 256 KiB).
+- `lend_io()` hands out a sync, open, listing, disk read or table write as an `IoRunner`, whose `run()` carries it out.
+- `set_lending(true)` makes `drive` leave that work for the two calls above; results come back the next time it is driven.
+- `LevelDbPlugin::default().with_offload(Offload::TaskPools)` does all of it, spawning jobs on Bevy's `AsyncComputeTaskPool` and file operations on its `IoTaskPool`. The `frame_budget` example compares it with running everything in the frame: on Windows the median frame drops from about 1.7 ms to 0.1 ms, at the cost of disk reads answering a frame or two later.
+
+The database can take lent work back until it starts: `wait` and dropping the database do, so a runner nobody runs never deadlocks them.
 
 The caller always calls `drive`, and chooses where the work runs by where it calls it. `drive(deadline)` runs everything inline on the calling thread, one bounded item at a time (one file operation or one job step), checks the clock between items, and returns a `Drive`: `Idle` when nothing is pending, `Busy` to run again now, `At(t)` to run again at `t` (a writer delay or a lock retry is pending). Nothing runs after the deadline. `drive_requests` runs file operations and answers, plus the flush job while writers are about to stall; `drive_jobs` steps the jobs.
 
@@ -63,7 +72,7 @@ let db = LevelDb::open_with(files, Options::default())?;
 | --- | --- |
 | `zstd` | Registers the zstd compressor under id `2`. |
 | `zlib` | Adds `ZlibCompressor` (id `2`) and `RawDeflateCompressor` (id `4`), the codecs of Bedrock worlds; neither is registered by default. |
-| `mmap` | `StdFiles` memory-maps table files instead of reading them with a system call per block, as LevelDB does. Random reads that miss the block cache get much faster. It needs `unsafe`: anything else writing to or truncating a live table file while it is mapped is undefined behavior, so enable it only where nothing else touches the database directory. |
+| `mmap` | Adds `unsafe fn StdFiles::new_mapped`, which memory-maps table files instead of reading them with a system call per block, as LevelDB does, and hands reads out as slices of the mapping without copying. Random reads that miss the block cache get much faster. The caller promises that nothing else writes to or truncates a live table file while it is mapped, which would be undefined behavior. `StdFiles::new` never maps. |
 | `zip` | `MemFiles::from_zip` reads a database out of a zip archive, such as the `db/` directory of a Minecraft `.mcworld`. Pure Rust deflate. |
 
 ## License

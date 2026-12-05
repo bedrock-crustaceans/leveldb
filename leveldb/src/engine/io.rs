@@ -5,7 +5,8 @@ use crate::util::types::FileNum;
 use crate::versions::filename::ParsedName;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 
 /// A file of a database directory.
 pub type FileId = ParsedName;
@@ -13,6 +14,31 @@ pub type FileId = ParsedName;
 /// Identifies an [`IoRequest`] so its result can be matched to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct IoId(pub u64);
+
+/// Where a host should carry out an [`IoRequest`], decided by the engine. The class is advice
+/// for scheduling only: a host that runs every request in one place stays correct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IoClass {
+    /// Cheap enough to run on the thread that drives the engine: an append to a log or a
+    /// MANIFEST, a close or an unlock, and a read when
+    /// [`Options::inline_reads`](crate::Options::inline_reads) is set.
+    Inline,
+    /// May block for a long time, such as a sync, a read from disk or writing out a table: run it
+    /// off the thread that drives the engine.
+    Pooled,
+}
+
+impl IoClass {
+    pub(crate) fn of(request: &IoRequest, inline_reads: bool) -> IoClass {
+        match request {
+            IoRequest::Append(FileId::Table(_), _) => IoClass::Pooled,
+            IoRequest::Append(..) | IoRequest::Close(_) | IoRequest::Unlock => IoClass::Inline,
+            IoRequest::Read { .. } if inline_reads => IoClass::Inline,
+            _ => IoClass::Pooled,
+        }
+    }
+}
 
 /// A file operation the engine asks the caller to carry out.
 ///
@@ -83,6 +109,12 @@ pub enum IoRequest {
     /// Moves a file out of the way into the `lost` directory instead of deleting it. The engine
     /// closes it first.
     Archive(FileId),
+    /// Makes the directory entries of the database durable: the files created, renamed and
+    /// removed so far survive a power loss with the names they have now. The engine sends it
+    /// under [`Durability::Full`] before a MANIFEST record or `CURRENT` can name a new file,
+    /// and after `CURRENT` is renamed into place. A host whose files have no directory to sync,
+    /// such as one in memory, answers [`IoDone::Done`].
+    SyncDir,
 }
 
 /// What a successful [`IoRequest`] returns.
@@ -93,7 +125,7 @@ pub enum IoDone {
     /// The files found by [`IoRequest::List`].
     Listing(Vec<FileId>),
     /// The bytes read by [`IoRequest::ReadAll`] or [`IoRequest::Read`].
-    Data(Vec<u8>),
+    Data(bytes::Bytes),
     /// The request was an [`IoRequest::Append`]. Hand back the buffer it carried, once it is
     /// written and no longer needed, so the engine can reuse it for later writes. Answering with
     /// [`IoDone::Done`] instead is valid and only costs the reuse, which is right for a host that
@@ -207,7 +239,6 @@ impl std::io::Write for ChunkSink {
     }
 }
 
-/// The bytes of a built table as owned chunks of at most [`IO_CHUNK`], in file order.
 pub(crate) struct Chunks {
     parts: Vec<Vec<u8>>,
     len: usize,
@@ -273,9 +304,6 @@ enum Handle {
     Closed,
 }
 
-/// A lazy sequence of the requests that write one file: an optional `Create` or `OpenAppend`,
-/// the bytes as one `Append` per chunk (each moved, never copied), `Sync`s by policy, an optional `Close`
-/// and trailing requests such as a `Rename`. The caller asks for the next request after the previous one completed.
 pub(crate) struct FileScript {
     file: FileId,
     handle: Handle,
@@ -283,6 +311,7 @@ pub(crate) struct FileScript {
     syncs: Syncs,
     sync_due: bool,
     close: bool,
+    head: VecDeque<IoRequest>,
     tail: VecDeque<IoRequest>,
 }
 
@@ -295,6 +324,7 @@ impl FileScript {
             syncs: Syncs::Never,
             sync_due: false,
             close: false,
+            head: VecDeque::new(),
             tail: VecDeque::new(),
         }
     }
@@ -308,7 +338,7 @@ impl FileScript {
 
     pub(crate) fn current(manifest: FileNum, durable: bool) -> FileScript {
         let temp = FileId::Temp(manifest);
-        FileScript::new(
+        let script = FileScript::new(
             temp,
             format!(
                 "MANIFEST-{manifest:06}
@@ -322,7 +352,27 @@ impl FileScript {
         .then(IoRequest::Rename {
             from: temp,
             to: FileId::Current,
-        })
+        });
+        if durable {
+            script
+                .preceded_by(IoRequest::SyncDir)
+                .then(IoRequest::SyncDir)
+        } else {
+            script
+        }
+    }
+
+    pub(crate) fn preceded_by(mut self, request: IoRequest) -> FileScript {
+        self.head.push_back(request);
+        self
+    }
+
+    pub(crate) fn syncing_dir_first(self, durable: bool) -> FileScript {
+        if durable {
+            self.preceded_by(IoRequest::SyncDir)
+        } else {
+            self
+        }
     }
 
     pub(crate) fn creating(mut self) -> FileScript {
@@ -351,6 +401,9 @@ impl FileScript {
     }
 
     pub(crate) fn next_request(&mut self) -> Option<IoRequest> {
+        if let Some(request) = self.head.pop_front() {
+            return Some(request);
+        }
         match self.handle {
             Handle::Create => {
                 self.handle = Handle::Opening;
@@ -399,6 +452,7 @@ impl FileScript {
 enum Touch {
     Shared(FileId),
     Exclusive(FileId),
+    Free,
     Barrier,
 }
 
@@ -418,6 +472,7 @@ impl Touch {
             | IoRequest::List
             | IoRequest::Rename { .. }
             | IoRequest::Archive(_) => Touch::Barrier,
+            IoRequest::SyncDir => Touch::Free,
         }
     }
 
@@ -425,7 +480,7 @@ impl Touch {
     fn conflicts(self, other: Touch) -> bool {
         match (self, other) {
             (Touch::Barrier, _) | (_, Touch::Barrier) => true,
-            (Touch::Shared(_), Touch::Shared(_)) => false,
+            (Touch::Free, _) | (_, Touch::Free) | (Touch::Shared(_), Touch::Shared(_)) => false,
             (Touch::Shared(a) | Touch::Exclusive(a), Touch::Shared(b) | Touch::Exclusive(b)) => {
                 a == b
             }
@@ -459,6 +514,7 @@ struct Running<T> {
 }
 
 struct Held<T> {
+    seq: u64,
     id: IoId,
     request: IoRequest,
     touch: Touch,
@@ -467,80 +523,141 @@ struct Held<T> {
 
 const IDLE_FILES_KEPT: usize = 64;
 
+struct Candidate {
+    seq: u64,
+    file: FileId,
+}
+
+impl PartialEq for Candidate {
+    fn eq(&self, other: &Candidate) -> bool {
+        self.seq == other.seq
+    }
+}
+
+impl Eq for Candidate {}
+
+impl PartialOrd for Candidate {
+    fn partial_cmp(&self, other: &Candidate) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Candidate {
+    fn cmp(&self, other: &Candidate) -> std::cmp::Ordering {
+        self.seq.cmp(&other.seq)
+    }
+}
+
+type Started = Vec<(u64, IoId, IoRequest)>;
+
+struct Segment<T> {
+    files: FxHashMap<FileId, VecDeque<Held<T>>>,
+    free: VecDeque<Held<T>>,
+    count: usize,
+    barrier: Option<Held<T>>,
+}
+
+impl<T> Segment<T> {
+    fn new() -> Segment<T> {
+        Segment {
+            files: FxHashMap::default(),
+            free: VecDeque::new(),
+            count: 0,
+            barrier: None,
+        }
+    }
+
+    fn head(&self, file: &FileId) -> Option<&Held<T>> {
+        self.files.get(file).and_then(|queue| queue.front())
+    }
+}
+
 pub(crate) struct IoGate<T = ()> {
-    held: VecDeque<Held<T>>,
+    front: Segment<T>,
+    behind: VecDeque<Segment<T>>,
+    held_len: usize,
+    next_seq: u64,
+    ready: BinaryHeap<Reverse<Candidate>>,
+    waiting: BinaryHeap<Reverse<Candidate>>,
+    started: Started,
     running: FxHashMap<IoId, Running<T>>,
     files: FxHashMap<FileId, FileUse>,
     barrier: bool,
     handles: usize,
     max_handles: usize,
+    inline_reads: bool,
     readers: FxHashSet<FileId>,
     writers: FxHashSet<FileId>,
-    dirty: bool,
-}
-
-#[derive(Default)]
-struct Passed {
-    any: bool,
-    barrier: bool,
-    shared: FxHashSet<FileId>,
-    exclusive: FxHashSet<FileId>,
-}
-
-impl Passed {
-    fn blocks(&self, touch: Touch) -> bool {
-        if self.barrier {
-            return true;
-        }
-        match touch {
-            Touch::Barrier => self.any,
-            Touch::Shared(file) => self.exclusive.contains(&file),
-            Touch::Exclusive(file) => self.exclusive.contains(&file) || self.shared.contains(&file),
-        }
-    }
-
-    fn pass(&mut self, touch: Touch) {
-        self.any = true;
-        match touch {
-            Touch::Barrier => self.barrier = true,
-            Touch::Shared(file) => {
-                self.shared.insert(file);
-            }
-            Touch::Exclusive(file) => {
-                self.exclusive.insert(file);
-            }
-        }
-    }
+    #[cfg(test)]
+    steps: u64,
 }
 
 impl<T> IoGate<T> {
     pub(crate) fn new(max_handles: usize) -> IoGate<T> {
         IoGate {
-            held: VecDeque::new(),
+            front: Segment::new(),
+            behind: VecDeque::new(),
+            held_len: 0,
+            next_seq: 0,
+            ready: BinaryHeap::new(),
+            waiting: BinaryHeap::new(),
+            started: Vec::new(),
             running: FxHashMap::default(),
             files: FxHashMap::default(),
             barrier: false,
             handles: 0,
             max_handles,
+            inline_reads: false,
             readers: FxHashSet::default(),
             writers: FxHashSet::default(),
-            dirty: false,
+            #[cfg(test)]
+            steps: 0,
         }
     }
 
+    pub(crate) fn set_inline_reads(&mut self, inline_reads: bool) {
+        self.inline_reads = inline_reads;
+    }
+
     pub(crate) fn pending(&self) -> usize {
-        self.held.len() + self.running.len()
+        self.held_len + self.running.len()
     }
 
     pub(crate) fn submit(&mut self, id: IoId, request: IoRequest, payload: T) {
         let touch = Touch::of(&request);
-        self.held.push_back(Held {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.held_len += 1;
+        let item = Held {
+            seq,
             id,
             request,
             touch,
             payload,
-        });
-        self.dirty = true;
+        };
+        let is_front = self.behind.is_empty();
+        let segment = match self.behind.back_mut() {
+            Some(segment) => segment,
+            None => &mut self.front,
+        };
+        match touch {
+            Touch::Barrier => {
+                segment.barrier = Some(item);
+                self.behind.push_back(Segment::new());
+            }
+            Touch::Free => {
+                segment.count += 1;
+                segment.free.push_back(item);
+            }
+            Touch::Shared(file) | Touch::Exclusive(file) => {
+                segment.count += 1;
+                let queue = segment.files.entry(file).or_default();
+                queue.push_back(item);
+                if is_front && queue.len() == 1 {
+                    self.ready.push(Reverse(Candidate { seq, file }));
+                }
+            }
+        }
     }
 
     pub(crate) fn issue(
@@ -551,9 +668,10 @@ impl<T> IoGate<T> {
         out: &mut VecDeque<Output>,
     ) {
         let touch = Touch::of(&request);
-        if self.held.is_empty() && self.can_start(&request, touch) {
+        if self.held_len == 0 && self.can_start(&request, touch) {
             self.start(id, &request, touch, payload);
-            out.push_back(Output::Io(id, request));
+            let class = IoClass::of(&request, self.inline_reads);
+            out.push_back(Output::Io(id, request, class));
         } else {
             self.submit(id, request, payload);
             self.release(out);
@@ -567,7 +685,6 @@ impl<T> IoGate<T> {
             opened,
             payload,
         } = self.running.remove(&id)?;
-        self.dirty = true;
         if closes {
             self.handles = self.handles.saturating_sub(1);
         }
@@ -586,15 +703,22 @@ impl<T> IoGate<T> {
         }
         match touch {
             Touch::Barrier => self.barrier = false,
+            Touch::Free => {}
             Touch::Shared(file) | Touch::Exclusive(file) => {
                 if let Some(used) = self.files.get_mut(&file) {
                     match touch {
                         Touch::Shared(_) => used.shared -= 1,
                         _ => used.exclusive -= 1,
                     }
+                    if used.idle() && self.files.len() > IDLE_FILES_KEPT {
+                        self.files.remove(&file);
+                    }
                 }
-                if self.files.len() > IDLE_FILES_KEPT {
-                    self.files.retain(|_, used| !used.idle());
+                if let Some(head) = self.front.head(&file) {
+                    self.ready.push(Reverse(Candidate {
+                        seq: head.seq,
+                        file,
+                    }));
                 }
             }
         }
@@ -612,6 +736,7 @@ impl<T> IoGate<T> {
         }
         match touch {
             Touch::Barrier => !self.running.is_empty(),
+            Touch::Free => false,
             Touch::Shared(file) => self.files.get(&file).is_some_and(|used| used.exclusive > 0),
             Touch::Exclusive(file) => self.files.get(&file).is_some_and(|used| !used.idle()),
         }
@@ -638,6 +763,7 @@ impl<T> IoGate<T> {
         }
         match touch {
             Touch::Barrier => self.barrier = true,
+            Touch::Free => {}
             Touch::Shared(file) => self.files.entry(file).or_default().shared += 1,
             Touch::Exclusive(file) => self.files.entry(file).or_default().exclusive += 1,
         }
@@ -656,48 +782,151 @@ impl<T> IoGate<T> {
         self.readers.iter().chain(&self.writers).copied().collect()
     }
 
-    pub(crate) fn open_failed(&mut self, file: FileId) -> Vec<(IoId, T)> {
+    pub(crate) fn open_failed(&mut self, file: FileId) -> (Vec<(IoId, T)>, bool) {
         let mut cancelled = Vec::new();
-        let held = std::mem::take(&mut self.held);
-        for item in held {
-            let drop = matches!(
-                &item.request,
-                IoRequest::Read { file: f, .. } | IoRequest::Close(f) if *f == file
-            );
-            if drop {
-                cancelled.push((item.id, item.payload));
-            } else {
-                self.held.push_back(item);
+        let mut reopened = false;
+        let mut is_front = true;
+        for segment in std::iter::once(&mut self.front).chain(self.behind.iter_mut()) {
+            if let Some(queue) = segment.files.get_mut(&file) {
+                let before = queue.len();
+                for item in std::mem::take(queue) {
+                    reopened |= matches!(&item.request, IoRequest::Open(f) if *f == file);
+                    let drop = !reopened
+                        && matches!(
+                            &item.request,
+                            IoRequest::Read { file: f, .. } | IoRequest::Close(f) if *f == file
+                        );
+                    if drop {
+                        cancelled.push((item.id, item.payload));
+                    } else {
+                        queue.push_back(item);
+                    }
+                }
+                let removed = before - queue.len();
+                segment.count -= removed;
+                self.held_len -= removed;
+                if queue.is_empty() {
+                    segment.files.remove(&file);
+                } else if is_front
+                    && removed > 0
+                    && let Some(head) = segment.head(&file)
+                {
+                    self.ready.push(Reverse(Candidate {
+                        seq: head.seq,
+                        file,
+                    }));
+                }
             }
+            is_front = false;
         }
-        self.dirty = true;
-        cancelled
+        (cancelled, reopened)
     }
 
     pub(crate) fn release(&mut self, out: &mut VecDeque<Output>) {
-        self.release_with(|id, request| out.push_back(Output::Io(id, request)));
+        self.release_with(|id, request, class| out.push_back(Output::Io(id, request, class)));
     }
 
-    pub(crate) fn release_with(&mut self, mut emit: impl FnMut(IoId, IoRequest)) {
-        if !self.dirty || self.held.is_empty() {
-            self.dirty = false;
+    pub(crate) fn release_with(&mut self, mut emit: impl FnMut(IoId, IoRequest, IoClass)) {
+        if self.barrier {
             return;
         }
-        self.dirty = false;
-        let mut passed = Passed::default();
-        let mut scan = std::mem::take(&mut self.held);
-        while let Some(item) = scan.pop_front() {
-            if passed.barrier {
-                self.held.push_back(item);
-                self.held.extend(scan);
-                return;
+        let mut started = std::mem::take(&mut self.started);
+        while let Some(item) = self.front.free.pop_front() {
+            self.front.count -= 1;
+            self.held_len -= 1;
+            self.start(item.id, &item.request, item.touch, item.payload);
+            started.push((item.seq, item.id, item.request));
+        }
+        while let Some(candidate) = self.next_candidate() {
+            self.try_start(candidate, &mut started);
+        }
+        self.start_barrier(&mut started);
+        started.sort_unstable_by_key(|(seq, _, _)| *seq);
+        for (_, id, request) in started.drain(..) {
+            let class = IoClass::of(&request, self.inline_reads);
+            emit(id, request, class);
+        }
+        self.started = started;
+    }
+
+    fn next_candidate(&mut self) -> Option<Candidate> {
+        #[cfg(test)]
+        {
+            self.steps += 1;
+        }
+        let ready = self.ready.peek().map(|c| c.0.seq);
+        let waiting = if self.handles < self.max_handles {
+            self.waiting.peek().map(|c| c.0.seq)
+        } else {
+            None
+        };
+        let heap = match (ready, waiting) {
+            (Some(r), Some(w)) if w < r => &mut self.waiting,
+            (Some(_), _) => &mut self.ready,
+            (None, Some(_)) => &mut self.waiting,
+            (None, None) => return None,
+        };
+        heap.pop().map(|c| c.0)
+    }
+
+    fn try_start(&mut self, candidate: Candidate, started: &mut Started) {
+        let (is_open, touch) = match self.front.head(&candidate.file) {
+            Some(head) if head.seq == candidate.seq => {
+                (matches!(head.request, IoRequest::Open(_)), head.touch)
             }
-            if self.can_start(&item.request, item.touch) && !passed.blocks(item.touch) {
-                self.start(item.id, &item.request, item.touch, item.payload);
-                emit(item.id, item.request);
-            } else {
-                passed.pass(item.touch);
-                self.held.push_back(item);
+            _ => return,
+        };
+        if is_open && self.handles >= self.max_handles {
+            self.waiting.push(Reverse(candidate));
+            return;
+        }
+        if self.blocked_by_running(touch) {
+            return;
+        }
+        let Some(queue) = self.front.files.get_mut(&candidate.file) else {
+            return;
+        };
+        let Some(item) = queue.pop_front() else {
+            return;
+        };
+        match queue.front() {
+            Some(next) => self.ready.push(Reverse(Candidate {
+                seq: next.seq,
+                file: candidate.file,
+            })),
+            None => {
+                self.front.files.remove(&candidate.file);
+            }
+        }
+        self.front.count -= 1;
+        self.held_len -= 1;
+        self.start(item.id, &item.request, item.touch, item.payload);
+        started.push((item.seq, item.id, item.request));
+    }
+
+    fn start_barrier(&mut self, started: &mut Started) {
+        if self.front.count != 0 {
+            return;
+        }
+        let Some(barrier) = self.front.barrier.as_ref() else {
+            return;
+        };
+        if !self.can_start(&barrier.request, barrier.touch) {
+            return;
+        }
+        let next = self.behind.pop_front().unwrap_or_else(Segment::new);
+        let Some(item) = std::mem::replace(&mut self.front, next).barrier else {
+            return;
+        };
+        self.held_len -= 1;
+        self.start(item.id, &item.request, item.touch, item.payload);
+        started.push((item.seq, item.id, item.request));
+        for (file, queue) in &self.front.files {
+            if let Some(head) = queue.front() {
+                self.ready.push(Reverse(Candidate {
+                    seq: head.seq,
+                    file: *file,
+                }));
             }
         }
     }
@@ -709,467 +938,4 @@ pub(crate) fn requests_conflict(a: &IoRequest, b: &IoRequest) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::engine::core::{Engine, Input, OpId, Request, Response};
-    use crate::engine::driver::{MemHost, call, get, open, opts, put};
-    use crate::options::NUM_NON_TABLE_CACHE_FILES;
-    use crate::util::types::FileNum;
-    use std::collections::HashMap;
-    use std::time::Instant;
-
-    fn log(n: u64) -> FileId {
-        FileId::Log(FileNum::of(n))
-    }
-
-    fn emitted(out: &mut VecDeque<Output>) -> Vec<u64> {
-        out.drain(..)
-            .map(|output| match output {
-                Output::Io(id, _) => id.0,
-                _ => unreachable!(),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn test_gate_holds_conflicting_requests_in_order_and_overlaps_the_rest() {
-        let mut gate = IoGate::<()>::new(8);
-        let mut out = VecDeque::new();
-        gate.submit(
-            IoId(1),
-            IoRequest::Read {
-                file: log(1),
-                offset: 0,
-                len: 1,
-            },
-            (),
-        );
-        gate.submit(IoId(2), IoRequest::ReadAll(log(1)), ());
-        gate.submit(IoId(3), IoRequest::Close(log(1)), ());
-        gate.submit(
-            IoId(4),
-            IoRequest::Read {
-                file: log(1),
-                offset: 0,
-                len: 1,
-            },
-            (),
-        );
-        gate.submit(IoId(5), IoRequest::Append(log(2), vec![1]), ());
-        gate.release(&mut out);
-        assert_eq!(emitted(&mut out), [1, 2, 5]);
-        gate.finish(IoId(1), true);
-        gate.release(&mut out);
-        assert_eq!(emitted(&mut out), Vec::<u64>::new());
-        gate.finish(IoId(2), true);
-        gate.release(&mut out);
-        assert_eq!(emitted(&mut out), [3]);
-        gate.finish(IoId(3), true);
-        gate.release(&mut out);
-        assert_eq!(emitted(&mut out), [4]);
-    }
-
-    #[test]
-    fn test_gate_releases_many_reads_queued_behind_one_open_in_order() {
-        let mut gate = IoGate::<()>::new(8);
-        let mut out = VecDeque::new();
-        gate.submit(IoId(1), IoRequest::Open(log(1)), ());
-        for id in 2..=5001 {
-            let request = IoRequest::Read {
-                file: log(1),
-                offset: id,
-                len: 1,
-            };
-            gate.submit(IoId(id), request, ());
-        }
-        gate.submit(IoId(6000), IoRequest::Close(log(1)), ());
-        gate.release(&mut out);
-        assert_eq!(emitted(&mut out), [1]);
-        gate.release(&mut out);
-        assert_eq!(emitted(&mut out), Vec::<u64>::new());
-        gate.finish(IoId(1), true);
-        gate.release(&mut out);
-        assert_eq!(emitted(&mut out), (2..=5001).collect::<Vec<u64>>());
-        for id in 2..=5001 {
-            gate.finish(IoId(id), true);
-        }
-        gate.release(&mut out);
-        assert_eq!(emitted(&mut out), [6000]);
-    }
-
-    #[test]
-    fn test_gate_runs_a_barrier_alone_and_in_order() {
-        let mut gate = IoGate::<()>::new(8);
-        let mut out = VecDeque::new();
-        gate.submit(IoId(1), IoRequest::Append(log(1), vec![1]), ());
-        gate.submit(IoId(2), IoRequest::List, ());
-        gate.submit(IoId(3), IoRequest::Append(log(2), vec![1]), ());
-        gate.submit(IoId(4), IoRequest::Append(log(3), vec![1]), ());
-        gate.release(&mut out);
-        assert_eq!(emitted(&mut out), [1]);
-        gate.finish(IoId(1), true);
-        gate.release(&mut out);
-        assert_eq!(emitted(&mut out), [2]);
-        gate.finish(IoId(2), true);
-        gate.release(&mut out);
-        assert_eq!(emitted(&mut out), [3, 4]);
-    }
-
-    fn settle(
-        driver: &mut MemHost,
-        engine: &mut Engine,
-        done: &mut HashMap<OpId, Result<Response>>,
-        reversed: bool,
-    ) {
-        loop {
-            for output in driver.run(engine) {
-                if let Output::Done(op, result) = output {
-                    done.insert(op, result);
-                }
-            }
-            if driver.deferred.is_empty() {
-                return;
-            }
-            let index = if reversed {
-                driver.deferred.len() - 1
-            } else {
-                0
-            };
-            for output in driver.complete_deferred(engine, index) {
-                if let Output::Done(op, result) = output {
-                    done.insert(op, result);
-                }
-            }
-        }
-    }
-
-    fn open_reversed(driver: &mut MemHost, opt: Options) -> Engine {
-        let mut engine = Engine::open(opt, Instant::now()).unwrap();
-        let mut done = HashMap::new();
-        settle(driver, &mut engine, &mut done, true);
-        engine
-    }
-
-    fn submit_all(
-        driver: &mut MemHost,
-        engine: &mut Engine,
-        requests: Vec<(u64, Request)>,
-    ) -> HashMap<OpId, Result<Response>> {
-        for (id, request) in requests {
-            engine.handle(Instant::now(), Input::Request(OpId(id), request));
-        }
-        let mut done = HashMap::new();
-        settle(driver, engine, &mut done, true);
-        done
-    }
-
-    fn key(i: usize) -> Vec<u8> {
-        format!("key{i:05}").into_bytes()
-    }
-
-    #[test]
-    fn test_everything_works_when_the_host_completes_requests_in_reverse() {
-        let mut opt = opts();
-        opt.write_buffer_size = 4096;
-        let mut driver = MemHost::new();
-        driver.defer = true;
-        let mut engine = open_reversed(&mut driver, opt.clone());
-        let writes = (0..300)
-            .map(|i| (i as u64, put(&key(i), &[b'v'; 64])))
-            .collect();
-        let done = submit_all(&mut driver, &mut engine, writes);
-        assert!(
-            done.values()
-                .all(|result| matches!(result, Ok(Response::Written)))
-        );
-        let done = submit_all(
-            &mut driver,
-            &mut engine,
-            vec![
-                (1000, Request::Flush),
-                (
-                    1001,
-                    Request::CompactRange {
-                        from: None,
-                        to: None,
-                    },
-                ),
-            ],
-        );
-        assert!(matches!(done[&OpId(1000)], Ok(Response::Flushed)));
-        assert!(matches!(done[&OpId(1001)], Ok(Response::Compacted)));
-        let reads = (0..300).map(|i| (2000 + i as u64, get(&key(i)))).collect();
-        let done = submit_all(&mut driver, &mut engine, reads);
-        for i in 0..300_u64 {
-            assert!(
-                matches!(&done[&OpId(2000 + i)], Ok(Response::Value(Some(v))) if v == &[b'v'; 64]),
-                "key {i}"
-            );
-        }
-        let done = submit_all(
-            &mut driver,
-            &mut engine,
-            vec![(3000, Request::Close { flush: true })],
-        );
-        assert!(matches!(done[&OpId(3000)], Ok(Response::Closed)));
-        assert!(driver.open.is_empty());
-        let mut engine = open_reversed(&mut driver, opt);
-        let reads = (0..300).map(|i| (i as u64, get(&key(i)))).collect();
-        let done = submit_all(&mut driver, &mut engine, reads);
-        for i in 0..300_u64 {
-            assert!(
-                matches!(&done[&OpId(i)], Ok(Response::Value(Some(_)))),
-                "key {i}"
-            );
-        }
-        let done = submit_all(
-            &mut driver,
-            &mut engine,
-            vec![(3000, Request::Close { flush: false })],
-        );
-        assert!(matches!(done[&OpId(3000)], Ok(Response::Closed)));
-        assert!(driver.open.is_empty());
-    }
-
-    #[test]
-    fn test_open_handles_stay_within_the_table_cache_and_are_balanced() {
-        let mut opt = opts();
-        opt.write_buffer_size = 4096;
-        opt.max_file_size = 4096;
-        opt.max_open_files = NUM_NON_TABLE_CACHE_FILES + 64;
-        let mut driver = MemHost::new();
-        let mut engine = Engine::open(opt.clone(), Instant::now()).unwrap();
-        let mut done = HashMap::new();
-        settle(&mut driver, &mut engine, &mut done, false);
-        for i in 0..3000 {
-            call(
-                &mut driver,
-                &mut engine,
-                i as u64,
-                put(&key(i), &[b'v'; 64]),
-            )
-            .unwrap();
-        }
-        call(&mut driver, &mut engine, 1, Request::Close { flush: true }).unwrap();
-        driver.locked = false;
-        let mut engine = Engine::open(opt.clone(), Instant::now()).unwrap();
-        settle(&mut driver, &mut engine, &mut done, false);
-        let reads = (0..3000).map(|i| (5000 + i as u64, get(&key(i)))).collect();
-        let done = submit_all(&mut driver, &mut engine, reads);
-        assert!(
-            done.values()
-                .all(|result| matches!(result, Ok(Response::Value(Some(_)))))
-        );
-        assert!(
-            driver.opens > 64,
-            "{} opens {} files",
-            driver.opens,
-            engine.level_file_count()
-        );
-        assert!(
-            driver.max_open <= 64,
-            "{} handles were open",
-            driver.max_open
-        );
-        let done = submit_all(
-            &mut driver,
-            &mut engine,
-            vec![(9000, Request::Close { flush: false })],
-        );
-        assert!(matches!(done[&OpId(9000)], Ok(Response::Closed)));
-        assert_eq!(driver.opens, driver.closes);
-        assert!(driver.open.is_empty());
-    }
-
-    #[test]
-    fn test_every_open_create_and_open_append_is_matched_by_a_close() {
-        let mut opt = opts();
-        opt.write_buffer_size = 4096;
-        opt.max_file_size = 4096;
-        let mut driver = MemHost::new();
-        let mut engine = open(&mut driver, opt.clone());
-        for i in 0..400 {
-            call(
-                &mut driver,
-                &mut engine,
-                i as u64,
-                put(&key(i), &[b'v'; 64]),
-            )
-            .unwrap();
-        }
-        call(&mut driver, &mut engine, 1000, Request::Flush).unwrap();
-        call(
-            &mut driver,
-            &mut engine,
-            1001,
-            Request::CompactRange {
-                from: None,
-                to: None,
-            },
-        )
-        .unwrap();
-        assert!(driver.opens > 4);
-        assert!(
-            driver
-                .open
-                .iter()
-                .all(|file| matches!(file, FileId::Log(_) | FileId::Descriptor(_))),
-            "{:?}",
-            driver.open
-        );
-        call(
-            &mut driver,
-            &mut engine,
-            1002,
-            Request::Close { flush: true },
-        )
-        .unwrap();
-        assert!(driver.open.is_empty());
-        assert_eq!(driver.opens, driver.closes);
-    }
-
-    #[test]
-    fn test_reused_logs_and_manifests_are_opened_for_appending_and_closed() {
-        let mut opt = opts();
-        opt.reuse_logs = true;
-        opt.reuse_manifest = true;
-        let mut driver = MemHost::new();
-        let mut engine = open(&mut driver, opt.clone());
-        call(&mut driver, &mut engine, 1, put(b"a", b"1")).unwrap();
-        call(&mut driver, &mut engine, 2, Request::Close { flush: false }).unwrap();
-        let before = driver.opens;
-        let mut engine = open(&mut driver, opt);
-        assert!(driver.opens > before);
-        call(&mut driver, &mut engine, 3, put(b"b", b"2")).unwrap();
-        call(&mut driver, &mut engine, 4, Request::Close { flush: false }).unwrap();
-        assert!(driver.open.is_empty());
-        assert_eq!(driver.opens, driver.closes);
-    }
-
-    #[test]
-    fn test_gate_counts_only_reading_handles_against_the_budget() {
-        let mut gate = IoGate::<()>::new(1);
-        let mut out = VecDeque::new();
-        gate.submit(IoId(1), IoRequest::Create(log(1)), ());
-        gate.submit(IoId(2), IoRequest::Open(log(2)), ());
-        gate.submit(IoId(3), IoRequest::Close(log(1)), ());
-        gate.submit(IoId(4), IoRequest::Open(log(3)), ());
-        gate.release(&mut out);
-        assert_eq!(emitted(&mut out), [1, 2]);
-        gate.finish(IoId(1), true);
-        gate.finish(IoId(2), true);
-        gate.release(&mut out);
-        assert_eq!(emitted(&mut out), [3]);
-        gate.finish(IoId(3), true);
-        gate.release(&mut out);
-        assert_eq!(emitted(&mut out), Vec::<u64>::new());
-        gate.submit(IoId(5), IoRequest::Close(log(2)), ());
-        gate.release(&mut out);
-        assert_eq!(emitted(&mut out), [5]);
-        gate.finish(IoId(5), true);
-        gate.release(&mut out);
-        assert_eq!(emitted(&mut out), [4]);
-    }
-
-    fn script_requests(mut script: FileScript) -> Vec<String> {
-        let mut seen = Vec::new();
-        while let Some(request) = script.next_request() {
-            seen.push(match request {
-                IoRequest::Create(_) => "create".to_string(),
-                IoRequest::OpenAppend(_) => "open_append".to_string(),
-                IoRequest::Append(_, bytes) => format!("append {}", bytes.len()),
-                IoRequest::Sync(_) => "sync".to_string(),
-                IoRequest::Close(_) => "close".to_string(),
-                IoRequest::Rename { .. } => "rename".to_string(),
-                _ => "other".to_string(),
-            });
-        }
-        seen
-    }
-
-    fn chunks(sizes: &[usize]) -> Chunks {
-        Chunks {
-            parts: sizes.iter().map(|size| vec![0; *size]).collect(),
-            len: sizes.iter().sum(),
-        }
-    }
-
-    #[test]
-    fn test_chunk_sink_emits_owned_chunks_of_at_most_the_chunk_size() {
-        use std::io::Write;
-        let mut sink = ChunkSink::new(16);
-        sink.write_all(&vec![1; IO_CHUNK / 2]).unwrap();
-        sink.write_all(&vec![2; IO_CHUNK * 2]).unwrap();
-        sink.write_all(&[3; 7]).unwrap();
-        let chunks = sink.into_chunks();
-        let sizes: Vec<usize> = chunks.parts.iter().map(Vec::len).collect();
-        assert_eq!(sizes, [IO_CHUNK, IO_CHUNK, IO_CHUNK / 2 + 7]);
-        assert_eq!(chunks.len(), IO_CHUNK * 5 / 2 + 7);
-        assert!(chunks.concat()[IO_CHUNK / 2..].starts_with(&[2]));
-    }
-
-    #[test]
-    fn test_file_script_syncs_once_at_the_end_and_closes_before_the_rename() {
-        let script = FileScript::new(log(1), vec![0; IO_CHUNK + 5])
-            .creating()
-            .syncing(Syncs::AtEnd)
-            .closing()
-            .then(IoRequest::Rename {
-                from: log(1),
-                to: log(2),
-            });
-        let expected = [
-            "create".to_string(),
-            format!("append {}", IO_CHUNK + 5),
-            "sync".to_string(),
-            "close".to_string(),
-            "rename".to_string(),
-        ];
-        assert_eq!(script_requests(script), expected);
-    }
-
-    #[test]
-    fn test_file_script_syncs_after_every_chunk_when_asked() {
-        let script = FileScript::new(log(1), chunks(&[IO_CHUNK, 5]))
-            .syncing(Syncs::EachChunk)
-            .closing();
-        let expected = [
-            format!("append {IO_CHUNK}"),
-            "sync".to_string(),
-            "append 5".to_string(),
-            "sync".to_string(),
-            "close".to_string(),
-        ];
-        assert_eq!(script_requests(script), expected);
-    }
-
-    #[test]
-    fn test_file_script_sends_each_chunk_as_its_own_append_without_syncs() {
-        let script = FileScript::new(log(1), chunks(&[IO_CHUNK, IO_CHUNK, 3]))
-            .appending()
-            .syncing(Syncs::Never);
-        assert_eq!(
-            script_requests(script),
-            [
-                "open_append".to_string(),
-                format!("append {IO_CHUNK}"),
-                format!("append {IO_CHUNK}"),
-                "append 3".to_string()
-            ]
-        );
-    }
-
-    #[test]
-    fn test_file_script_never_syncs_without_durability_and_sends_data_whole() {
-        let script = FileScript::new(log(1), vec![0; IO_CHUNK * 2])
-            .appending()
-            .syncing(Syncs::Never);
-        assert_eq!(
-            script_requests(script),
-            [
-                "open_append".to_string(),
-                format!("append {}", IO_CHUNK * 2)
-            ]
-        );
-    }
-}
+mod tests;

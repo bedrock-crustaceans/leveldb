@@ -19,6 +19,12 @@ pub enum Property {
     /// The bytes of memory that memtables and the block cache hold
     /// (`approximate-memory-usage`).
     ApproximateMemoryUsage,
+    /// The iterators open now (`num-iterators`).
+    NumIterators,
+    /// The snapshots live now (`num-snapshots`).
+    NumSnapshots,
+    /// How many times open iterators pin a memtable (`memtable-pins`).
+    MemtablePins,
 }
 
 impl Property {
@@ -37,6 +43,9 @@ impl fmt::Display for Property {
             Property::SsTables => f.write_str("leveldb.sstables"),
             Property::BlockCache => f.write_str("leveldb.block-cache"),
             Property::ApproximateMemoryUsage => f.write_str("leveldb.approximate-memory-usage"),
+            Property::NumIterators => f.write_str("leveldb.num-iterators"),
+            Property::NumSnapshots => f.write_str("leveldb.num-snapshots"),
+            Property::MemtablePins => f.write_str("leveldb.memtable-pins"),
         }
     }
 }

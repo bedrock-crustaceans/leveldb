@@ -1,6 +1,4 @@
-//! Concurrency tests: flush and iterator interplay, panics in file operations, the `db_test.cc`
-//! `MultiThreaded` port and bounded stress runs of writers, readers, snapshots and compactions.
-//! Every scenario runs under `within`, so a hang fails the test instead of blocking the suite.
+use leveldb::engine::Bytes;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -113,11 +111,11 @@ impl Files for PanicOnTableFiles {
         self.inner.open_append(file)
     }
 
-    fn read_all(&self, file: FileId) -> Result<Vec<u8>> {
+    fn read_all(&self, file: FileId) -> Result<Bytes> {
         self.inner.read_all(file)
     }
 
-    fn read(&self, handle: &Self::Handle, offset: u64, len: usize) -> Result<Vec<u8>> {
+    fn read(&self, handle: &Self::Handle, offset: u64, len: usize) -> Result<Bytes> {
         self.inner.read(handle, offset, len)
     }
 
@@ -139,6 +137,10 @@ impl Files for PanicOnTableFiles {
 
     fn archive(&self, file: FileId) -> Result<()> {
         self.inner.archive(file)
+    }
+
+    fn sync_dir(&self) -> Result<()> {
+        self.inner.sync_dir()
     }
 }
 
@@ -261,7 +263,7 @@ async fn stress_writers_readers_and_maintenance() {
                         let mut batch = WriteBatch::default();
                         batch.put(key.as_bytes(), value.as_bytes());
                         batch.put(format!("w{w:02}-b").as_bytes(), value.as_bytes());
-                        let sync = WriteOptions { sync: i % 7 == 0 };
+                        let sync = WriteOptions::default().sync(i % 7 == 0);
                         store.write_with(batch, sync).await.unwrap();
                     } else {
                         store.put(key.as_bytes(), value.as_bytes()).await.unwrap();

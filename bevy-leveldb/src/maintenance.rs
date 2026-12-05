@@ -1,18 +1,22 @@
-use crate::exec::{Execute, Executor};
 use crate::files::{Files, StdFiles};
 use leveldb::{
     Destroy, Error, ErrorKind, Maintenance, MaintenanceInput, MaintenanceOutput, Options, Repair,
     Result,
 };
+use leveldb_files::Handles;
 
 use std::path::Path;
 
+#[allow(clippy::needless_pass_by_value)]
 fn run(files: impl Files, mut machine: impl Maintenance) -> Result<()> {
-    let mut exec = Executor::new(files);
+    let mut handles = Handles::new();
     loop {
         match machine.poll() {
             Some(MaintenanceOutput::Io(id, request)) => {
-                machine.handle(MaintenanceInput::Completed(id, exec.execute(request)));
+                machine.handle(MaintenanceInput::Completed(
+                    id,
+                    handles.execute(&files, request),
+                ));
             }
             Some(MaintenanceOutput::Working) => {}
             Some(MaintenanceOutput::Finished(result)) => return result,

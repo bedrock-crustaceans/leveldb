@@ -8,8 +8,6 @@ impl Level {
     pub const ZERO: Level = Level(0);
 
     /// Returns `level` if it is below `NUM_LEVELS`.
-    // `level < NUM_LEVELS` (7) is checked first, so the cast is lossless; `u8::try_from` is not
-    // `const`.
     #[allow(clippy::cast_possible_truncation)]
     pub const fn new(level: usize) -> Option<Level> {
         if level < NUM_LEVELS {
@@ -66,6 +64,7 @@ impl<T> PerLevel<T> {
     }
 }
 
+#[allow(clippy::indexing_slicing)]
 impl<T> std::ops::Index<Level> for PerLevel<T> {
     type Output = T;
 
@@ -74,6 +73,7 @@ impl<T> std::ops::Index<Level> for PerLevel<T> {
     }
 }
 
+#[allow(clippy::indexing_slicing)]
 impl<T> std::ops::IndexMut<Level> for PerLevel<T> {
     fn index_mut(&mut self, level: Level) -> &mut T {
         &mut self.0[level.as_usize()]

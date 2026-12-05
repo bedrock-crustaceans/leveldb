@@ -70,8 +70,7 @@ fn regression_eng1_iter_io_error_then_next() {
 }
 
 #[test]
-#[ignore = "known bug SIM-1"]
-fn known_bug_sim1_iter_seek_error_then_next_from_forward() {
+fn regression_sim1_iter_seek_error_then_next_from_forward() {
     let mut driver = MemHost::new();
     let mut engine = cold(&mut driver, 200);
     let it = new_iter(&mut driver, &mut engine);
@@ -88,8 +87,7 @@ fn known_bug_sim1_iter_seek_error_then_next_from_forward() {
 }
 
 #[test]
-#[ignore = "known bug SIM-3"]
-fn known_bug_sim3_iter_next_error_then_next() {
+fn regression_sim3_iter_next_error_then_next() {
     let mut driver = MemHost::new();
     let mut engine = cold(&mut driver, 400);
     let it = new_iter(&mut driver, &mut engine);
@@ -160,8 +158,14 @@ fn regression_fuzz_iterator_bounds_directions_tombstones() {
             op += 1;
             let request = Request::NewIterator {
                 snapshot: None,
-                lower: lower.clone(),
-                upper: upper.clone(),
+                bounds: crate::cursor::Bounds::range((
+                    lower
+                        .clone()
+                        .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Included),
+                    upper
+                        .clone()
+                        .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
+                )),
                 options: Default::default(),
             };
             let it = match call(&mut driver, &mut engine, op, request).unwrap() {

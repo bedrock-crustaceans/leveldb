@@ -1,10 +1,10 @@
 use crate::engine::core::{Core, OpId, Outbox, Output, Response};
-use crate::engine::needs::{Awaited, Waiter};
+use crate::engine::needs::{Awaited, ReadId, Waiter};
 use crate::engine::sansio::{Need, Supplied, mismatch};
 use crate::options::ReadOptions;
 use crate::table::table_reader::Table;
 use crate::util::cmp::InternalKeyCmp;
-use crate::util::error::{Error, Result};
+use crate::util::error::{Error, ErrorKind, Result};
 use crate::util::key_types::{InternalKey, LookupKey};
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::files::FileMetaHandle;
@@ -16,7 +16,10 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub(super) const MAX_RANGES: usize = 1024;
+
 pub(super) struct SizesOp {
+    id: ReadId,
     ranges: Vec<(Vec<u8>, Vec<u8>)>,
     version: Arc<Version>,
     missing: FxHashSet<FileNum>,
@@ -91,6 +94,11 @@ impl Core {
         op: OpId,
         ranges: Vec<(Vec<u8>, Vec<u8>)>,
     ) {
+        if ranges.len() > MAX_RANGES {
+            let e = Error::new(ErrorKind::InvalidArgument, "too many ranges in one request");
+            ox.respond(op, Err(e));
+            return;
+        }
         let cmp = InternalKeyCmp(self.opt.cmp.clone());
         let version = self.versions.current().clone();
         let mut needed: BTreeMap<FileNum, FileMetaHandle> = BTreeMap::new();
@@ -102,7 +110,9 @@ impl Core {
                 }
             }
         }
+        let id = self.reads.next_read_id();
         let mut sizes = SizesOp {
+            id,
             ranges,
             version,
             missing: FxHashSet::default(),
@@ -110,7 +120,7 @@ impl Core {
         };
         for (file, f) in needed {
             let need = Need::Table { file, size: f.size };
-            let waiter = Waiter::Sizes(op);
+            let waiter = Waiter::Sizes(op, id);
             match self.await_need(ox, waiter, &need, ReadOptions::default()) {
                 Ok(Awaited::Ready(Supplied::Table(table))) => {
                     sizes.tables.insert(file, table);
@@ -136,25 +146,37 @@ impl Core {
         }
     }
 
-    pub(super) fn fail_sizes(&mut self, ox: &mut Outbox, op: OpId, e: &Error) {
-        if self.reads.sizes.remove(&op).is_some() {
+    pub(super) fn fail_sizes(&mut self, ox: &mut Outbox, op: OpId, id: ReadId, e: &Error) {
+        if self
+            .reads
+            .sizes
+            .get(&op)
+            .is_some_and(|sizes| sizes.id == id)
+        {
+            self.reads.sizes.remove(&op);
             ox.out.push_back(Output::Done(op, Err(e.clone())));
         }
     }
 
-    pub(super) fn resume_sizes(&mut self, ox: &mut Outbox, op: OpId, supplied: Result<Supplied>) {
+    pub(super) fn resume_sizes(
+        &mut self,
+        ox: &mut Outbox,
+        op: OpId,
+        id: ReadId,
+        supplied: Result<Supplied>,
+    ) {
         let table = match supplied {
             Ok(Supplied::Table(table)) => table,
             Ok(Supplied::Block(_)) => {
-                self.fail_sizes(ox, op, &mismatch());
+                self.fail_sizes(ox, op, id, &mismatch());
                 return;
             }
             Err(e) => {
-                self.fail_sizes(ox, op, &e);
+                self.fail_sizes(ox, op, id, &e);
                 return;
             }
         };
-        let Some(sizes) = self.reads.sizes.get_mut(&op) else {
+        let Some(sizes) = self.reads.sizes.get_mut(&op).filter(|sizes| sizes.id == id) else {
             return;
         };
         let file = table.file_num();
@@ -269,5 +291,18 @@ mod tests {
         fill(&mut driver, &mut engine, 200..400);
         let both = sizes(&mut driver, &mut engine, &[(key(0), key(10_000))])[0];
         assert!(both > first, "{both} {first}");
+    }
+
+    #[test]
+    fn test_too_many_ranges_are_refused() {
+        let mut driver = crate::engine::driver::MemHost::new();
+        let mut engine = crate::engine::driver::open(&mut driver, crate::engine::driver::opts());
+        let ranges = vec![(b"a".to_vec(), b"b".to_vec()); super::MAX_RANGES + 1];
+        let request = crate::engine::core::Request::ApproximateSizes(ranges);
+        let refused = crate::engine::driver::call(&mut driver, &mut engine, 1, request);
+        assert_eq!(
+            refused.unwrap_err().kind(),
+            crate::util::error::ErrorKind::InvalidArgument
+        );
     }
 }

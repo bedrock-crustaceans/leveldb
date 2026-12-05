@@ -11,8 +11,7 @@ use crate::util::error::{Error, ErrorKind};
 use crate::versions::filename::ParsedName;
 
 #[test]
-#[ignore = "known bug ENG-18"]
-fn known_bug_eng18_close_with_flush_fails_when_an_abandoned_compaction_write_fails() {
+fn regression_eng18_close_with_flush_fails_when_an_abandoned_compaction_write_fails() {
     let (mut driver, mut engine, _) = compaction_held_engine();
     let mut outputs = run_until_compaction_output_create(&mut driver, &mut engine);
     submit(&mut engine, 9_000_000, Request::Close { flush: true });
@@ -35,8 +34,7 @@ fn known_bug_eng18_close_with_flush_fails_when_an_abandoned_compaction_write_fai
 }
 
 #[test]
-#[ignore = "known bug ENG-20"]
-fn known_bug_eng20_a_failed_engine_does_not_report_writable_or_urgent() {
+fn regression_eng20_a_failed_engine_does_not_report_writable_or_urgent() {
     let mut driver = MemHost::new();
     let mut engine = open(&mut driver, small_buffer());
     driver.fail_appends_matching = Some(|file| matches!(file, ParsedName::Table(_)));
@@ -52,8 +50,7 @@ fn known_bug_eng20_a_failed_engine_does_not_report_writable_or_urgent() {
 }
 
 #[test]
-#[ignore = "known bug ENG-19"]
-fn known_bug_eng19_a_later_background_error_does_not_replace_the_first() {
+fn regression_eng19_a_later_background_error_does_not_replace_the_first() {
     let (mut driver, mut engine, _) = compaction_held_engine();
     let mut outputs = run_until_compaction_output_create(&mut driver, &mut engine);
     submit(&mut engine, 8_000_000, Request::Flush);
@@ -81,8 +78,7 @@ fn known_bug_eng19_a_later_background_error_does_not_replace_the_first() {
 }
 
 #[test]
-#[ignore = "known bug ENG-19"]
-fn known_bug_eng19_a_flush_does_not_commit_after_the_engine_failed() {
+fn regression_eng19_a_flush_does_not_commit_after_the_engine_failed() {
     let (mut driver, mut engine, _) = compaction_held_engine();
     let mut outputs = run_until_compaction_output_create(&mut driver, &mut engine);
     submit(&mut engine, 8_000_000, Request::Flush);
@@ -113,8 +109,7 @@ fn known_bug_eng19_a_flush_does_not_commit_after_the_engine_failed() {
 }
 
 #[test]
-#[ignore = "known bug SEM-9"]
-fn known_bug_sem9_a_flush_during_a_log_switch_leaves_force_flush_set() {
+fn regression_sem9_a_flush_during_a_log_switch_leaves_force_flush_set() {
     let mut driver = MemHost::new();
     let mut engine = open(&mut driver, opts());
     call(&mut driver, &mut engine, 1, put(b"a", b"1")).unwrap();
@@ -133,8 +128,7 @@ fn known_bug_sem9_a_flush_during_a_log_switch_leaves_force_flush_set() {
 }
 
 #[test]
-#[ignore = "known bug SEM-10"]
-fn known_bug_sem10_wait_idle_parked_behind_a_filling_write_answers_after_the_flush() {
+fn regression_sem10_wait_idle_parked_behind_a_filling_write_answers_after_the_flush() {
     let mut driver = MemHost::new();
     let mut engine = open(&mut driver, small_buffer());
     driver.defer = true;
@@ -190,4 +184,29 @@ fn regression_close_with_flush_racing_a_manual_compaction() {
         value_of(&mut driver, &mut engine, 601, b"key00007"),
         Some(vec![b'v'; 50])
     );
+}
+
+#[test]
+fn regression_a_flush_parked_before_close_waits_for_the_writes_queued_ahead_of_it() {
+    let mut driver = MemHost::new();
+    let mut engine = open(&mut driver, opts());
+    call(&mut driver, &mut engine, 1, put(b"first", b"value-first")).unwrap();
+    driver.defer = true;
+    submit(&mut engine, 2, put(b"in-flight", b"value-in-flight"));
+    submit(&mut engine, 3, put(b"queued", b"value-queued"));
+    submit(&mut engine, 4, Request::Flush);
+    submit(&mut engine, 5, Request::Close { flush: true });
+    let mut outputs = driver.run(&mut engine);
+    let in_tables = |driver: &MemHost, marker: &[u8]| {
+        driver.files.iter().any(|(file, bytes)| {
+            matches!(file, ParsedName::Table(_))
+                && bytes.windows(marker.len()).any(|window| window == marker)
+        })
+    };
+    while answer(&outputs, 4).is_none() && !driver.deferred.is_empty() {
+        outputs.extend(driver.complete_deferred(&mut engine, 0));
+    }
+    assert!(matches!(answer(&outputs, 4), Some(Ok(Response::Flushed))));
+    assert!(in_tables(&driver, b"value-in-flight"));
+    assert!(in_tables(&driver, b"value-queued"));
 }

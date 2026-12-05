@@ -1,20 +1,67 @@
+use crate::util::cmp::Comparator;
+use crate::util::error::{ErrorKind, Result, err};
+
+use std::cmp::Ordering;
 use std::ops::{Bound, RangeBounds};
 
-/// The keys an iterator yields: those in `[lower, upper)`, where a `None` bound leaves that side
-/// open.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The keys an iterator yields: those between `lower` and `upper`, each inclusive, exclusive or
+/// open, that also start with `prefix` if there is one. The engine compares the bounds with the
+/// database's comparator.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bounds {
-    /// The first key, inclusive.
-    pub lower: Option<Vec<u8>>,
-    /// The end of the keys, exclusive.
-    pub upper: Option<Vec<u8>>,
+    /// Where the keys start.
+    pub lower: Bound<Vec<u8>>,
+    /// Where the keys end.
+    pub upper: Bound<Vec<u8>>,
+    /// A prefix every key has. It needs a comparator that keeps the keys of a prefix together
+    /// and says where they end, as the default bytewise order does; with any other an iterator
+    /// with a prefix fails with `InvalidArgument`.
+    pub prefix: Option<Vec<u8>>,
 }
 
-fn successor(key: &[u8]) -> Vec<u8> {
-    let mut next = key.to_vec();
-    next.push(0);
-    next
+impl Default for Bounds {
+    fn default() -> Bounds {
+        Bounds {
+            lower: Bound::Unbounded,
+            upper: Bound::Unbounded,
+            prefix: None,
+        }
+    }
 }
+
+fn owned(bound: Bound<&impl AsRef<[u8]>>) -> Bound<Vec<u8>> {
+    match bound {
+        Bound::Included(key) => Bound::Included(key.as_ref().to_vec()),
+        Bound::Excluded(key) => Bound::Excluded(key.as_ref().to_vec()),
+        Bound::Unbounded => Bound::Unbounded,
+    }
+}
+
+fn key_of(bound: &Bound<Vec<u8>>) -> Option<&[u8]> {
+    match bound {
+        Bound::Included(key) | Bound::Excluded(key) => Some(key),
+        Bound::Unbounded => None,
+    }
+}
+
+fn tighter(
+    cmp: &Comparator,
+    a: Bound<Vec<u8>>,
+    b: Bound<Vec<u8>>,
+    wanted: Ordering,
+) -> Bound<Vec<u8>> {
+    let (Some(x), Some(y)) = (key_of(&a), key_of(&b)) else {
+        return if matches!(a, Bound::Unbounded) { b } else { a };
+    };
+    match cmp.cmp(x, y) {
+        Ordering::Equal if matches!(b, Bound::Excluded(_)) => b,
+        Ordering::Equal => a,
+        order if order == wanted => a,
+        _ => b,
+    }
+}
+
+pub(crate) type KeyRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);
 
 impl Bounds {
     /// Every key.
@@ -26,92 +73,127 @@ impl Bounds {
     /// The keys in `range`, whose bounds may be inclusive, exclusive or open.
     #[must_use]
     pub fn range<K: AsRef<[u8]>>(range: impl RangeBounds<K>) -> Bounds {
-        let lower = match range.start_bound() {
-            Bound::Included(key) => Some(key.as_ref().to_vec()),
-            Bound::Excluded(key) => Some(successor(key.as_ref())),
-            Bound::Unbounded => None,
-        };
-        let upper = match range.end_bound() {
-            Bound::Excluded(key) => Some(key.as_ref().to_vec()),
-            Bound::Included(key) => Some(successor(key.as_ref())),
-            Bound::Unbounded => None,
-        };
-        Bounds { lower, upper }
+        Bounds {
+            lower: owned(range.start_bound()),
+            upper: owned(range.end_bound()),
+            prefix: None,
+        }
     }
 
-    /// The keys that start with `prefix`.
+    /// The keys that start with `prefix`. An empty prefix is every key.
     #[must_use]
     pub fn prefix(prefix: impl AsRef<[u8]>) -> Bounds {
         let prefix = prefix.as_ref();
-        let mut end = prefix.to_vec();
-        let upper = loop {
-            match end.pop() {
-                Some(0xff) => {}
-                Some(last) => {
-                    end.push(last + 1);
-                    break Some(end);
-                }
-                None => break None,
-            }
-        };
         Bounds {
-            lower: Some(prefix.to_vec()).filter(|lower| !lower.is_empty()),
-            upper,
+            prefix: (!prefix.is_empty()).then(|| prefix.to_vec()),
+            ..Bounds::default()
         }
+    }
+
+    pub(crate) fn resolve(self, cmp: &Comparator) -> Result<KeyRange> {
+        let Some(prefix) = self.prefix else {
+            return Ok((self.lower, self.upper));
+        };
+        let Some(end) = cmp.prefix_upper(&prefix) else {
+            return err(
+                ErrorKind::InvalidArgument,
+                "the comparator does not bound the keys of a prefix",
+            );
+        };
+        let lower = tighter(cmp, self.lower, Bound::Included(prefix), Ordering::Greater);
+        let upper = tighter(cmp, self.upper, end, Ordering::Less);
+        Ok((lower, upper))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::cmp::Cmp;
 
-    fn bounds(lower: Option<&[u8]>, upper: Option<&[u8]>) -> Bounds {
-        Bounds {
-            lower: lower.map(<[u8]>::to_vec),
-            upper: upper.map(<[u8]>::to_vec),
+    fn resolved(bounds: Bounds) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+        bounds.resolve(&Comparator::Bytewise).unwrap()
+    }
+
+    fn inc(key: &[u8]) -> Bound<Vec<u8>> {
+        Bound::Included(key.to_vec())
+    }
+
+    fn exc(key: &[u8]) -> Bound<Vec<u8>> {
+        Bound::Excluded(key.to_vec())
+    }
+
+    #[test]
+    fn test_a_range_keeps_its_bounds() {
+        assert_eq!(
+            resolved(Bounds::range(b"a".as_slice()..b"c".as_slice())),
+            (inc(b"a"), exc(b"c"))
+        );
+        assert_eq!(
+            resolved(Bounds::range((
+                Bound::Excluded(b"a".to_vec()),
+                Bound::Included(b"c".to_vec())
+            ))),
+            (exc(b"a"), inc(b"c"))
+        );
+        assert_eq!(
+            resolved(Bounds::range(b"a".to_vec()..)),
+            (inc(b"a"), Bound::Unbounded)
+        );
+    }
+
+    #[test]
+    fn test_a_bytewise_prefix_ends_at_its_increment() {
+        assert_eq!(resolved(Bounds::prefix(b"ab")), (inc(b"ab"), exc(b"ac")));
+        assert_eq!(
+            resolved(Bounds::prefix([b'a', 0xff])),
+            (inc(&[b'a', 0xff]), exc(b"b"))
+        );
+        assert_eq!(
+            resolved(Bounds::prefix([0xff, 0xff])),
+            (inc(&[0xff, 0xff]), Bound::Unbounded)
+        );
+        assert_eq!(Bounds::prefix(b""), Bounds::all());
+    }
+
+    #[test]
+    fn test_a_prefix_narrows_a_range() {
+        let bounds = Bounds {
+            lower: exc(b"abc"),
+            upper: inc(b"zz"),
+            prefix: Some(b"ab".to_vec()),
+        };
+        assert_eq!(resolved(bounds), (exc(b"abc"), exc(b"ac")));
+        let bounds = Bounds {
+            lower: inc(b"a"),
+            upper: exc(b"ac"),
+            prefix: Some(b"ab".to_vec()),
+        };
+        assert_eq!(resolved(bounds), (inc(b"ab"), exc(b"ac")));
+    }
+
+    struct Reverse;
+
+    impl Cmp for Reverse {
+        fn cmp(&self, a: &[u8], b: &[u8]) -> Ordering {
+            b.cmp(a)
+        }
+        fn find_shortest_sep(&self, from: &[u8], _: &[u8]) -> Vec<u8> {
+            from.to_vec()
+        }
+        fn find_short_succ(&self, key: &[u8]) -> Vec<u8> {
+            key.to_vec()
+        }
+        fn id(&self) -> &'static str {
+            "reverse"
         }
     }
 
     #[test]
-    fn test_a_half_open_range_maps_to_its_keys() {
-        assert_eq!(
-            Bounds::range(b"a".as_slice()..b"c".as_slice()),
-            bounds(Some(b"a"), Some(b"c"))
-        );
-    }
-
-    #[test]
-    fn test_inclusive_end_and_exclusive_start_take_the_next_key() {
-        assert_eq!(
-            Bounds::range((
-                Bound::Excluded(b"a".to_vec()),
-                Bound::Included(b"c".to_vec())
-            )),
-            bounds(Some(b"a\0"), Some(b"c\0"))
-        );
-    }
-
-    #[test]
-    fn test_open_ends_stay_open() {
-        assert_eq!(Bounds::range(b"a".to_vec()..), bounds(Some(b"a"), None));
-        assert_eq!(Bounds::range(..b"z".to_vec()), bounds(None, Some(b"z")));
-    }
-
-    #[test]
-    fn test_a_prefix_ends_at_its_increment() {
-        assert_eq!(Bounds::prefix(b"ab"), bounds(Some(b"ab"), Some(b"ac")));
-        assert_eq!(
-            Bounds::prefix([b'a', 0xff]),
-            bounds(Some(&[b'a', 0xff]), Some(b"b"))
-        );
-    }
-
-    #[test]
-    fn test_a_prefix_of_ff_bytes_or_nothing_has_no_end() {
-        assert_eq!(
-            Bounds::prefix([0xff, 0xff]),
-            bounds(Some(&[0xff, 0xff]), None)
-        );
-        assert_eq!(Bounds::prefix(b""), Bounds::all());
+    fn test_a_prefix_needs_a_comparator_that_bounds_it() {
+        let cmp = Comparator::new(Reverse);
+        let e = Bounds::prefix(b"a").resolve(&cmp).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidArgument);
+        assert!(Bounds::range(b"a".as_slice()..).resolve(&cmp).is_ok());
     }
 }

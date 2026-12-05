@@ -1,5 +1,3 @@
-//! Port of upstream C++ LevelDB `db/corruption_test.cc` to `Db`.
-
 mod support;
 
 use leveldb_tokio::Property;
@@ -117,7 +115,7 @@ impl Corrupter {
         for i in 0..n {
             let mut batch = WriteBatch::default();
             batch.put(&key(i), &value(i));
-            let sync = WriteOptions { sync: i == n - 1 };
+            let sync = WriteOptions::default().sync(i == n - 1);
             self.store().write_with(batch, sync).await.unwrap();
         }
     }
@@ -185,8 +183,6 @@ impl Corrupter {
         tables
     }
 
-    /// Flips the top bit of `bytes_to_corrupt` bytes at `offset` (negative: from the end) of the
-    /// latest file of the given type.
     fn corrupt(&self, filetype: FileType, offset: i64, bytes_to_corrupt: usize) {
         let id = self
             .mem

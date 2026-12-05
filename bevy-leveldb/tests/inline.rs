@@ -178,10 +178,7 @@ fn test_discarded_tickets_free_their_results() {
         let ticket = db.put(key(i), b"v");
         db.discard(ticket);
     }
-    let options = ReadOptions {
-        wait_for_pending_writes: true,
-        ..ReadOptions::default()
-    };
+    let options = ReadOptions::default().wait_for_pending_writes(true);
     let get = db.get_with(key(1), options);
     assert_eq!(wait(&mut db, &get).unwrap(), Some(b"v".to_vec()));
     let debug = format!("{db:?}");

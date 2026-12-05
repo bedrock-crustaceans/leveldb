@@ -346,10 +346,7 @@ async fn a_request_is_submitted_when_the_method_is_called_not_when_it_is_polled(
     let never_polled = db.put(b"eager", b"1");
     drop(never_polled);
     db.flush().await.unwrap();
-    let wait_for_the_put = ReadOptions {
-        wait_for_pending_writes: true,
-        ..ReadOptions::default()
-    };
+    let wait_for_the_put = ReadOptions::default().wait_for_pending_writes(true);
     let value = db.get_with(b"eager", wait_for_the_put).await.unwrap();
     assert_eq!(value, Some(b"1".to_vec()));
 }

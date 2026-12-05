@@ -11,21 +11,22 @@
 //! in LevelDB.
 //!
 //! ```no_run
-//! use leveldb::engine::{Engine, Input, IoRequest, IoResult, OpId, Output, Request};
+//! use leveldb::engine::{Engine, Input, IoRequest, IoResult, OpId, Output, Request, Time};
 //! use leveldb::{Options, ReadOptions};
 //!
 //! fn execute(request: IoRequest) -> IoResult {
 //!     unimplemented!("carry out {request:?} on your files")
 //! }
 //!
-//! let now = std::time::Instant::now();
+//! let now = Time::ZERO;
 //! let mut engine = Engine::open(Options::default().create_if_missing(true), now).unwrap();
 //! engine.handle(now, Input::Request(OpId(1), Request::get(b"key", None, ReadOptions::default())));
 //! while let Some(output) = engine.poll() {
 //!     match output {
-//!         Output::Io(id, request) => engine.handle(now, Input::Completed(id, execute(request))),
+//!         Output::Io(id, request, _) => engine.handle(now, Input::Completed(id, execute(request))),
 //!         Output::Work(id, job) => engine.handle(now, Input::Work(id, job.run())),
 //!         Output::Abandon(_) => {}
+//!         Output::Continue => engine.handle(now, Input::Continue),
 //!         Output::Ready(result) => result.unwrap(),
 //!         Output::Done(op, answer) => println!("{op:?}: {answer:?}"),
 //!     }
@@ -40,8 +41,17 @@
 //! still be read, and [`Destroy`] deletes one; both are handle/poll machines over the engine's
 //! I/O requests.
 #![warn(missing_docs, missing_debug_implementations)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::unreachable
+    )
+)]
 
-/// Compiles and runs the crate README's examples as doctests.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct CrateReadmeDoctests;

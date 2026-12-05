@@ -1,4 +1,5 @@
 use super::{answer, small_buffer, table_count, write_kv};
+use crate::engine::Time;
 use crate::engine::core::{Engine, Input, OpId, Output, Request};
 use crate::engine::driver::{MemHost, call, open, opts, put};
 use crate::engine::io::IoRequest;
@@ -7,11 +8,10 @@ use crate::options::Options;
 use crate::util::error::ErrorKind;
 use crate::versions::filename::ParsedName;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[test]
-#[ignore = "known bug SEM-5"]
-fn known_bug_sem5_max_file_size_zero_does_not_make_a_table_per_key() {
+fn regression_sem5_max_file_size_zero_does_not_make_a_table_per_key() {
     let mut driver = MemHost::new();
     let mut opt = small_buffer();
     opt.max_file_size = 0;
@@ -44,7 +44,7 @@ fn extreme_options_survive(tweak: Tweak) -> bool {
         let mut driver = MemHost::new();
         let mut opt = small_buffer();
         tweak(&mut opt);
-        let Ok(mut engine) = Engine::open(opt, Instant::now()) else {
+        let Ok(mut engine) = Engine::open(opt, Time::ZERO) else {
             return;
         };
         if !matches!(driver.run(&mut engine).first(), Some(Output::Ready(Ok(())))) {
@@ -52,7 +52,7 @@ fn extreme_options_survive(tweak: Tweak) -> bool {
         }
         for round in 0..400_u64 {
             engine.handle(
-                Instant::now(),
+                Time::ZERO,
                 Input::Request(
                     OpId(round),
                     put(format!("key{:04}", round % 120).as_bytes(), &[b'v'; 50]),
@@ -61,7 +61,7 @@ fn extreme_options_survive(tweak: Tweak) -> bool {
             driver.run(&mut engine);
         }
         engine.handle(
-            Instant::now(),
+            Time::ZERO,
             Input::Request(OpId(9000), Request::compact_range(None, None)),
         );
         driver.run(&mut engine);
@@ -70,9 +70,13 @@ fn extreme_options_survive(tweak: Tweak) -> bool {
 }
 
 #[test]
-#[ignore = "known bug SEM-5"]
-fn known_bug_sem5_extreme_size_options_do_not_panic() {
-    let tweaks: [(&str, Tweak); 3] = [
+fn regression_sem5_extreme_size_options_do_not_panic() {
+    let tweaks: [(&str, Tweak); 6] = [
+        ("block_size=usize::MAX", |o| o.block_size = usize::MAX),
+        ("block_size=1<<40", |o| o.block_size = 1 << 40),
+        ("write_buffer_size=usize::MAX", |o| {
+            o.write_buffer_size = usize::MAX
+        }),
         ("max_file_size=usize::MAX", |o| o.max_file_size = usize::MAX),
         ("max_file_size=usize::MAX/2", |o| {
             o.max_file_size = usize::MAX / 2
@@ -88,8 +92,7 @@ fn known_bug_sem5_extreme_size_options_do_not_panic() {
 }
 
 #[test]
-#[ignore = "known bug ENG-14"]
-fn known_bug_eng14_a_slowed_write_is_released_by_any_input_past_the_deadline() {
+fn regression_eng14_a_slowed_write_is_released_by_any_input_past_the_deadline() {
     let mut driver = MemHost::new();
     let mut opt = small_buffer();
     opt.l0_compaction_trigger = 1;
@@ -111,21 +114,21 @@ fn known_bug_eng14_a_slowed_write_is_released_by_any_input_past_the_deadline() {
     let mut batch = crate::engine::write_batch::WriteBatch::new();
     batch.put(b"slowed", &[b'v'; 100]);
     engine.handle(
-        Instant::now(),
+        Time::ZERO,
         Input::Request(OpId(5_000_000), Request::Write { batch, sync: false }),
     );
     while let Some(output) = engine.poll() {
         match output {
-            Output::Io(id, request) => {
+            Output::Io(id, request, _) => {
                 let result = driver.execute_for_test(request);
-                engine.handle(Instant::now(), Input::Completed(id, result));
+                engine.handle(Time::ZERO, Input::Completed(id, result));
             }
             Output::Work(id, job) => driver.held.push((id, job)),
             _ => {}
         }
     }
     let deadline = engine.deadline().expect("the slowed write sets a deadline");
-    let later = deadline + Duration::from_secs(5);
+    let later = deadline.saturating_add(Duration::from_secs(5));
     engine.handle(
         later,
         Input::Request(OpId(5_000_001), crate::engine::driver::get(b"key00001")),
@@ -134,7 +137,7 @@ fn known_bug_eng14_a_slowed_write_is_released_by_any_input_past_the_deadline() {
     let mut answered = false;
     while let Some(o) = engine.poll() {
         match o {
-            Output::Io(_, IoRequest::Append(ParsedName::Log(_), _)) => appended = true,
+            Output::Io(_, IoRequest::Append(ParsedName::Log(_), _), _) => appended = true,
             Output::Done(OpId(5_000_000), _) => answered = true,
             _ => {}
         }
@@ -151,7 +154,7 @@ fn regression_protocol_misuse_does_not_panic() {
         let mut d = MemHost::new();
         let mut e = open(&mut d, opts());
         e.handle(
-            Instant::now(),
+            Time::ZERO,
             Input::Completed(crate::engine::IoId(424242), Ok(crate::engine::IoDone::Done)),
         );
         d.run(&mut e);
@@ -179,7 +182,7 @@ fn regression_protocol_misuse_does_not_panic() {
             crate::util::error::Error::new(ErrorKind::Io, "x"),
         );
         e.handle(
-            Instant::now(),
+            Time::ZERO,
             Input::Work(
                 crate::engine::WorkId(31337),
                 crate::engine::JobReport::Done(failing),
@@ -193,7 +196,7 @@ fn regression_protocol_misuse_does_not_panic() {
         let mut d = MemHost::new();
         let mut e = open(&mut d, opts());
         call(&mut d, &mut e, 1, Request::Close { flush: false }).unwrap();
-        e.handle(Instant::now(), Input::Request(OpId(2), put(b"a", b"b")));
+        e.handle(Time::ZERO, Input::Request(OpId(2), put(b"a", b"b")));
         let outs = d.run(&mut e);
         assert!(matches!(answer(&outs, 2), Some(Err(_))));
     });

@@ -2,8 +2,6 @@ use super::{BLOCK_SIZE, Dropped, HEADER_SIZE, RecordType};
 use crate::util::crc::{self, unmask_crc};
 use crate::util::error::{Error, ErrorKind};
 
-use integer_encoding::FixedInt;
-
 const COMPACT_THRESHOLD: usize = 64 * 1024;
 
 pub enum Next<'a> {
@@ -109,7 +107,7 @@ impl LogDecoder {
                     }
                     self.last_record_end = self.offset_in_file;
                     self.delivered = true;
-                    return Next::Record(&self.buf[start..start + length]);
+                    return Next::Record(payload(&self.buf, start, length));
                 }
                 Physical::Record(RecordType::Last, start, length) => {
                     if !self.in_fragmented_record {
@@ -117,7 +115,7 @@ impl LogDecoder {
                         continue;
                     }
                     self.record
-                        .extend_from_slice(&self.buf[start..start + length]);
+                        .extend_from_slice(payload(&self.buf, start, length));
                     self.last_record_end = self.offset_in_file;
                     self.delivered = true;
                     return Next::Record(&self.record);
@@ -129,12 +127,12 @@ impl LogDecoder {
                     }
                     self.in_fragmented_record = true;
                     self.record
-                        .extend_from_slice(&self.buf[start..start + length]);
+                        .extend_from_slice(payload(&self.buf, start, length));
                 }
                 Physical::Record(RecordType::Middle, start, length) => {
                     if self.in_fragmented_record {
                         self.record
-                            .extend_from_slice(&self.buf[start..start + length]);
+                            .extend_from_slice(payload(&self.buf, start, length));
                     } else {
                         self.report(length, "missing start of fragmented record(1)");
                     }
@@ -232,10 +230,12 @@ impl LogDecoder {
         if self.available() < HEADER_SIZE {
             return self.short();
         }
-        let header = &self.buf[self.pos..self.pos + HEADER_SIZE];
-        let checksum = u32::decode_fixed(&header[0..4]).unwrap();
-        let length = u16::decode_fixed(&header[4..6]).unwrap() as usize;
-        let typ = header[6];
+        let Some(&[c0, c1, c2, c3, l0, l1, typ]) = self.buf.get(self.pos..self.pos + HEADER_SIZE)
+        else {
+            return self.short();
+        };
+        let checksum = u32::from_le_bytes([c0, c1, c2, c3]);
+        let length = usize::from(u16::from_le_bytes([l0, l1]));
 
         if length > self.block_size - self.blk_off - HEADER_SIZE {
             self.consume_header();
@@ -259,11 +259,7 @@ impl LogDecoder {
         self.offset_in_file += length;
 
         if self.checksums
-            && !check_integrity(
-                typ,
-                &self.buf[payload_start..payload_start + length],
-                checksum,
-            )
+            && !check_integrity(typ, payload(&self.buf, payload_start, length), checksum)
         {
             self.start_resync(ResyncReason::Checksum { record_len: length });
             return self.next_physical();
@@ -283,6 +279,10 @@ impl LogDecoder {
         self.blk_off += HEADER_SIZE;
         self.offset_in_file += HEADER_SIZE;
     }
+}
+
+fn payload(buf: &[u8], start: usize, length: usize) -> &[u8] {
+    buf.get(start..start + length).unwrap_or_default()
 }
 
 fn check_integrity(typ: u8, data: &[u8], expected: u32) -> bool {

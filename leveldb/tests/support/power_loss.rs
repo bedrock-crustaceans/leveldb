@@ -1,10 +1,9 @@
-use super::{Host, Mem, Order};
+use super::{Host, Mem, Order, clock};
 use leveldb::engine::{
     Engine, FileId, Input, IoRequest, IoResult, OpId, Output, Request, Response,
 };
 use leveldb::{Options, WriteBatch};
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
 
 pub struct Disk {
     pub mem: Mem,
@@ -51,11 +50,28 @@ impl Disk {
             }
             IoRequest::Rename { from, to } => {
                 let (from, to) = (*from, *to);
+                if self.dir_model {
+                    for f in [from, to] {
+                        if self.durable.contains(&f) && !self.ghost.contains_key(&f) {
+                            let synced = self.synced.get(&f).copied().unwrap_or(0);
+                            let data = self.mem.files().get(&f).cloned().unwrap_or_default();
+                            self.ghost
+                                .insert(f, data[..synced.min(data.len())].to_vec());
+                        }
+                    }
+                }
                 let r = self.mem.execute(request);
                 let s = self.synced.remove(&from).unwrap_or(0);
                 self.synced.insert(to, s);
-                self.dir_sync();
+                if !self.dir_model {
+                    self.durable.remove(&from);
+                    self.durable.insert(to);
+                }
                 r
+            }
+            IoRequest::SyncDir => {
+                self.dir_sync();
+                self.mem.execute(request)
             }
             IoRequest::Remove(f) | IoRequest::Archive(f) => {
                 let f = *f;
@@ -104,7 +120,7 @@ impl Run {
     pub fn new(dir_model: bool) -> Run {
         let opt = Options::default().create_if_missing(true);
         let mut r = Run {
-            engine: Engine::open(opt, Instant::now()).unwrap(),
+            engine: Engine::open(opt, clock()).unwrap(),
             disk: Disk::new(dir_model),
             held: Vec::new(),
             hold_work: false,
@@ -119,24 +135,22 @@ impl Run {
             let Some(out) = self.engine.poll() else {
                 match self.engine.deadline() {
                     Some(at) => {
-                        self.engine.handle(at.max(Instant::now()), Input::Tick);
+                        self.engine.handle(at.max(clock()), Input::Tick);
                         continue;
                     }
                     None => return,
                 }
             };
             match out {
-                Output::Io(id, req) => {
+                Output::Io(id, req, _) => {
                     let res = self.disk.execute(req);
-                    self.engine
-                        .handle(Instant::now(), Input::Completed(id, res));
+                    self.engine.handle(clock(), Input::Completed(id, res));
                 }
                 Output::Work(id, job) => {
                     if self.hold_work {
                         self.held.push((id, job));
                     } else {
-                        self.engine
-                            .handle(Instant::now(), Input::Work(id, job.run()));
+                        self.engine.handle(clock(), Input::Work(id, job.run()));
                     }
                 }
                 Output::Done(op, r) => {
@@ -144,13 +158,14 @@ impl Run {
                 }
                 Output::Ready(r) => r.unwrap(),
                 Output::Abandon(_) => {}
+                Output::Continue => self.engine.handle(clock(), Input::Continue),
             }
         }
     }
     pub fn call(&mut self, req: Request) -> Option<leveldb::Result<Response>> {
         let op = OpId(self.next);
         self.next += 1;
-        self.engine.handle(Instant::now(), Input::Request(op, req));
+        self.engine.handle(clock(), Input::Request(op, req));
         self.pump();
         self.answers.remove(&op)
     }

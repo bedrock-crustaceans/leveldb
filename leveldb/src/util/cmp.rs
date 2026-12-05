@@ -2,6 +2,7 @@ use crate::util::key_types::{self, InternalKey, LookupKey, UserKey};
 use crate::util::types;
 
 use std::cmp::Ordering;
+use std::ops::Bound;
 use std::sync::Arc;
 
 /// A shared, thread-safe comparator.
@@ -22,6 +23,14 @@ pub trait Cmp: Send + Sync {
     /// A unique identifier for a comparator. A comparator wrapper (like `MemtableKeyCmp`) may
     /// return the id of its inner comparator.
     fn id(&self) -> &'static str;
+
+    /// Where the keys that start with `prefix` end, if this order keeps them together right
+    /// after `prefix` itself: the bound every such key is below. `None`, the default, means the
+    /// order does not, and an iterator over a prefix fails with `InvalidArgument`.
+    fn prefix_upper(&self, prefix: &[u8]) -> Option<Bound<Vec<u8>>> {
+        let _ = prefix;
+        None
+    }
 }
 
 /// The default byte-wise comparator.
@@ -38,41 +47,34 @@ impl Cmp for DefaultCmp {
         "leveldb.BytewiseComparator"
     }
 
+    fn prefix_upper(&self, prefix: &[u8]) -> Option<Bound<Vec<u8>>> {
+        let mut end = prefix.to_vec();
+        while let Some(last) = end.pop() {
+            if last != 0xff {
+                end.push(last + 1);
+                return Some(Bound::Excluded(end));
+            }
+        }
+        Some(Bound::Unbounded)
+    }
+
     #[inline]
     fn find_shortest_sep(&self, a: &[u8], b: &[u8]) -> Vec<u8> {
         if a == b {
             return a.to_vec();
         }
 
-        let min = if a.len() < b.len() { a.len() } else { b.len() };
-        let mut diff_at = 0;
+        let diff_at = a.iter().zip(b).take_while(|(x, y)| x == y).count();
 
-        while diff_at < min && a[diff_at] == b[diff_at] {
-            diff_at += 1;
-        }
-
-        // Try to find a short separator by looking ONLY at the first byte where a and b differ
-        // (diff_at). Only the prefix up to diff_at is known to be shared between a and b, so
-        // checking further positions can synthesize a "sep" that is not actually between a and b
-        // (e.g. a="foo", b="bar": the first mismatch is at index 0, but continuing to index 2
-        // would build the invalid separator "fop", which is greater than "bar"). Inspect only
-        // diff_at, never loop further.
-        if diff_at < min {
-            let diff = a[diff_at];
-            if diff < 0xff && diff + 1 < b[diff_at] {
-                let mut sep = Vec::from(&a[..=diff_at]);
-                sep[diff_at] += 1;
-                assert_eq!(self.cmp(&sep, b), Ordering::Less);
-                return sep;
+        if let (Some(&diff), Some(&next), Some(prefix)) =
+            (a.get(diff_at), b.get(diff_at), a.get(..=diff_at))
+            && diff < 0xff
+            && diff + 1 < next
+        {
+            let mut sep = prefix.to_vec();
+            if let Some(last) = sep.last_mut() {
+                *last += 1;
             }
-        }
-
-        let mut sep = a.to_vec();
-        let Some(i) = sep.iter().rposition(|&byte| byte < 0xff) else {
-            return sep;
-        };
-        sep[i] += 1;
-        if self.cmp(&sep, b) == Ordering::Less {
             return sep;
         }
         a.to_vec()
@@ -80,22 +82,17 @@ impl Cmp for DefaultCmp {
 
     #[inline]
     fn find_short_succ(&self, a: &[u8]) -> Vec<u8> {
-        let mut result = a.to_vec();
-        for i in 0..a.len() {
-            if a[i] != 0xff {
-                result[i] += 1;
-                result.resize(i + 1, 0);
-                return result;
-            }
+        let Some(i) = a.iter().position(|&byte| byte != 0xff) else {
+            return a.to_vec();
+        };
+        let mut result = a.get(..=i).unwrap_or(a).to_vec();
+        if let Some(last) = result.last_mut() {
+            *last += 1;
         }
-        // `a` is a run of 0xff bytes (or empty): it can't be shortened, so leave it unchanged
-        // rather than growing it.
         result
     }
 }
 
-/// The comparator the engine holds: the user's order, or the internal key order built on it. The default bytewise order is its own variant, so the hot
-/// paths compare with an inlined `<[u8]>::cmp` and only a custom comparator pays a virtual call.
 #[derive(Clone)]
 pub(crate) enum Comparator {
     Bytewise,
@@ -150,6 +147,14 @@ impl Comparator {
             Comparator::Internal(cmp) => cmp.id(),
         }
     }
+
+    pub(crate) fn prefix_upper(&self, prefix: &[u8]) -> Option<Bound<Vec<u8>>> {
+        match self {
+            Comparator::Bytewise => DefaultCmp.prefix_upper(prefix),
+            Comparator::Custom(cmp) => cmp.prefix_upper(prefix),
+            Comparator::Internal(_) => None,
+        }
+    }
 }
 
 impl Cmp for Comparator {
@@ -168,6 +173,10 @@ impl Cmp for Comparator {
     fn id(&self) -> &'static str {
         Comparator::id(self)
     }
+
+    fn prefix_upper(&self, prefix: &[u8]) -> Option<Bound<Vec<u8>>> {
+        Comparator::prefix_upper(self, prefix)
+    }
 }
 
 /// Orders internal keys: by user key (using the wrapped user comparator), then by descending
@@ -180,7 +189,6 @@ impl Cmp for InternalKeyCmp {
         self.compare(InternalKey::from_bytes(a), InternalKey::from_bytes(b))
     }
 
-    /// Not the name recorded in the MANIFEST: that is the user comparator's id (`self.0.id()`).
     fn id(&self) -> &'static str {
         "leveldb.InternalKeyComparator"
     }
@@ -190,9 +198,6 @@ impl Cmp for InternalKeyCmp {
         let limit_ukey = InternalKey::from_bytes(b).user_key().as_bytes();
         let sep: Vec<u8> = self.0.find_shortest_sep(start_ukey, limit_ukey);
 
-        // Like LevelDB, only a strictly shorter user key replaces `a`; any other result (an
-        // equal-length or widened key) is discarded. It is tagged with the maximum sequence
-        // number so that it sorts before every entry of its user key.
         if sep.len() < start_ukey.len() && self.0.cmp(start_ukey, &sep) == Ordering::Less {
             return LookupKey::new(&sep, types::SequenceNumber::MAX)
                 .internal_key()
@@ -203,11 +208,6 @@ impl Cmp for InternalKeyCmp {
     }
 
     fn find_short_succ(&self, a: &[u8]) -> Vec<u8> {
-        // Only replace the key when the successor is both shorter AND still compares greater than
-        // the original user key -- in that case retag it with the max sequence number (matching
-        // find_shortest_sep's analogous guard above). Otherwise (e.g. the all-0xff case, where the
-        // key can't be shortened and comes back unchanged), leave the original internal key
-        // completely unchanged.
         let key = InternalKey::from_bytes(a).user_key().as_bytes();
         let succ: Vec<u8> = self.0.find_short_succ(key);
         if succ.len() < key.len() && self.0.cmp(key, &succ) == Ordering::Less {
@@ -233,287 +233,4 @@ impl InternalKeyCmp {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::util::types::SequenceNumber;
-    use key_types::LookupKey;
-
-    #[test]
-    fn test_cmp_defaultcmp_shortest_sep() {
-        assert_eq!(
-            DefaultCmp.find_shortest_sep("abcd".as_bytes(), "abcf".as_bytes()),
-            "abce".as_bytes()
-        );
-        assert_eq!(
-            DefaultCmp.find_shortest_sep("abc".as_bytes(), "acd".as_bytes()),
-            "abd".as_bytes()
-        );
-        assert_eq!(
-            DefaultCmp.find_shortest_sep("abcdefghi".as_bytes(), "abcffghi".as_bytes()),
-            "abce".as_bytes()
-        );
-        assert_eq!(
-            DefaultCmp.find_shortest_sep("a".as_bytes(), "a".as_bytes()),
-            "a".as_bytes()
-        );
-        assert_eq!(
-            DefaultCmp.find_shortest_sep("a".as_bytes(), "b".as_bytes()),
-            "a".as_bytes()
-        );
-        assert_eq!(
-            DefaultCmp.find_shortest_sep("abc".as_bytes(), "zzz".as_bytes()),
-            "b".as_bytes()
-        );
-        assert_eq!(
-            DefaultCmp.find_shortest_sep("yyy".as_bytes(), "z".as_bytes()),
-            "yyz".as_bytes()
-        );
-        assert_eq!(
-            DefaultCmp.find_shortest_sep("".as_bytes(), "".as_bytes()),
-            "".as_bytes()
-        );
-        // Empty `a` with non-empty `b` must not underflow; nothing shorter than the empty key
-        // exists, so `a` is returned unchanged.
-        assert_eq!(
-            DefaultCmp.find_shortest_sep("".as_bytes(), "abc".as_bytes()),
-            "".as_bytes()
-        );
-    }
-
-    #[test]
-    fn test_cmp_defaultcmp_shortest_sep_returns_a_without_a_shorter_separator() {
-        let cases: [(&[u8], &[u8]); 4] = [
-            (b"abc", &[b'a', b'b', b'c', 0]),
-            (b"abc", b"abd"),
-            (&[0xff, 0xff], &[0xff, 0xff, 1]),
-            (b"a", b"b"),
-        ];
-        for (a, b) in cases {
-            assert_eq!(DefaultCmp.find_shortest_sep(a, b), a);
-        }
-    }
-
-    #[test]
-    fn test_cmp_defaultcmp_shortest_sep_property() {
-        let mut state = 0x2545_f491_u32;
-        let mut next = move |bound: usize| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as usize % bound
-        };
-        let alphabet = [0u8, 1, 0x7f, 0xfe, 0xff];
-        for _ in 0..20_000 {
-            let mut random_key = || -> Vec<u8> {
-                let len = next(6);
-                (0..len).map(|_| alphabet[next(alphabet.len())]).collect()
-            };
-            let mut a = random_key();
-            let mut b = random_key();
-            if a > b {
-                std::mem::swap(&mut a, &mut b);
-            }
-            let sep = DefaultCmp.find_shortest_sep(&a, &b);
-            assert!(sep >= a, "sep {sep:?} below a {a:?}");
-            assert!(sep.len() <= a.len(), "sep {sep:?} longer than a {a:?}");
-            assert!(sep < b || sep == a, "sep {sep:?} not below b {b:?}");
-        }
-    }
-
-    #[test]
-    fn test_cmp_defaultcmp_short_succ() {
-        assert_eq!(
-            DefaultCmp.find_short_succ("abcd".as_bytes()),
-            "b".as_bytes()
-        );
-        assert_eq!(
-            DefaultCmp.find_short_succ("zzzz".as_bytes()),
-            "{".as_bytes()
-        );
-        // A key that can't be shortened (empty, or a run of 0xff bytes) is left unchanged,
-        // matching the upstream comparator.
-        assert_eq!(DefaultCmp.find_short_succ(&[]), &[] as &[u8]);
-        assert_eq!(
-            DefaultCmp.find_short_succ(&[0xff, 0xff, 0xff]),
-            &[0xff, 0xff, 0xff]
-        );
-    }
-
-    #[test]
-    fn test_cmp_internalkeycmp_shortest_sep() {
-        let cmp = InternalKeyCmp(Comparator::Bytewise);
-        let ikey = |k: &str, seq| {
-            LookupKey::new(k.as_bytes(), SequenceNumber::of(seq))
-                .internal_key()
-                .as_bytes()
-                .to_vec()
-        };
-
-        // A strictly shorter user key replaces the start key and sorts before every entry for
-        // that user key.
-        assert_eq!(
-            cmp.find_shortest_sep(&ikey("abc", 1), &ikey("zzz", 2)),
-            ikey("b", types::SequenceNumber::MAX.get())
-        );
-
-        // Otherwise the start key is kept unchanged, sequence number included.
-        for (a, b) in [
-            ("abcd", "abcf"),
-            ("abcd", "abce"),
-            ("abc", "acd"),
-            ("abc", "abe"),
-            ("b", "f"),
-            ("", ""),
-            ("abc", "abc"),
-        ] {
-            assert_eq!(cmp.find_shortest_sep(&ikey(a, 5), &ikey(b, 2)), ikey(a, 5));
-        }
-    }
-
-    #[test]
-    fn test_cmp_internalkeycmp_id() {
-        assert_eq!(
-            InternalKeyCmp(Comparator::Bytewise).id(),
-            "leveldb.InternalKeyComparator"
-        );
-    }
-
-    #[test]
-    fn test_cmp_internalkeycmp() {
-        let cmp = InternalKeyCmp(Comparator::Bytewise);
-        // abc@2 < abc@1 < abd@3: the newer entry of a user key sorts first.
-        let newer_abc = LookupKey::new("abc".as_bytes(), SequenceNumber::of(2))
-            .internal_key()
-            .as_bytes()
-            .to_vec();
-        let older_abc = LookupKey::new("abc".as_bytes(), SequenceNumber::of(1))
-            .internal_key()
-            .as_bytes()
-            .to_vec();
-        let abd = LookupKey::new("abd".as_bytes(), SequenceNumber::of(3))
-            .internal_key()
-            .as_bytes()
-            .to_vec();
-        let xyy = UserKey::from_bytes(b"xyy");
-        let xyz = UserKey::from_bytes(b"xyz");
-
-        assert_eq!(Ordering::Less, cmp.cmp(&newer_abc, &older_abc));
-        assert_eq!(Ordering::Equal, cmp.cmp(&newer_abc, &newer_abc));
-        assert_eq!(Ordering::Greater, cmp.cmp(&older_abc, &newer_abc));
-        assert_eq!(Ordering::Less, cmp.cmp(&newer_abc, &abd));
-        assert_eq!(Ordering::Less, cmp.user_compare(xyy, xyz));
-        assert_eq!(Ordering::Greater, cmp.user_compare(xyz, xyy));
-    }
-
-    #[test]
-    fn test_cpp_port_internal_key_short_separator() {
-        use crate::util::key_types::ValueType;
-
-        fn ikey(key: &str, seq: u64, vt: ValueType) -> Vec<u8> {
-            LookupKey::new_full(key.as_bytes(), SequenceNumber::of(seq), vt)
-                .internal_key()
-                .as_bytes()
-                .to_vec()
-        }
-
-        let cmp = InternalKeyCmp(Comparator::Bytewise);
-
-        // When user keys are the same, the separator is the first key unchanged,
-        // regardless of how the sequence numbers/types compare.
-        assert_eq!(
-            ikey("foo", 100, ValueType::TypeValue),
-            cmp.find_shortest_sep(
-                &ikey("foo", 100, ValueType::TypeValue),
-                &ikey("foo", 99, ValueType::TypeValue)
-            )
-        );
-        assert_eq!(
-            ikey("foo", 100, ValueType::TypeValue),
-            cmp.find_shortest_sep(
-                &ikey("foo", 100, ValueType::TypeValue),
-                &ikey("foo", 101, ValueType::TypeValue)
-            )
-        );
-        assert_eq!(
-            ikey("foo", 100, ValueType::TypeValue),
-            cmp.find_shortest_sep(
-                &ikey("foo", 100, ValueType::TypeValue),
-                &ikey("foo", 100, ValueType::TypeValue)
-            )
-        );
-        assert_eq!(
-            ikey("foo", 100, ValueType::TypeValue),
-            cmp.find_shortest_sep(
-                &ikey("foo", 100, ValueType::TypeValue),
-                &ikey("foo", 100, ValueType::TypeDeletion)
-            )
-        );
-
-        // When user keys are misordered (start > limit), the separator is the
-        // first key unchanged.
-        assert_eq!(
-            ikey("foo", 100, ValueType::TypeValue),
-            cmp.find_shortest_sep(
-                &ikey("foo", 100, ValueType::TypeValue),
-                &ikey("bar", 99, ValueType::TypeValue)
-            )
-        );
-
-        // When user keys differ but are correctly ordered.
-        assert_eq!(
-            ikey("g", types::SequenceNumber::MAX.get(), ValueType::TypeValue),
-            cmp.find_shortest_sep(
-                &ikey("foo", 100, ValueType::TypeValue),
-                &ikey("hello", 200, ValueType::TypeValue)
-            )
-        );
-
-        // When the start user key is a prefix of the limit user key.
-        assert_eq!(
-            ikey("foo", 100, ValueType::TypeValue),
-            cmp.find_shortest_sep(
-                &ikey("foo", 100, ValueType::TypeValue),
-                &ikey("foobar", 200, ValueType::TypeValue)
-            )
-        );
-
-        // When the limit user key is a prefix of the start user key.
-        assert_eq!(
-            ikey("foobar", 100, ValueType::TypeValue),
-            cmp.find_shortest_sep(
-                &ikey("foobar", 100, ValueType::TypeValue),
-                &ikey("foo", 200, ValueType::TypeValue)
-            )
-        );
-    }
-
-    #[test]
-    fn test_cpp_port_internal_key_shortest_successor() {
-        use crate::util::key_types::ValueType;
-
-        fn ikey(key: &str, seq: u64, vt: ValueType) -> Vec<u8> {
-            LookupKey::new_full(key.as_bytes(), SequenceNumber::of(seq), vt)
-                .internal_key()
-                .as_bytes()
-                .to_vec()
-        }
-
-        let cmp = InternalKeyCmp(Comparator::Bytewise);
-
-        assert_eq!(
-            ikey("g", types::SequenceNumber::MAX.get(), ValueType::TypeValue),
-            cmp.find_short_succ(&ikey("foo", 100, ValueType::TypeValue))
-        );
-        // Raw 0xff bytes (not valid UTF-8), so built directly instead of via the
-        // `&str`-based `ikey` helper.
-        let ff_ff = LookupKey::new_full(
-            &[0xffu8, 0xff],
-            SequenceNumber::of(100),
-            ValueType::TypeValue,
-        )
-        .internal_key()
-        .as_bytes()
-        .to_vec();
-        assert_eq!(ff_ff, cmp.find_short_succ(&ff_ff));
-    }
-}
+mod tests;

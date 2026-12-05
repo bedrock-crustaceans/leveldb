@@ -1,6 +1,3 @@
-//! Port of the get/put, snapshot, iterator and recovery cases of upstream C++ LevelDB
-//! `db/db_test.cc` to `Db`. The fixture lives in `support/store_db.rs`.
-
 mod support;
 
 use leveldb_tokio::files::MemFiles;
@@ -339,8 +336,6 @@ async fn iter_multi() {
     assert_eq!(iter.status(), "(invalid)");
 }
 
-/// A seek target that sorts between a data block's last key and the block's index separator
-/// must land on the first key of the next block.
 #[tokio::test]
 async fn iter_seek_between_blocks() {
     let h = Harness::with_opts(|o| o.block_size(1)).await;
@@ -354,8 +349,6 @@ async fn iter_seek_between_blocks() {
     assert_eq!(iter.status(), "zzz->v3");
 }
 
-/// A block size smaller than an empty block's size estimate once made the table builder write an
-/// empty first data block, whose empty index key made the table unreadable from either end.
 #[tokio::test]
 async fn iter_with_tiny_block_size() {
     let h = Harness::with_opts(|o| o.block_size(1)).await;
@@ -380,7 +373,6 @@ async fn iter_with_tiny_block_size() {
     assert_eq!(iter.status(), "b->vb");
 }
 
-/// Block sizes around an empty block's size estimate (8 bytes) must not lose keys on flush.
 #[tokio::test]
 async fn read_after_flush_with_tiny_block_sizes() {
     const N: usize = 10;
@@ -476,8 +468,6 @@ async fn iter_multi_with_delete() {
     assert_eq!(iter.status(), "a->va");
 }
 
-/// With keys a,b,c in a table and a tombstone for b in the memtable, `prev` after a forward seek
-/// must skip the deleted entry rather than lose a child iterator.
 #[tokio::test]
 async fn iter_multi_with_delete_and_compaction() {
     let h = Harness::new().await;

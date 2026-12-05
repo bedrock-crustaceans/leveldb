@@ -21,7 +21,7 @@ impl BlockHandle {
     /// together with how many bytes were read from the slice.
     pub fn decode(from: &[u8]) -> Option<(BlockHandle, usize)> {
         let (off, offsize) = u64::decode_var(from)?;
-        let (sz, szsize) = u64::decode_var(&from[offsize..])?;
+        let (sz, szsize) = u64::decode_var(from.get(offsize..)?)?;
 
         Some((
             BlockHandle {
@@ -44,10 +44,12 @@ impl BlockHandle {
         self.size
     }
 
-    /// Encodes the handle into the start of `dst` and returns how many bytes were written.
-    pub fn encode_to(&self, dst: &mut [u8; Self::MAX_ENCODED_LEN]) -> usize {
+    /// Encodes the handle into the start of `dst` and returns the bytes that were written.
+    pub fn encode_to<'a>(&self, dst: &'a mut [u8; Self::MAX_ENCODED_LEN]) -> &'a [u8] {
         let off = self.offset.encode_var(dst);
-        off + self.size.encode_var(&mut dst[off..])
+        let (_, rest) = dst.split_at_mut(off);
+        let size = self.size.encode_var(rest);
+        dst.get(..off + size).unwrap_or_default()
     }
 }
 
@@ -59,7 +61,7 @@ mod tests {
     fn test_blockhandle() {
         let bh = BlockHandle::new(890, 777);
         let mut dst = [0_u8; BlockHandle::MAX_ENCODED_LEN];
-        let enc_sz = bh.encode_to(&mut dst);
+        let enc_sz = bh.encode_to(&mut dst).len();
 
         let (bh2, dec_sz) = BlockHandle::decode(&dst).unwrap();
 
@@ -72,7 +74,7 @@ mod tests {
     fn test_blockhandle_max_values() {
         let bh = BlockHandle::new(u64::MAX, u64::MAX);
         let mut dst = [0_u8; BlockHandle::MAX_ENCODED_LEN];
-        assert_eq!(bh.encode_to(&mut dst), BlockHandle::MAX_ENCODED_LEN);
+        assert_eq!(bh.encode_to(&mut dst).len(), BlockHandle::MAX_ENCODED_LEN);
 
         let (bh2, dec_sz) = BlockHandle::decode(&dst).unwrap();
         assert_eq!(dec_sz, BlockHandle::MAX_ENCODED_LEN);

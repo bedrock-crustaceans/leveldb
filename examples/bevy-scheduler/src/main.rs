@@ -3,6 +3,11 @@
 //! The database owns no thread: file operations, flushes and compactions all run inline on the
 //! thread that calls the two driver calls below. Each call takes a time budget and returns a
 //! `Drive` that the scheduler turns into a wake decision for its task.
+//!
+//! The budgets are soft: the clock is read between items, and one item, such as an fsync or a
+//! table write, can take milliseconds on its own. The example prints how often each task overran
+//! twice its budget. Move the database into a thread or task of your own, or lend its jobs with
+//! `LevelDb::lend_job`, when the frame thread must never wait on the disk.
 
 use bevy_leveldb::{Drive, LevelDb, Options, Ticket};
 use std::time::{Duration, Instant};
@@ -11,6 +16,7 @@ const FRAME: Duration = Duration::from_millis(5);
 const FRAMES: usize = 200;
 const REQUEST_BUDGET: Duration = Duration::from_micros(500);
 const JOB_BUDGET: Duration = Duration::from_millis(1);
+const WRITES_PER_FRAME: usize = 1000;
 
 #[derive(Clone, Copy)]
 enum Wake {
@@ -47,6 +53,27 @@ impl Wake {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Task {
+    Requests,
+    Jobs,
+}
+
+impl Task {
+    fn budget(self) -> Duration {
+        match self {
+            Task::Requests => REQUEST_BUDGET,
+            Task::Jobs => JOB_BUDGET,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Turns {
+    slowest: Duration,
+    over: usize,
+}
+
 struct Tasks {
     requests: Wake,
     jobs: Wake,
@@ -58,15 +85,15 @@ impl Tasks {
         self.jobs = Wake::Now;
     }
 
-    fn run_due(&mut self, db: &mut LevelDb, now: Instant) -> bool {
+    fn run_due(&mut self, db: &mut LevelDb, now: Instant) -> Option<Task> {
         if self.requests.due(now) {
             self.requests = db.drive_requests(Instant::now() + REQUEST_BUDGET).into();
-            true
+            Some(Task::Requests)
         } else if self.jobs.due(now) {
             self.jobs = db.drive_jobs(Instant::now() + JOB_BUDGET).into();
-            true
+            Some(Task::Jobs)
         } else {
-            false
+            None
         }
     }
 
@@ -87,7 +114,8 @@ fn main() {
     std::fs::remove_dir_all(&dir).ok();
     let options = Options::default()
         .create_if_missing(true)
-        .write_buffer_size(256 << 10);
+        .write_buffer_size(256 << 10)
+        .max_queued_write_bytes(1 << 20);
     let mut db = LevelDb::open(&dir, options).unwrap();
     let mut tasks = Tasks {
         requests: Wake::Now,
@@ -96,12 +124,12 @@ fn main() {
     let mut pending: Vec<Ticket<()>> = Vec::new();
     let mut next_key = 0;
     let mut refused = 0;
-    let mut slowest = Duration::ZERO;
+    let mut turns = [Turns::default(), Turns::default()];
 
     for _ in 0..FRAMES {
         let frame_end = Instant::now() + FRAME;
 
-        for _ in 0..100 {
+        for _ in 0..WRITES_PER_FRAME {
             if db.can_write() {
                 pending.push(db.put(key(next_key), vec![7_u8; 400]));
                 next_key += 1;
@@ -117,8 +145,11 @@ fn main() {
                 break;
             }
             let started = Instant::now();
-            if tasks.run_due(&mut db, now) {
-                slowest = slowest.max(started.elapsed());
+            if let Some(task) = tasks.run_due(&mut db, now) {
+                let took = started.elapsed();
+                let turn = &mut turns[task as usize];
+                turn.slowest = turn.slowest.max(took);
+                turn.over += usize::from(took > task.budget() * 2);
                 continue;
             }
             match tasks.next_wake(now) {
@@ -140,7 +171,12 @@ fn main() {
 
     println!("wrote {next_key} blocks, {refused} refused while the database was behind");
     println!("{} writes still pending", pending.len());
-    println!("slowest scheduler turn: {slowest:?}");
+    for (name, turn) in ["requests", "jobs"].iter().zip(&turns) {
+        println!(
+            "{name}: slowest turn {:?}, {} turns over twice the budget",
+            turn.slowest, turn.over
+        );
+    }
     println!("level 0 files: {:?}", level_zero(&mut db));
 
     let close = db.close();

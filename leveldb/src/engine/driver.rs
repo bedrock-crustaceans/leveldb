@@ -1,3 +1,4 @@
+use crate::engine::Time;
 use crate::engine::core::{Engine, Input, OpId, Output, Request, Response};
 use crate::engine::io::{FileId, IoDone, IoId, IoRequest, IoResult};
 use crate::engine::work::{Job, JobKind, JobReport, JobStep, WorkId};
@@ -5,6 +6,7 @@ use crate::engine::write_batch::WriteBatch;
 use crate::options::{self, Options};
 use crate::util::error::Result;
 use crate::util::error::{Error, ErrorKind, err};
+use bytes::Bytes;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -12,6 +14,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub struct MemHost {
     pub files: HashMap<FileId, Vec<u8>>,
     pub locked: bool,
+    pub dir_syncs: usize,
+    pub fail_dir_syncs: bool,
+    pub continues: usize,
     pub fail_appends_to: Option<FileId>,
     pub fail_appends_matching: Option<fn(&FileId) -> bool>,
     pub vanish_on_read_all: Option<FileId>,
@@ -44,6 +49,9 @@ impl MemHost {
         MemHost {
             files: HashMap::new(),
             locked: false,
+            dir_syncs: 0,
+            fail_dir_syncs: false,
+            continues: 0,
             fail_appends_to: None,
             fail_appends_matching: None,
             vanish_on_read_all: None,
@@ -80,7 +88,7 @@ impl MemHost {
                 JobStep::More => {}
                 JobStep::Wait => {
                     let report = JobReport::Wait(job);
-                    engine.handle(std::time::Instant::now(), Input::Work(id, report));
+                    engine.handle(Time::ZERO, Input::Work(id, report));
                     return;
                 }
                 step => {
@@ -89,7 +97,7 @@ impl MemHost {
                     }
                     let done = matches!(step, JobStep::Done(_));
                     if let Some(report) = step.into_report() {
-                        engine.handle(std::time::Instant::now(), Input::Work(id, report));
+                        engine.handle(Time::ZERO, Input::Work(id, report));
                     }
                     if done {
                         return;
@@ -138,7 +146,7 @@ impl MemHost {
             .unwrap_or(usize::MAX)
             .min(data.len());
         let end = start.saturating_add(len).min(data.len());
-        Ok(IoDone::Data(data[start..end].to_vec()))
+        Ok(IoDone::Data(Bytes::copy_from_slice(&data[start..end])))
     }
 
     fn execute(&mut self, request: IoRequest) -> IoResult {
@@ -172,7 +180,7 @@ impl MemHost {
                     return err(ErrorKind::NotFound, &format!("{file:?} does not exist"));
                 }
                 match self.files.get(&file) {
-                    Some(data) => Ok(IoDone::Data(data.clone())),
+                    Some(data) => Ok(IoDone::Data(Bytes::copy_from_slice(data))),
                     None => err(ErrorKind::NotFound, &format!("{file:?} does not exist")),
                 }
             }
@@ -233,6 +241,13 @@ impl MemHost {
                 assert!(!self.open.contains(&file), "{file:?} is removed while open");
                 self.remove_file(file)
             }
+            IoRequest::SyncDir => {
+                self.dir_syncs += 1;
+                if self.fail_dir_syncs {
+                    return err(ErrorKind::Io, "the directory sync failed");
+                }
+                Ok(IoDone::Done)
+            }
         }
     }
 
@@ -249,14 +264,14 @@ impl MemHost {
             let Some(output) = engine.poll() else {
                 match engine.deadline().filter(|_| self.ticks) {
                     Some(at) => {
-                        engine.handle(at.max(std::time::Instant::now()), Input::Tick);
+                        engine.handle(at, Input::Tick);
                         continue;
                     }
                     None => break,
                 }
             };
             match output {
-                Output::Io(id, request) => {
+                Output::Io(id, request, _) => {
                     self.note_emitted(id, &request);
                     for (_, outstanding) in &self.deferred {
                         assert!(
@@ -268,8 +283,12 @@ impl MemHost {
                         self.deferred.push_back((id, request));
                     } else {
                         let result = self.execute(request);
-                        engine.handle(std::time::Instant::now(), Input::Completed(id, result));
+                        engine.handle(Time::ZERO, Input::Completed(id, result));
                     }
+                }
+                Output::Continue => {
+                    self.continues += 1;
+                    engine.handle(Time::ZERO, Input::Continue);
                 }
                 Output::Abandon(id) => {
                     self.held.retain(|(held, _)| *held != id);
@@ -296,7 +315,7 @@ impl MemHost {
     pub fn complete_deferred(&mut self, engine: &mut Engine, index: usize) -> Vec<Output> {
         let (id, request) = self.deferred.remove(index).expect("an I/O is deferred");
         let result = self.execute(request);
-        engine.handle(std::time::Instant::now(), Input::Completed(id, result));
+        engine.handle(Time::ZERO, Input::Completed(id, result));
         self.run(engine)
     }
 
@@ -327,7 +346,7 @@ pub fn opts() -> Options {
 }
 
 pub fn open(driver: &mut MemHost, opt: Options) -> Engine {
-    let mut engine = Engine::open(opt, std::time::Instant::now()).unwrap();
+    let mut engine = Engine::open(opt, Time::ZERO).unwrap();
     let outputs = driver.run(&mut engine);
     assert!(
         matches!(outputs.first(), Some(Output::Ready(Ok(())))),
@@ -342,7 +361,7 @@ pub fn call(
     id: u64,
     request: Request,
 ) -> Result<Response> {
-    engine.handle(std::time::Instant::now(), Input::Request(OpId(id), request));
+    engine.handle(Time::ZERO, Input::Request(OpId(id), request));
     let outputs = driver.run(engine);
     outputs
         .into_iter()

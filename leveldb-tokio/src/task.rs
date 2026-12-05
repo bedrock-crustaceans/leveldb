@@ -1,16 +1,21 @@
 use crate::exec::Executor;
 use crate::files::Files;
 use leveldb::engine::{
-    Engine, Input, Job, JobReport, JobStep, OpId, Ops, Output, Request, Response, Routed, WorkId,
+    Engine, Input, Job, JobReport, JobStep, OpId, Ops, Output, Request, Response, Routed, Time,
+    WorkId,
 };
 use leveldb::{Error, ErrorKind, Options, Result};
 
 use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant as TokioInstant, sleep_until};
+
+static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) type Reply = oneshot::Sender<Result<Response>>;
 
@@ -28,6 +33,12 @@ pub(crate) enum Command {
 
 struct Waiter {
     reply: Reply,
+    cancel: Option<Tag>,
+}
+
+struct Held {
+    request: Request,
+    reply: Option<Reply>,
     cancel: Option<Tag>,
 }
 
@@ -58,6 +69,12 @@ struct Task<F: Files> {
     opened: Option<oneshot::Sender<Result<()>>>,
     jobs: FxHashMap<WorkId, RunningJob>,
     disconnected: bool,
+    continuing: bool,
+    epoch: Instant,
+    max_write_bytes: usize,
+    write_bytes: usize,
+    write_ops: FxHashMap<OpId, usize>,
+    held: VecDeque<Held>,
 }
 
 pub(crate) fn spawn<F: Files>(
@@ -65,9 +82,16 @@ pub(crate) fn spawn<F: Files>(
     options: Options,
     commands: mpsc::UnboundedReceiver<Command>,
     opened: oneshot::Sender<Result<()>>,
+    io_threads: usize,
 ) -> Result<()> {
-    let task = Task::new(files, options, commands, opened)?;
-    drop(tokio::spawn(task.run()));
+    let runtime = Handle::try_current().map_err(|_| {
+        Error::new(
+            ErrorKind::InvalidArgument,
+            "a database must be opened within a tokio runtime",
+        )
+    })?;
+    let task = Task::new(files, options, commands, opened, io_threads)?;
+    drop(runtime.spawn(task.run()));
     Ok(())
 }
 
@@ -85,12 +109,16 @@ impl<F: Files> Task<F> {
         options: Options,
         commands: mpsc::UnboundedReceiver<Command>,
         opened: oneshot::Sender<Result<()>>,
+        io_threads: usize,
     ) -> Result<Task<F>> {
-        let engine = Engine::open(options, Instant::now())?;
+        let tag = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        let max_write_bytes = options.max_queued_write_bytes_limit();
+        let epoch = Instant::now();
+        let engine = Engine::open(options.default_instance_tag(tag), Time::ZERO)?;
         let (report_sender, reports) = mpsc::channel(JOB_REPORTS_IN_FLIGHT);
         Ok(Task {
             engine,
-            exec: Executor::new(files),
+            exec: Executor::new(files, io_threads)?,
             commands,
             reports,
             report_sender,
@@ -99,6 +127,12 @@ impl<F: Files> Task<F> {
             opened: Some(opened),
             jobs: FxHashMap::default(),
             disconnected: false,
+            continuing: false,
+            epoch,
+            max_write_bytes,
+            write_bytes: 0,
+            write_ops: FxHashMap::default(),
+            held: VecDeque::new(),
         })
     }
 
@@ -109,6 +143,7 @@ impl<F: Files> Task<F> {
                 break;
             }
             let deadline = self.engine.deadline();
+            let epoch = self.epoch;
             tokio::select! {
                 command = self.commands.recv(), if !self.disconnected => match command {
                     Some(command) => {
@@ -126,7 +161,11 @@ impl<F: Files> Task<F> {
                     }
                     self.handle(Input::Work(event.id, event.report));
                 }
-                () = wait_until(deadline) => self.handle(Input::Tick),
+                () = wait_until(epoch, deadline) => self.handle(Input::Tick),
+                () = tokio::task::yield_now(), if self.continuing => {
+                    self.continuing = false;
+                    self.handle(Input::Continue);
+                }
             }
             if self.disconnected && self.engine.needs_close() {
                 self.submit(Request::Close { flush: false }, None);
@@ -139,17 +178,19 @@ impl<F: Files> Task<F> {
     }
 
     fn handle(&mut self, input: Input) {
-        self.engine.handle(Instant::now(), input);
+        self.engine
+            .handle(Time::from_duration(self.epoch.elapsed()), input);
     }
 
     fn pump(&mut self) {
         while let Some(output) = self.engine.poll() {
             match output {
-                Output::Io(id, request) => self.exec.submit(id, request),
+                Output::Io(id, request, class) => self.exec.submit(id, request, class),
                 Output::Work(id, job) => self.spawn_job(id, job),
                 Output::Abandon(id) => self.abandon_job(id),
                 Output::Ready(result) => self.ready(result),
                 Output::Done(op, result) => self.route(op, result),
+                Output::Continue => self.continuing = true,
             }
         }
     }
@@ -161,6 +202,10 @@ impl<F: Files> Task<F> {
     }
 
     fn route(&mut self, op: OpId, result: Result<Response>) {
+        if let Some(bytes) = self.write_ops.remove(&op) {
+            self.write_bytes -= bytes;
+            self.admit_held();
+        }
         let release = match self.ops.route(op, result) {
             Routed::Deliver(waiter, result) => {
                 if let Some(tag) = waiter.cancel {
@@ -183,13 +228,50 @@ impl<F: Files> Task<F> {
         self.submit_tagged(request, reply, None);
     }
 
+    fn write_admissible(&self) -> bool {
+        self.write_bytes <= self.max_write_bytes
+    }
+
+    fn admit_held(&mut self) {
+        while let Some(front) = self.held.front() {
+            if matches!(front.request, Request::Write { .. }) && !self.write_admissible() {
+                return;
+            }
+            let Some(held) = self.held.pop_front() else {
+                return;
+            };
+            self.start(held.request, held.reply, held.cancel);
+        }
+    }
+
     fn submit_tagged(&mut self, request: Request, reply: Option<Reply>, cancel: Option<Tag>) {
+        let over_cap = matches!(request, Request::Write { .. }) && !self.write_admissible();
+        if !self.held.is_empty() || over_cap {
+            self.held.push_back(Held {
+                request,
+                reply,
+                cancel,
+            });
+            return;
+        }
+        self.start(request, reply, cancel);
+    }
+
+    fn start(&mut self, request: Request, reply: Option<Reply>, cancel: Option<Tag>) {
+        let write_bytes = match &request {
+            Request::Write { batch, .. } => Some(batch.approximate_size()),
+            _ => None,
+        };
         let op = match reply {
             Some(reply) => self.ops.track(&request, Waiter { reply, cancel }),
             None => self.ops.untracked(),
         };
         if let Some(tag) = cancel {
             self.cancellable.insert(tag, op);
+        }
+        if let Some(bytes) = write_bytes {
+            self.write_bytes += bytes;
+            self.write_ops.insert(op, bytes);
         }
         self.handle(Input::Request(op, request));
     }
@@ -207,10 +289,11 @@ impl<F: Files> Task<F> {
 
     fn cancel(&mut self, tag: Tag) {
         let Some(op) = self.cancellable.remove(&tag) else {
+            self.held.retain(|held| held.cancel != Some(tag));
             return;
         };
         if let (_, Some(cancel)) = self.ops.abandon(op) {
-            self.submit(cancel, None);
+            self.start(cancel, None, None);
         }
     }
 
@@ -272,9 +355,10 @@ fn run_job(id: WorkId, mut job: Job, stop: &AtomicBool, reports: &mpsc::Sender<J
     }
 }
 
-async fn wait_until(at: Option<Instant>) {
-    match at {
-        Some(at) => sleep_until(TokioInstant::from_std(at)).await,
+async fn wait_until(epoch: Instant, at: Option<Time>) {
+    let due = at.and_then(|at| epoch.checked_add(Duration::from_nanos(at.as_nanos())));
+    match due {
+        Some(due) => sleep_until(TokioInstant::from_std(due)).await,
         None => std::future::pending().await,
     }
 }
@@ -282,7 +366,7 @@ async fn wait_until(at: Option<Instant>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mem::MemFiles;
+    use crate::files::MemFiles;
     use leveldb::ReadOptions;
     use tokio::sync::oneshot::error::TryRecvError;
 
@@ -290,7 +374,7 @@ mod tests {
         let (_, received) = mpsc::unbounded_channel();
         let (opened, _) = oneshot::channel();
         let options = Options::default().create_if_missing(true);
-        Task::new(MemFiles::new(), options, received, opened).unwrap()
+        Task::new(MemFiles::new(), options, received, opened, 1).unwrap()
     }
 
     fn read(task: &mut Task<MemFiles>, tag: u64) -> oneshot::Receiver<Result<Response>> {

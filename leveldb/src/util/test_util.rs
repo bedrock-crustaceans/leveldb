@@ -107,11 +107,9 @@ pub fn test_iterator_properties<It: LdbIterator>(mut it: It) {
     let second = it.current();
     assert!(it.advance());
     let third = it.current();
-    // fourth (last) element
     assert!(it.advance());
     assert!(it.valid());
     let fourth = it.current();
-    // past end is invalid, and stays so
     assert!(!it.advance());
     assert!(!it.valid());
     assert!(!it.advance());
@@ -138,13 +136,11 @@ pub fn test_iterator_properties<It: LdbIterator>(mut it: It) {
     assert_eq!(second, it.current());
     assert!(it.prev());
     assert_eq!(first, it.current());
-    // before the first is invalid, and stays so
     assert!(!it.prev());
     assert!(!it.valid());
     assert!(!it.advance());
     assert!(!it.valid());
 
-    // a seek past the last element leaves the iterator invalid, and reset() restarts it
     let mut past_last = fourth.as_ref().unwrap().0.clone();
     past_last.push(0xff);
     it.seek(&past_last);
@@ -155,8 +151,6 @@ pub fn test_iterator_properties<It: LdbIterator>(mut it: It) {
     assert!(it.advance());
     assert_eq!(first, it.current());
 
-    // seek_to_last lands on the greatest element, and a full reverse scan from there visits
-    // fourth, third, second, first (this exercises the seek_to_last primitive on every impl).
     it.reset();
     it.seek_to_last();
     assert!(it.valid());
@@ -202,7 +196,6 @@ pub fn test_iterator_matches_model<It: LdbIterator>(
         }
     }
 
-    // Forward scan.
     {
         let mut it = make_iter();
         assert!(!it.valid());
@@ -217,7 +210,6 @@ pub fn test_iterator_matches_model<It: LdbIterator>(
         assert!(!it.valid());
     }
 
-    // Backward scan: land on the last key (if any) then walk Prev to the front.
     {
         let mut it = make_iter();
         assert!(!it.valid());
@@ -234,17 +226,14 @@ pub fn test_iterator_matches_model<It: LdbIterator>(
         assert!(!it.valid());
     }
 
-    // Randomized access.
     let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
     let mut it = make_iter();
-    // Index into `keys`; `keys.len()` represents "off the end" / invalid (matching `data.end()`).
     let mut model_pos: usize = keys.len();
     assert!(!it.valid());
 
     for _ in 0..200 {
         match rnd.next_u32() % 5 {
             0 => {
-                // Next.
                 if it.valid() {
                     it.advance();
                     model_pos += 1;
@@ -252,14 +241,12 @@ pub fn test_iterator_matches_model<It: LdbIterator>(
                 }
             }
             1 => {
-                // SeekToFirst.
                 it.reset();
                 it.advance();
                 model_pos = 0;
                 check_pos(&it, &keys, model, model_pos);
             }
             2 => {
-                // Seek to an existing key.
                 if !keys.is_empty() {
                     let idx = (rnd.next_u32() as usize) % keys.len();
                     let key = keys[idx].clone();
@@ -269,7 +256,6 @@ pub fn test_iterator_matches_model<It: LdbIterator>(
                 }
             }
             3 => {
-                // Prev.
                 if it.valid() {
                     it.prev();
                     model_pos = if model_pos == 0 {
@@ -281,7 +267,6 @@ pub fn test_iterator_matches_model<It: LdbIterator>(
                 }
             }
             _ => {
-                // SeekToLast-equivalent: seek directly to the last key.
                 if let Some(last) = keys.last().cloned() {
                     it.seek(&last);
                     model_pos = keys.len() - 1;

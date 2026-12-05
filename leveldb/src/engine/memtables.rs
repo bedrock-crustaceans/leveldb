@@ -72,6 +72,10 @@ impl Memtables {
         }
     }
 
+    pub(super) fn pin_count(&self) -> usize {
+        self.pins.values().sum()
+    }
+
     #[cfg(test)]
     pub(super) fn retained(&self) -> (usize, usize) {
         (self.pins.values().sum(), self.retired.len())

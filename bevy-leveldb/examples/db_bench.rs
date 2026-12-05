@@ -65,7 +65,11 @@ impl Bench {
     fn fresh(&mut self) {
         self.db = None;
         let _ = std::fs::remove_dir_all(&self.dir);
-        self.db = Some(LevelDb::open_with(StdFiles::new(&self.dir), self.options.clone()).unwrap());
+        #[cfg(feature = "mmap")]
+        let files = unsafe { StdFiles::new_mapped(&self.dir) };
+        #[cfg(not(feature = "mmap"))]
+        let files = StdFiles::new(&self.dir);
+        self.db = Some(LevelDb::open_with(files, self.options.clone()).unwrap());
     }
 
     fn db(&mut self) -> &mut LevelDb {

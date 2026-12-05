@@ -4,9 +4,13 @@
 //! sans-io [`Engine`](leveldb::engine::Engine) and the handles reach it over a channel. The task
 //! waits for commands, for the completion of the file operations the engine asks for, for the
 //! reports of its flush and compaction jobs and for the engine's deadline. The file operations run
-//! through a [`Files`](files::Files) implementation, and the jobs, which build and compress
-//! tables, run in slices, all on tokio's blocking pool, so the runtime is never blocked and the
-//! database task keeps answering requests while a compaction runs. A write that fills the
+//! through a [`Files`](files::Files) implementation: log and MANIFEST appends, closes and unlocks
+//! inline in the task, everything else on long-lived io threads the database owns. The jobs, which build and
+//! compress tables, run in slices on tokio's blocking pool, so the database task keeps answering
+//! requests while a compaction runs. While earlier writes not yet answered hold more than
+//! [`Options::max_queued_write_bytes`], the task keeps every later request in call order and
+//! hands them to the engine as those are answered, so a write never fails with `Busy` and no
+//! request reaches the engine ahead of one called before it. A write that fills the
 //! memtable waits for the running flush, so await each write before reading what it wrote, as
 //! the async methods do anyway. Requests are submitted when a method is called, not when its
 //! future is first polled. Dropping the last handle closes the database in the background without
@@ -42,8 +46,17 @@
 //! # }
 //! ```
 #![warn(missing_docs, missing_debug_implementations)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::unreachable
+    )
+)]
 
-/// Compiles and runs the crate README's examples as doctests.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct CrateReadmeDoctests;
@@ -54,7 +67,6 @@ pub mod files;
 #[cfg(feature = "log-file")]
 mod log_file;
 mod maintenance;
-mod mem;
 mod task;
 
 pub use db::{Cursor, Db, Entries, Pending, Snapshot};

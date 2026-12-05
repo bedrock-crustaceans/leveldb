@@ -37,6 +37,10 @@ impl Releases {
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    fn same(&self, other: &Releases) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 mod sealed {
@@ -227,6 +231,10 @@ impl<T> Ticket<T> {
             taken: AtomicBool::new(false),
             marker: PhantomData,
         }
+    }
+
+    pub(crate) fn is_from(&self, releases: &Releases) -> bool {
+        self.releases.same(releases)
     }
 
     pub(crate) fn mark_taken(&self) {

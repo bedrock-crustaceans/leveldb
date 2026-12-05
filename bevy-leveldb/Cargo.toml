@@ -1,6 +1,6 @@
 [package]
 name = "bevy-leveldb"
-description = "A LevelDB database for Bevy that the caller drives, with no threads of its own, built on the sans-io leveldb engine"
+description = "A LevelDB database for Bevy that the caller drives, built on the sans-io leveldb engine"
 readme = "README.md"
 keywords = ["LevelDB", "key-value", "bevy", "minecraft", "bedrock"]
 publish = true
@@ -17,20 +17,25 @@ name = "bevy_leveldb"
 
 [dependencies]
 leveldb = { path = "../leveldb", version = "0.1.0" }
+leveldb-files = { path = "../leveldb-files", version = "0.1.0" }
 bevy_app = { version = "0.20.0", default-features = false }
 bevy_ecs = { version = "0.20.0", default-features = false, features = ["std"] }
+bevy_tasks = { version = "0.20.0", default-features = false }
+futures-lite = { version = "2", default-features = false }
+crossbeam-channel = "0.5"
 crossbeam-queue = "0.3"
 rustc-hash.workspace = true
-memmap2 = { version = "0.9", optional = true }
-zip = { version = "=9.7.0", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
+tracing.workspace = true
 
 [features]
 zstd = ["leveldb/zstd"]
 zlib = ["leveldb/zlib"]
-mmap = ["dep:memmap2"]
-zip = ["dep:zip"]
+mmap = ["leveldb-files/mmap"]
+zip = ["leveldb-files/zip"]
 
 [dev-dependencies]
+bevy_tasks = { version = "0.20.0", features = ["multi_threaded"] }
+zip = { version = "=9.7.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 proptest = "1.11"
 rand = "0.10"
 

@@ -17,11 +17,8 @@ name = "leveldb_tokio"
 
 [dependencies]
 leveldb = { path = "../leveldb", version = "0.1.0" }
-arc-swap = "1"
-boxcar = "0.2"
+leveldb-files = { path = "../leveldb-files", version = "0.1.0" }
 rustc-hash.workspace = true
-memmap2 = { version = "0.9", optional = true }
-zip = { version = "=9.7.0", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
 tracing = { workspace = true, optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"], optional = true }
 futures-core = "0.3"
@@ -30,11 +27,15 @@ tokio = { version = "1.40", features = ["rt", "sync", "time", "macros"] }
 [features]
 zstd = ["leveldb/zstd"]
 zlib = ["leveldb/zlib"]
-mmap = ["dep:memmap2"]
-zip = ["dep:zip"]
+mmap = ["leveldb-files/mmap"]
+zip = ["leveldb-files/zip"]
 log-file = ["dep:tracing", "dep:tracing-subscriber"]
 
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 [dev-dependencies]
+zip = { version = "=9.7.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 leveldb-tokio = { path = ".", features = ["log-file"] }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }

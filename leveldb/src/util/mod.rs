@@ -1,10 +1,6 @@
-//! Low-level, dependency-free utility modules shared across the table, engine and io layers.
-//!
-//! Everything here is intentionally leaf-level: these modules must not depend on `crate::table`,
-//! `crate::engine`, or `crate::io` (dependency direction points the other way).
-
 pub(crate) mod cache;
 pub(crate) mod cmp;
+pub(crate) mod coding;
 /// The compression interface and the built-in compressors.
 pub mod compressor;
 pub(crate) mod crc;

@@ -9,7 +9,7 @@ use support::{TempDir, get, open_ready, put, small_options, wait};
 fn a_database_on_mapped_tables_compacts_removes_and_reopens() {
     let dir = TempDir::new("mapped");
     for round in 0..2_u8 {
-        let files = StdFiles::new(dir.path());
+        let files = unsafe { StdFiles::new_mapped(dir.path()) };
         let mut db = open_ready(LevelDb::open_with(files, small_options()).unwrap());
         for i in 0..2000_u32 {
             let key = format!("key{i:06}").into_bytes();

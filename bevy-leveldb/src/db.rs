@@ -1,22 +1,28 @@
-use crate::exec::{Execute, Executor};
+use crate::exec::{Execute, Executor, IoRunner};
+use crate::files::MemFiles;
 use crate::files::{Files, StdFiles};
-use crate::mem::MemFiles;
+use crate::runner::{JobRunner, Lent};
 use crate::ticket::{DbIterId, Kind, Release, Releases, Snapshot, Ticket, TicketValue};
 use bevy_ecs::resource::Resource;
 use leveldb::cursor::{Bounds, Entry, IterReply, Page};
 use leveldb::engine::{
-    Engine, Input, IoId, IoRequest, IterStep, Job, JobKind, JobReport, JobStep, OpId, Ops, Output,
-    Request, Response, Routed, Urgency, WorkId,
+    Engine, Input, IoClass, IoId, IoRequest, IterStep, Job, JobLane, JobQueue, JobReport, JobStep,
+    OpId, Ops, Output, Request, Response, Routed, Time, Urgency, WorkId,
 };
 use leveldb::{Error, ErrorKind, Options, Property, ReadOptions, Result, WriteBatch, WriteOptions};
 
+use crossbeam_channel::Select;
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
+static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
 const WAIT_SLICE: Duration = Duration::from_millis(5);
+const OUTSTANDING_HINT: Duration = Duration::from_millis(1);
 
 /// What [`LevelDb::drive`] found left to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,27 +32,22 @@ pub enum Drive {
     /// Work is ready: a file operation to run, a job step to take or a request to release. Drive
     /// again as soon as there is time.
     Busy,
-    /// Nothing is ready to run. Drive again at this instant, the engine's deadline: a delay that slows
-    /// writers down or a database lock retry.
+    /// Nothing is ready to run. Drive again at this instant: the engine's deadline, a delay that
+    /// slows writers down or a database lock retry, or soon if a lent job is out.
     At(Instant),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Requests,
-    Everything,
-}
-
 /// A database that the caller drives. It owns the sans-io engine, the file executor and every
-/// open handle, runs no thread of its own and never blocks except in [`wait`](LevelDb::wait).
+/// open handle and never blocks except in [`wait`](LevelDb::wait). It starts no thread.
 ///
 /// Make requests with the methods below, each of which returns a [`Ticket`], and call
 /// [`drive`](LevelDb::drive) regularly so file operations run, answers arrive and background
 /// flushes and compactions advance; the [`LevelDbPlugin`](crate::LevelDbPlugin) does it every
-/// frame. Fetch results with [`take`](LevelDb::take). Everything runs inline on the calling
-/// thread, so the thread that drives is the thread that does the work: drive it from a system,
-/// from a scheduler task, or move the database into a thread or task of your own and drive it
-/// there.
+/// frame. Fetch results with [`take`](LevelDb::take). File operations, block decodes, flushes and
+/// compactions run inline on the calling thread, so the thread that drives is the thread that
+/// does the work: drive it from a system, from a scheduler task, or move the database into a
+/// thread or task of your own and drive it there. Flushes and compactions can also be lent out
+/// with [`lend_job`](LevelDb::lend_job) and stepped wherever you like.
 ///
 /// A request observes the writes that were applied when it was made. A write is applied when its
 /// ticket resolves, so take the ticket of a write before reading what it wrote, or set
@@ -62,11 +63,13 @@ enum Mode {
 #[derive(Resource)]
 pub struct LevelDb {
     engine: Engine,
+    epoch: Instant,
     exec: Box<dyn Execute>,
-    io: VecDeque<(IoId, IoRequest)>,
-    decodes: VecDeque<(WorkId, Job)>,
-    flushes: VecDeque<(WorkId, Job)>,
-    compactions: VecDeque<(WorkId, Job)>,
+    io: VecDeque<(IoId, IoRequest, IoClass)>,
+    continuing: bool,
+    jobs: JobQueue,
+    lent: Lent,
+    lending: bool,
     ops: Ops<()>,
     results: FxHashMap<OpId, Result<Response>>,
     releases: Releases,
@@ -78,10 +81,8 @@ impl fmt::Debug for LevelDb {
             .field("ready", &self.is_ready())
             .field("pending_results", &self.results.len())
             .field("io", &self.io.len())
-            .field(
-                "jobs",
-                &(self.decodes.len() + self.flushes.len() + self.compactions.len()),
-            )
+            .field("jobs", &self.jobs.len())
+            .field("lent", &self.lent.len())
             .finish_non_exhaustive()
     }
 }
@@ -91,7 +92,16 @@ impl Drop for LevelDb {
         if self.engine.needs_close() {
             self.submit(Request::Close { flush: false }, false);
         }
-        while self.step(Mode::Everything, Instant::now()) {}
+        loop {
+            let now = Instant::now();
+            if self.step(JobLane::Everything, false, now) || self.reclaim(now) {
+                continue;
+            }
+            if !self.has_outstanding() {
+                break;
+            }
+            self.block(WAIT_SLICE);
+        }
     }
 }
 
@@ -124,13 +134,17 @@ impl LevelDb {
     ///
     /// Fails if `options` are rejected.
     pub fn open_with(files: impl Files, options: Options) -> Result<LevelDb> {
+        let tag = NEXT_INSTANCE.fetch_add(1, AtomicOrdering::Relaxed);
+        let engine = Engine::open(options.default_instance_tag(tag), Time::ZERO)?;
         let mut db = LevelDb {
-            engine: Engine::open(options, Instant::now())?,
+            engine,
+            epoch: Instant::now(),
             exec: Box::new(Executor::new(files)),
             io: VecDeque::new(),
-            decodes: VecDeque::new(),
-            flushes: VecDeque::new(),
-            compactions: VecDeque::new(),
+            continuing: false,
+            jobs: JobQueue::new(),
+            lent: Lent::new(),
+            lending: false,
             ops: Ops::new(),
             results: FxHashMap::default(),
             releases: Releases::default(),
@@ -169,15 +183,41 @@ impl LevelDb {
     #[must_use]
     pub fn wants_drive(&self) -> bool {
         !self.io.is_empty()
-            || !self.decodes.is_empty()
-            || !self.flushes.is_empty()
-            || !self.compactions.is_empty()
+            || self.continuing
+            || !self.jobs.is_empty()
+            || self.has_outstanding()
+            || self.exec.has_completed()
+            || self.lent.has_reports()
             || self.engine.deadline().is_some()
             || !self.releases.is_empty()
     }
 
+    fn has_outstanding(&self) -> bool {
+        !self.lent.is_empty() || self.exec.in_flight() > 0
+    }
+
+    fn block(&self, timeout: Duration) {
+        if self.has_outstanding() {
+            let mut select = Select::new();
+            select.recv(self.lent.reports());
+            self.exec.register(&mut select);
+            let _ = select.ready_timeout(timeout);
+        } else {
+            std::thread::sleep(timeout);
+        }
+    }
+
+    fn time_of(&self, instant: Instant) -> Time {
+        Time::from_duration(instant.saturating_duration_since(self.epoch))
+    }
+
+    fn instant_of(&self, time: Time) -> Option<Instant> {
+        self.epoch
+            .checked_add(Duration::from_nanos(time.as_nanos()))
+    }
+
     fn handle(&mut self, now: Instant, input: Input) {
-        self.engine.handle(now, input);
+        self.engine.handle(self.time_of(now), input);
         self.accept_outputs();
     }
 
@@ -189,26 +229,23 @@ impl LevelDb {
 
     fn accept(&mut self, output: Output) {
         match output {
-            Output::Io(id, request) => self.io.push_back((id, request)),
+            Output::Io(id, request, class) => self.io.push_back((id, request, class)),
             Output::Work(id, job) => self.accept_job(id, job),
             Output::Abandon(id) => self.abandon_job(id),
             Output::Ready(_) => {}
             Output::Done(op, result) => self.route(op, result),
+            Output::Continue => self.continuing = true,
         }
     }
 
     fn abandon_job(&mut self, id: WorkId) {
-        self.decodes.retain(|(queued, _)| *queued != id);
-        self.flushes.retain(|(queued, _)| *queued != id);
-        self.compactions.retain(|(queued, _)| *queued != id);
+        if !self.jobs.abandon(id) {
+            self.lent.abandon(id);
+        }
     }
 
     fn accept_job(&mut self, id: WorkId, job: Job) {
-        match job.kind() {
-            JobKind::Decode => self.decodes.push_back((id, job)),
-            JobKind::Flush => self.flushes.push_back((id, job)),
-            JobKind::Compaction => self.compactions.push_back((id, job)),
-        }
+        self.jobs.push(id, job);
     }
 
     fn route(&mut self, op: OpId, result: Result<Response>) {
@@ -266,76 +303,127 @@ impl LevelDb {
         }
     }
 
-    fn jobs_allowed(&self, mode: Mode) -> bool {
-        mode == Mode::Everything || self.engine.flush_urgent()
+    fn pick(&self, mode: JobLane, lend: bool) -> (JobLane, bool) {
+        if lend {
+            (JobLane::Requests, false)
+        } else {
+            (mode, self.engine.flush_urgent())
+        }
     }
 
-    fn has_job(&self, mode: Mode) -> bool {
-        !self.decodes.is_empty()
-            || (self.jobs_allowed(mode)
-                && (!self.flushes.is_empty()
-                    || (mode != Mode::Requests && !self.compactions.is_empty())))
+    fn has_job(&self, mode: JobLane, lend: bool) -> bool {
+        let (lane, urgent) = self.pick(mode, lend);
+        self.jobs.has_next(lane, urgent)
     }
 
-    fn step_decode(&mut self, now: Instant) -> bool {
-        let Some((id, mut job)) = self.decodes.pop_front() else {
+    fn step_job(&mut self, mode: JobLane, lend: bool, now: Instant) -> bool {
+        let (lane, urgent) = self.pick(mode, lend);
+        let Some((id, job)) = self.jobs.next(lane, urgent) else {
             return false;
         };
-        match job.step() {
-            JobStep::Done(output) => self.handle(now, Input::Work(id, JobReport::Done(output))),
-            JobStep::Wait => self.handle(now, Input::Work(id, JobReport::Wait(job))),
-            JobStep::More | JobStep::Output(_) | JobStep::ReadAhead(_) => {
-                self.decodes.push_front((id, job));
-            }
-        }
+        self.step_taken(id, job, now);
         true
     }
 
-    fn step_job(&mut self, mode: Mode, now: Instant) -> bool {
-        if self.step_decode(now) {
-            return true;
+    fn take_report(
+        &mut self,
+        id: WorkId,
+        report: std::result::Result<JobReport, Job>,
+        now: Instant,
+    ) {
+        match report {
+            Ok(report) => self.handle(now, Input::Work(id, report)),
+            Err(job) => self.jobs.resume(id, job),
         }
-        if !self.jobs_allowed(mode) {
-            return false;
+    }
+
+    fn reclaim(&mut self, now: Instant) -> bool {
+        let ran = self.exec.reclaim();
+        if self.lent.is_empty() {
+            return ran;
         }
-        let from_flushes = !self.flushes.is_empty();
-        let queue = if from_flushes {
-            &mut self.flushes
-        } else if mode == Mode::Requests {
-            return false;
-        } else {
-            &mut self.compactions
-        };
-        let Some((id, mut job)) = queue.pop_front() else {
-            return false;
-        };
+        let taken = self.lent.reclaim();
+        let took = !taken.is_empty();
+        while let Some((id, report)) = self.lent.poll() {
+            self.take_report(id, report, now);
+        }
+        for (id, job) in taken {
+            if self.lent.forget(id) {
+                self.jobs.resume(id, job);
+            }
+        }
+        ran || took
+    }
+
+    /// Lends the next file operation the engine marks pooled, a sync, an open, a listing, a disk
+    /// read or a table write, to be run on any thread or task with the returned [`IoRunner`], or `None` if
+    /// none is waiting. Operations are only held for lending while
+    /// [`set_lending`](LevelDb::set_lending) is on; log and MANIFEST appends, closes and the unlock always run on
+    /// the driving thread, and the unlock waits until every lent operation is back.
+    pub fn lend_io(&mut self) -> Option<IoRunner> {
+        self.exec.lend()
+    }
+
+    /// How many lent file operations are out, run or not, whose results the database has not
+    /// picked up yet.
+    #[must_use]
+    pub fn lent_io(&self) -> usize {
+        self.exec.lent()
+    }
+
+    /// How many lent jobs are out: lent with [`lend_job`](LevelDb::lend_job) and not yet finished,
+    /// waiting for data or given back.
+    #[must_use]
+    pub fn lent_jobs(&self) -> usize {
+        self.lent.len()
+    }
+
+    /// While `lending` is set, [`drive`](LevelDb::drive), [`drive_requests`](LevelDb::drive_requests)
+    /// and [`drive_jobs`](LevelDb::drive_jobs) step block decodes only and leave flushes and
+    /// compactions for [`lend_job`](LevelDb::lend_job), even a flush writers wait for, and hold
+    /// pooled file operations for [`lend_io`](LevelDb::lend_io). Work waiting to be lent does not
+    /// make `drive` answer [`Drive::Busy`], so lend it whenever
+    /// [`wants_drive`](LevelDb::wants_drive) says there is work. [`wait`](LevelDb::wait) and
+    /// dropping the database still step them. Off by default.
+    pub fn set_lending(&mut self, lending: bool) {
+        self.lending = lending;
+    }
+
+    /// Lends the next flush or compaction, flushes first, to be stepped on any thread or task with
+    /// the returned [`JobRunner`], or `None` if none is waiting. Block decodes are never lent:
+    /// requests wait for them, so [`drive`](LevelDb::drive) runs them.
+    ///
+    /// What the runner produces reaches the engine the next time the database is driven, so keep
+    /// driving while jobs are out: [`wants_drive`](LevelDb::wants_drive) stays `true` and
+    /// [`drive`](LevelDb::drive) answers [`Drive::At`] until they are back. See
+    /// [`set_lending`](LevelDb::set_lending) to keep `drive` from stepping the jobs itself.
+    pub fn lend_job(&mut self) -> Option<JobRunner> {
+        let (id, job) = self.jobs.next(JobLane::Background, false)?;
+        Some(self.lent.lend(id, job))
+    }
+
+    fn step_taken(&mut self, id: WorkId, mut job: Job, now: Instant) {
         let step = job.step();
         match step {
             JobStep::Wait => {
                 self.handle(now, Input::Work(id, JobReport::Wait(job)));
-                return true;
+                return;
             }
             JobStep::Done(_) => {}
-            JobStep::More | JobStep::Output(_) | JobStep::ReadAhead(_) => {
-                let queue = if from_flushes {
-                    &mut self.flushes
-                } else {
-                    &mut self.compactions
-                };
-                queue.push_front((id, job));
-            }
+            JobStep::More | JobStep::Output(_) | JobStep::ReadAhead(_) => self.jobs.resume(id, job),
         }
         if let Some(report) = step.into_report() {
             self.handle(now, Input::Work(id, report));
         }
-        true
     }
 
     fn deadline_due(&self, now: Instant) -> bool {
-        self.engine.deadline().is_some_and(|at| now >= at)
+        self.engine
+            .deadline()
+            .is_some_and(|at| self.time_of(now) >= at)
     }
 
-    fn step(&mut self, mode: Mode, now: Instant) -> bool {
+    fn step(&mut self, mode: JobLane, lend: bool, now: Instant) -> bool {
         if self.release_dropped() {
             return true;
         }
@@ -343,36 +431,56 @@ impl LevelDb {
             self.handle(now, Input::Tick);
             return true;
         }
-        if let Some((id, request)) = self.io.pop_front() {
-            let result = self.exec.execute(request);
+        if let Some((id, report)) = self.lent.poll() {
+            self.take_report(id, report, now);
+            return true;
+        }
+        if let Some((id, result)) = self.exec.poll() {
             self.handle(now, Input::Completed(id, result));
             return true;
         }
-        self.step_job(mode, now)
+        if let Some((id, request, class)) = self.io.pop_front() {
+            self.exec.submit(id, request, class, lend);
+            return true;
+        }
+        if !lend && self.exec.run_one() {
+            return true;
+        }
+        if std::mem::take(&mut self.continuing) {
+            self.handle(now, Input::Continue);
+            return true;
+        }
+        self.step_job(mode, lend, now)
     }
 
-    fn status(&self, mode: Mode) -> Drive {
+    fn status(&self, mode: JobLane, lend: bool) -> Drive {
         if !self.releases.is_empty()
             || !self.io.is_empty()
-            || self.has_job(mode)
+            || self.continuing
+            || self.lent.has_reports()
+            || self.exec.has_completed()
+            || (!lend && self.exec.has_lendable())
+            || self.has_job(mode, lend)
             || self.deadline_due(Instant::now())
         {
             return Drive::Busy;
         }
-        match self.engine.deadline() {
-            Some(at) => Drive::At(at),
-            None => Drive::Idle,
+        let deadline = self.engine.deadline().and_then(|at| self.instant_of(at));
+        if self.has_outstanding() {
+            let poll = Instant::now() + OUTSTANDING_HINT;
+            return Drive::At(deadline.map_or(poll, |at| at.min(poll)));
         }
+        deadline.map_or(Drive::Idle, Drive::At)
     }
 
-    fn run(&mut self, deadline: Instant, mode: Mode) -> Drive {
+    fn run(&mut self, deadline: Instant, mode: JobLane, lend: bool) -> Drive {
         loop {
             let now = Instant::now();
-            if now >= deadline || !self.step(mode, now) {
+            if now >= deadline || !self.step(mode, lend, now) {
                 break;
             }
         }
-        self.status(mode)
+        self.status(mode, lend)
     }
 
     /// Makes progress on everything until `deadline`, on the calling thread: releases dropped
@@ -386,24 +494,26 @@ impl LevelDb {
     /// [`drive_requests`](LevelDb::drive_requests) and [`drive_jobs`](LevelDb::drive_jobs) split
     /// the work for hosts with two priorities.
     pub fn drive(&mut self, deadline: Instant) -> Drive {
-        self.run(deadline, Mode::Everything)
+        self.run(deadline, JobLane::Everything, self.lending)
     }
 
     /// Like [`drive`](LevelDb::drive), for the latency-sensitive side: it releases, runs file
     /// operations and ends delays, steps block decode jobs, which requests wait for, and steps the flush job only while [`Engine::flush_urgent`]
     /// says writers are about to stall. Other jobs wait for [`drive_jobs`](LevelDb::drive_jobs).
     pub fn drive_requests(&mut self, deadline: Instant) -> Drive {
-        self.run(deadline, Mode::Requests)
+        self.run(deadline, JobLane::Requests, self.lending)
     }
 
     /// Like [`drive`](LevelDb::drive), for the background side: it steps the jobs, decodes first and then flushes,
     /// together with the file operations they cause.
     pub fn drive_jobs(&mut self, deadline: Instant) -> Drive {
-        self.run(deadline, Mode::Everything)
+        self.run(deadline, JobLane::Everything, self.lending)
     }
 
     /// Drives the database until `ticket` has its answer and takes it, sleeping while only a
-    /// writer delay is pending. For tools and tests that have nothing else to do.
+    /// writer delay is pending. For tools and tests that have nothing else to do. Rather than
+    /// wait for lent jobs it takes them back and steps them itself, so it never depends on another
+    /// thread or task making progress.
     ///
     /// # Errors
     ///
@@ -414,10 +524,17 @@ impl LevelDb {
             if let Some(result) = self.take(ticket) {
                 return result;
             }
-            match self.drive(Instant::now() + WAIT_SLICE) {
+            match self.run(
+                Instant::now()
+                    .checked_add(WAIT_SLICE)
+                    .unwrap_or_else(Instant::now),
+                JobLane::Everything,
+                false,
+            ) {
                 Drive::Busy => {}
+                Drive::At(_) if self.reclaim(Instant::now()) => {}
                 Drive::At(due) => {
-                    std::thread::sleep(
+                    self.block(
                         due.saturating_duration_since(Instant::now())
                             .min(WAIT_SLICE),
                     );
@@ -434,17 +551,29 @@ impl LevelDb {
         }
     }
 
-    /// Whether the result of `ticket` is ready to be taken.
+    /// Whether the result of `ticket` is ready to be taken. A ticket of another database is
+    /// done at once, since taking it fails.
     #[must_use]
     pub fn is_done<T>(&self, ticket: &Ticket<T>) -> bool {
+        if !ticket.is_from(&self.releases) {
+            return true;
+        }
         match &ticket.kind {
             Kind::One(op) => self.results.contains_key(op),
             Kind::Many(ops) => ops.iter().all(|op| self.results.contains_key(op)),
         }
     }
 
-    /// Takes the result of `ticket`, or `None` while it is pending or after it was taken.
+    /// Takes the result of `ticket`, or `None` while it is pending or after it was taken. A
+    /// ticket of another database fails with [`ErrorKind::InvalidArgument`] and keeps its own
+    /// result for its database.
     pub fn take<T: TicketValue>(&mut self, ticket: &Ticket<T>) -> Option<Result<T>> {
+        if !ticket.is_from(&self.releases) {
+            return Some(Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "the ticket belongs to another database",
+            )));
+        }
         let value = match &ticket.kind {
             Kind::One(op) => self.results.remove(op).map(|result| {
                 result.and_then(|response| T::from_response(response, &self.releases))
@@ -681,24 +810,12 @@ impl LevelDb {
     /// Moves `iter` to the next entry and returns it; `None` once past the last. This steps the
     /// engine one entry at a time: a [`PagedScan`](crate::PagedScan) fetches pages.
     pub fn iter_advance(&mut self, iter: &DbIterId) -> Ticket<Option<Entry>> {
-        self.request(Request::step(
-            iter.id(),
-            IterStep::Next {
-                max_entries: 1,
-                max_bytes: 0,
-            },
-        ))
+        self.request(Request::step(iter.id(), IterStep::Next1))
     }
 
     /// Moves `iter` to the previous entry and returns it; `None` once before the first.
     pub fn iter_retreat(&mut self, iter: &DbIterId) -> Ticket<Option<Entry>> {
-        self.request(Request::step(
-            iter.id(),
-            IterStep::Prev {
-                max_entries: 1,
-                max_bytes: 0,
-            },
-        ))
+        self.request(Request::step(iter.id(), IterStep::Prev1))
     }
 
     /// Releases `iter`. Its ticket resolves when the engine has closed it, and can be discarded.

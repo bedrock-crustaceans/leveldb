@@ -1,5 +1,5 @@
 use crate::options::Options;
-use crate::table::block::Block;
+use crate::table::block::{Block, BlockContents};
 use crate::table::blockhandle::BlockHandle;
 use crate::table::filter::SharedFilterPolicy;
 use crate::table::filter_block::FilterBlockReader;
@@ -10,6 +10,7 @@ use crate::table::table_block::{
 use crate::util::cmp::Comparator;
 use crate::util::error::{Error, ErrorKind, Result, err};
 use crate::util::iterator::LdbIterator;
+use bytes::Bytes;
 use std::sync::Arc;
 
 pub struct TableMeta {
@@ -51,14 +52,14 @@ pub struct TableOpen {
 
 struct Tail {
     offset: u64,
-    bytes: Vec<u8>,
+    bytes: Bytes,
 }
 
 impl Tail {
-    fn slice(&self, request: ReadRequest) -> Option<Vec<u8>> {
+    fn slice(&self, request: ReadRequest) -> Option<Bytes> {
         let start = usize::try_from(request.offset.checked_sub(self.offset)?).ok()?;
         let end = start.checked_add(request.len)?;
-        self.bytes.get(start..end).map(<[u8]>::to_vec)
+        (end <= self.bytes.len()).then(|| self.bytes.slice(start..end))
     }
 }
 
@@ -90,7 +91,7 @@ impl TableOpen {
         self.request
     }
 
-    pub fn supply(mut self, data: Result<Vec<u8>>) -> Result<Opening> {
+    pub fn supply(mut self, data: Result<Bytes>) -> Result<Opening> {
         let stage = std::mem::replace(&mut self.stage, Stage::Tail);
         match stage {
             Stage::Tail => self.tail(data?),
@@ -98,7 +99,7 @@ impl TableOpen {
         }
     }
 
-    fn resume(self, stage: Stage, data: Result<Vec<u8>>) -> Result<Opening> {
+    fn resume(self, stage: Stage, data: Result<Bytes>) -> Result<Opening> {
         match stage {
             Stage::Tail => err(ErrorKind::Corruption, "table open resumed at the tail"),
             Stage::Index { footer } => self.index(footer, data?),
@@ -121,11 +122,14 @@ impl TableOpen {
         Ok(Opening::Pending(self))
     }
 
-    fn tail(mut self, data: Vec<u8>) -> Result<Opening> {
+    fn tail(mut self, data: Bytes) -> Result<Opening> {
         if data.len() != self.request.len {
             return err(ErrorKind::Corruption, "truncated table footer");
         }
-        let footer = parse_footer(&data[data.len() - FULL_FOOTER_LENGTH..])?;
+        let footer = parse_footer(
+            data.get(data.len().saturating_sub(FULL_FOOTER_LENGTH)..)
+                .unwrap_or_default(),
+        )?;
         self.tail = Some(Tail {
             offset: self.request.offset,
             bytes: data,
@@ -134,7 +138,7 @@ impl TableOpen {
         self.pending(Stage::Index { footer }, request)
     }
 
-    fn index(self, footer: Footer, data: Vec<u8>) -> Result<Opening> {
+    fn index(self, footer: Footer, data: Bytes) -> Result<Opening> {
         let index = decode_table_block(
             self.opt.cmp.clone(),
             &self.opt.compressor_list,
@@ -155,7 +159,7 @@ impl TableOpen {
         }
     }
 
-    fn metaindex(self, footer: Footer, index: Block, data: Result<Vec<u8>>) -> Result<Opening> {
+    fn metaindex(self, footer: Footer, index: Block, data: Result<Bytes>) -> Result<Opening> {
         let Some(policy) = self.opt.filter_policy.clone() else {
             return Ok(Self::done(footer, index, None));
         };
@@ -224,7 +228,7 @@ impl TableOpen {
         footer: Footer,
         index: Block,
         policy: SharedFilterPolicy,
-        data: Result<Vec<u8>>,
+        data: Result<Bytes>,
     ) -> Opening {
         let contents = data.and_then(|data| {
             decode_block_contents(
@@ -236,7 +240,7 @@ impl TableOpen {
         });
         match contents {
             Ok(contents) => {
-                let reader = FilterBlockReader::new_owned(policy, contents);
+                let reader = FilterBlockReader::new(policy, BlockContents::from_bytes(contents));
                 Self::done(footer, index, Some(reader))
             }
             Err(e) => Self::without_filter(footer, index, &e.annotate("filter block")),

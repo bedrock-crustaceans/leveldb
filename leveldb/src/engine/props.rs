@@ -81,6 +81,9 @@ impl Core {
                     self.reads.block_capacity(),
                 ))
             }
+            "num-iterators" => Some(self.reads.iters.len().to_string()),
+            "num-snapshots" => Some(self.snapshots.len().to_string()),
+            "memtable-pins" => Some(self.memtables.pin_count().to_string()),
             _ => None,
         }
     }
@@ -176,5 +179,42 @@ mod tests {
         for field in ["hits 0", "misses 0", "hit-rate 0.0%", "usage 0", "capacity"] {
             assert!(report.contains(field), "{field} in {report}");
         }
+    }
+
+    #[test]
+    fn test_iterators_and_snapshots_are_counted_and_capped() {
+        let mut driver = MemHost::new();
+        let mut engine = open(&mut driver, opts().max_iterators(2).max_snapshots(1));
+        call(&mut driver, &mut engine, 1, put(b"k", b"v")).unwrap();
+        let count = |driver: &mut MemHost, engine: &mut Engine| {
+            (
+                number(driver, engine, "leveldb.num-iterators"),
+                number(driver, engine, "leveldb.num-snapshots"),
+                number(driver, engine, "leveldb.memtable-pins"),
+            )
+        };
+        assert_eq!(count(&mut driver, &mut engine), (0, 0, 0));
+        let mut iters = Vec::new();
+        for op in 10..12 {
+            match call(&mut driver, &mut engine, op, Request::new_iterator(None)).unwrap() {
+                Response::Iterator(id) => iters.push(id),
+                other => panic!("{other:?}"),
+            }
+        }
+        let refused = call(&mut driver, &mut engine, 12, Request::new_iterator(None));
+        assert_eq!(refused.unwrap_err().kind(), crate::ErrorKind::Busy);
+        let snapshot = || Request::snapshot(crate::ReadOptions::default());
+        let Response::Snapshot(snap) = call(&mut driver, &mut engine, 13, snapshot()).unwrap()
+        else {
+            panic!("a snapshot was expected");
+        };
+        let refused = call(&mut driver, &mut engine, 14, snapshot());
+        assert_eq!(refused.unwrap_err().kind(), crate::ErrorKind::Busy);
+        assert_eq!(count(&mut driver, &mut engine), (2, 1, 2));
+        for (op, id) in (20..).zip(iters) {
+            call(&mut driver, &mut engine, op, Request::CloseIterator(id)).unwrap();
+        }
+        call(&mut driver, &mut engine, 30, Request::ReleaseSnapshot(snap)).unwrap();
+        assert_eq!(count(&mut driver, &mut engine), (0, 0, 0));
     }
 }

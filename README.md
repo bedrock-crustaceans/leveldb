@@ -54,17 +54,19 @@ leveldb-tokio = { git = "https://github.com/bedrock-crustaceans/leveldb" }
 
 ### How the engine is driven
 
-The engine is a state machine with two calls. `handle(now, input)` accepts an `Input`: a request, the completion of a file operation, a finished job or a tick. `poll()` returns the next `Output`: a file operation to carry out, a job to run, the answer to a request, or the end of the open. `deadline()` is when the engine next wants a `Input::Tick`.
+The engine is a state machine with two calls. `handle(now, input)` accepts an `Input`: a request, the completion of a file operation, a finished job or a tick. `poll()` returns the next `Output`: a file operation to carry out, a job to run, the answer to a request, or the end of the open. `deadline()` is when the engine next wants a `Input::Tick`. Times are `leveldb::engine::Time` values, nanoseconds since an epoch the host picks (an `Instant` taken at start-up, say); the engine never reads a clock.
 
 ```rust,ignore
-let now = Instant::now();
+let epoch = Instant::now();
+let now = Time::from_duration(epoch.elapsed());
 let mut engine = Engine::open(options, now)?;
 engine.handle(now, Input::Request(OpId(1), Request::get(b"key", None, ReadOptions::default())));
 while let Some(output) = engine.poll() {
     match output {
-        Output::Io(id, request) => engine.handle(now, Input::Completed(id, execute(request))),
+        Output::Io(id, request, _) => engine.handle(now, Input::Completed(id, execute(request))),
         Output::Work(id, job) => engine.handle(now, Input::Work(id, job.run())),
         Output::Abandon(_) => {}
+        Output::Continue => engine.handle(now, Input::Continue),
         Output::Ready(result) => result?,
         Output::Done(op, answer) => println!("{op:?}: {answer:?}"),
     }
@@ -91,7 +93,7 @@ The `leveldb::engine` module documentation has the complete protocol, and the `l
 | --- | --- |
 | `get(key)`, `get_with(key, ReadOptions)` | One value, `None` if there is none. |
 | `get_many(keys)`, `get_many_with(keys, ReadOptions)` | Values in the order of the keys, one pipelined lookup each. |
-| `put(key, value)`, `delete(key)`, `write(batch)` | Writes; `put_with`, `delete_with` and `write_with` take a `WriteOptions { sync }`. |
+| `put(key, value)`, `delete(key)`, `write(batch)` | Writes; `put_with`, `delete_with` and `write_with` take a `WriteOptions`, such as `WriteOptions::synced()`. |
 | `iter()`, `range(lo..hi)`, `prefix(p)`, then `.rev()` | Entries in key order, a page at a time; any `RangeBounds` of keys. A page (`Page`) keeps its entries in one byte buffer: `iter()` borrows them, `into_entries()` copies them out. |
 | `snapshot()` | A view with the read methods, as of that moment, released when dropped. |
 | `cursor()` | A seekable cursor for callers that move both ways. |
@@ -165,16 +167,16 @@ New blocks are compressed with Snappy, as in LevelDB. `Options::compressor` sele
 | `0` | none | always |
 | `1` | Snappy | the default, as in LevelDB |
 | `2` | `ZlibCompressor` | `zlib` feature, registered by hand; Bedrock worlds, see [`mcpe`](examples/mcpe) |
-| `2` | `ZstdCompressor` | `zstd` feature, registered by default; shares its id with zlib, so use one of them per database |
+| `2` | `ZstdCompressor` | `zstd` feature, registered by hand as in LevelDB with zstd; shares its id with zlib, so use one of them per database |
 | `4` | `RawDeflateCompressor` | `zlib` feature, registered by hand; newer Bedrock worlds, see [`mcpe`](examples/mcpe) |
 
 ### Cargo features
 
 | Feature | Default | What it does |
 | --- | --- | --- |
-| `zstd` | no | Registers the zstd compressor under id `2`. |
+| `zstd` | no | Adds `ZstdCompressor` (id `2`). |
 | `zlib` | no | Adds `ZlibCompressor` (id `2`) and `RawDeflateCompressor` (id `4`). |
-| `mmap` | no | Host crates only: `StdFiles` memory-maps table files instead of reading them with a system call per block, as LevelDB does. Needs `unsafe`; see the host READMEs. |
+| `mmap` | no | Host crates only: adds `unsafe fn StdFiles::new_mapped`, which memory-maps table files instead of reading them with a system call per block, as LevelDB does. See the host READMEs. |
 | `zip` | no | Host crates only: `MemFiles::from_zip` reads a database out of a zip archive, such as the `db/` directory of a `.mcworld`. |
 | `log-file` | no | `leveldb-tokio` only: `log_file`, a `tracing_subscriber` layer that writes the `LOG` file. |
 
@@ -206,7 +208,7 @@ cargo clippy --workspace --all-targets
 cargo build --workspace --all-targets
 cargo doc --workspace --no-deps
 cargo bench -p leveldb-tokio --bench db_bench
-cargo run --release -p bevy-leveldb --example db_bench -- --db <dir>   # LevelDB db_bench workloads; add --features mmap, --snappy, --verify
+cargo run --release -p bevy-leveldb --example db_bench -- --db <dir>   # LevelDB db_bench workloads; add --features mmap, --snappy, --verify, --io-threads N
 ```
 
 ### Differences from LevelDB

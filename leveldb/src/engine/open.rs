@@ -1,7 +1,8 @@
+use crate::engine::Time;
 use crate::engine::close::closed_status;
 use crate::engine::core::{
-    Background, Core, Engine, FlushState, OpId, Outbox, Output, Request, Response, State, Waiting,
-    WriteState,
+    Background, Cont, Core, Engine, FlushState, OpId, Outbox, Output, ParkedQueue, Request,
+    Response, State, Waiting, WriteState,
 };
 use crate::engine::io::{
     BufferPool, FileId, FileScript, IO_CHUNK, IoDone, IoRequest, IoResult, Syncs,
@@ -24,9 +25,12 @@ use crate::versions::files::NewFile;
 use crate::versions::level::{Level, PerLevel};
 use crate::versions::{Recovery, Versions};
 
+const MAX_BACKLOG: usize = 1 << 16;
+const BACKLOG_SLICE: usize = 64;
+
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(super) const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 
@@ -51,8 +55,8 @@ pub(super) enum OpenStep {
 pub(super) struct Open {
     step: OpenStep,
     locked: bool,
-    lock_started: Instant,
-    pub(super) lock_retry_at: Option<Instant>,
+    lock_started: Time,
+    pub(super) lock_retry_at: Option<Time>,
     listing: Vec<FileId>,
     versions: Option<Versions>,
     mem: MemTable,
@@ -127,7 +131,7 @@ impl Replay {
 pub(super) type RecoveredTable = (InternalKeyBuf, InternalKeyBuf, crate::engine::io::Chunks);
 
 impl Open {
-    pub(super) fn new(mem: MemTable, now: Instant) -> Open {
+    pub(super) fn new(mem: MemTable, now: Time) -> Open {
         Open {
             step: OpenStep::Lock,
             locked: false,
@@ -156,8 +160,15 @@ impl Open {
     }
 }
 
+fn internal(what: &str) -> Error {
+    Error::new(ErrorKind::Internal, what)
+}
+
 fn stage_open_edit(open: &mut Open, opt: &Options) -> Result<FileNum> {
-    let versions = open.versions.as_mut().expect("the versions are recovered");
+    let versions = open
+        .versions
+        .as_mut()
+        .ok_or_else(|| internal("the versions are not recovered"))?;
     let manifest = match (open.reuse_manifest, open.manifest_number) {
         (Some(_), Some(existing)) => {
             versions.set_manifest_number(existing);
@@ -192,7 +203,7 @@ fn replay_manifest_records(replay: &mut Replay) -> Result<()> {
     let recovery = replay
         .recovery
         .as_mut()
-        .expect("a manifest replay recovers");
+        .ok_or_else(|| internal("a manifest replay is not recovering"))?;
     while let Next::Record(record) = replay.decoder.next_record() {
         recovery.feed(record)?;
     }
@@ -203,7 +214,10 @@ fn recover_manifest(open: &mut Open, mut replay: Replay) -> Result<bool> {
     if let Some(dropped) = replay.decoder.take_dropped().into_iter().next() {
         return Err(dropped.reason.annotate("MANIFEST"));
     }
-    let recovery = replay.recovery.take().expect("a manifest replay recovers");
+    let recovery = replay
+        .recovery
+        .take()
+        .ok_or_else(|| internal("a manifest replay is not recovering"))?;
     let clean = replay.decoder.last_record_end() == replay.offset;
     let versions = recovery.finish()?;
     let listed: rustc_hash::FxHashSet<FileNum> = open
@@ -241,6 +255,25 @@ fn recover_manifest(open: &mut Open, mut replay: Replay) -> Result<bool> {
     open.logs = logs.into();
     open.versions = Some(versions);
     Ok(clean)
+}
+
+fn create_from_logs(open: &mut Open, opt: &Options) -> Result<()> {
+    let mut versions = Versions::new(opt);
+    let mut logs: Vec<FileNum> = open
+        .listing
+        .iter()
+        .filter_map(|file| match file {
+            ParsedName::Log(n) => Some(*n),
+            _ => None,
+        })
+        .collect();
+    logs.sort_unstable();
+    for &number in &logs {
+        versions.mark_file_number_used(number)?;
+    }
+    open.logs = logs.into();
+    open.versions = Some(versions);
+    Ok(())
 }
 
 fn spill_replayed(open: &mut Open, opt: &Options, ox: &mut Outbox, resume: Resume) {
@@ -303,16 +336,80 @@ impl Engine {
                     self.abort_open();
                 }
             }
-            Request::Write { batch, sync } => {
-                if self.backlog_bytes > self.opt.max_queued_write_bytes {
-                    let busy = Error::new(ErrorKind::Busy, "too many writes are queued");
-                    self.ox.respond(op, Err(busy));
-                    return;
-                }
-                self.backlog_bytes += batch.approximate_size();
-                self.backlog.push_back((op, Request::Write { batch, sync }));
+            other => self.queue_backlog(op, other),
+        }
+    }
+
+    pub(super) fn queue_backlog(&mut self, op: OpId, request: Request) {
+        if let Request::Cancel(target) = request {
+            self.cancel_backlogged(target);
+            match &mut self.state {
+                State::Ready(core) => core.serve(&mut self.ox, op, Request::Cancel(target)),
+                _ => self.ox.respond(op, Ok(Response::Cancelled)),
             }
-            other => self.backlog.push_back((op, other)),
+            return;
+        }
+        let control = matches!(
+            request,
+            Request::Close { .. } | Request::CloseIterator(_) | Request::ReleaseSnapshot(_)
+        );
+        if !control && self.backlog.len() >= MAX_BACKLOG {
+            let busy = Error::new(ErrorKind::Busy, "too many requests are queued");
+            self.ox.respond(op, Err(busy));
+            return;
+        }
+        if let Request::Write { batch, .. } = &request {
+            if self.backlog_bytes > self.opt.max_queued_write_bytes {
+                let busy = Error::new(ErrorKind::Busy, "too many writes are queued");
+                self.ox.respond(op, Err(busy));
+                return;
+            }
+            self.backlog_bytes += batch.approximate_size();
+        }
+        self.backlog.push_back((op, request));
+    }
+
+    fn cancel_backlogged(&mut self, target: OpId) {
+        let Some(at) = self
+            .backlog
+            .iter()
+            .position(|(op, request)| *op == target && request.is_cancellable())
+        else {
+            return;
+        };
+        if self.backlog.remove(at).is_some() {
+            let cancelled = Error::new(ErrorKind::Cancelled, "the operation was cancelled");
+            self.ox.respond(target, Err(cancelled));
+        }
+    }
+
+    pub(super) fn fail_stranded_backlog(&mut self) {
+        if self.backlog.is_empty() {
+            return;
+        }
+        let e = match &self.state {
+            State::Failed(e) => e.clone(),
+            State::Closed => closed_status(),
+            State::Opening(_) | State::Ready(_) => return,
+        };
+        self.fail_backlog(&e);
+    }
+
+    pub(super) fn serve_backlog(&mut self) {
+        let State::Ready(core) = &mut self.state else {
+            return;
+        };
+        for _ in 0..BACKLOG_SLICE {
+            let Some((op, request)) = self.backlog.pop_front() else {
+                return;
+            };
+            if let Request::Write { batch, .. } = &request {
+                self.backlog_bytes = self.backlog_bytes.saturating_sub(batch.approximate_size());
+            }
+            core.serve(&mut self.ox, op, request);
+        }
+        if !self.backlog.is_empty() {
+            self.ox.defer(Cont::Backlog);
         }
     }
 
@@ -386,22 +483,22 @@ impl Engine {
             Err(e)
                 if matches!(open.step, OpenStep::Lock)
                     && e.kind() == ErrorKind::Locked
-                    && self.ox.now().saturating_duration_since(open.lock_started)
-                        < self.opt.lock_retry =>
+                    && self.ox.now().saturating_since(open.lock_started) < self.opt.lock_retry =>
             {
-                open.lock_retry_at = Some(self.ox.now() + LOCK_RETRY_INTERVAL);
+                open.lock_retry_at = Some(self.ox.now().saturating_add(LOCK_RETRY_INTERVAL));
                 return;
             }
             Err(e) => {
-                let missing_current =
-                    matches!(open.step, OpenStep::ReadCurrent) && e.kind() == ErrorKind::NotFound;
-                let e = if missing_current {
-                    Error::new(
-                        ErrorKind::Corruption,
-                        "CURRENT was listed but could not be found",
-                    )
-                } else {
-                    e
+                let missing = match open.step {
+                    _ if e.kind() != ErrorKind::NotFound => None,
+                    OpenStep::ReadCurrent => Some("CURRENT was listed but could not be found"),
+                    OpenStep::OpenManifest => Some("CURRENT names a MANIFEST that does not exist"),
+                    OpenStep::OpenLog(_) => Some("a listed log could not be found"),
+                    _ => None,
+                };
+                let e = match missing {
+                    Some(why) => Error::new(ErrorKind::Corruption, why),
+                    None => e,
                 };
                 self.fail_open(&e);
                 return;
@@ -442,7 +539,9 @@ impl Engine {
             self.finish_open();
             return Ok(());
         }
-        let manifest = open.manifest_number.expect("a manifest number is reserved");
+        let Some(manifest) = open.manifest_number else {
+            return err(ErrorKind::Internal, "a manifest number is not reserved");
+        };
         let durable = self.opt.durability == Durability::Full;
         self.begin_open_write(
             OpenStep::WriteCurrent,
@@ -456,14 +555,20 @@ impl Engine {
         };
         match open.step {
             OpenStep::OpenManifest => {
-                let number = open.manifest_number.expect("the manifest is named");
-                let replay = open.replay.as_ref().expect("a manifest replay is running");
+                let (Some(number), Some(replay)) = (open.manifest_number, open.replay.as_ref())
+                else {
+                    self.fail_open(&internal("a manifest replay is not running"));
+                    return;
+                };
                 let request = replay.next_read(ParsedName::Descriptor(number));
                 open.step = OpenStep::ReadManifest;
                 self.ox.issue(Waiting::Open, request);
             }
             OpenStep::OpenLog(number) => {
-                let replay = open.replay.as_ref().expect("a log replay is running");
+                let Some(replay) = open.replay.as_ref() else {
+                    self.fail_open(&internal("a log replay is not running"));
+                    return;
+                };
                 let request = replay.next_read(ParsedName::Log(number));
                 open.step = OpenStep::ReadLog(number);
                 self.ox.issue(Waiting::Open, request);
@@ -496,7 +601,7 @@ impl Engine {
                     self.ox
                         .issue(Waiting::Open, IoRequest::ReadAll(ParsedName::Current));
                 } else if self.opt.create_if_missing {
-                    open.versions = Some(Versions::new(&self.opt));
+                    create_from_logs(open, &self.opt)?;
                     return self.next_log();
                 } else {
                     return err(
@@ -568,11 +673,15 @@ impl Engine {
         let State::Opening(open) = &mut self.state else {
             return Ok(());
         };
-        let mut replay = open.replay.take().expect("a manifest replay is running");
+        let Some(mut replay) = open.replay.take() else {
+            return err(ErrorKind::Internal, "a manifest replay is not running");
+        };
         let ended = replay.feed(chunk);
         replay_manifest_records(&mut replay)?;
         if !ended {
-            let number = open.manifest_number.expect("the manifest is named");
+            let Some(number) = open.manifest_number else {
+                return err(ErrorKind::Internal, "the manifest is not named");
+            };
             let request = replay.next_read(ParsedName::Descriptor(number));
             open.replay = Some(replay);
             self.ox.issue(Waiting::Open, request);
@@ -583,7 +692,9 @@ impl Engine {
         if self.opt.reuse_manifest && clean && size < self.opt.max_file_size {
             open.reuse_manifest = Some(size);
         }
-        let number = open.manifest_number.expect("the manifest is named");
+        let Some(number) = open.manifest_number else {
+            return err(ErrorKind::Internal, "the manifest is not named");
+        };
         open.step = OpenStep::CloseManifest;
         self.ox.issue(
             Waiting::Open,
@@ -605,7 +716,9 @@ impl Engine {
             self.abort_open();
             return;
         }
-        let (_, resume) = open.building.take().expect("a recovery table is building");
+        let Some((_, resume)) = open.building.take() else {
+            return;
+        };
         let table = match output.into_flush() {
             Ok(table) => table,
             Err(e) => {
@@ -634,7 +747,9 @@ impl Engine {
         let State::Opening(open) = &mut self.state else {
             return Ok(());
         };
-        let mut replay = open.replay.take().expect("a log replay is running");
+        let Some(mut replay) = open.replay.take() else {
+            return err(ErrorKind::Internal, "a log replay is not running");
+        };
         let ended = replay.feed(chunk);
         self.resume_log(number, replay, ended)
     }
@@ -674,7 +789,9 @@ impl Engine {
         let State::Opening(open) = &mut self.state else {
             return Ok(());
         };
-        let mut replay = open.replay.take().expect("a log replay is running");
+        let Some(mut replay) = open.replay.take() else {
+            return err(ErrorKind::Internal, "a log replay is not running");
+        };
         let dropped = replay.decoder.take_dropped();
         let clean = dropped.is_empty() && replay.decoder.last_record_end() == replay.offset;
         if self.opt.paranoid_checks
@@ -683,10 +800,14 @@ impl Engine {
             return Err(dropped.reason.annotate("log"));
         }
         let last = open.logs.is_empty();
-        let versions = open.versions.as_mut().expect("the versions are recovered");
+        let versions = open
+            .versions
+            .as_mut()
+            .ok_or_else(|| internal("the versions are not recovered"))?;
         versions.mark_file_number_used(number)?;
+        let current = versions.log_number().is_none_or(|log| number >= log);
         if self.opt.reuse_logs {
-            if last && clean && open.recovered_pending.len() == replay.stashed {
+            if last && clean && current && open.recovered_pending.len() == replay.stashed {
                 open.reuse_log = Some((number, replay.offset));
             } else if !last {
                 spill_replayed(open, &self.opt, &mut self.ox, Resume::NextLog);
@@ -702,10 +823,11 @@ impl Engine {
         };
         let manifest = stage_open_edit(open, &self.opt)?;
         let bytes = std::mem::take(&mut open.manifest_bytes);
+        let durable = self.opt.durability == Durability::Full;
         let script = FileScript::new(ParsedName::Descriptor(manifest), bytes)
-            .syncing(Syncs::at_end(self.opt.durability == Durability::Full));
+            .syncing(Syncs::at_end(durable));
         let script = if open.reuse_manifest.is_some() {
-            script.appending()
+            script.appending().syncing_dir_first(durable)
         } else {
             script.creating()
         };
@@ -723,13 +845,19 @@ impl Engine {
                 .issue(Waiting::Open, IoRequest::Open(ParsedName::Log(number)));
             return Ok(());
         }
-        let versions = open.versions.as_mut().expect("the versions are recovered");
+        let versions = open
+            .versions
+            .as_mut()
+            .ok_or_else(|| internal("the versions are not recovered"))?;
         versions.raise_last_sequence_to(open.max_seq);
         if open.mem.len() > 0 && open.reuse_log.is_none() {
             spill_replayed(open, &self.opt, &mut self.ox, Resume::NextLog);
             return Ok(());
         }
-        let versions = open.versions.as_mut().expect("the versions are recovered");
+        let versions = open
+            .versions
+            .as_mut()
+            .ok_or_else(|| internal("the versions are not recovered"))?;
         if let Some((smallest, largest, bytes)) = open.recovered_pending.pop_front() {
             let number = versions.new_file_number()?;
             open.recovered_files.push(NewFile {
@@ -764,10 +892,16 @@ impl Engine {
         let State::Opening(open) = &mut self.state else {
             return;
         };
-        let mut versions = open.versions.take().expect("the versions are recovered");
-        let staged = open.pending_edit.take().expect("an edit is staged");
+        let (Some(mut versions), Some(staged), Some(wal_number), Some(manifest)) = (
+            open.versions.take(),
+            open.pending_edit.take(),
+            open.log_number,
+            open.manifest_writer.take(),
+        ) else {
+            self.fail_open(&internal("the open is not ready to finish"));
+            return;
+        };
         versions.install(staged);
-        let wal_number = open.log_number.expect("a log number is allocated");
         let manifest_number = versions.manifest_number();
         let live: rustc_hash::FxHashSet<FileNum> = versions
             .current()
@@ -788,10 +922,6 @@ impl Engine {
             })
             .collect();
         let mem = std::mem::replace(&mut open.mem, MemTable::new(self.opt.cmp.clone()));
-        let manifest = open
-            .manifest_writer
-            .take()
-            .expect("the manifest was written");
         let buffer_size = self.opt.write_buffer_size;
         let core = Box::new(Core {
             opt: self.opt.clone(),
@@ -812,6 +942,10 @@ impl Engine {
                 spare_ops: Vec::new(),
                 delay_until: None,
                 head_slowed: false,
+                wal_dirty: false,
+                wal_dir_synced: true,
+                old_wal: None,
+                retired_wal: None,
             },
             flush: FlushState {
                 active: None,
@@ -829,11 +963,11 @@ impl Engine {
             },
             commit: ManifestCommit::new(manifest),
             buffer_size,
-            parked: VecDeque::new(),
+            parked: ParkedQueue::default(),
             failed: None,
             closing: None,
             reads: Reads::new(&self.opt),
-            snapshots: SnapshotList::new(),
+            snapshots: SnapshotList::new(self.opt.instance_tag),
             stats: PerLevel::default(),
             idle_waiters: Vec::new(),
         });
@@ -870,7 +1004,9 @@ impl Engine {
         if cleaning.remaining > 0 {
             return;
         }
-        let core = open.cleaning.take().expect("cleaning is under way").core;
+        let Some(core) = open.cleaning.take().map(|cleaning| cleaning.core) else {
+            return;
+        };
         self.become_ready(core);
     }
 
@@ -885,10 +1021,7 @@ impl Engine {
             core.versions.last_sequence().get()
         );
         self.ox.out.push_back(Output::Ready(Ok(())));
-        self.backlog_bytes = 0;
-        for (op, request) in std::mem::take(&mut self.backlog) {
-            core.serve(&mut self.ox, op, request);
-        }
         self.state = State::Ready(core);
+        self.serve_backlog();
     }
 }

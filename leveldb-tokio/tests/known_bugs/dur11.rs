@@ -1,3 +1,4 @@
+use leveldb::engine::Bytes;
 use leveldb_tokio::files::{FileId, Files, StdFiles};
 use leveldb_tokio::{Db, Options, Result};
 use std::sync::Arc;
@@ -27,10 +28,10 @@ impl Files for SlowAppend {
     fn open_append(&self, f: FileId) -> Result<Self::Handle> {
         self.inner.open_append(f)
     }
-    fn read_all(&self, f: FileId) -> Result<Vec<u8>> {
+    fn read_all(&self, f: FileId) -> Result<Bytes> {
         self.inner.read_all(f)
     }
-    fn read(&self, h: &Self::Handle, o: u64, l: usize) -> Result<Vec<u8>> {
+    fn read(&self, h: &Self::Handle, o: u64, l: usize) -> Result<Bytes> {
         self.inner.read(h, o, l)
     }
     fn append(&self, h: &Self::Handle, d: Vec<u8>) -> Result<Option<Vec<u8>>> {
@@ -52,11 +53,13 @@ impl Files for SlowAppend {
     fn archive(&self, f: FileId) -> Result<()> {
         self.inner.archive(f)
     }
+    fn sync_dir(&self) -> Result<()> {
+        self.inner.sync_dir()
+    }
 }
 
 #[test]
-#[ignore = "known bug DUR-11"]
-fn known_bug_dur11_lock_is_held_while_a_blocking_append_runs() {
+fn regression_dur11_lock_is_held_while_a_blocking_append_runs() {
     let dir = std::env::temp_dir().join(format!("r2c-dur11-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let slow = Arc::new(AtomicBool::new(false));

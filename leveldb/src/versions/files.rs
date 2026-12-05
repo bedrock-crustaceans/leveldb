@@ -41,8 +41,6 @@ impl FileMetaData {
 
 impl From<NewFile> for FileMetaData {
     fn from(f: NewFile) -> FileMetaData {
-        // As in LevelDB: a seek costs about as much as compacting 40KB, so allow one seek per
-        // 16KiB of data, and at least 100.
         let seeks = std::cmp::max(f.size / 16384, 100);
         FileMetaData {
             allowed_seeks: seeks,
@@ -60,7 +58,7 @@ pub type FileMetaHandle = Arc<FileMetaData>;
 /// Returns how many bytes of level+2 files a single level+1 output
 /// file may overlap.
 pub fn max_grandparent_overlap_bytes(max_file_size: usize) -> usize {
-    10 * max_file_size
+    max_file_size.saturating_mul(10)
 }
 
 /// Returns the sum of sizes of the given files.
@@ -96,20 +94,8 @@ pub fn find_file(
     files: &[FileMetaHandle],
     key: InternalKey<'_>,
 ) -> Option<usize> {
-    let (mut left, mut right) = (0, files.len());
-    while left < right {
-        let mid = usize::midpoint(left, right);
-        if cmp.compare(files[mid].largest.as_key(), key) == Ordering::Less {
-            left = mid + 1;
-        } else {
-            right = mid;
-        }
-    }
-    if right < files.len() {
-        Some(right)
-    } else {
-        None
-    }
+    let ix = files.partition_point(|f| cmp.compare(f.largest.as_key(), key) == Ordering::Less);
+    (ix < files.len()).then_some(ix)
 }
 
 /// Returns true if any of the given disjoint files (i.e. level > 1) contain keys in the range defined by the user keys [smallest; largest].
@@ -119,14 +105,14 @@ pub fn some_file_overlaps_range_disjoint(
     smallest: Option<UserKey<'_>>,
     largest: Option<UserKey<'_>>,
 ) -> bool {
-    let ix = match smallest {
+    let file = match smallest {
         Some(smallest) => {
             let ikey = LookupKey::new(smallest, SequenceNumber::MAX);
-            find_file(cmp, files, ikey.internal_key())
+            find_file(cmp, files, ikey.internal_key()).and_then(|ix| files.get(ix))
         }
-        None => (!files.is_empty()).then_some(0),
+        None => files.first(),
     };
-    ix.is_some_and(|ix| !key_is_before_file(cmp, largest, &files[ix]))
+    file.is_some_and(|file| !key_is_before_file(cmp, largest, file))
 }
 
 /// Returns true if any of the given possibly overlapping files contains

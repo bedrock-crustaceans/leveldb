@@ -80,6 +80,14 @@
 //! when writers are about to stall; [`LevelDb::drive_jobs`] steps the other jobs. Register them as
 //! two tasks of different priority, or call [`LevelDb::drive`] for both together.
 //!
+//! # Background jobs elsewhere
+//!
+//! Flushes, compactions and the slow file operations can run off the driving thread:
+//! [`LevelDb::lend_job`] hands out a job as a [`JobRunner`] to step anywhere, [`LevelDb::lend_io`]
+//! hands out a sync, open, listing or disk read as an [`IoRunner`], and [`LevelDb::set_lending`]
+//! keeps `drive` from doing that work itself. [`Offload::TaskPools`] makes the plugin spawn jobs
+//! on Bevy's `AsyncComputeTaskPool` and file operations on its `IoTaskPool`.
+//!
 //! # Choosing the thread
 //!
 //! The caller of `drive` chooses where the work runs. A [`LevelDb`] is `Send`, so it can also be
@@ -101,8 +109,17 @@
 //! assert_eq!(db.wait(&get).unwrap().as_deref(), Some(&b"value"[..]));
 //! ```
 #![warn(missing_docs, missing_debug_implementations)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::unreachable
+    )
+)]
 
-/// Compiles and runs the crate README's examples as doctests.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct CrateReadmeDoctests;
@@ -111,20 +128,24 @@ mod db;
 mod exec;
 pub mod files;
 mod maintenance;
-mod mem;
 mod plugin;
+mod runner;
 mod scan;
 mod ticket;
 
 pub use db::{At, Drive, LevelDb};
+pub use exec::IoRunner;
 pub use files::{Files, MemFiles, StdFiles, StdHandle};
+pub use leveldb::compressor;
 pub use leveldb::cursor::{Bounds, Entry, IterReply, Page};
-pub use leveldb::engine::{IterStep, Urgency};
+pub use leveldb::engine::{IterStep, JobKind, Urgency};
 pub use maintenance::{destroy, destroy_with, repair, repair_with};
-pub use plugin::{DEFAULT_BUDGET, LevelDbBudget, LevelDbPlugin, LevelDbSet};
+pub use plugin::{DEFAULT_BUDGET, LevelDbBudget, LevelDbPlugin, LevelDbSet, Offload};
+pub use runner::JobRunner;
 pub use scan::PagedScan;
 pub use ticket::{DbIterId, Snapshot, Ticket, TicketValue};
 
 pub use leveldb::{
-    Durability, Error, ErrorKind, Options, Property, ReadOptions, Result, WriteBatch, WriteOptions,
+    Compressor, Durability, Error, ErrorKind, Options, Property, ReadOptions, Result, WriteBatch,
+    WriteOptions,
 };

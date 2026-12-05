@@ -1,6 +1,3 @@
-//! Port of upstream C++ LevelDB `db/recovery_test.cc` to `Db`, plus the WAL replay edge cases
-//! the classic suite added.
-
 mod support;
 
 use std::sync::Arc;

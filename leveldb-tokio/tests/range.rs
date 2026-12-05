@@ -105,10 +105,7 @@ async fn db_can_be_written_to_while_iterating() {
 #[tokio::test]
 async fn db_read_options_are_accepted_by_iterators() {
     let db = shared().await;
-    let options = ReadOptions {
-        wait_for_pending_writes: true,
-        ..ReadOptions::default()
-    };
+    let options = ReadOptions::default().wait_for_pending_writes(true);
     assert_eq!(
         keys(db.range(key(0)..key(5)).read_options(options)).await,
         expected(0..5)

@@ -22,7 +22,7 @@ fn value(i: usize, round: usize) -> Vec<u8> {
 #[test]
 fn a_mapped_table_reads_like_a_file_and_refuses_writes() {
     let dir = temp_dir("handle");
-    let files = StdFiles::new(&dir);
+    let files = unsafe { StdFiles::new_mapped(&dir) };
     let lock = files.lock().unwrap();
     let table = FileId::Table(FileNum::new(7).unwrap());
     let writer = files.create(table).unwrap();
@@ -33,9 +33,9 @@ fn a_mapped_table_reads_like_a_file_and_refuses_writes() {
     drop(writer);
 
     let reader = files.open(table).unwrap();
-    assert_eq!(files.read(&reader, 2, 3).unwrap(), b"234");
-    assert_eq!(files.read(&reader, 8, 100).unwrap(), b"89");
-    assert_eq!(files.read(&reader, 50, 4).unwrap(), b"");
+    assert_eq!(files.read(&reader, 2, 3).unwrap(), &b"234"[..]);
+    assert_eq!(files.read(&reader, 8, 100).unwrap(), &b"89"[..]);
+    assert_eq!(files.read(&reader, 50, 4).unwrap(), &b""[..]);
     let refused = files.append(&reader, "x".as_bytes().to_vec()).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::InvalidArgument);
     drop(reader);
@@ -51,7 +51,7 @@ async fn a_database_on_mapped_tables_compacts_removes_and_reopens() {
         .create_if_missing(true)
         .write_buffer_size(16 << 10);
     for round in 0..2 {
-        let db = Db::open_with(StdFiles::new(&dir), options.clone())
+        let db = Db::open_with(unsafe { StdFiles::new_mapped(&dir) }, options.clone())
             .await
             .unwrap();
         for i in 0..3000 {

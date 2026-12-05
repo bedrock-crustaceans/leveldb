@@ -1,3 +1,4 @@
+use leveldb::engine::Bytes;
 use leveldb_tokio::files::{FileId, Files, MemFiles};
 use leveldb_tokio::{
     Db, Error, ErrorKind, FileNum, Options, Property, Result, WriteBatch, WriteOptions,
@@ -538,11 +539,11 @@ mod memio {
             Ok(FailAfter::wrap(self.inner.open_append(file)?, file))
         }
 
-        fn read_all(&self, file: FileId) -> Result<Vec<u8>> {
+        fn read_all(&self, file: FileId) -> Result<Bytes> {
             self.inner.read_all(file)
         }
 
-        fn read(&self, handle: &FailHandle, offset: u64, len: usize) -> Result<Vec<u8>> {
+        fn read(&self, handle: &FailHandle, offset: u64, len: usize) -> Result<Bytes> {
             self.inner.read(&handle.inner, offset, len)
         }
 
@@ -571,6 +572,10 @@ mod memio {
 
         fn archive(&self, file: FileId) -> Result<()> {
             self.inner.archive(file)
+        }
+
+        fn sync_dir(&self) -> Result<()> {
+            self.inner.sync_dir()
         }
     }
 

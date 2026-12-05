@@ -174,7 +174,7 @@ impl leveldb_tokio::Compressor for PanickingCompressor {
         panic!("the compressor panics")
     }
 
-    fn decode(&self, block: &[u8]) -> leveldb_tokio::Result<Vec<u8>> {
+    fn decode(&self, block: &[u8], _limit: usize) -> leveldb_tokio::Result<Vec<u8>> {
         Ok(block.to_vec())
     }
 }
@@ -221,7 +221,7 @@ impl leveldb_tokio::Compressor for StallingCompressor {
         Ok(block.to_vec())
     }
 
-    fn decode(&self, block: &[u8]) -> leveldb_tokio::Result<Vec<u8>> {
+    fn decode(&self, block: &[u8], _limit: usize) -> leveldb_tokio::Result<Vec<u8>> {
         Ok(block.to_vec())
     }
 }

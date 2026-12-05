@@ -56,10 +56,7 @@ async fn db_pipelines_the_lookups_and_keeps_their_order() {
 async fn db_get_many_with_options_sees_pending_writes_and_can_be_awaited() {
     let db = Db::open_in_memory(options()).await.unwrap();
     let write = db.put("a", "1");
-    let options = ReadOptions {
-        wait_for_pending_writes: true,
-        ..ReadOptions::default()
-    };
+    let options = ReadOptions::default().wait_for_pending_writes(true);
     let found = db.get_many_with(["a", "b"], options).await.unwrap();
     assert_eq!(found, [Some(b"1".to_vec()), None]);
     write.await.unwrap();

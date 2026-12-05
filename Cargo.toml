@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "leveldb",
+  "leveldb-files",
   "leveldb-tokio",
   "bevy-leveldb",
   "examples/write-a-lot",

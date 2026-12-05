@@ -1,145 +1,214 @@
 use crate::files::Files;
-use leveldb::engine::{FileId, IoDone, IoRequest, IoResult};
-use leveldb::{Error, ErrorKind};
+use leveldb::engine::{IoClass, IoId, IoRequest, IoResult};
+use leveldb_files::{Gained, Handles, Prepared};
 
+use crossbeam_channel::{Receiver, Select, Sender, bounded, unbounded};
 use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::Arc;
+
+type Task = Box<dyn FnOnce() + Send>;
+type Finished<H> = (IoId, IoResult, Gained<H>);
+
+fn run_slot(slot: &Receiver<Task>) -> bool {
+    match slot.try_recv() {
+        Ok(run) => {
+            run();
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// A file operation lent out by [`LevelDb::lend_io`](crate::LevelDb::lend_io): a sync, an open,
+/// a listing, a disk read or a table write, to be run on any thread or task.
+///
+/// [`run`](IoRunner::run) carries the operation out, blocking the calling thread for as long as
+/// the file system takes, and passes the result back to the database, which picks it up the next
+/// time it is driven. As with a [`JobRunner`](crate::JobRunner), the database can take the
+/// operation back and run it itself until `run` starts: [`wait`](crate::LevelDb::wait) and
+/// dropping the database do. Dropping the runner gives the operation back.
+pub struct IoRunner {
+    id: IoId,
+    slot: Receiver<Task>,
+    returns: Sender<IoId>,
+}
+
+impl IoRunner {
+    /// Runs the operation, unless the database took it back first.
+    pub fn run(self) {
+        run_slot(&self.slot);
+    }
+}
+
+impl Drop for IoRunner {
+    fn drop(&mut self) {
+        if !self.slot.is_empty() {
+            let _ = self.returns.send(self.id);
+        }
+    }
+}
+
+impl fmt::Debug for IoRunner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IoRunner")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
 
 pub(crate) trait Execute: Send + Sync {
-    fn execute(&mut self, request: IoRequest) -> IoResult;
+    fn submit(&mut self, id: IoId, request: IoRequest, class: IoClass, lend: bool);
+    fn poll(&mut self) -> Option<(IoId, IoResult)>;
+    fn lend(&mut self) -> Option<IoRunner>;
+    fn run_one(&mut self) -> bool;
+    fn reclaim(&mut self) -> bool;
+    fn has_completed(&self) -> bool;
+    fn has_lendable(&self) -> bool;
+    fn in_flight(&self) -> usize;
+    fn lent(&self) -> usize;
+    fn register<'a>(&'a self, select: &mut Select<'a>);
 }
 
 pub(crate) struct Executor<F: Files> {
-    files: F,
-    readers: FxHashMap<FileId, F::Handle>,
-    writers: FxHashMap<FileId, F::Handle>,
-    lock: Option<F::Handle>,
+    files: Arc<F>,
+    handles: Handles<F::Handle>,
+    sink: Sender<Finished<F::Handle>>,
+    finished: Receiver<Finished<F::Handle>>,
+    returns: Sender<IoId>,
+    returned: Receiver<IoId>,
+    slots: FxHashMap<IoId, Receiver<Task>>,
+    lendable: VecDeque<IoId>,
+    unlock: Option<IoId>,
+    ready: VecDeque<(IoId, IoResult)>,
 }
 
 impl<F: Files> Executor<F> {
     pub(crate) fn new(files: F) -> Executor<F> {
+        let (sink, finished) = unbounded();
+        let (returns, returned) = unbounded();
         Executor {
-            files,
-            readers: FxHashMap::default(),
-            writers: FxHashMap::default(),
-            lock: None,
+            files: Arc::new(files),
+            handles: Handles::new(),
+            sink,
+            finished,
+            returns,
+            returned,
+            slots: FxHashMap::default(),
+            lendable: VecDeque::new(),
+            unlock: None,
+            ready: VecDeque::new(),
         }
     }
-}
 
-fn unheld(file: FileId) -> Error {
-    Error::new(ErrorKind::Internal, &format!("{file:?} has no handle"))
+    fn take_returns(&mut self) {
+        while let Ok(id) = self.returned.try_recv() {
+            if self.slots.contains_key(&id) {
+                self.lendable.push_back(id);
+            }
+        }
+    }
 }
 
 impl<F: Files> Execute for Executor<F> {
-    fn execute(&mut self, request: IoRequest) -> IoResult {
-        match request {
-            IoRequest::Lock => {
-                self.lock = Some(self.files.lock()?);
-                Ok(IoDone::Done)
+    fn submit(&mut self, id: IoId, request: IoRequest, class: IoClass, lend: bool) {
+        if matches!(request, IoRequest::Unlock) && !self.slots.is_empty() {
+            self.unlock = Some(id);
+            return;
+        }
+        match self.handles.prepare(request) {
+            Prepared::Answered(result) => self.ready.push_back((id, result)),
+            Prepared::Run(work) if lend && class == IoClass::Pooled => {
+                let files = self.files.clone();
+                let sink = self.sink.clone();
+                let task: Task = Box::new(move || {
+                    let (result, gained) = work.run_caught(&*files);
+                    let _ = sink.send((id, result, gained));
+                });
+                let (put, slot) = bounded(1);
+                let _ = put.send(task);
+                self.slots.insert(id, slot);
+                self.lendable.push_back(id);
             }
-            IoRequest::Unlock => {
-                self.lock = None;
-                Ok(IoDone::Done)
-            }
-            IoRequest::List => self.files.list().map(IoDone::Listing),
-            IoRequest::Open(file) => {
-                let handle = self.files.open(file)?;
-                self.readers.insert(file, handle);
-                Ok(IoDone::Done)
-            }
-            IoRequest::OpenAppend(file) => {
-                let handle = self.files.open_append(file)?;
-                self.writers.insert(file, handle);
-                Ok(IoDone::Done)
-            }
-            IoRequest::Close(file) => {
-                let reader = self.readers.remove(&file);
-                let writer = self.writers.remove(&file);
-                if reader.is_some() || writer.is_some() {
-                    Ok(IoDone::Done)
-                } else {
-                    Err(unheld(file))
-                }
-            }
-            IoRequest::ReadAll(file) => self.files.read_all(file).map(IoDone::Data),
-            IoRequest::Read { file, offset, len } => {
-                let handle = self.readers.get(&file).ok_or_else(|| unheld(file))?;
-                self.files.read(handle, offset, len).map(IoDone::Data)
-            }
-            IoRequest::Create(file) => {
-                let handle = self.files.create(file)?;
-                self.writers.insert(file, handle);
-                Ok(IoDone::Done)
-            }
-            IoRequest::Append(file, data) => {
-                let handle = self.writers.get(&file).ok_or_else(|| unheld(file))?;
-                Ok(match self.files.append(handle, data)? {
-                    Some(data) => IoDone::Appended(data),
-                    None => IoDone::Done,
-                })
-            }
-            IoRequest::Sync(file) => {
-                let handle = self.writers.get(&file).ok_or_else(|| unheld(file))?;
-                self.files.sync(handle)?;
-                Ok(IoDone::Done)
-            }
-            IoRequest::Rename { from, to } => {
-                self.files.rename(from, to)?;
-                Ok(IoDone::Done)
-            }
-            IoRequest::Remove(file) => {
-                self.files.remove(file)?;
-                Ok(IoDone::Done)
-            }
-            IoRequest::Archive(file) => {
-                self.files.archive(file)?;
-                Ok(IoDone::Done)
+            Prepared::Run(work) => {
+                let (result, gained) = work.run_caught(&*self.files);
+                self.handles.absorb(gained);
+                self.ready.push_back((id, result));
             }
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::mem::MemFiles;
-    use leveldb::FileNum;
-
-    fn table() -> FileId {
-        FileId::Table(FileNum::new(5).unwrap())
-    }
-
-    #[test]
-    fn test_operations_on_a_file_without_a_handle_fail_instead_of_opening_one() {
-        let mut executor = Executor::new(MemFiles::new());
-        executor.execute(IoRequest::Create(table())).unwrap();
-        executor.execute(IoRequest::Close(table())).unwrap();
-        for request in [
-            IoRequest::Append(table(), vec![1]),
-            IoRequest::Sync(table()),
-            IoRequest::Read {
-                file: table(),
-                offset: 0,
-                len: 1,
-            },
-            IoRequest::Close(table()),
-        ] {
-            assert!(executor.execute(request).is_err());
+    fn poll(&mut self) -> Option<(IoId, IoResult)> {
+        if let Some(done) = self.ready.pop_front() {
+            return Some(done);
         }
+        let (id, result, gained) = self.finished.try_recv().ok()?;
+        self.slots.remove(&id);
+        self.handles.absorb(gained);
+        if self.slots.is_empty()
+            && let Some(unlock) = self.unlock.take()
+            && let Prepared::Answered(result) = self.handles.prepare(IoRequest::Unlock)
+        {
+            self.ready.push_back((unlock, result));
+        }
+        Some((id, result))
     }
 
-    #[test]
-    fn test_close_drops_a_write_handle_and_a_read_handle() {
-        let mut executor = Executor::new(MemFiles::new());
-        executor.execute(IoRequest::Create(table())).unwrap();
-        executor
-            .execute(IoRequest::Append(table(), vec![1, 2]))
-            .unwrap();
-        executor.execute(IoRequest::Close(table())).unwrap();
-        executor.execute(IoRequest::Open(table())).unwrap();
-        assert!(executor.writers.is_empty());
-        assert_eq!(executor.readers.len(), 1);
-        executor.execute(IoRequest::Close(table())).unwrap();
-        assert!(executor.readers.is_empty());
+    fn lend(&mut self) -> Option<IoRunner> {
+        self.take_returns();
+        while let Some(id) = self.lendable.pop_front() {
+            if let Some(slot) = self.slots.get(&id)
+                && !slot.is_empty()
+            {
+                return Some(IoRunner {
+                    id,
+                    slot: slot.clone(),
+                    returns: self.returns.clone(),
+                });
+            }
+        }
+        None
+    }
+
+    fn run_one(&mut self) -> bool {
+        self.take_returns();
+        while let Some(id) = self.lendable.pop_front() {
+            if let Some(slot) = self.slots.get(&id)
+                && run_slot(slot)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn reclaim(&mut self) -> bool {
+        self.lendable.clear();
+        let mut ran = false;
+        for slot in self.slots.values() {
+            ran |= run_slot(slot);
+        }
+        ran
+    }
+
+    fn has_completed(&self) -> bool {
+        !self.ready.is_empty() || !self.finished.is_empty()
+    }
+
+    fn has_lendable(&self) -> bool {
+        !self.lendable.is_empty() || !self.returned.is_empty()
+    }
+
+    fn in_flight(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn lent(&self) -> usize {
+        self.slots.len().saturating_sub(self.lendable.len())
+    }
+
+    fn register<'a>(&'a self, select: &mut Select<'a>) {
+        select.recv(&self.finished);
     }
 }

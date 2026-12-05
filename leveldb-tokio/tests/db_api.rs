@@ -16,10 +16,7 @@ async fn test_inputs_are_anything_that_borrows_as_bytes_and_options_are_accepted
         .await
         .unwrap();
     assert_eq!(db.get("text").await.unwrap(), Some(b"owned".to_vec()));
-    let waiting = ReadOptions {
-        wait_for_pending_writes: true,
-        ..ReadOptions::default()
-    };
+    let waiting = ReadOptions::default().wait_for_pending_writes(true);
     assert_eq!(
         db.get_with([1_u8, 2], waiting).await.unwrap(),
         Some(vec![3])

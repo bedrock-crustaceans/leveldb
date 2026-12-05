@@ -37,7 +37,6 @@ async fn iter(store: &Db) {
     }
 }
 
-/// Compacts [from; to]; an empty bound leaves that end of the range unbounded.
 async fn compact(store: &Db, from: &str, to: &str) {
     fn bound(k: &str) -> Option<&[u8]> {
         (!k.is_empty()).then_some(k.as_bytes())

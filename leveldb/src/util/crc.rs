@@ -3,9 +3,7 @@ pub(crate) fn crc32(data: impl AsRef<[u8]>) -> u32 {
     crc32c::crc32c(data.as_ref())
 }
 
-/// An incremental CRC32C computation.
 pub(crate) struct Digest {
-    /// The CRC32C of the bytes seen so far.
     crc: u32,
 }
 
@@ -38,7 +36,6 @@ pub(crate) fn unmask_crc(mc: u32) -> u32 {
 mod tests {
     use super::*;
 
-    // Standard CRC32C results from rfc3720 section B.4.
     #[test]
     fn test_cpp_port_standard_results() {
         let buf = [0u8; 32];

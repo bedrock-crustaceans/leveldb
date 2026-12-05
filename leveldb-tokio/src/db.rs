@@ -6,6 +6,7 @@ use leveldb::{
     Error, ErrorKind, Options, Property, ReadOptions, Result, SequenceNumber, WriteBatch,
     WriteOptions,
 };
+use leveldb_files::IoPool;
 
 use futures_core::Stream;
 use std::future::Future;
@@ -78,6 +79,7 @@ impl Inner {
             receiver,
             commands: self.commands.clone(),
             cancel,
+            answered: false,
         })
     }
 }
@@ -86,30 +88,39 @@ struct Answer {
     receiver: oneshot::Receiver<Result<Response>>,
     commands: mpsc::UnboundedSender<Command>,
     cancel: Option<Tag>,
+    answered: bool,
 }
 
 impl Future for Answer {
     type Output = Result<Response>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.receiver)
-            .poll(cx)
-            .map(|answer| answer.map_err(|_| closed())?)
+        let answer = Pin::new(&mut self.receiver).poll(cx);
+        if answer.is_ready() {
+            self.answered = true;
+        }
+        answer.map(|answer| answer.map_err(|_| closed())?)
     }
 }
 
 impl Drop for Answer {
     fn drop(&mut self) {
+        if self.answered {
+            return;
+        }
+        self.receiver.close();
         let request = match self.receiver.try_recv() {
-            Ok(Ok(Response::Iterator(id))) => Request::CloseIterator(id),
-            Ok(Ok(Response::Snapshot(snapshot))) => Request::ReleaseSnapshot(snapshot),
-            Err(oneshot::error::TryRecvError::Empty) => {
+            Ok(Ok(response)) => response.release(),
+            Ok(Err(_)) => None,
+            Err(_) => {
                 if let Some(tag) = self.cancel {
                     let _ = self.commands.send(Command::Cancel(tag));
                 }
-                return;
+                None
             }
-            _ => return,
+        };
+        let Some(request) = request else {
+            return;
         };
         let _ = self.commands.send(Command::Submit {
             request,
@@ -273,8 +284,8 @@ pub struct Db {
 impl Db {
     /// Opens the database in the directory `path`, creating it if `options` allow it.
     ///
-    /// Must be called within a tokio runtime. File operations and flush and compaction jobs run
-    /// on its blocking pool.
+    /// Must be called within a tokio runtime. File operations run inline or on io threads the
+    /// database owns, and flush and compaction jobs on the runtime's blocking pool.
     ///
     /// # Errors
     ///
@@ -301,9 +312,24 @@ impl Db {
     ///
     /// Fails as [`open`](Db::open) does.
     pub async fn open_with(files: impl Files, options: Options) -> Result<Db> {
+        Db::open_with_io_threads(files, options, IoPool::default_threads()).await
+    }
+
+    /// Opens the database on `files` like [`open_with`](Db::open_with), with `io_threads` threads
+    /// of its own for the file operations that may block.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`open`](Db::open) does, and if a thread cannot be started or the call is not
+    /// within a tokio runtime.
+    pub async fn open_with_io_threads(
+        files: impl Files,
+        options: Options,
+        io_threads: usize,
+    ) -> Result<Db> {
         let (commands, received) = mpsc::unbounded_channel();
         let (opened, open_result) = oneshot::channel();
-        spawn(files, options, received, opened)?;
+        spawn(files, options, received, opened, io_threads)?;
         let inner = Arc::new(Inner {
             commands,
             tags: AtomicU64::new(0),
@@ -469,7 +495,8 @@ impl Db {
     ///
     /// # Errors
     ///
-    /// Fails if a table the estimate needs cannot be read.
+    /// Fails if a table the estimate needs cannot be read, and with `InvalidArgument` for more
+    /// than 1024 ranges.
     pub fn approximate_sizes(&self, ranges: &[(&[u8], &[u8])]) -> Pending<Vec<u64>> {
         self.inner.call(Request::approximate_sizes(ranges))
     }
@@ -708,6 +735,9 @@ impl Snapshot {
 ///
 /// Once a movement fails, every later movement fails with the same error. Open a new cursor to
 /// read on.
+///
+/// Movements started together run in the order they were started. Dropping a movement before it
+/// completes does not undo it: it still runs, and the cursor is where it left it.
 pub struct Cursor {
     inner: Arc<Inner>,
     id: IterId,
@@ -877,10 +907,7 @@ impl Cursor {
     ///
     /// Fails if a block the step needs cannot be read or is corrupt.
     pub fn advance(&self) -> Pending<Option<Entry>> {
-        self.step(IterStep::Next {
-            max_entries: 1,
-            max_bytes: 0,
-        })
+        self.step(IterStep::Next1)
     }
 
     /// Moves forward over up to `max_entries` entries, or until their keys and values total
@@ -902,10 +929,7 @@ impl Cursor {
     ///
     /// Fails if a block the step needs cannot be read or is corrupt.
     pub fn retreat(&self) -> Pending<Option<Entry>> {
-        self.step(IterStep::Prev {
-            max_entries: 1,
-            max_bytes: 0,
-        })
+        self.step(IterStep::Prev1)
     }
 
     /// Moves backward over up to `max_entries` entries, or until their keys and values total
@@ -925,5 +949,48 @@ impl Cursor {
 impl Drop for Cursor {
     fn drop(&mut self) {
         let _ = self.inner.submit(Request::CloseIterator(self.id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task::Reply;
+
+    fn unanswered(cancel: Option<Tag>) -> (Answer, Reply, mpsc::UnboundedReceiver<Command>) {
+        let (reply, receiver) = oneshot::channel();
+        let (commands, submitted) = mpsc::unbounded_channel();
+        let answer = Answer {
+            receiver,
+            commands,
+            cancel,
+            answered: false,
+        };
+        (answer, reply, submitted)
+    }
+
+    #[test]
+    fn test_a_reply_sent_after_the_answer_is_dropped_comes_back_to_the_task() {
+        let (answer, reply, mut submitted) = unanswered(Some(Tag(1)));
+        drop(answer);
+        assert!(matches!(submitted.try_recv(), Ok(Command::Cancel(Tag(1)))));
+        let late = reply.send(Ok(Response::Value(None)));
+        assert!(late.is_err(), "the task would think the caller took it");
+    }
+
+    #[test]
+    fn test_an_iterator_answered_before_the_drop_is_closed_by_the_answer() {
+        let (answer, reply, mut submitted) = unanswered(Some(Tag(2)));
+        let iterator = leveldb::engine::IterId(7);
+        reply.send(Ok(Response::Iterator(iterator))).unwrap();
+        drop(answer);
+        assert!(matches!(
+            submitted.try_recv(),
+            Ok(Command::Submit {
+                request: Request::CloseIterator(id),
+                ..
+            }) if id == iterator
+        ));
+        assert!(submitted.try_recv().is_err());
     }
 }

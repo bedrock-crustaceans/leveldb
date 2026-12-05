@@ -2,8 +2,6 @@ use super::{IterId, IterStep, Request};
 use crate::cursor::Bounds;
 use crate::{Property, ReadOptions, Snapshot, WriteBatch, WriteOptions};
 
-/// Builders of the [`Request`]s a host makes on behalf of its callers, so every host spells
-/// them the same way. Each copies its arguments.
 impl Request {
     /// Applies `batch` atomically.
     #[must_use]
@@ -62,14 +60,13 @@ impl Request {
     ) -> Request {
         Request::NewIterator {
             snapshot,
-            lower: bounds.lower.clone(),
-            upper: bounds.upper.clone(),
+            bounds: bounds.clone(),
             options,
         }
     }
 
-    /// Whether [`Request::Cancel`] can stop this request while it waits: the reads and
-    /// [`Request::ApproximateSizes`]. Cancelling an [`Request::Iter`] step closes the iterator.
+    /// Whether [`Request::Cancel`] can stop this request while it waits: the reads other than
+    /// iterator steps, and [`Request::ApproximateSizes`].
     #[must_use]
     pub fn is_cancellable(&self) -> bool {
         matches!(
@@ -77,7 +74,6 @@ impl Request {
             Request::Get { .. }
                 | Request::GetSnapshot { .. }
                 | Request::NewIterator { .. }
-                | Request::Iter { .. }
                 | Request::ApproximateSizes(_)
         )
     }

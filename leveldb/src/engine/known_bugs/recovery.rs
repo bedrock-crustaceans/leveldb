@@ -3,6 +3,7 @@ use super::{
     run_until_compaction_output_create, small_buffer, submit, try_open, value_of,
 };
 use crate::engine::OpId;
+use crate::engine::Time;
 use crate::engine::core::{Engine, Request, Response};
 use crate::engine::driver::{MemHost, call, get, open, put};
 use crate::engine::io::IoRequest;
@@ -12,26 +13,30 @@ use crate::util::error::{Error, ErrorKind};
 use crate::versions::filename::ParsedName;
 
 #[test]
-#[ignore = "known bug DUR-13"]
-fn known_bug_dur13_a_missing_current_with_create_if_missing_does_not_drop_the_logs() {
+fn regression_dur13_a_missing_current_with_only_logs_replays_them() {
     let mut driver = MemHost::new();
     let mut engine = open(&mut driver, opts());
     call(&mut driver, &mut engine, 1, put(b"k", b"acked")).unwrap();
     call(&mut driver, &mut engine, 2, Request::Close { flush: false }).unwrap();
-    driver.files.remove(&ParsedName::Current);
-    if let Ok(mut engine) = try_open(&mut driver, opts()) {
-        let v = value_of(&mut driver, &mut engine, 3, b"k");
-        assert_eq!(
-            v,
-            Some(b"acked".to_vec()),
-            "an acknowledged write was silently dropped"
-        );
-    }
+    driver
+        .files
+        .retain(|file, _| matches!(file, ParsedName::Log(_)));
+    let mut engine = open(&mut driver, opts());
+    assert_eq!(
+        value_of(&mut driver, &mut engine, 3, b"k"),
+        Some(b"acked".to_vec())
+    );
+    call(&mut driver, &mut engine, 4, put(b"k", b"new")).unwrap();
+    call(&mut driver, &mut engine, 5, Request::Close { flush: false }).unwrap();
+    let mut engine = open(&mut driver, opts());
+    assert_eq!(
+        value_of(&mut driver, &mut engine, 6, b"k"),
+        Some(b"new".to_vec())
+    );
 }
 
 #[test]
-#[ignore = "known bug DUR-13"]
-fn known_bug_dur13_a_stale_log_left_by_a_recreate_is_not_replayed_over_newer_data() {
+fn regression_dur13_a_missing_current_replays_every_log_and_keeps_sequences_monotonic() {
     let mut driver = MemHost::new();
     let mut engine = open(&mut driver, opts());
     for i in 0..3_u64 {
@@ -41,21 +46,22 @@ fn known_bug_dur13_a_stale_log_left_by_a_recreate_is_not_replayed_over_newer_dat
     call(&mut driver, &mut engine, 1, put(b"k", b"old")).unwrap();
     call(&mut driver, &mut engine, 2, Request::Close { flush: false }).unwrap();
     driver.files.remove(&ParsedName::Current);
-    let Ok(mut engine) = try_open(&mut driver, opts()) else {
-        return;
-    };
-    call(&mut driver, &mut engine, 3, put(b"k", b"new")).unwrap();
-    call(&mut driver, &mut engine, 4, Request::Close { flush: false }).unwrap();
     let mut engine = open(&mut driver, opts());
     assert_eq!(
-        value_of(&mut driver, &mut engine, 5, b"k"),
+        value_of(&mut driver, &mut engine, 3, b"k"),
+        Some(b"old".to_vec())
+    );
+    call(&mut driver, &mut engine, 4, put(b"k", b"new")).unwrap();
+    call(&mut driver, &mut engine, 5, Request::Close { flush: false }).unwrap();
+    let mut engine = open(&mut driver, opts());
+    assert_eq!(
+        value_of(&mut driver, &mut engine, 6, b"k"),
         Some(b"new".to_vec())
     );
 }
 
 #[test]
-#[ignore = "known bug DUR-7"]
-fn known_bug_dur7_current_naming_a_missing_manifest_is_corruption() {
+fn regression_dur7_current_naming_a_missing_manifest_is_corruption() {
     let mut driver = MemHost::new();
     let mut engine = open(&mut driver, opts());
     call(&mut driver, &mut engine, 1, put(b"a", b"1")).unwrap();
@@ -71,8 +77,7 @@ fn known_bug_dur7_current_naming_a_missing_manifest_is_corruption() {
 }
 
 #[test]
-#[ignore = "known bug DUR-5"]
-fn known_bug_dur5_an_in_flight_group_is_not_failed_by_an_unrelated_latch() {
+fn regression_dur5_an_in_flight_group_is_not_failed_by_an_unrelated_latch() {
     let (mut driver, mut engine, _) = compaction_held_engine();
     let mut outs = run_until_compaction_output_create(&mut driver, &mut engine);
     let mut batch = WriteBatch::new();
@@ -106,8 +111,86 @@ fn known_bug_dur5_an_in_flight_group_is_not_failed_by_an_unrelated_latch() {
 }
 
 #[test]
-#[ignore = "known bug ENG-4"]
-fn known_bug_eng4_a_write_group_is_capped() {
+fn regression_dur5_requests_parked_behind_the_group_and_failed_writes_wait_for_it() {
+    let (mut driver, mut engine, _) = compaction_held_engine();
+    let mut outs = run_until_compaction_output_create(&mut driver, &mut engine);
+    let write = |value: &[u8]| {
+        let mut batch = WriteBatch::new();
+        batch.put(b"parked-key", value);
+        Request::Write { batch, sync: true }
+    };
+    submit(&mut engine, 777_001, write(b"in-flight"));
+    outs.extend(driver.run(&mut engine));
+    submit(&mut engine, 777_002, write(b"queued"));
+    let options = crate::ReadOptions {
+        wait_for_pending_writes: true,
+        ..crate::ReadOptions::default()
+    };
+    submit(
+        &mut engine,
+        777_003,
+        Request::get(b"parked-key", None, options),
+    );
+    submit(&mut engine, 777_004, write(b"queued later"));
+    outs.extend(driver.run(&mut engine));
+    assert!(answer(&outs, 777_003).is_none());
+    outs.extend(fail_deferred(
+        &mut driver,
+        &mut engine,
+        is_table_create,
+        Error::new(ErrorKind::Io, "compaction output create failed"),
+    ));
+    assert!(
+        answer(&outs, 777_003).is_none(),
+        "read released before the group landed"
+    );
+    driver.defer = false;
+    outs.extend(driver.complete_all_deferred(&mut engine));
+    assert!(matches!(
+        answer(&outs, 777_001),
+        Some(Ok(Response::Written))
+    ));
+    assert!(matches!(answer(&outs, 777_002), Some(Err(_))));
+    assert!(matches!(answer(&outs, 777_004), Some(Err(_))));
+    assert!(matches!(
+        answer(&outs, 777_003),
+        Some(Ok(Response::Value(Some(v)))) if v == b"in-flight"
+    ));
+}
+
+#[test]
+fn regression_dur5_a_flush_parked_behind_the_group_fails_when_closing_a_failed_engine() {
+    let (mut driver, mut engine, _) = compaction_held_engine();
+    let mut outs = run_until_compaction_output_create(&mut driver, &mut engine);
+    let mut batch = WriteBatch::new();
+    batch.put(b"parked-key", b"in-flight");
+    submit(&mut engine, 778_001, Request::Write { batch, sync: true });
+    outs.extend(driver.run(&mut engine));
+    submit(&mut engine, 778_002, Request::Flush);
+    outs.extend(driver.run(&mut engine));
+    outs.extend(fail_deferred(
+        &mut driver,
+        &mut engine,
+        is_table_create,
+        Error::new(ErrorKind::Io, "compaction output create failed"),
+    ));
+    submit(&mut engine, 778_003, Request::Close { flush: true });
+    outs.extend(driver.run(&mut engine));
+    driver.defer = false;
+    outs.extend(driver.complete_all_deferred(&mut engine));
+    assert!(matches!(
+        answer(&outs, 778_001),
+        Some(Ok(Response::Written))
+    ));
+    assert!(
+        matches!(answer(&outs, 778_002), Some(Err(_))),
+        "a failed engine answered a flush {:?}",
+        answer(&outs, 778_002)
+    );
+}
+
+#[test]
+fn regression_eng4_a_write_group_is_capped() {
     let mut driver = MemHost::new();
     let mut engine = open(&mut driver, opts());
     driver.defer = true;
@@ -161,8 +244,7 @@ fn flush_keys(driver: &mut MemHost, engine: &mut Engine, op: u64, keys: &[&[u8]]
 }
 
 #[test]
-#[ignore = "known bug SEM-1"]
-fn known_bug_sem1_flush_during_manual_compaction_does_not_overlap_its_output() {
+fn regression_sem1_flush_during_manual_compaction_does_not_overlap_its_output() {
     let mut driver = MemHost::new();
     let mut engine = open(&mut driver, opts());
     flush_keys(&mut driver, &mut engine, 1, &[b"a", b"z"]);
@@ -172,7 +254,7 @@ fn known_bug_sem1_flush_during_manual_compaction_does_not_overlap_its_output() {
     flush_keys(&mut driver, &mut engine, 5, &[b"x", b"z"]);
     driver.hold = Some(JobKind::Compaction);
     engine.handle(
-        std::time::Instant::now(),
+        Time::ZERO,
         crate::engine::Input::Request(
             OpId(50),
             Request::CompactRange {

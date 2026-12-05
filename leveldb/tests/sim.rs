@@ -1,8 +1,10 @@
 #![allow(clippy::all, clippy::pedantic)]
 
+use bytes::Bytes;
+use leveldb::cursor::Bounds;
 use leveldb::engine::{
     Engine, FileId, Input, IoDone, IoId, IoRequest, IoResult, IterId, IterStep, Job, JobKind,
-    JobReport, JobStep, OpId, Output, Request, Response, Snapshot, WorkId,
+    JobReport, JobStep, OpId, Output, Request, Response, Snapshot, Time, WorkId,
 };
 use leveldb::{Durability, Error, ErrorKind, Options, ReadOptions, WriteBatch};
 use std::cell::RefCell;
@@ -63,7 +65,6 @@ struct Cfg {
     snaps: bool,
     compact_range: bool,
     crashes: bool,
-    fix_wal_switch: bool,
     strict_close_order: bool,
     strict_file_leak: bool,
     strict_overlap_latch: bool,
@@ -93,7 +94,6 @@ impl Cfg {
             snaps: !flag("SIM_NO_SNAPS"),
             compact_range: !flag("SIM_NO_COMPACT_RANGE"),
             crashes: !flag("SIM_NO_CRASH"),
-            fix_wal_switch: !flag("SIM_KNOWN_WAL_SWITCH"),
             strict_close_order: flag("SIM_STRICT_CLOSE_ORDER"),
             strict_file_leak: flag("SIM_STRICT_FILE_LEAK"),
             strict_overlap_latch: flag("SIM_STRICT_OVERLAP_LATCH"),
@@ -178,13 +178,7 @@ impl Fs {
         }
     }
 
-    fn execute(
-        &mut self,
-        req: IoRequest,
-        fail: bool,
-        rng: &mut Rng,
-        fix_wal_switch: bool,
-    ) -> IoResult {
+    fn execute(&mut self, req: IoRequest, fail: bool, rng: &mut Rng) -> IoResult {
         match req {
             IoRequest::Lock => {
                 if fail {
@@ -252,7 +246,7 @@ impl Fs {
                     return Err(io_err("injected read failure"));
                 }
                 match self.files.get(&n) {
-                    Some(f) => Ok(IoDone::Data(f.data.clone())),
+                    Some(f) => Ok(IoDone::Data(Bytes::copy_from_slice(&f.data))),
                     None => Err(Error::new(ErrorKind::NotFound, &format!("{n} missing"))),
                 }
             }
@@ -271,7 +265,7 @@ impl Fs {
                     .ok_or_else(|| Error::new(ErrorKind::NotFound, "missing"))?;
                 let start = (offset as usize).min(f.data.len());
                 let end = start.saturating_add(len).min(f.data.len());
-                Ok(IoDone::Data(f.data[start..end].to_vec()))
+                Ok(IoDone::Data(Bytes::copy_from_slice(&f.data[start..end])))
             }
             IoRequest::Create(file) => {
                 let n = fname(file);
@@ -291,13 +285,6 @@ impl Fs {
                 if self.handles.contains_key(&n) {
                     self.note("DOUBLE-OPEN", format!("create {n}"));
                     return Err(Error::new(ErrorKind::Internal, "opened twice"));
-                }
-                if fix_wal_switch && matches!(file, FileId::Log(_)) {
-                    for f in self.files.values_mut() {
-                        if matches!(f.id, FileId::Log(_)) {
-                            f.synced = f.data.len();
-                        }
-                    }
                 }
                 self.files.insert(
                     n.clone(),
@@ -384,6 +371,12 @@ impl Fs {
                     None => Err(Error::new(ErrorKind::NotFound, "missing")),
                 }
             }
+            IoRequest::SyncDir => {
+                if fail {
+                    return Err(io_err("injected directory sync failure"));
+                }
+                Ok(IoDone::Done)
+            }
         }
     }
 }
@@ -392,6 +385,7 @@ impl Fs {
 enum Touch {
     Shared(String),
     Exclusive(String),
+    Free,
     Barrier,
 }
 
@@ -410,13 +404,14 @@ fn touch_of(r: &IoRequest) -> Touch {
         | IoRequest::List
         | IoRequest::Rename { .. }
         | IoRequest::Archive(_) => Touch::Barrier,
+        IoRequest::SyncDir => Touch::Free,
     }
 }
 
 fn conflicts(a: &Touch, b: &Touch) -> bool {
     match (a, b) {
         (Touch::Barrier, _) | (_, Touch::Barrier) => true,
-        (Touch::Shared(_), Touch::Shared(_)) => false,
+        (Touch::Free, _) | (_, Touch::Free) | (Touch::Shared(_), Touch::Shared(_)) => false,
         (Touch::Shared(x) | Touch::Exclusive(x), Touch::Shared(y) | Touch::Exclusive(y)) => x == y,
     }
 }
@@ -437,6 +432,7 @@ fn req_name(r: &IoRequest) -> &'static str {
         IoRequest::Rename { .. } => "Rename",
         IoRequest::Remove(_) => "Remove",
         IoRequest::Archive(_) => "Archive",
+        IoRequest::SyncDir => "SyncDir",
     }
 }
 
@@ -555,7 +551,7 @@ struct It {
     upper: Option<Vec<u8>>,
     cands: Vec<usize>,
     pos: Pos,
-    in_flight: Option<u64>,
+    in_flight: VecDeque<u64>,
     dead: bool,
     closed: bool,
     create_op: u64,
@@ -578,7 +574,7 @@ struct Sim {
     pool: Vec<Vec<u8>>,
     pad_max: usize,
     fs: Fs,
-    base: Instant,
+    base: Time,
     vt: Duration,
     fault_rate: u32,
     faults_injected: u64,
@@ -587,6 +583,7 @@ struct Sim {
     foreign_lock: bool,
     engine: Option<Engine>,
     pend: Vec<Pend>,
+    cont_pending: bool,
     jobs: Vec<JobSlot>,
     ops: HashMap<u64, Op>,
     next_op: u64,
@@ -660,8 +657,8 @@ impl Sim {
         }
     }
 
-    fn now(&self) -> Instant {
-        self.base + self.vt
+    fn now(&self) -> Time {
+        self.base.saturating_add(self.vt)
     }
 
     fn advance(&mut self, d: Duration) {
@@ -691,7 +688,7 @@ impl Sim {
             let Some(out) = out else { break };
             if self.closed_seen {
                 match &out {
-                    Output::Io(_, r) => {
+                    Output::Io(_, r, _) => {
                         let m = format!("{r:?}");
                         self.bug("IO-AFTER-CLOSE", m);
                     }
@@ -701,7 +698,7 @@ impl Sim {
                 }
             }
             match out {
-                Output::Io(id, req) => self.on_io(id, req),
+                Output::Io(id, req, _) => self.on_io(id, req),
                 Output::Ready(r) => {
                     self.tr(|| format!("READY {r:?}"));
                     if self.ready.is_some() {
@@ -714,6 +711,13 @@ impl Sim {
                 }
                 Output::Done(op, res) => self.on_done(op.0, res),
                 Output::Work(id, job) => self.on_work(id, job),
+                Output::Continue => {
+                    self.stat("continue");
+                    if self.cont_pending {
+                        self.bug("DOUBLE-CONTINUE", String::new());
+                    }
+                    self.cont_pending = true;
+                }
                 Output::Abandon(id) => {
                     self.stat("abandon");
                     self.tr(|| format!("ABANDON {id:?}"));
@@ -1154,8 +1158,8 @@ impl Sim {
     }
 
     fn on_step_done(&mut self, id: u64, iter: usize, step: StepDesc, res: Result<Response, Error>) {
-        if self.iters[iter].in_flight == Some(id) {
-            self.iters[iter].in_flight = None;
+        if self.iters[iter].in_flight.front() == Some(&id) {
+            self.iters[iter].in_flight.pop_front();
         } else if self.ops[&id].expect_err {
             return;
         }
@@ -1181,6 +1185,11 @@ impl Sim {
             (StepDesc::Next(..) | StepDesc::Prev(..), Response::Entries(p)) => {
                 let v: Vec<Kv> = p.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
                 (None, v, p.exhausted, true)
+            }
+            (StepDesc::Next(1, _) | StepDesc::Prev(1, _), Response::Entry(e)) => {
+                let v: Vec<Kv> = e.into_iter().collect();
+                let exhausted = v.is_empty();
+                (None, v, exhausted, true)
             }
             (_, Response::Entry(e)) if !matches!(step, StepDesc::Next(..) | StepDesc::Prev(..)) => {
                 (e, Vec::new(), false, false)
@@ -1330,8 +1339,7 @@ impl Sim {
             self.faults_injected += 1;
             self.stat(&format!("fault.{}", req_name(&req)));
         }
-        let fix = self.cfg.fix_wal_switch;
-        let result = self.fs.execute(req, fail, &mut self.rng, fix);
+        let result = self.fs.execute(req, fail, &mut self.rng);
         self.pend[i].result = Some(result);
         self.tr(|| format!("IO exec {:?} {}", self.pend[i].id, self.pend[i].desc));
         let notes: Vec<_> = self.fs.notes.drain(..).collect();
@@ -1398,7 +1406,7 @@ impl Sim {
             Some(d) => {
                 let now = self.now();
                 if d > now && self.rng.chance(850) {
-                    let need = d - self.base;
+                    let need = d.saturating_since(self.base);
                     let jump = need.saturating_sub(self.vt);
                     self.advance(jump);
                 } else {
@@ -1447,6 +1455,9 @@ impl Sim {
         if has_deadline {
             acts.push((if allow_submit { 2 } else { 4 }, 4));
         }
+        if self.cont_pending {
+            acts.push((4, 6));
+        }
         if allow_submit {
             acts.push((7, 5));
             acts.push((1, 4));
@@ -1489,6 +1500,10 @@ impl Sim {
                 self.report_action(i);
             }
             4 => self.tick_action(),
+            6 => {
+                self.cont_pending = false;
+                self.feed(Input::Continue);
+            }
             _ => self.submit_random(),
         }
         true
@@ -1526,11 +1541,10 @@ impl Sim {
     }
 
     fn read_opts(&mut self) -> ReadOptions {
-        ReadOptions {
-            wait_for_pending_writes: self.cfg.wait_reads && self.rng.chance(250),
-            verify_checksums: self.rng.chance(300),
-            fill_cache: self.rng.chance(700),
-        }
+        ReadOptions::default()
+            .wait_for_pending_writes(self.cfg.wait_reads && self.rng.chance(250))
+            .verify_checksums(self.rng.chance(300))
+            .fill_cache(self.rng.chance(700))
     }
 
     fn ex(&self, wait: bool) -> Ex {
@@ -1747,7 +1761,7 @@ impl Sim {
                         upper: upper.clone(),
                         cands: Vec::new(),
                         pos: Pos::Before,
-                        in_flight: None,
+                        in_flight: VecDeque::new(),
                         dead: false,
                         closed: false,
                         create_op: op,
@@ -1763,8 +1777,7 @@ impl Sim {
                         },
                         Request::NewIterator {
                             snapshot,
-                            lower,
-                            upper,
+                            bounds: half_open(&lower, &upper),
                             options,
                         },
                         "newiter",
@@ -1785,10 +1798,11 @@ impl Sim {
                     return;
                 }
                 let i = *self.rng.pick(&cands);
-                let busy = self.iters[i].in_flight.is_some();
+                let busy = !self.iters[i].in_flight.is_empty();
                 if busy && !self.rng.chance(30) {
                     return;
                 }
+                let full = self.iters[i].in_flight.len() >= 64;
                 let me = *self.rng.pick(&[1usize, 1, 2, 3, 5, 10, 100, 5000]);
                 let mb = *self.rng.pick(&[1usize, 30, 200, 1000, usize::MAX]);
                 let step = match self.rng.below(100) {
@@ -1798,10 +1812,13 @@ impl Sim {
                     34..=67 => StepDesc::Next(me, mb),
                     _ => StepDesc::Prev(me, mb),
                 };
+                let single = self.rng.below(2) == 0;
                 let req_step = match &step {
                     StepDesc::First => IterStep::SeekFirst,
                     StepDesc::Last => IterStep::SeekLast,
                     StepDesc::Seek(k) => IterStep::Seek(k.clone()),
+                    StepDesc::Next(1, _) if single => IterStep::Next1,
+                    StepDesc::Prev(1, _) if single => IterStep::Prev1,
                     StepDesc::Next(a, b) => IterStep::Next {
                         max_entries: *a,
                         max_bytes: *b,
@@ -1811,7 +1828,7 @@ impl Sim {
                         max_bytes: *b,
                     },
                 };
-                let expect_err = busy || self.iters[i].dead || self.iters[i].closed;
+                let expect_err = full || self.iters[i].dead || self.iters[i].closed;
                 let id = self.iters[i].id.unwrap();
                 self.next_expect_err = expect_err;
                 let op = self.submit(
@@ -1820,7 +1837,7 @@ impl Sim {
                     "step",
                 );
                 if !expect_err && !self.ops[&op].answered {
-                    self.iters[i].in_flight = Some(op);
+                    self.iters[i].in_flight.push_back(op);
                 }
             }
             "closeiter" => {
@@ -1836,8 +1853,8 @@ impl Sim {
                     self.snaps[s].refs -= 1;
                 }
                 let id = self.iters[i].id.unwrap();
-                let inflight = self.iters[i].in_flight;
-                if let Some(step_op) = inflight {
+                let inflight = std::mem::take(&mut self.iters[i].in_flight);
+                for step_op in inflight {
                     if let Some(o) = self.ops.get_mut(&step_op) {
                         o.expect_err = true;
                     }
@@ -2207,7 +2224,7 @@ impl Sim {
             pool,
             pad_max,
             fs: Fs::new(),
-            base: Instant::now(),
+            base: Time::ZERO,
             vt: Duration::ZERO,
             fault_rate: 0,
             faults_injected: 0,
@@ -2216,6 +2233,7 @@ impl Sim {
             foreign_lock: false,
             engine: None,
             pend: Vec::new(),
+            cont_pending: false,
             jobs: Vec::new(),
             ops: HashMap::new(),
             next_op: 1,
@@ -2260,6 +2278,7 @@ impl Sim {
 
     fn begin_epoch(&mut self, epoch: usize, base: Rc<St>) {
         self.pend.clear();
+        self.cont_pending = false;
         self.jobs.clear();
         self.job_modes.clear();
         self.ops.clear();
@@ -2301,6 +2320,7 @@ impl Sim {
         } else {
             0
         };
+        let opts = opts.instance_tag(epoch as u64 + 1);
         self.engine = Some(Engine::open(opts, now).expect("options are valid"));
         self.drain();
         let probe = self.next_op;
@@ -2330,8 +2350,7 @@ impl Sim {
     fn recovered_state(&mut self) -> Option<St> {
         let r = self.call_raw(Request::NewIterator {
             snapshot: None,
-            lower: None,
-            upper: None,
+            bounds: Bounds::all(),
             options: ReadOptions::default(),
         })?;
         let iid = match r {
@@ -2386,10 +2405,7 @@ impl Sim {
             let r = self.call_raw(Request::Get {
                 key: key.clone(),
                 snapshot: None,
-                options: ReadOptions {
-                    verify_checksums: true,
-                    ..ReadOptions::default()
-                },
+                options: ReadOptions::default().verify_checksums(true),
             })?;
             match r {
                 Ok(Response::Value(v)) => {
@@ -3105,7 +3121,7 @@ struct Direct {
     fail_reads: usize,
     next: u64,
     vt: Duration,
-    base: Instant,
+    base: Time,
     policy: JobPolicy,
     handouts: HashMap<u64, usize>,
     hold_compaction: bool,
@@ -3116,7 +3132,7 @@ struct Direct {
 
 impl Direct {
     fn new(opts: Options, policy: JobPolicy) -> Direct {
-        let base = Instant::now();
+        let base = Time::ZERO;
         let mut d = Direct {
             fs: Fs::new(),
             rng: Rng::new(7),
@@ -3138,16 +3154,18 @@ impl Direct {
     }
 
     fn feed(&mut self, input: Input) {
-        let now = self.base + self.vt;
+        let now = self.base.saturating_add(self.vt);
         self.engine.handle(now, input);
     }
 
     fn pump(&mut self) {
         loop {
             let mut batch = Vec::new();
+            let mut cont = false;
             loop {
                 match self.engine.poll() {
-                    Some(Output::Io(id, req)) => batch.push((id, req)),
+                    Some(Output::Io(id, req, _)) => batch.push((id, req)),
+                    Some(Output::Continue) => cont = true,
                     Some(Output::Done(op, res)) => {
                         self.answers.insert(op.0, res);
                     }
@@ -3197,15 +3215,18 @@ impl Direct {
                     Some(Output::Ready(_)) | Some(Output::Abandon(_)) => {}
                     None => match self.engine.deadline().filter(|_| self.ticks) {
                         Some(at) => {
-                            self.vt = self.vt.max(at - self.base);
+                            self.vt = self.vt.max(at.saturating_since(self.base));
                             self.feed(Input::Tick);
                         }
                         None => break,
                     },
                 }
             }
-            if batch.is_empty() {
+            if batch.is_empty() && !cont {
                 return;
+            }
+            if cont {
+                self.feed(Input::Continue);
             }
             for (id, req) in batch {
                 let fail = matches!(req, IoRequest::Read { .. }) && self.fail_reads > 0;
@@ -3214,7 +3235,7 @@ impl Direct {
                 }
                 self.log
                     .push(format!("{req:?}").chars().take(100).collect());
-                let r = self.fs.execute(req, fail, &mut self.rng, true);
+                let r = self.fs.execute(req, fail, &mut self.rng);
                 self.feed(Input::Completed(id, r));
             }
         }
@@ -3270,8 +3291,7 @@ fn populated(policy: JobPolicy) -> Direct {
 fn open_iter(d: &mut Direct) -> IterId {
     match d.call(Request::NewIterator {
         snapshot: None,
-        lower: None,
-        upper: None,
+        bounds: Bounds::all(),
         options: ReadOptions::default(),
     }) {
         Ok(Response::Iterator(id)) => id,
@@ -3280,8 +3300,7 @@ fn open_iter(d: &mut Direct) -> IterId {
 }
 
 #[test]
-#[ignore = "known bug SIM-1"]
-fn known_bug_sim1_failed_seek_then_next_panics() {
+fn regression_sim1_failed_seek_then_next_panics() {
     install_hook();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut d = populated(JobPolicy::Run);
@@ -3325,8 +3344,7 @@ fn known_bug_sim1_failed_seek_then_next_panics() {
 }
 
 #[test]
-#[ignore = "known bug SIM-3"]
-fn known_bug_sim3_failed_next_then_next_reports_exhausted() {
+fn regression_sim3_failed_next_then_next_reports_exhausted() {
     let mut d = populated(JobPolicy::Run);
     let it = open_iter(&mut d);
     assert!(matches!(
@@ -3396,8 +3414,7 @@ fn churn(d: &mut Direct, rounds: usize) -> Option<Error> {
 }
 
 #[test]
-#[ignore = "known bug SIM-4"]
-fn known_bug_sim4_run_then_step_on_one_job_latches_corruption() {
+fn regression_sim4_run_then_step_on_one_job_latches_corruption() {
     let mut e = None;
     let mut d = Direct::new(small_opts().max_file_size(300), JobPolicy::Run);
     for k in 1..=6 {
@@ -3438,8 +3455,7 @@ impl Direct {
 }
 
 #[test]
-#[ignore = "known bug SIM-2"]
-fn known_bug_sim2_wait_idle_hangs_when_the_write_slowdown_delay_is_the_last_blocker() {
+fn regression_sim2_wait_idle_hangs_when_the_write_slowdown_delay_is_the_last_blocker() {
     let opts = Options::default()
         .create_if_missing(true)
         .write_buffer_size(1 << 20)
@@ -3504,6 +3520,7 @@ mod r2 {
     use leveldb::{Cmp, Maintenance, MaintenanceInput, MaintenanceOutput, Repair};
     use std::cmp::Ordering;
     use std::collections::BTreeSet;
+    use std::ops::Bound;
 
     pub type Res = Result<(), (String, String)>;
     pub static FAULT_ERRS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3610,15 +3627,21 @@ mod r2 {
                 }
             }
         }
-        pub fn view(&self, lo: &Option<Vec<u8>>, up: &Option<Vec<u8>>) -> Vec<Kv> {
+        pub fn view(&self, lo: &Bound<Vec<u8>>, up: &Bound<Vec<u8>>) -> Vec<Kv> {
             self.v
                 .iter()
                 .filter(|e| {
-                    lo.as_ref()
-                        .map_or(true, |l| ck_cmp(self.ck, &e.0, l) != Ordering::Less)
-                        && up
-                            .as_ref()
-                            .map_or(true, |u| ck_cmp(self.ck, &e.0, u) == Ordering::Less)
+                    let above = match lo {
+                        Bound::Included(l) => ck_cmp(self.ck, &e.0, l) != Ordering::Less,
+                        Bound::Excluded(l) => ck_cmp(self.ck, &e.0, l) == Ordering::Greater,
+                        Bound::Unbounded => true,
+                    };
+                    let below = match up {
+                        Bound::Included(u) => ck_cmp(self.ck, &e.0, u) != Ordering::Greater,
+                        Bound::Excluded(u) => ck_cmp(self.ck, &e.0, u) == Ordering::Less,
+                        Bound::Unbounded => true,
+                    };
+                    above && below
                 })
                 .cloned()
                 .collect()
@@ -3726,16 +3749,16 @@ mod r2 {
         pub answers: HashMap<u64, Result<Response, Error>>,
         pub next: u64,
         pub vt: Duration,
-        pub base: Instant,
+        pub base: Time,
         pub ready: Option<Result<(), Error>>,
         pub budget: Option<u64>,
         pub crashed: bool,
         pub ios: u64,
         pub flt: Faults,
-        pub wal_fix: bool,
         pub strict_dir: bool,
         pub born: BTreeSet<String>,
         pub grave: BTreeMap<String, FileData>,
+        pub renamed: Vec<(FileId, String, Option<FileData>)>,
         pub closed_seen: bool,
         pub close_ops: Vec<u64>,
         pub notes: Vec<(String, String)>,
@@ -3743,6 +3766,7 @@ mod r2 {
         pub log: Vec<String>,
         pub tracing: bool,
         pub pending_io: Vec<(IoId, IoRequest)>,
+        pub cont_pending: bool,
     }
 
     thread_local! {
@@ -3763,13 +3787,13 @@ mod r2 {
 
     impl H {
         pub fn boot(fs: Fs, opts: Options, rng: Rng, budget: Option<u64>) -> Result<H, Error> {
-            let mut h = H::boot_lazy(fs, opts, rng, Instant::now())?;
+            let mut h = H::boot_lazy(fs, opts, rng, Time::ZERO)?;
             h.budget = budget;
             h.pump();
             Ok(h)
         }
 
-        pub fn boot_lazy(fs: Fs, opts: Options, rng: Rng, base: Instant) -> Result<H, Error> {
+        pub fn boot_lazy(fs: Fs, opts: Options, rng: Rng, base: Time) -> Result<H, Error> {
             let h = H {
                 fs,
                 rng,
@@ -3783,10 +3807,10 @@ mod r2 {
                 crashed: false,
                 ios: 0,
                 flt: Faults::default(),
-                wal_fix: !env_flag("SIM2_WAL_STRICT"),
-                strict_dir: env_flag("SIM2_DIR_STRICT") || env_flag("SIM2_DIR_EXT4"),
+                strict_dir: !env_flag("SIM2_DIR_LENIENT") || env_flag("SIM2_DIR_EXT4"),
                 born: BTreeSet::new(),
                 grave: BTreeMap::new(),
+                renamed: Vec::new(),
                 closed_seen: false,
                 close_ops: Vec::new(),
                 notes: Vec::new(),
@@ -3794,6 +3818,7 @@ mod r2 {
                 log: Vec::new(),
                 tracing: false,
                 pending_io: Vec::new(),
+                cont_pending: false,
             };
             Ok(h)
         }
@@ -3813,7 +3838,7 @@ mod r2 {
         }
 
         pub fn feed(&mut self, input: Input) {
-            let now = self.base + self.vt;
+            let now = self.base.saturating_add(self.vt);
             self.engine.handle(now, input);
         }
 
@@ -3892,17 +3917,26 @@ mod r2 {
                 }
                 _ => None,
             };
-            let is_rename = matches!(req, IoRequest::Rename { .. });
+            let is_sync_dir = matches!(req, IoRequest::SyncDir);
+            let rename = match &req {
+                IoRequest::Rename { from, to } => {
+                    let to = fname(*to);
+                    let replaced = self.fs.files.get(&to).map(|d| FileData {
+                        id: d.id,
+                        data: d.data.clone(),
+                        synced: d.synced,
+                    });
+                    Some((*from, to, replaced))
+                }
+                _ => None,
+            };
             let ns_sync = match &req {
                 IoRequest::Sync(f) if env_flag("SIM2_DIR_EXT4") => Some(fname(*f)),
                 _ => None,
             };
-            let mut r = self.fs.execute(req, fail, &mut self.rng, self.wal_fix);
+            let mut r = self.fs.execute(req, fail, &mut self.rng);
             if r.is_ok() {
                 if let Some(n) = ns_create {
-                    if self.wal_fix && n.starts_with("Log") && env_flag("SIM2_DIR_EXT4") {
-                        self.born.retain(|b| !b.starts_with("Log"));
-                    }
                     self.born.insert(n);
                 }
                 if let Some(n) = ns_sync {
@@ -3912,9 +3946,13 @@ mod r2 {
                     self.born.remove(&n);
                     self.grave.insert(n, d);
                 }
-                if is_rename {
+                if let Some(rename) = rename {
+                    self.renamed.push(rename);
+                }
+                if is_sync_dir {
                     self.born.clear();
                     self.grave.clear();
+                    self.renamed.clear();
                 }
             }
             match (&mut r, read_info) {
@@ -3928,9 +3966,11 @@ mod r2 {
                     } else if self.rng.chance(self.flt.long) {
                         FAULT_INJECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let extra = self.rng.range(1, 24);
+                        let mut grown = d.to_vec();
                         for _ in 0..extra {
-                            d.push(self.rng.next() as u8);
+                            grown.push(self.rng.next() as u8);
                         }
+                        *d = Bytes::from(grown);
                     }
                 }
                 (Ok(IoDone::Data(d)), None) if was_read_all => {
@@ -3939,9 +3979,11 @@ mod r2 {
                         d.truncate(n);
                     } else if self.rng.chance(self.flt.readall_long) {
                         let extra = self.rng.range(1, 24);
+                        let mut grown = d.to_vec();
                         for _ in 0..extra {
-                            d.push(self.rng.next() as u8);
+                            grown.push(self.rng.next() as u8);
                         }
+                        *d = Bytes::from(grown);
                     }
                 }
                 (Ok(IoDone::Listing(v)), _) if was_list => {
@@ -3965,7 +4007,7 @@ mod r2 {
                 let mut batch: Vec<(IoId, IoRequest)> = std::mem::take(&mut self.pending_io);
                 loop {
                     match self.engine.poll() {
-                        Some(Output::Io(id, req)) => batch.push((id, req)),
+                        Some(Output::Io(id, req, _)) => batch.push((id, req)),
                         Some(Output::Done(op, res)) => {
                             if matches!(res, Ok(Response::Closed)) && self.close_ops.contains(&op.0)
                             {
@@ -3981,15 +4023,27 @@ mod r2 {
                             self.feed(Input::Work(id, rep));
                         }
                         Some(Output::Abandon(_)) => {}
+                        Some(Output::Continue) => {
+                            if self.cont_pending {
+                                self.note("DOUBLE-CONTINUE", String::new());
+                            }
+                            self.cont_pending = true;
+                        }
                         None => match self.engine.deadline() {
                             Some(at) if ticks < self.tick_cap => {
                                 ticks += 1;
-                                self.vt = self.vt.max(at - self.base);
+                                self.vt = self.vt.max(at.saturating_since(self.base));
                                 self.feed(Input::Tick);
                             }
                             _ => break,
                         },
                     }
+                }
+                if self.cont_pending && (batch.is_empty() || self.rng.chance(500)) {
+                    self.cont_pending = false;
+                    self.pending_io.extend(batch);
+                    self.feed(Input::Continue);
+                    continue;
                 }
                 if batch.is_empty() {
                     return;
@@ -4025,6 +4079,19 @@ mod r2 {
 
         pub fn power_loss(&mut self, garbage: bool) {
             if self.strict_dir {
+                let renamed = std::mem::take(&mut self.renamed);
+                for (from, to, replaced) in renamed.into_iter().rev() {
+                    if !self.rng.chance(500) {
+                        continue;
+                    }
+                    if let Some(mut moved) = self.fs.files.remove(&to) {
+                        moved.id = from;
+                        self.fs.files.insert(fname(from), moved);
+                    }
+                    if let Some(old) = replaced {
+                        self.fs.files.insert(to, old);
+                    }
+                }
                 let born: Vec<String> = self.born.iter().cloned().collect();
                 for n in born {
                     if self.rng.chance(500) {
@@ -4073,8 +4140,7 @@ mod r2 {
     pub fn scan(h: &mut H, snap: Option<Snapshot>, page: usize) -> Option<Result<Vec<Kv>, Error>> {
         let id = match h.call(Request::NewIterator {
             snapshot: snap,
-            lower: None,
-            upper: None,
+            bounds: Bounds::all(),
             options: rd(),
         })? {
             Ok(Response::Iterator(id)) => id,
@@ -4139,24 +4205,28 @@ mod r2 {
         steps: usize,
     ) -> Option<Res> {
         let ck = m.ck;
-        let bound = |h: &mut H| -> Option<Vec<u8>> {
+        let bound = |h: &mut H, end: bool| -> Bound<Vec<u8>> {
             if h.rng.chance(450) {
-                Some(if h.rng.chance(600) {
+                let key = if h.rng.chance(600) {
                     h.rng.pick(pool).clone()
                 } else {
                     gen_key(&mut h.rng, ck)
-                })
+                };
+                if h.rng.chance(500) == end {
+                    Bound::Excluded(key)
+                } else {
+                    Bound::Included(key)
+                }
             } else {
-                None
+                Bound::Unbounded
             }
         };
-        let lower = bound(h);
-        let upper = bound(h);
+        let lower = bound(h, false);
+        let upper = bound(h, true);
         let view = m.view(&lower, &upper);
         let id = match h.call(Request::NewIterator {
             snapshot: snap,
-            lower: lower.clone(),
-            upper: upper.clone(),
+            bounds: Bounds::range((lower.clone(), upper.clone())),
             options: rd(),
         })? {
             Ok(Response::Iterator(id)) => id,
@@ -4186,10 +4256,13 @@ mod r2 {
                     *h.rng.pick(&[1usize, 30, 1000, usize::MAX]),
                 ),
             };
+            let single = h.rng.below(2) == 0;
             let req = match &step {
                 StepDesc::First => IterStep::SeekFirst,
                 StepDesc::Last => IterStep::SeekLast,
                 StepDesc::Seek(k) => IterStep::Seek(k.clone()),
+                StepDesc::Next(1, _) if single => IterStep::Next1,
+                StepDesc::Prev(1, _) if single => IterStep::Prev1,
                 StepDesc::Next(a, b) => IterStep::Next {
                     max_entries: *a,
                     max_bytes: *b,
@@ -4202,6 +4275,11 @@ mod r2 {
             let res = h.call(Request::Iter { id, step: req })?;
             let (e, v, ex, np) = istep(ck, &view, &pos, &step);
             let ok = match res {
+                Ok(Response::Entry(a))
+                    if matches!(step, StepDesc::Next(..) | StepDesc::Prev(..)) =>
+                {
+                    a.as_ref() == v.first() && v.len() <= 1 && (a.is_some() || ex)
+                }
                 Ok(Response::Entry(a)) => a == e,
                 Ok(Response::Entries(p)) => {
                     let got: Vec<Kv> = p.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
@@ -4214,7 +4292,7 @@ mod r2 {
                 return Some(Err((
                     "ITER-MISMATCH".into(),
                     format!(
-                        "cmp {ck:?} bounds [{:?},{:?}) {step:?} from {pos:?}: expected entry={:?} entries={:?} ex={ex}; view={:?}",
+                        "cmp {ck:?} bounds {:?}..{:?} {step:?} from {pos:?}: expected entry={:?} entries={:?} ex={ex}; view={:?}",
                         lower.as_ref().map(|k| esc(k)),
                         upper.as_ref().map(|k| esc(k)),
                         e.as_ref().map(|k| esc(&k.0)),
@@ -4568,13 +4646,8 @@ mod r2 {
                                 self.acked_sync = j;
                             }
                             None => {
-                                let code = if !h.wal_fix {
-                                    "KNOWN-DUR2-OR-NEW"
-                                } else {
-                                    "RECOVERY-NOT-PREFIX"
-                                };
                                 bad!(
-                                    code,
+                                    "RECOVERY-NOT-PREFIX",
                                     "cycle {} after {:?}: required >= {} of {}; {}",
                                     self.cycle_no,
                                     self.prev_end,
@@ -4841,7 +4914,7 @@ mod r2 {
                     if *budget == Some(0) {
                         return None;
                     }
-                    let r = fs.execute(req, false, rng, true);
+                    let r = fs.execute(req, false, rng);
                     if let Some(b) = budget {
                         *b -= 1;
                         if *b == 0 && rng.chance(500) {
@@ -5302,14 +5375,8 @@ mod r2 {
                         &mut rrng,
                     );
                     match rec {
-                        Ok(rec) => {
-                            if find_prefix(&life.states, lo, hi, &rec).is_none() {
-                                life.stat("v4.normal-open-after-repair-crash.non-prefix(DUR-4?)");
-                            } else {
-                                life.stat("v4.normal-open-after-repair-crash.prefix");
-                            }
-                        }
-                        Err(_) => life.stat("v4.normal-open-after-repair-crash.fails"),
+                        Ok(rec) => judge(life, hi, lo, &rec, "v4-normal-open-after-repair-crash")?,
+                        Err(e) => bad!("REPAIR-CRASH-OPEN-FAIL", "v4 normal open: {e}"),
                     }
                 }
                 let mut budget = None;
@@ -5350,9 +5417,19 @@ mod r2 {
                     )
                 };
                 let before = kinds(&fs);
+                let nothing_left = !fs.files.values().any(|f| {
+                    matches!(
+                        f.id,
+                        FileId::Log(_) | FileId::Table(_) | FileId::Descriptor(_) | FileId::Current
+                    )
+                });
                 let mut budget = None;
                 match drive_repair(&mut fs, &mut rrng, &opts, &mut budget) {
                     Some(Ok(())) => {}
+                    Some(Err(e)) if nothing_left && e.kind() == ErrorKind::Io => {
+                        life.stat("v5.repair-of-nothing-fails");
+                        return Ok(());
+                    }
                     Some(Err(e)) => {
                         let after = kinds(&fs);
                         let mut b3 = None;
@@ -5400,7 +5477,7 @@ mod r2 {
     }
 
     fn boot_with(fs: Fs, opts: &Options, rng: &mut Rng, flt: Faults) -> Result<H, Error> {
-        let base = Instant::now();
+        let base = Time::ZERO;
         let mut h = H::boot_lazy(fs, opts.clone(), Rng::new(rng.next()), base)?;
         h.flt = flt;
         h.pump();
@@ -5946,8 +6023,7 @@ mod r2 {
         for _ in 0..rng.range(1, 3) {
             if let Some(Ok(Response::Iterator(id))) = h.call(Request::NewIterator {
                 snapshot: None,
-                lower: None,
-                upper: None,
+                bounds: Bounds::all(),
                 options: rd(),
             }) {
                 iters.push(id);
@@ -6019,8 +6095,7 @@ mod r2 {
                 87..=90 => (
                     Request::NewIterator {
                         snapshot: None,
-                        lower: None,
-                        upper: None,
+                        bounds: Bounds::all(),
                         options: rd(),
                     },
                     "newiter",
@@ -6318,8 +6393,7 @@ fn assert_scenario_passes(
 }
 
 #[test]
-#[ignore = "known bug SIM-5"]
-fn known_bug_sim5_close_with_flush_answers_flush_before_earlier_writes() {
+fn regression_sim5_close_with_flush_answers_flush_before_earlier_writes() {
     let mut cfg = Cfg::from_env();
     cfg.strict_close_order = true;
     let out = run_seed(1_000_115, &cfg);
@@ -6327,37 +6401,39 @@ fn known_bug_sim5_close_with_flush_answers_flush_before_earlier_writes() {
 }
 
 #[test]
-#[ignore = "known bug DUR-1"]
-fn known_bug_dur1_new_table_directory_entry_lost_on_power_loss() {
-    assert_scenario_passes(r2::scen_cycles, 1, &["SIM2_DIR_STRICT"]);
+fn regression_dur1_new_table_directory_entry_survives_power_loss() {
+    assert_scenario_passes(r2::scen_cycles, 1, &[]);
 }
 
 #[test]
-#[ignore = "known bug DUR-2"]
-fn known_bug_dur2_sync_write_after_log_switch_loses_earlier_writes() {
-    assert_scenario_passes(r2::scen_cycles, 37, &["SIM2_WAL_STRICT"]);
+fn regression_dur2_sync_write_after_log_switch_keeps_earlier_writes() {
+    assert_scenario_passes(r2::scen_cycles, 37, &[]);
 }
 
 #[test]
-#[ignore = "known bug SIM-8"]
-fn known_bug_sim8_repair_without_checksums_aborts_on_damaged_table() {
+fn regression_sim8_repair_without_checksums_aborts_on_damaged_table() {
     assert_scenario_passes(r2::scen_repair, 340, &["SIM2_REPAIR_NO_VERIFY"]);
 }
 
 #[test]
-#[ignore = "known bug SIM-9"]
-fn known_bug_sim9_repair_without_checksums_invents_values() {
+fn regression_sim9_repair_without_checksums_invents_values() {
     assert_scenario_passes(r2::scen_repair, 385, &["SIM2_REPAIR_NO_VERIFY"]);
 }
 
 #[test]
-#[ignore = "known bug SIM-9"]
-fn known_bug_sim9_repair_without_checksums_leaves_unscannable_table() {
+fn regression_sim9_repair_without_checksums_leaves_unscannable_table() {
     assert_scenario_passes(r2::scen_repair, 1095, &["SIM2_REPAIR_NO_VERIFY"]);
 }
 
 #[test]
-#[ignore = "known bug SIM-10"]
-fn known_bug_sim10_repair_without_checksums_panics_in_block_builder() {
+fn regression_sim10_repair_without_checksums_panics_in_block_builder() {
     assert_scenario_passes(r2::scen_repair, 326_280, &["SIM2_REPAIR_NO_VERIFY"]);
+}
+
+fn half_open(lower: &Option<Vec<u8>>, upper: &Option<Vec<u8>>) -> Bounds {
+    use std::ops::Bound;
+    Bounds::range((
+        lower.clone().map_or(Bound::Unbounded, Bound::Included),
+        upper.clone().map_or(Bound::Unbounded, Bound::Excluded),
+    ))
 }

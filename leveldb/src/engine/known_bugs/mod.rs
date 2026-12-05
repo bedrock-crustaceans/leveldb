@@ -7,6 +7,7 @@ mod iter;
 mod options;
 mod recovery;
 
+use crate::engine::Time;
 use crate::engine::core::{Engine, Input, OpId, Output, Request, Response};
 use crate::engine::driver::{MemHost, call, open, opts, put};
 use crate::engine::io::IoRequest;
@@ -15,10 +16,9 @@ use crate::engine::write_batch::WriteBatch;
 use crate::options::Options;
 use crate::util::error::{Error, Result};
 use crate::versions::filename::ParsedName;
-use std::time::Instant;
 
 fn submit(engine: &mut Engine, id: u64, request: Request) {
-    engine.handle(Instant::now(), Input::Request(OpId(id), request));
+    engine.handle(Time::ZERO, Input::Request(OpId(id), request));
 }
 
 fn answer(outputs: &[Output], id: u64) -> Option<&Result<Response>> {
@@ -54,7 +54,7 @@ fn crash_copy(driver: &MemHost) -> MemHost {
 }
 
 fn try_open(driver: &mut MemHost, opt: Options) -> Result<Engine> {
-    let mut engine = Engine::open(opt, Instant::now())?;
+    let mut engine = Engine::open(opt, Time::ZERO)?;
     match driver.run(&mut engine).into_iter().next() {
         Some(Output::Ready(Ok(()))) => Ok(engine),
         Some(Output::Ready(Err(e))) => Err(e),
@@ -121,7 +121,7 @@ fn fail_deferred(
         .position(|(_, r)| pick(r))
         .expect("the request is deferred");
     let (id, _) = driver.deferred.remove(index).unwrap();
-    engine.handle(Instant::now(), Input::Completed(id, Err(e)));
+    engine.handle(Time::ZERO, Input::Completed(id, Err(e)));
     driver.run(engine)
 }
 

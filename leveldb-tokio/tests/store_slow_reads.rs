@@ -1,3 +1,4 @@
+use leveldb::engine::Bytes;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
@@ -80,11 +81,11 @@ impl Files for GatedIo {
         Ok(GatedIo::wrap(self.inner.open_append(file)?, file))
     }
 
-    fn read_all(&self, file: FileId) -> Result<Vec<u8>> {
+    fn read_all(&self, file: FileId) -> Result<Bytes> {
         self.inner.read_all(file)
     }
 
-    fn read(&self, handle: &GatedHandle, offset: u64, len: usize) -> Result<Vec<u8>> {
+    fn read(&self, handle: &GatedHandle, offset: u64, len: usize) -> Result<Bytes> {
         if handle.table && self.gate.armed.load(Ordering::SeqCst) {
             self.gate.entered.store(true, Ordering::SeqCst);
             while !self.gate.release.load(Ordering::SeqCst) {
@@ -112,6 +113,10 @@ impl Files for GatedIo {
 
     fn archive(&self, file: FileId) -> Result<()> {
         self.inner.archive(file)
+    }
+
+    fn sync_dir(&self) -> Result<()> {
+        self.inner.sync_dir()
     }
 }
 

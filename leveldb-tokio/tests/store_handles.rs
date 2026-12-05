@@ -1,5 +1,4 @@
-//! The engine opens and closes every handle the host holds: after a flush or a compaction only
-//! the WAL and the MANIFEST are open for writing, and nothing is open once the database closed.
+use leveldb::engine::Bytes;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -83,11 +82,11 @@ impl Files for CountingFiles {
         Ok(self.wrap(self.inner.open_append(file)?, Some(true)))
     }
 
-    fn read_all(&self, file: FileId) -> Result<Vec<u8>> {
+    fn read_all(&self, file: FileId) -> Result<Bytes> {
         self.inner.read_all(file)
     }
 
-    fn read(&self, handle: &Handle, offset: u64, len: usize) -> Result<Vec<u8>> {
+    fn read(&self, handle: &Handle, offset: u64, len: usize) -> Result<Bytes> {
         self.inner.read(&handle.inner, offset, len)
     }
 
@@ -109,6 +108,10 @@ impl Files for CountingFiles {
 
     fn archive(&self, file: FileId) -> Result<()> {
         self.inner.archive(file)
+    }
+
+    fn sync_dir(&self) -> Result<()> {
+        self.inner.sync_dir()
     }
 }
 

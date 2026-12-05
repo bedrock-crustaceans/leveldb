@@ -4,7 +4,7 @@ use crate::util::error::{Error, ErrorKind, Result};
 
 fn unexpected<T>(what: &str) -> Result<T> {
     Err(Error::new(
-        ErrorKind::Corruption,
+        ErrorKind::Internal,
         &format!("unexpected response to {what}"),
     ))
 }
@@ -15,14 +15,14 @@ pub trait FromResponse: Sized {
     ///
     /// # Errors
     ///
-    /// Fails with `Corruption` if `response` does not answer a request resolving to `Self`.
+    /// Fails with `Internal` if `response` does not answer a request resolving to `Self`.
     fn from_response(response: Response) -> Result<Self>;
 
     /// Takes the value from the answers to a request that was split into several, in order.
     ///
     /// # Errors
     ///
-    /// Fails with the first error among `responses`, or with `Corruption` if `Self` is not the
+    /// Fails with the first error among `responses`, or with `Internal` if `Self` is not the
     /// result of a split request or an answer does not fit it.
     fn from_responses(responses: Vec<Result<Response>>) -> Result<Self> {
         let _ = responses;
@@ -71,12 +71,23 @@ impl FromResponse for IterReply {
 }
 
 impl FromResponse for () {
-    fn from_response(_: Response) -> Result<Self> {
-        Ok(())
+    fn from_response(response: Response) -> Result<Self> {
+        match response {
+            Response::Written
+            | Response::Closed
+            | Response::Released
+            | Response::Cancelled
+            | Response::Flushed
+            | Response::Compacted
+            | Response::Idle => Ok(()),
+            _ => unexpected("a request without a value"),
+        }
     }
 
     fn from_responses(responses: Vec<Result<Response>>) -> Result<Self> {
-        responses.into_iter().try_for_each(|r| r.map(drop))
+        responses
+            .into_iter()
+            .try_for_each(|r| r.and_then(<() as FromResponse>::from_response))
     }
 }
 
@@ -117,7 +128,7 @@ mod tests {
             IterReply::Entry(None)
         );
         let e = <Vec<u64>>::from_response(Response::Written).unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::Corruption);
+        assert_eq!(e.kind(), ErrorKind::Internal);
         assert!(IterReply::from_response(Response::Idle).is_err());
         assert!(<Vec<Option<Vec<u8>>>>::from_response(Response::Value(None)).is_err());
         assert!(IterId::from_responses(vec![]).is_err());

@@ -243,6 +243,11 @@ pub enum Scanned {
 /// Build it with [`new`](Scan::new) and the builder methods, [`poll`](Scan::poll) with
 /// [`ScanInput::Next`], open the iterator or perform the step it asks for, and poll again with the
 /// result, until it yields an item or ends. Poll with [`ScanInput::Next`] to begin each item.
+///
+/// The iterator it opens belongs to the host, which learns its id from the
+/// [`Response::Iterator`](crate::engine::Response::Iterator) answer and closes it with
+/// [`Request::CloseIterator`] once the scan ends or is given up; until then it counts against
+/// [`Options::max_iterators`](crate::Options::max_iterators).
 #[derive(Debug, Default)]
 pub struct Scan {
     pager: Pager,
@@ -370,7 +375,7 @@ mod tests {
 
     #[test]
     fn test_scan_opens_its_iterator_with_its_spec_first() {
-        let snapshot = SnapshotList::new().new_snapshot(SequenceNumber::of(7));
+        let snapshot = SnapshotList::new(1).new_snapshot(SequenceNumber::of(7));
         let options = ReadOptions {
             wait_for_pending_writes: true,
             ..ReadOptions::default()
@@ -384,15 +389,14 @@ mod tests {
         };
         let Request::NewIterator {
             snapshot: Some(at),
-            lower,
-            upper,
+            bounds,
             options: read,
         } = request
         else {
             panic!("a scan opens a bounded iterator");
         };
         assert_eq!((at, read), (snapshot, options));
-        assert_eq!((lower, upper), (Some(b"a".to_vec()), Some(b"b".to_vec())));
+        assert_eq!(bounds, Bounds::prefix(b"a"));
         assert!(matches!(
             scan.poll(ScanInput::Opened),
             Scanned::Send(IterStep::SeekLast)

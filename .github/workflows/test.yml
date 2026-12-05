@@ -24,6 +24,8 @@ jobs:
             args: -p leveldb-tokio --features mmap,zip,log-file
           - name: bevy host features
             args: -p bevy-leveldb --features mmap,zip
+          - name: files features
+            args: -p leveldb-files --features mmap,zip
           - name: all features
             args: --workspace --all-features
     runs-on: ${{ matrix.os }}

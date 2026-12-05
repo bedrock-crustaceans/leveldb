@@ -1,8 +1,6 @@
-//! Fault-injecting `Files` shared by the integration tests: the counterpart of the C++
-//! `SpecialEnv` (`db/db_test.cc`) and `test::ErrorEnv` (`util/testutil.h`). Every fault is
-//! off until its flag is set; a test sets the ones it needs and leaves the rest alone.
-
 #![allow(dead_code)]
+
+use leveldb::engine::Bytes;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -157,7 +155,7 @@ impl Files for SpecialIo {
         Ok(SpecialIo::wrap(self.base.open_append(file)?, file))
     }
 
-    fn read_all(&self, file: FileId) -> Result<Vec<u8>> {
+    fn read_all(&self, file: FileId) -> Result<Bytes> {
         let data = self.base.read_all(file)?;
         if matches!(file, FileId::Log(_)) {
             self.check_log_read(data.len())?;
@@ -165,7 +163,7 @@ impl Files for SpecialIo {
         Ok(data)
     }
 
-    fn read(&self, handle: &SpecialHandle, offset: u64, len: usize) -> Result<Vec<u8>> {
+    fn read(&self, handle: &SpecialHandle, offset: u64, len: usize) -> Result<Bytes> {
         let faults = &self.faults;
         match handle.file {
             Some(FileId::Log(_)) => {
@@ -232,5 +230,9 @@ impl Files for SpecialIo {
 
     fn archive(&self, file: FileId) -> Result<()> {
         self.base.archive(file)
+    }
+
+    fn sync_dir(&self) -> Result<()> {
+        self.base.sync_dir()
     }
 }

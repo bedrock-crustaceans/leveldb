@@ -1,9 +1,4 @@
-//! Crash-durability tests ported from LevelDB's `fault_injection_test.cc`.
-//!
-//! `CrashIo` tracks, per file, how many bytes were written and how many of those were made durable
-//! by a sync. Simulating a crash drops everything past the last sync (or removes files created
-//! since the last sync, as an unsynced directory entry would be lost), and the store must then
-//! recover every write it acknowledged as durable.
+use leveldb::engine::Bytes;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -80,11 +75,11 @@ impl Files for CrashIo {
         Ok(CrashIo::wrap(self.base.open_append(file)?, file))
     }
 
-    fn read_all(&self, file: FileId) -> Result<Vec<u8>> {
+    fn read_all(&self, file: FileId) -> Result<Bytes> {
         self.base.read_all(file)
     }
 
-    fn read(&self, handle: &CrashHandle, offset: u64, len: usize) -> Result<Vec<u8>> {
+    fn read(&self, handle: &CrashHandle, offset: u64, len: usize) -> Result<Bytes> {
         self.base.read(&handle.inner, offset, len)
     }
 
@@ -119,6 +114,10 @@ impl Files for CrashIo {
 
     fn archive(&self, file: FileId) -> Result<()> {
         self.base.archive(file)
+    }
+
+    fn sync_dir(&self) -> Result<()> {
+        self.base.sync_dir()
     }
 }
 

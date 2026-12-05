@@ -37,7 +37,7 @@ fn many_read_handles_stay_usable_until_dropped() {
     }
     drop(readers);
     let again = files.open(FileId::Table(num(1))).unwrap();
-    assert_eq!(files.read(&again, 0, 64).unwrap(), b"table 1");
+    assert_eq!(files.read(&again, 0, 64).unwrap(), &b"table 1"[..]);
     drop(again);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -52,14 +52,14 @@ fn appending_continues_while_the_file_is_read() {
     files.append(&writer, "one".as_bytes().to_vec()).unwrap();
     let reader = files.open(log).unwrap();
     files.append(&writer, "two".as_bytes().to_vec()).unwrap();
-    assert_eq!(files.read(&reader, 0, 64).unwrap(), b"onetwo");
-    assert_eq!(files.read(&reader, 1, 3).unwrap(), b"net");
-    assert_eq!(files.read(&reader, 6, 4).unwrap(), b"");
+    assert_eq!(files.read(&reader, 0, 64).unwrap(), &b"onetwo"[..]);
+    assert_eq!(files.read(&reader, 1, 3).unwrap(), &b"net"[..]);
+    assert_eq!(files.read(&reader, 6, 4).unwrap(), &b""[..]);
     let appender = files.open_append(log).unwrap();
     files
         .append(&appender, "three".as_bytes().to_vec())
         .unwrap();
-    assert_eq!(files.read_all(log).unwrap(), b"onetwothree");
+    assert_eq!(files.read_all(log).unwrap(), &b"onetwothree"[..]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -70,6 +70,50 @@ fn the_lock_is_exclusive_until_its_handle_is_dropped() {
     let lock = files.lock().unwrap();
     let error = files.lock().err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Locked);
+    drop(lock);
+    drop(files.lock().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[allow(clippy::cast_possible_truncation)]
+fn another_process_could_lock(dir: &std::path::Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("LOCK"))
+        .unwrap();
+    let mut request: libc::flock = unsafe { std::mem::zeroed() };
+    request.l_type = libc::F_WRLCK as _;
+    request.l_whence = libc::SEEK_SET as _;
+    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &raw const request) != -1 }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn regression_host4_the_lock_excludes_fcntl_lockers() {
+    let dir = temp_dir("fcntl");
+    let files = StdFiles::new(&dir);
+    let lock = files.lock().unwrap();
+    assert!(!another_process_could_lock(&dir));
+    drop(lock);
+    assert!(another_process_could_lock(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_host4_a_failed_second_lock_keeps_the_first() {
+    let dir = temp_dir("second");
+    let files = StdFiles::new(&dir);
+    let lock = files.lock().unwrap();
+    for _ in 0..3 {
+        let error = StdFiles::new(&dir).lock().err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::Locked);
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    assert!(!another_process_could_lock(&dir));
+    assert_eq!(files.lock().err().unwrap().kind(), ErrorKind::Locked);
     drop(lock);
     drop(files.lock().unwrap());
     let _ = std::fs::remove_dir_all(&dir);
@@ -106,9 +150,12 @@ fn legacy_sst_tables_are_found_under_the_table_id() {
     let files = StdFiles::new(&dir);
     let _lock = files.lock().unwrap();
     std::fs::write(dir.join("000007.sst"), b"legacy").unwrap();
-    assert_eq!(files.read_all(FileId::Table(num(7))).unwrap(), b"legacy");
+    assert_eq!(
+        files.read_all(FileId::Table(num(7))).unwrap(),
+        &b"legacy"[..]
+    );
     let reader = files.open(FileId::Table(num(7))).unwrap();
-    assert_eq!(files.read(&reader, 0, 64).unwrap(), b"legacy");
+    assert_eq!(files.read(&reader, 0, 64).unwrap(), &b"legacy"[..]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

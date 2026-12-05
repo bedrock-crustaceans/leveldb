@@ -1,8 +1,5 @@
 const READ_BYTES_PERIOD: u64 = 1 << 20;
 
-/// Decides which reads are sampled for seek compaction: about one per `READ_BYTES_PERIOD` bytes
-/// read. The period is drawn from a generator seeded by the caller, so the same seed and reads
-/// give the same samples.
 pub(super) struct ReadSampler {
     state: u64,
     byte_count: isize,
@@ -27,12 +24,9 @@ impl ReadSampler {
     }
 
     fn period(&mut self) -> isize {
-        isize::try_from(self.next() % (2 * READ_BYTES_PERIOD))
-            .expect("the period is far below isize::MAX")
+        isize::try_from(self.next() % (2 * READ_BYTES_PERIOD)).unwrap_or(isize::MAX)
     }
 
-    /// Counts `len` bytes read against the current period and returns whether this read is the
-    /// one to sample.
     pub(super) fn charge(&mut self, len: usize) -> bool {
         self.byte_count = self
             .byte_count

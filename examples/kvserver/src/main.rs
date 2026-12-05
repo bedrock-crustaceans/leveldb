@@ -10,8 +10,6 @@ use leveldb_tokio::{Db, Options};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-/// Largest value accepted, so a bogus `Content-Length` cannot make the server allocate without
-/// limit.
 const MAX_BODY: usize = 64 << 20;
 
 #[tokio::main]
@@ -28,7 +26,6 @@ async fn main() -> io::Result<()> {
     }
 }
 
-/// Answers one request on `stream`, then closes it.
 async fn serve(store: &Db, mut stream: TcpStream) -> io::Result<()> {
     let (status, body) = handle(store, &mut BufReader::new(&mut stream)).await?;
     let reason = match status {
@@ -50,7 +47,6 @@ async fn serve(store: &Db, mut stream: TcpStream) -> io::Result<()> {
     stream.write_all(&response).await
 }
 
-/// Reads one request and returns the response status and body.
 async fn handle(
     store: &Db,
     reader: &mut (impl AsyncBufRead + Unpin),

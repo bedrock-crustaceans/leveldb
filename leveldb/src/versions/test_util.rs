@@ -76,7 +76,7 @@ impl TableStore {
     }
 
     pub fn add(&mut self, num: FileNum, bytes: Vec<u8>) {
-        let file = Arc::new(bytes.clone());
+        let file = bytes::Bytes::copy_from_slice(&bytes);
         let table = Table::new(num, self.opt.clone(), file, bytes.len()).unwrap();
         self.bytes.insert(num, bytes);
         self.tables.insert(num, table);
@@ -237,12 +237,6 @@ pub fn make_version() -> (Version, TableStore) {
     let opts = options::for_test();
     let mut store = TableStore::new(opts.clone());
 
-    // The different levels overlap in a sophisticated manner to be able to test compactions
-    // and so on.
-    // The sequence numbers are in "natural order", i.e. highest levels have lowest sequence
-    // numbers.
-
-    // Level 0 (overlapping)
     let f2: &[(&[u8], &[u8], ValueType)] = &[
         (b"aac", b"val1", ValueType::TypeDeletion),
         (b"aax", b"val2", ValueType::TypeValue),
@@ -258,7 +252,6 @@ pub fn make_version() -> (Version, TableStore) {
         (b"aba", b"val4", ValueType::TypeValue),
     ];
     let t1 = write_table(&mut store, f1, 22, 1);
-    // Level 1
     let f3: &[(&[u8], &[u8], ValueType)] = &[
         (b"aaa", b"val0", ValueType::TypeValue),
         (b"cab", b"val2", ValueType::TypeValue),
@@ -277,7 +270,6 @@ pub fn make_version() -> (Version, TableStore) {
         (b"fab", b"val3", ValueType::TypeValue),
     ];
     let t5 = write_table(&mut store, f5, 13, 5);
-    // Level 2
     let f6: &[(&[u8], &[u8], ValueType)] = &[
         (b"cab", b"val1", ValueType::TypeValue),
         (b"fab", b"val2", ValueType::TypeValue),
@@ -292,7 +284,6 @@ pub fn make_version() -> (Version, TableStore) {
         (b"gda", b"val5", ValueType::TypeValue),
     ];
     let t7 = write_table(&mut store, f7, 5, 7);
-    // Level 3 (2 * 2 entries, for iterator behavior).
     let f8: &[(&[u8], &[u8], ValueType)] = &[
         (b"haa", b"val1", ValueType::TypeValue),
         (b"hba", b"val2", ValueType::TypeValue),

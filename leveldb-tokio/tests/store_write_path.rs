@@ -1,5 +1,7 @@
 mod support;
 
+use leveldb::engine::Bytes;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -85,11 +87,11 @@ impl Files for TearFiles {
         Ok(TearFiles::wrap(self.base.open_append(file)?, file))
     }
 
-    fn read_all(&self, file: FileId) -> Result<Vec<u8>> {
+    fn read_all(&self, file: FileId) -> Result<Bytes> {
         self.base.read_all(file)
     }
 
-    fn read(&self, handle: &TearHandle, offset: u64, len: usize) -> Result<Vec<u8>> {
+    fn read(&self, handle: &TearHandle, offset: u64, len: usize) -> Result<Bytes> {
         self.base.read(&handle.inner, offset, len)
     }
 
@@ -121,6 +123,10 @@ impl Files for TearFiles {
 
     fn archive(&self, file: FileId) -> Result<()> {
         self.base.archive(file)
+    }
+
+    fn sync_dir(&self) -> Result<()> {
+        self.base.sync_dir()
     }
 }
 

@@ -17,10 +17,6 @@ pub struct Footer {
     pub index: BlockHandle,
 }
 
-/// A Table footer contains a pointer to the metaindex block, another pointer to the index block,
-/// and a magic number:
-/// [ { table data ... , METAINDEX blockhandle, INDEX blockhandle, PADDING bytes } = 40 bytes,
-/// `MAGIC_FOOTER_ENCODED` ]
 impl Footer {
     pub fn new(metaix: BlockHandle, index: BlockHandle) -> Footer {
         Footer {
@@ -33,11 +29,13 @@ impl Footer {
     /// doesn't match (i.e. the input is not a valid sstable / is corrupt). Callers translate the
     /// None into a `ErrorKind::Corruption` error.
     pub fn decode(from: &[u8]) -> Option<Footer> {
-        if from.len() < FULL_FOOTER_LENGTH || from[FOOTER_LENGTH..] != MAGIC_FOOTER_ENCODED {
+        if from.len() < FULL_FOOTER_LENGTH
+            || from.get(FOOTER_LENGTH..) != Some(MAGIC_FOOTER_ENCODED.as_slice())
+        {
             return None;
         }
-        let (meta, metalen) = BlockHandle::decode(&from[0..])?;
-        let (ix, _) = BlockHandle::decode(&from[metalen..])?;
+        let (meta, metalen) = BlockHandle::decode(from)?;
+        let (ix, _) = BlockHandle::decode(from.get(metalen..)?)?;
 
         Some(Footer {
             meta_index: meta,
@@ -45,23 +43,24 @@ impl Footer {
         })
     }
 
-    pub fn encode(&self, to: &mut [u8]) {
-        const HANDLE_LEN: usize = BlockHandle::MAX_ENCODED_LEN;
-        assert!(to.len() >= FOOTER_LENGTH + 8);
-
-        let s1 = self
-            .meta_index
-            .encode_to((&mut to[..HANDLE_LEN]).try_into().unwrap());
-        let s2 = self
-            .index
-            .encode_to((&mut to[s1..s1 + HANDLE_LEN]).try_into().unwrap());
-
-        (s1 + s2..FOOTER_LENGTH).for_each(|i| {
-            to[i] = 0;
-        });
-        (FOOTER_LENGTH..FULL_FOOTER_LENGTH).for_each(|i| {
-            to[i] = MAGIC_FOOTER_ENCODED[i - FOOTER_LENGTH];
-        });
+    pub fn encode(&self) -> [u8; FULL_FOOTER_LENGTH] {
+        let mut out = [0u8; FULL_FOOTER_LENGTH];
+        let mut handle = [0u8; BlockHandle::MAX_ENCODED_LEN];
+        let (head, magic) = out.split_at_mut(FOOTER_LENGTH);
+        let mut cursor = head.iter_mut();
+        for block_handle in [&self.meta_index, &self.index] {
+            for (&byte, dst) in block_handle
+                .encode_to(&mut handle)
+                .iter()
+                .zip(cursor.by_ref())
+            {
+                *dst = byte;
+            }
+        }
+        for (dst, &byte) in magic.iter_mut().zip(&MAGIC_FOOTER_ENCODED) {
+            *dst = byte;
+        }
+        out
     }
 }
 

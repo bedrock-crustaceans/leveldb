@@ -4,8 +4,7 @@ use bevy_leveldb::LevelDb;
 use support::*;
 
 #[test]
-#[ignore = "known bug API-4"]
-fn known_bug_api4_ticket_from_another_db_does_not_take_its_result() {
+fn regression_api4_ticket_from_another_db_does_not_take_its_result() {
     let mut a = open_ready(LevelDb::open_in_memory(small_options()).unwrap());
     let mut b = open_ready(LevelDb::open_in_memory(small_options()).unwrap());
     put(&mut a, b"k", b"value-of-A");

@@ -1,3 +1,4 @@
+use leveldb::engine::Bytes;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -65,11 +66,11 @@ impl Files for GatedIo {
         Ok(GatedIo::wrap(self.inner.open_append(file)?, file))
     }
 
-    fn read_all(&self, file: FileId) -> Result<Vec<u8>> {
+    fn read_all(&self, file: FileId) -> Result<Bytes> {
         self.inner.read_all(file)
     }
 
-    fn read(&self, handle: &GatedHandle, offset: u64, len: usize) -> Result<Vec<u8>> {
+    fn read(&self, handle: &GatedHandle, offset: u64, len: usize) -> Result<Bytes> {
         if handle.table && self.gate.armed.load(Ordering::SeqCst) {
             self.gate.entered.store(true, Ordering::SeqCst);
             while !self.gate.release.load(Ordering::SeqCst) {
@@ -98,6 +99,10 @@ impl Files for GatedIo {
     fn archive(&self, file: FileId) -> Result<()> {
         self.inner.archive(file)
     }
+
+    fn sync_dir(&self) -> Result<()> {
+        self.inner.sync_dir()
+    }
 }
 
 async fn open_gated() -> (Db, Arc<Gate>) {
@@ -113,8 +118,7 @@ async fn open_gated() -> (Db, Arc<Gate>) {
 }
 
 #[tokio::test]
-#[ignore = "known bug HOST-6"]
-async fn known_bug_host6_cursor_usable_after_cancelled_pending_step() {
+async fn regression_host6_cursor_usable_after_cancelled_pending_step() {
     let (store, gate) = open_gated().await;
     let _release = ReleaseOnDrop(gate.clone());
     for k in ["a", "b", "c", "d"] {
@@ -131,8 +135,7 @@ async fn known_bug_host6_cursor_usable_after_cancelled_pending_step() {
 }
 
 #[tokio::test]
-#[ignore = "known bug HOST-6"]
-async fn known_bug_host6_overlapping_steps_while_first_is_pending() {
+async fn regression_host6_overlapping_steps_while_first_is_pending() {
     let (store, gate) = open_gated().await;
     let _release = ReleaseOnDrop(gate.clone());
     for k in ["a", "b", "c", "d"] {

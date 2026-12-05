@@ -1,6 +1,3 @@
-//! Port of the fault-injection, bloom filter and comparator cases of upstream C++ LevelDB
-//! `db/db_test.cc` to `Db`. The fixture lives in `support/store_db.rs`.
-
 mod support;
 
 use std::cmp::Ordering;
@@ -68,7 +65,8 @@ async fn write_sync_error() {
     let put = |k: &[u8], v: &[u8], sync: bool| {
         let mut batch = WriteBatch::default();
         batch.put(k, v);
-        h.store().write_with(batch, WriteOptions { sync })
+        h.store()
+            .write_with(batch, WriteOptions::default().sync(sync))
     };
 
     faults.data_sync_error.store(true, AtomicOrdering::SeqCst);
@@ -88,7 +86,6 @@ async fn write_sync_error() {
     assert_eq!(h.get(b"k3").await, "NOT_FOUND");
 }
 
-/// The store has no `Close()` to fail, so the memtable switch fails creating the next log.
 #[tokio::test]
 async fn log_close_error() {
     const VALUE_SIZE: usize = 20000;
@@ -153,8 +150,6 @@ async fn bloom_filter() {
     assert!(reads <= 3 * N / 100, "{N} missing => {reads} reads");
 }
 
-/// A pluggable numeric comparator: keys look like "[<int>]" (decimal or 0x hex) and compare by
-/// numeric value. Mirrors the C++ `CustomComparator` test.
 struct NumberComparator;
 
 impl NumberComparator {
@@ -190,8 +185,6 @@ impl Cmp for NumberComparator {
     }
 }
 
-/// No-op filter policy (bloom filters can't be used with a custom comparator whose distinct byte
-/// encodings map to the same logical key).
 struct NoFilter;
 
 impl FilterPolicy for NoFilter {

@@ -1,6 +1,3 @@
-//! Port of the open, destroy, locking, obsolete-file and compaction-shape cases of upstream C++
-//! LevelDB `db/db_test.cc` to `Db`. The fixture lives in `support/store_db.rs`.
-
 mod support;
 
 use std::time::Duration;
