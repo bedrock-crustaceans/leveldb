@@ -98,11 +98,7 @@ fn write_log_file(mem: &MemFiles, file: FileId, records: &[Vec<u8>]) {
     for payload in records {
         let mut crc_input = vec![FULL];
         crc_input.extend_from_slice(payload);
-        let crc = {
-            let [a, b, c, d, ..] =
-                crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32Iscsi, &crc_input).to_le_bytes();
-            u32::from_le_bytes([a, b, c, d])
-        };
+        let crc = crc32c::crc32c(&crc_input);
         let masked_crc = crc.rotate_right(15).wrapping_add(0xa282_ead8);
 
         out.extend_from_slice(&masked_crc.to_le_bytes());

@@ -1,29 +1,24 @@
 #[cfg(test)]
 pub(crate) fn crc32(data: impl AsRef<[u8]>) -> u32 {
-    let mut digest = digest();
-    digest.update(data.as_ref());
-    digest.finalize()
+    crc32c::crc32c(data.as_ref())
 }
 
 pub(crate) struct Digest {
-    inner: crc_fast::Digest,
+    crc: u32,
 }
 
 impl Digest {
     pub fn update(&mut self, data: &[u8]) {
-        self.inner.update(data);
+        self.crc = crc32c::crc32c_append(self.crc, data);
     }
 
     pub fn finalize(self) -> u32 {
-        let [a, b, c, d, ..] = self.inner.finalize().to_le_bytes();
-        u32::from_le_bytes([a, b, c, d])
+        self.crc
     }
 }
 
 pub(crate) fn digest() -> Digest {
-    Digest {
-        inner: crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi),
-    }
+    Digest { crc: 0 }
 }
 
 const MASK_DELTA: u32 = 0xa282_ead8;
@@ -77,10 +72,10 @@ mod tests {
 
     #[test]
     fn test_cpp_port_extend() {
-        let mut split = digest();
-        split.update(b"hello ");
-        split.update(b"world");
-        assert_eq!(crc32(b"hello world"), split.finalize());
+        assert_eq!(
+            crc32(b"hello world"),
+            crc32c::crc32c_append(crc32(b"hello "), b"world")
+        );
     }
 
     #[test]
