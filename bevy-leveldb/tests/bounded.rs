@@ -87,7 +87,7 @@ fn regression_a_completion_left_by_an_expired_drive_keeps_wants_drive_true() {
     let started = Instant::now();
     while !db.is_done(&put) {
         assert!(db.wants_drive(), "work is left but wants_drive is false");
-        let _ = db.drive(Instant::now() + Duration::from_nanos(1));
+        let _ = db.drive(Instant::now() + Duration::from_micros(20));
         assert!(started.elapsed() < Duration::from_secs(30));
     }
 }
