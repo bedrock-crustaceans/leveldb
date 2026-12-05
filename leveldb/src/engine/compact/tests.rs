@@ -780,3 +780,125 @@ fn test_run_hands_back_each_output_table_before_writing_the_next() {
         model.into_iter().collect::<Entries>()
     );
 }
+
+fn stored_blocks(driver: &MemHost, opt: &Options, files: &BTreeSet<FileNum>) -> Vec<Vec<u8>> {
+    let mut blocks = Vec::new();
+    for &file in files {
+        let bytes = driver.files[&ParsedName::Table(file)].clone();
+        let size = bytes.len();
+        let table = crate::table::table_reader::Table::new(
+            file,
+            opt.clone(),
+            bytes::Bytes::from(bytes.clone()),
+            size,
+        )
+        .unwrap();
+        blocks.extend(table.stored_data_blocks(&bytes));
+    }
+    blocks
+}
+
+struct CountingCompressor(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl crate::Compressor for CountingCompressor {
+    fn id(&self) -> std::num::NonZeroU8 {
+        crate::compressor::SnappyCompressor.id()
+    }
+
+    fn encode(&self, block: &[u8]) -> Result<Vec<u8>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::compressor::SnappyCompressor.encode(block)
+    }
+
+    fn decode(&self, block: &[u8], limit: usize) -> Result<Vec<u8>> {
+        crate::compressor::SnappyCompressor.decode(block, limit)
+    }
+}
+
+#[test]
+fn test_a_compaction_copies_blocks_that_no_other_input_overlaps_as_they_are_stored() {
+    let encodes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut driver = MemHost::new();
+    let mut opt = opts().compressor(CountingCompressor(encodes.clone()));
+    opt.write_buffer_size = 1 << 20;
+    opt.max_file_size = 1 << 20;
+    let mut engine = open(&mut driver, opt.clone());
+    let mut model = BTreeMap::new();
+    for round in 0..3_usize {
+        for group in (0..30).filter(|group| group % 3 == round) {
+            for i in group * 200..(group + 1) * 200 {
+                let value = format!("value {i} {}", "x".repeat(60)).into_bytes();
+                call(&mut driver, &mut engine, i as u64, put(&key(i), &value)).unwrap();
+                model.insert(key(i), value);
+            }
+        }
+        call(
+            &mut driver,
+            &mut engine,
+            9000 + round as u64,
+            Request::Flush,
+        )
+        .unwrap();
+    }
+    let inputs = table_files(&driver);
+    assert_eq!(inputs.len(), 3, "one overlapping table per round");
+    let before = stored_blocks(&driver, &opt, &inputs);
+    let encoded_before = encodes.load(std::sync::atomic::Ordering::Relaxed);
+    let request = Request::CompactRange {
+        from: None,
+        to: None,
+    };
+    call(&mut driver, &mut engine, 9100, request).unwrap();
+    let compressed = encodes.load(std::sync::atomic::Ordering::Relaxed) - encoded_before;
+    let outputs: BTreeSet<FileNum> = table_files(&driver).difference(&inputs).copied().collect();
+    let after = stored_blocks(&driver, &opt, &outputs);
+    let copied = after.iter().filter(|block| before.contains(block)).count();
+    assert!(
+        copied * 2 >= after.len() && compressed * 2 <= after.len(),
+        "{copied} of {} blocks copied, {compressed} compressed",
+        after.len()
+    );
+    assert_eq!(
+        scan(&mut driver, &mut engine),
+        model.into_iter().collect::<Entries>()
+    );
+}
+
+#[test]
+fn test_a_compaction_over_interleaved_inputs_keeps_every_entry() {
+    let mut driver = MemHost::new();
+    let mut opt = opts().compressor(crate::compressor::SnappyCompressor);
+    opt.write_buffer_size = 16 * 1024;
+    opt.max_file_size = 1 << 20;
+    let mut engine = open(&mut driver, opt);
+    let mut model = BTreeMap::new();
+    for round in 0..3_usize {
+        for i in (0..1500_usize).filter(|i| !(i + round).is_multiple_of(3)) {
+            let value = format!("value {round} {i} {}", "y".repeat(50)).into_bytes();
+            call(
+                &mut driver,
+                &mut engine,
+                u64::try_from(round * 10_000 + i).unwrap(),
+                put(&key(i), &value),
+            )
+            .unwrap();
+            model.insert(key(i), value);
+        }
+        call(
+            &mut driver,
+            &mut engine,
+            u64::try_from(round * 10_000 + 9_999).unwrap(),
+            Request::Flush,
+        )
+        .unwrap();
+    }
+    let request = Request::CompactRange {
+        from: None,
+        to: None,
+    };
+    call(&mut driver, &mut engine, 50_000, request).unwrap();
+    assert_eq!(
+        scan(&mut driver, &mut engine),
+        model.into_iter().collect::<Entries>()
+    );
+}

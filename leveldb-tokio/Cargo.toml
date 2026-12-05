@@ -41,7 +41,7 @@ tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
 rand = "0.10"
-crc32c = "0.6.8"
+crc-fast = { version = "1.10", default-features = false, features = ["std"] }
 proptest = "1.11"
 criterion = { version = "0.8", features = ["async_tokio"] }
 futures-core = "0.3"

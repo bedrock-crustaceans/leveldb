@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::mem;
 
 use crate::util::cmp::Comparator;
 use crate::util::error::{ErrorKind, Result, err};
@@ -89,11 +90,16 @@ fn parse_entry_at(
         return None;
     }
     let region = block.get(offset..limit)?;
-    let (shared, shared_len) = decode_varint_usize(region)?;
-    let (non_shared, non_shared_len) = decode_varint_usize(region.get(shared_len..)?)?;
-    let head = shared_len + non_shared_len;
-    let (valsize, valsize_len) = decode_varint_usize(region.get(head..)?)?;
-    let head_len = head + valsize_len;
+    let (shared, non_shared, valsize, head_len) = match region {
+        &[a, b, c, ..] if (a | b | c) < 0x80 => (usize::from(a), usize::from(b), usize::from(c), 3),
+        _ => {
+            let (shared, shared_len) = decode_varint_usize(region)?;
+            let (non_shared, non_shared_len) = decode_varint_usize(region.get(shared_len..)?)?;
+            let head = shared_len + non_shared_len;
+            let (valsize, valsize_len) = decode_varint_usize(region.get(head..)?)?;
+            (shared, non_shared, valsize, head + valsize_len)
+        }
+    };
     if shared > key_len {
         return None;
     }
@@ -153,25 +159,35 @@ impl Block {
     /// refcounted block contents as this block, meaning that if the iterator isn't released,
     /// the memory occupied by the block isn't, either)
     ///
-    /// Entry parsing is bounded by the data region (see `BlockIter::parse_entry_and_advance`), so
+    /// Entry parsing is bounded by the data region (see `parse_entry_at`), so
     /// reading a corrupt entry stops the iterator with a Corruption status instead of panicking.
     #[allow(clippy::iter_not_returning_iterator)]
     pub fn iter(&self) -> BlockIter {
         BlockIter {
             block: self.contents.clone(),
             cmp: self.cmp.clone(),
-
-            offset: 0,
-            restarts_off: self.restarts_off,
-            num_restarts: self.num_restarts,
-            current_entry_offset: 0,
-            current_restart_ix: 0,
-
-            key: Vec::new(),
-            val_offset: None,
-            exhausted: false,
-            error: None,
+            cursor: Cursor::new(self.restarts_off, self.num_restarts, Vec::new()),
         }
+    }
+
+    /// Finds the first entry at or after `key` and returns what `found` makes of its key and
+    /// value, or `None` if there is no such entry. The key is assembled in `scratch`, so a caller
+    /// seeking many blocks reuses one buffer instead of allocating per seek.
+    pub fn seek_with<R>(
+        &self,
+        key: &[u8],
+        scratch: &mut Vec<u8>,
+        found: impl FnOnce(&[u8], &[u8]) -> R,
+    ) -> Result<Option<R>> {
+        let mut cursor = Cursor::new(self.restarts_off, self.num_restarts, mem::take(scratch));
+        cursor.seek(&self.contents, &self.cmp, key);
+        let result = cursor.status().map(|()| {
+            cursor
+                .current_entry(&self.contents)
+                .map(|(k, v)| found(k, v))
+        });
+        *scratch = cursor.key;
+        result
     }
 
     #[cfg(test)]
@@ -202,17 +218,12 @@ fn valid_restarts(block: &[u8]) -> Option<(usize, usize)> {
     Some((restarts_off, restarts))
 }
 
-/// `BlockIter` is an iterator over the entries in a block. It doesn't depend on the Block's
-/// lifetime, as it uses a refcounted block underneath.
-pub struct BlockIter {
-    block: BlockContents,
-    cmp: Comparator,
+struct Cursor {
     restarts_off: usize,
     num_restarts: usize,
 
     offset: usize,
     current_entry_offset: usize,
-    current_restart_ix: usize,
 
     key: Vec<u8>,
     val_offset: Option<usize>,
@@ -220,7 +231,21 @@ pub struct BlockIter {
     error: Option<&'static str>,
 }
 
-impl BlockIter {
+impl Cursor {
+    fn new(restarts_off: usize, num_restarts: usize, mut key: Vec<u8>) -> Cursor {
+        key.clear();
+        Cursor {
+            restarts_off,
+            num_restarts,
+            offset: 0,
+            current_entry_offset: 0,
+            key,
+            val_offset: None,
+            exhausted: false,
+            error: None,
+        }
+    }
+
     fn exhaust(&mut self) {
         self.reset();
         self.exhausted = true;
@@ -231,70 +256,82 @@ impl BlockIter {
         self.reset();
     }
 
-    fn number_restarts(&self) -> usize {
-        self.num_restarts
+    fn reset(&mut self) {
+        self.offset = 0;
+        self.current_entry_offset = 0;
+        self.val_offset = None;
+        self.key.clear();
+        self.exhausted = false;
     }
 
-    fn seek_to_restart_point(&mut self, ix: usize) -> bool {
-        let Some(off) = self.get_restart_point(ix) else {
+    fn seek_to_restart_point(&mut self, block: &[u8], ix: usize) -> bool {
+        let Some(off) = self.get_restart_point(block, ix) else {
             self.corruption_error();
             return false;
         };
 
         self.offset = off;
         self.current_entry_offset = off;
-        self.current_restart_ix = ix;
-        let Some((0, non_shared, _, head_len)) = self.parse_entry_and_advance() else {
+        let Some((0, non_shared, _, head_len)) = self.parse_entry_and_advance(block) else {
             self.corruption_error();
             return false;
         };
-        if !self.assemble_key(off + head_len, 0, non_shared) {
+        if !self.assemble_key(block, off + head_len, 0, non_shared) {
             self.corruption_error();
             return false;
         }
         true
     }
 
-    fn get_restart_point(&self, ix: usize) -> Option<usize> {
+    fn get_restart_point(&self, block: &[u8], ix: usize) -> Option<usize> {
         let restart = self.restarts_off + 4 * ix;
-        let bytes = self.block.get(restart..restart + 4)?;
+        let bytes = block.get(restart..restart + 4)?;
         u32::decode_fixed(bytes).map(|offset| offset as usize)
     }
 
-    fn parse_entry_and_advance(&mut self) -> Option<(usize, usize, usize, usize)> {
+    fn parse_entry_and_advance(&mut self, block: &[u8]) -> Option<(usize, usize, usize, usize)> {
         let (shared, non_shared, valsize, head_len) =
-            parse_entry_at(&self.block, self.offset, self.restarts_off, self.key.len())?;
+            parse_entry_at(block, self.offset, self.restarts_off, self.key.len())?;
         let val_offset = self.offset + head_len + non_shared;
         self.val_offset = Some(val_offset);
         self.offset = val_offset + valsize;
         Some((shared, non_shared, valsize, head_len))
     }
 
-    fn restart_key(&self, ix: usize) -> Option<&[u8]> {
-        let off = self.get_restart_point(ix)?;
-        let (0, non_shared, _, head_len) = parse_entry_at(&self.block, off, self.restarts_off, 0)?
-        else {
+    fn restart_before(&self, block: &[u8], offset: usize) -> Option<usize> {
+        let (mut left, mut right) = (0, self.num_restarts);
+        while left < right {
+            let middle = left + (right - left) / 2;
+            if self.get_restart_point(block, middle)? < offset {
+                left = middle + 1;
+            } else {
+                right = middle;
+            }
+        }
+        self.get_restart_point(block, left.checked_sub(1)?)
+    }
+
+    fn restart_key<'b>(&self, block: &'b [u8], ix: usize) -> Option<&'b [u8]> {
+        let off = self.get_restart_point(block, ix)?;
+        let (0, non_shared, _, head_len) = parse_entry_at(block, off, self.restarts_off, 0)? else {
             return None;
         };
         let start = off + head_len;
-        self.block.get(start..start + non_shared)
+        block.get(start..start + non_shared)
     }
 
-    fn assemble_key(&mut self, off: usize, shared: usize, non_shared: usize) -> bool {
+    fn assemble_key(&mut self, block: &[u8], off: usize, shared: usize, non_shared: usize) -> bool {
         self.key.truncate(shared);
         if non_shared > 0 {
-            let block_slice_ref: &[u8] = self.block.as_ref();
-            let Some(part) = block_slice_ref.get(off..off + non_shared) else {
+            let Some(part) = block.get(off..off + non_shared) else {
                 return false;
             };
             self.key.extend_from_slice(part);
         }
         true
     }
-}
 
-impl LdbIterator for BlockIter {
-    fn advance(&mut self) -> bool {
+    fn advance(&mut self, block: &[u8]) -> bool {
         if self.error.is_some() || self.exhausted {
             return false;
         }
@@ -302,38 +339,19 @@ impl LdbIterator for BlockIter {
             self.exhaust();
             return false;
         }
-        self.current_entry_offset = self.offset;
-
-        let current_off = self.current_entry_offset;
-
-        if let Some((shared, non_shared, _valsize, entry_head_len)) = self.parse_entry_and_advance()
-            && self.assemble_key(current_off + entry_head_len, shared, non_shared)
+        let current_off = self.offset;
+        self.current_entry_offset = current_off;
+        let parsed = self.parse_entry_and_advance(block);
+        if let Some((shared, non_shared, _, head_len)) = parsed
+            && self.assemble_key(block, current_off + head_len, shared, non_shared)
         {
-            let num_restarts = self.number_restarts();
-            while self.current_restart_ix + 1 < num_restarts
-                && self
-                    .get_restart_point(self.current_restart_ix + 1)
-                    .is_some_and(|restart| restart < self.current_entry_offset)
-            {
-                self.current_restart_ix += 1;
-            }
-            true
-        } else {
-            self.corruption_error();
-            false
+            return true;
         }
+        self.corruption_error();
+        false
     }
 
-    fn reset(&mut self) {
-        self.offset = 0;
-        self.current_entry_offset = 0;
-        self.val_offset = None;
-        self.current_restart_ix = 0;
-        self.key.clear();
-        self.exhausted = false;
-    }
-
-    fn prev(&mut self) -> bool {
+    fn prev(&mut self, block: &[u8]) -> bool {
         if !self.valid() {
             return false;
         }
@@ -344,14 +362,7 @@ impl LdbIterator for BlockIter {
             return false;
         }
 
-        while self
-            .get_restart_point(self.current_restart_ix)
-            .is_some_and(|restart| restart >= orig_offset)
-        {
-            self.current_restart_ix -= 1;
-        }
-
-        let Some(restart) = self.get_restart_point(self.current_restart_ix) else {
+        let Some(restart) = self.restart_before(block, orig_offset) else {
             self.corruption_error();
             return false;
         };
@@ -360,7 +371,7 @@ impl LdbIterator for BlockIter {
         let mut result;
 
         loop {
-            result = self.advance();
+            result = self.advance(block);
             if !result || self.offset >= orig_offset {
                 break;
             }
@@ -368,27 +379,25 @@ impl LdbIterator for BlockIter {
         result
     }
 
-    fn seek(&mut self, to: &[u8]) {
+    fn seek(&mut self, block: &[u8], cmp: &Comparator, to: &[u8]) {
         self.reset();
 
-        if self.error.is_some() || self.number_restarts() == 0 {
+        if self.error.is_some() || self.num_restarts == 0 {
             self.exhausted = true;
             return;
         }
 
         let mut left = 0;
-        let mut right = self.number_restarts() - 1;
+        let mut right = self.num_restarts - 1;
 
         while left < right {
             let middle = (left + right).div_ceil(2);
-            let Some(restart_key) = self.restart_key(middle) else {
+            let Some(restart_key) = self.restart_key(block, middle) else {
                 self.corruption_error();
                 return;
             };
 
-            let c = self.cmp.cmp(restart_key, to);
-
-            if c == Ordering::Less {
+            if cmp.cmp(restart_key, to) == Ordering::Less {
                 left = middle;
             } else {
                 right = middle - 1;
@@ -396,15 +405,14 @@ impl LdbIterator for BlockIter {
         }
 
         debug_assert_eq!(left, right);
-        self.current_restart_ix = left;
-        let Some(restart) = self.get_restart_point(left) else {
+        let Some(restart) = self.get_restart_point(block, left) else {
             self.corruption_error();
             return;
         };
         self.offset = restart;
 
-        while self.advance() {
-            if self.cmp.cmp(&self.key, to) >= Ordering::Equal {
+        while self.advance(block) {
+            if cmp.cmp(&self.key, to) >= Ordering::Equal {
                 return;
             }
         }
@@ -414,25 +422,24 @@ impl LdbIterator for BlockIter {
         self.val_offset.is_some()
     }
 
-    fn current_entry(&self) -> Option<(&[u8], &[u8])> {
+    fn current_entry<'b>(&self, block: &'b [u8]) -> Option<(&[u8], &'b [u8])> {
         let val_offset = self.val_offset?;
-        Some((&self.key, self.block.get(val_offset..self.offset)?))
+        Some((&self.key, block.get(val_offset..self.offset)?))
     }
 
-    fn seek_to_last(&mut self) {
-        if self.error.is_some() || self.restarts_off == 0 || self.number_restarts() == 0 {
+    fn seek_to_last(&mut self, block: &[u8]) {
+        if self.error.is_some() || self.restarts_off == 0 || self.num_restarts == 0 {
             self.exhaust();
             return;
         }
         self.exhausted = false;
 
-        let num_restarts = self.number_restarts();
-        if !self.seek_to_restart_point(num_restarts - 1) {
+        if !self.seek_to_restart_point(block, self.num_restarts - 1) {
             return;
         }
 
         while self.offset < self.restarts_off {
-            if !self.advance() {
+            if !self.advance(block) {
                 return;
             }
         }
@@ -444,6 +451,78 @@ impl LdbIterator for BlockIter {
             Some(msg) => err(ErrorKind::Corruption, msg),
             None => Ok(()),
         }
+    }
+}
+
+/// `BlockIter` is an iterator over the entries in a block. It doesn't depend on the Block's
+/// lifetime, as it uses a refcounted block underneath.
+pub struct BlockIter {
+    block: BlockContents,
+    cmp: Comparator,
+    cursor: Cursor,
+}
+
+impl BlockIter {
+    pub fn contents(&self) -> BlockContents {
+        self.block.clone()
+    }
+
+    pub fn at_first_entry(&self) -> bool {
+        self.cursor.valid() && self.cursor.current_entry_offset == 0
+    }
+
+    pub fn last_key_and_entries(&self) -> Option<(Vec<u8>, usize)> {
+        let mut scan = Cursor::new(
+            self.cursor.restarts_off,
+            self.cursor.num_restarts,
+            Vec::new(),
+        );
+        let mut entries = 0;
+        while scan.advance(&self.block) {
+            entries += 1;
+        }
+        scan.status().ok()?;
+        let mut last = Cursor::new(
+            self.cursor.restarts_off,
+            self.cursor.num_restarts,
+            Vec::new(),
+        );
+        last.seek_to_last(&self.block);
+        last.valid().then_some((last.key, entries))
+    }
+}
+
+impl LdbIterator for BlockIter {
+    fn advance(&mut self) -> bool {
+        self.cursor.advance(&self.block)
+    }
+
+    fn reset(&mut self) {
+        self.cursor.reset();
+    }
+
+    fn prev(&mut self) -> bool {
+        self.cursor.prev(&self.block)
+    }
+
+    fn seek(&mut self, to: &[u8]) {
+        self.cursor.seek(&self.block, &self.cmp, to);
+    }
+
+    fn valid(&self) -> bool {
+        self.cursor.valid()
+    }
+
+    fn current_entry(&self) -> Option<(&[u8], &[u8])> {
+        self.cursor.current_entry(&self.block)
+    }
+
+    fn seek_to_last(&mut self) {
+        self.cursor.seek_to_last(&self.block);
+    }
+
+    fn status(&self) -> Result<()> {
+        self.cursor.status()
     }
 }
 
@@ -503,11 +582,11 @@ mod proptests {
     }
 
     fn assert_iter_consistent(it: &BlockIter) {
-        if let Some(val_offset) = it.val_offset {
-            assert!(val_offset <= it.offset && it.offset <= it.restarts_off);
+        let cursor = &it.cursor;
+        if let Some(val_offset) = cursor.val_offset {
+            assert!(val_offset <= cursor.offset && cursor.offset <= cursor.restarts_off);
             assert!(it.current().is_some());
         }
-        assert!(it.num_restarts == 0 || it.current_restart_ix < it.num_restarts);
     }
 
     proptest! {

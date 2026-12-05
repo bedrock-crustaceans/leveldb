@@ -1,4 +1,4 @@
-use crate::engine::sansio::{Need, Poll, PollIterator, Supplied, mismatch};
+use crate::engine::sansio::{BlockStart, Need, Poll, PollIterator, Supplied, mismatch};
 use crate::table::table_reader::{Table, TableIterator};
 use crate::util::cmp::{Comparator, InternalKeyCmp};
 use crate::util::error::{Error, ErrorKind, Result};
@@ -315,6 +315,12 @@ impl PollIterator for LevelIter {
     fn entry(&self) -> Option<(&[u8], &[u8])> {
         match &self.pos {
             LevelIterPos::At(_, iter) => iter.current_entry(),
+            _ => None,
+        }
+    }
+    fn block_start(&self) -> Option<BlockStart> {
+        match &self.pos {
+            LevelIterPos::At(_, iter) => iter.block_start(),
             _ => None,
         }
     }

@@ -97,6 +97,7 @@ impl Cmp for DefaultCmp {
 pub(crate) enum Comparator {
     Bytewise,
     Custom(SharedCmp),
+    InternalBytewise,
     Internal(Arc<InternalKeyCmp>),
 }
 
@@ -110,7 +111,10 @@ impl Comparator {
     }
 
     pub(crate) fn internal(user: Comparator) -> Comparator {
-        Comparator::Internal(Arc::new(InternalKeyCmp(user)))
+        match user {
+            Comparator::Bytewise => Comparator::InternalBytewise,
+            user => Comparator::Internal(Arc::new(InternalKeyCmp(user))),
+        }
     }
 
     #[inline]
@@ -118,6 +122,7 @@ impl Comparator {
         match self {
             Comparator::Bytewise => a.cmp(b),
             Comparator::Custom(cmp) => cmp.cmp(a, b),
+            Comparator::InternalBytewise => InternalKeyCmp(Comparator::Bytewise).cmp(a, b),
             Comparator::Internal(cmp) => cmp.cmp(a, b),
         }
     }
@@ -127,6 +132,9 @@ impl Comparator {
         match self {
             Comparator::Bytewise => DefaultCmp.find_shortest_sep(from, to),
             Comparator::Custom(cmp) => cmp.find_shortest_sep(from, to),
+            Comparator::InternalBytewise => {
+                InternalKeyCmp(Comparator::Bytewise).find_shortest_sep(from, to)
+            }
             Comparator::Internal(cmp) => cmp.find_shortest_sep(from, to),
         }
     }
@@ -136,6 +144,9 @@ impl Comparator {
         match self {
             Comparator::Bytewise => DefaultCmp.find_short_succ(key),
             Comparator::Custom(cmp) => cmp.find_short_succ(key),
+            Comparator::InternalBytewise => {
+                InternalKeyCmp(Comparator::Bytewise).find_short_succ(key)
+            }
             Comparator::Internal(cmp) => cmp.find_short_succ(key),
         }
     }
@@ -144,6 +155,7 @@ impl Comparator {
         match self {
             Comparator::Bytewise => DefaultCmp.id(),
             Comparator::Custom(cmp) => cmp.id(),
+            Comparator::InternalBytewise => InternalKeyCmp(Comparator::Bytewise).id(),
             Comparator::Internal(cmp) => cmp.id(),
         }
     }
@@ -152,7 +164,7 @@ impl Comparator {
         match self {
             Comparator::Bytewise => DefaultCmp.prefix_upper(prefix),
             Comparator::Custom(cmp) => cmp.prefix_upper(prefix),
-            Comparator::Internal(_) => None,
+            Comparator::InternalBytewise | Comparator::Internal(_) => None,
         }
     }
 }

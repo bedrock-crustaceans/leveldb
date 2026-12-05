@@ -391,8 +391,10 @@ impl LevelDb {
     /// compactions for [`lend_job`](LevelDb::lend_job), even a flush writers wait for, and hold
     /// pooled file operations for [`lend_io`](LevelDb::lend_io). Work waiting to be lent does not
     /// make `drive` answer [`Drive::Busy`], so lend it whenever
-    /// [`wants_drive`](LevelDb::wants_drive) says there is work. [`wait`](LevelDb::wait) and
-    /// dropping the database still step them. Off by default.
+    /// [`wants_drive`](LevelDb::wants_drive) says there is work. A host that lends jobs but never
+    /// file operations stalls every read, flush and compaction, with `drive` answering
+    /// [`Drive::At`] forever. [`wait`](LevelDb::wait) and dropping the database still step them.
+    /// Off by default.
     pub fn set_lending(&mut self, lending: bool) {
         self.lending = lending;
     }
@@ -702,11 +704,15 @@ impl LevelDb {
         snapshot: Option<leveldb::Snapshot>,
         options: ReadOptions,
     ) -> Ticket<Vec<Option<Vec<u8>>>> {
-        let ops = keys
+        let mut keys = keys.into_iter().enumerate().collect::<Vec<_>>();
+        keys.sort_unstable_by(|(_, a), (_, b)| a.as_ref().cmp(b.as_ref()));
+        let mut ops = keys
             .into_iter()
-            .map(|key| self.track(Request::get(key, snapshot, options)))
+            .map(|(at, key)| (at, self.track(Request::get(key, snapshot, options))))
             .collect::<Vec<_>>();
-        Ticket::new(Kind::Many(ops.into_boxed_slice()), &self.releases)
+        ops.sort_unstable_by_key(|&(at, _)| at);
+        let ops = ops.into_iter().map(|(_, op)| op).collect();
+        Ticket::new(Kind::Many(ops), &self.releases)
     }
 
     /// Writes the memtable to a table; the ticket resolves when that is done.

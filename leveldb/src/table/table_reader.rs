@@ -1,4 +1,4 @@
-use crate::engine::sansio::{Need, Poll, PollIterator, Supplied, mismatch};
+use crate::engine::sansio::{BlockStart, Need, Poll, PollIterator, Supplied, mismatch};
 use crate::options::Options;
 use crate::table::block::{Block, BlockIter};
 use crate::table::blockhandle::BlockHandle;
@@ -185,6 +185,19 @@ impl Table {
         self.load_block(request, verify_checksums)
     }
 
+    #[cfg(test)]
+    pub fn stored_data_blocks(&self, file: &[u8]) -> Vec<Vec<u8>> {
+        let mut iter = self.indexblock.iter();
+        let mut blocks = Vec::new();
+        while iter.advance() {
+            let (handle, _) = iter.value().and_then(BlockHandle::decode).unwrap();
+            let start = usize::try_from(handle.offset()).unwrap();
+            let end = start + usize::try_from(handle.size()).unwrap() + 5;
+            blocks.push(file[start..end].to_vec());
+        }
+        blocks
+    }
+
     /// Returns the offset of the block that contains `key`.
     pub fn approx_offset_of(&self, key: &[u8]) -> usize {
         let mut iter = self.indexblock.iter();
@@ -203,6 +216,7 @@ impl Table {
         TableIterator {
             current_block: None,
             current_block_off: 0,
+            current_handle: None,
             index_block: self.indexblock.iter(),
             table: self.clone(),
             read_opts,
@@ -245,22 +259,23 @@ impl Table {
     /// The entry need not match `key`: with internal keys it is the newest version of `key`'s
     /// user key at or below its sequence number, if there is one, but may be another user key.
     /// Only the caller's comparator can tell whether it is acceptable, so `saver` decides.
-    pub fn locate_block(&self, key: &[u8]) -> Result<Option<BlockHandle>> {
-        let mut index_iter = self.indexblock.iter();
-        index_iter.seek(key);
-        index_iter.status()?;
-
-        let Some((last_in_block, h)) = index_iter.current_entry() else {
+    pub fn locate_block(&self, key: &[u8], scratch: &mut Vec<u8>) -> Result<Option<BlockHandle>> {
+        let located = self
+            .indexblock
+            .seek_with(key, scratch, |last_in_block, h| {
+                if self.opt.cmp.cmp(key, last_in_block) == Ordering::Greater {
+                    return Ok(None);
+                }
+                match BlockHandle::decode(h) {
+                    Some((handle, _)) => Ok(Some(handle)),
+                    None => err(
+                        error::ErrorKind::Corruption,
+                        &format!("Couldn't decode corrupt blockhandle {h:?}"),
+                    ),
+                }
+            })?;
+        let Some(handle) = located.transpose()?.flatten() else {
             return Ok(None);
-        };
-        if self.opt.cmp.cmp(key, last_in_block) == Ordering::Greater {
-            return Ok(None);
-        }
-        let Some((handle, _)) = BlockHandle::decode(h) else {
-            return err(
-                error::ErrorKind::Corruption,
-                &format!("Couldn't decode corrupt blockhandle {h:?}"),
-            );
         };
 
         if let Some(filters) = &self.filters
@@ -275,15 +290,15 @@ impl Table {
         &self,
         block: &Block,
         key: &[u8],
+        scratch: &mut Vec<u8>,
         saver: impl FnOnce(&[u8], &[u8]) -> Option<R>,
     ) -> Result<Option<R>> {
-        let mut iter = block.iter();
-        iter.seek(key);
-        iter.status()?;
-        match iter.current_entry() {
-            Some((k, v)) if self.opt.cmp.cmp(k, key) >= Ordering::Equal => Ok(saver(k, v)),
-            _ => Ok(None),
-        }
+        let found = block.seek_with(key, scratch, |k, v| {
+            (self.opt.cmp.cmp(k, key) >= Ordering::Equal)
+                .then(|| saver(k, v))
+                .flatten()
+        })?;
+        Ok(found.flatten())
     }
 
     #[cfg(test)]
@@ -300,11 +315,12 @@ impl Table {
         key: &[u8],
         saver: impl FnOnce(&[u8], &[u8]) -> Option<R>,
     ) -> Result<Option<R>> {
-        let Some(handle) = self.locate_block(key)? else {
+        let mut scratch = Vec::new();
+        let Some(handle) = self.locate_block(key, &mut scratch)? else {
             return Ok(None);
         };
         let block = self.read_block(&handle, self.opt.verify_checksums)?;
-        self.get_in_block(&block, key, saver)
+        self.get_in_block(&block, key, &mut scratch, saver)
     }
 }
 
@@ -315,6 +331,7 @@ pub struct TableIterator {
     read_opts: TableReadOptions,
     current_block: Option<BlockIter>,
     current_block_off: u64,
+    current_handle: Option<BlockHandle>,
     index_block: BlockIter,
     err: Option<Error>,
     awaiting: Option<Awaiting>,
@@ -382,6 +399,7 @@ impl TableIterator {
                 self.current_block = Some(iter);
                 if let Some(handle) = handle {
                     self.current_block_off = handle.offset();
+                    self.current_handle = Some(handle);
                 }
             }
             Err(e) => self.save_error(e),
@@ -517,6 +535,21 @@ impl PollIterator for TableIterator {
     }
     fn entry(&self) -> Option<(&[u8], &[u8])> {
         self.current_block.as_ref()?.current_entry()
+    }
+    fn block_start(&self) -> Option<BlockStart> {
+        let block = self
+            .current_block
+            .as_ref()
+            .filter(|block| block.at_first_entry())?;
+        let request = self.table.plan_block(self.current_handle.as_ref()?).ok()?;
+        let (last_key, entries) = block.last_key_and_entries()?;
+        Some(BlockStart {
+            file: self.table.file_num,
+            request,
+            contents: block.contents(),
+            last_key,
+            entries,
+        })
     }
     fn failure(&self) -> Result<()> {
         self.index_block.status()?;

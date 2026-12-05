@@ -365,6 +365,10 @@ impl Options {
     }
 
     /// Uses a [`BloomPolicy`] with `bits_per_key` bits per key as the filter policy.
+    ///
+    /// Ten bits per key, the usual choice, lets a lookup skip about 99% of the tables that lack its
+    /// key, which saves a block read per level in a database with several levels, at the cost of
+    /// 10 bits per key on disk and in the cache.
     #[must_use]
     pub fn bloom_filter(self, bits_per_key: u32) -> Options {
         self.filter_policy(BloomPolicy::new(bits_per_key))

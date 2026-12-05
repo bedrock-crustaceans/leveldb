@@ -1,6 +1,6 @@
 use crate::engine::memtable::MemCursor;
 use crate::engine::memtables::Memtables;
-use crate::engine::sansio::{Poll, PollIterator, Supplied};
+use crate::engine::sansio::{BlockStart, Poll, PollIterator, Supplied};
 use crate::util::cmp::Comparator;
 use crate::util::error::{Error, ErrorKind, Result};
 use crate::util::iterator::LdbIterator;
@@ -299,6 +299,25 @@ impl MergingIter {
         self.job = Some(job);
         self.waiting = None;
         self.run(mem)
+    }
+
+    /// The data block the merge just entered, if every entry in it comes out before any other
+    /// child's next entry, so that the block's entries are the merge's next ones.
+    pub(super) fn clear_block_start(&self) -> Option<BlockStart> {
+        let Position::Fwd(ix) = self.pos else {
+            return None;
+        };
+        let Some(Child::Polled(child)) = self.iters.get(ix) else {
+            return None;
+        };
+        let start = child.block_start()?;
+        let clear = self.iters.iter().enumerate().all(|(i, it)| {
+            i == ix
+                || it
+                    .key()
+                    .is_none_or(|key| self.cmp.cmp(key, &start.last_key) == Ordering::Greater)
+        });
+        clear.then_some(start)
     }
 
     fn current_key(&self, ix: usize) -> Option<Vec<u8>> {

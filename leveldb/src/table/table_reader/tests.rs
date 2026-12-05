@@ -1091,7 +1091,7 @@ fn test_lookup_by_plan_and_decode_matches_get_with() {
             .get_with(&key, |k, v| Some((k.to_vec(), v.to_vec())))
             .unwrap();
 
-        let actual = match table.locate_block(&key).unwrap() {
+        let actual = match table.locate_block(&key, &mut Vec::new()).unwrap() {
             None => None,
             Some(handle) => {
                 let request = table.plan_block(&handle).unwrap();
@@ -1099,7 +1099,9 @@ fn test_lookup_by_plan_and_decode_matches_get_with() {
                 let bytes = Bytes::copy_from_slice(&src[start..start + request.len]);
                 let block = table.decode_block(request, bytes, true).unwrap();
                 table
-                    .get_in_block(&block, &key, |k, v| Some((k.to_vec(), v.to_vec())))
+                    .get_in_block(&block, &key, &mut Vec::new(), |k, v| {
+                        Some((k.to_vec(), v.to_vec()))
+                    })
                     .unwrap()
             }
         };

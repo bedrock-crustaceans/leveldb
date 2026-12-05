@@ -2,12 +2,17 @@ use crate::engine::drop_filter::DropFilter;
 use crate::engine::io::{ChunkSink, Chunks, IO_CHUNK};
 use crate::engine::memtable::MemTable;
 use crate::engine::merging_iter::MergingIter;
-use crate::engine::sansio::{Need, Poll, PollIterator, ReadRequest, Supplied, mismatch};
+use crate::engine::sansio::{
+    BlockStart, Need, Poll, PollIterator, ReadRequest, Supplied, mismatch,
+};
 use crate::options::Options;
 use crate::table::block::Block;
-use crate::table::table_builder::{BlockRun, Run, TableBuilder};
+use crate::table::format::BLOCK_TRAILER_LEN;
+use crate::table::table_block;
+use crate::table::table_builder::{BlockRun, Run, StoredBlock, TableBuilder};
 use crate::table::table_reader::Table;
 use crate::util::cmp::Comparator;
+use crate::util::compressor::NO_COMPRESSION;
 use crate::util::error::{Error, ErrorKind, Result, err};
 use crate::util::iterator::LdbIterator;
 use crate::util::key_types::{InternalKey, InternalKeyBuf};
@@ -20,6 +25,7 @@ use rustc_hash::FxHashMap;
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::num::NonZeroU8;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -331,6 +337,7 @@ impl Job {
                 },
                 input,
                 filter: DropFilter::new(smallest_seq, opt.paranoid_checks),
+                passing: None,
                 resume: Resume::Fresh,
                 produced: 0,
                 cursor: OutputCursor::default(),
@@ -914,6 +921,23 @@ impl Source {
         }
     }
 
+    fn stored_block(&self, start: BlockStart) -> Option<StoredBlock> {
+        let stored = self.windows.iter().find_map(|window| {
+            let from = window
+                .start_of(start.request)
+                .filter(|_| window.file == start.file)?;
+            Some(window.bytes.slice(from..from + start.request.len))
+        })?;
+        let kind = *stored.get(stored.len().checked_sub(BLOCK_TRAILER_LEN)?)?;
+        let configured = self.opt.compressor.map_or(NO_COMPRESSION, NonZeroU8::get);
+        let reusable = (kind == configured || kind == NO_COMPRESSION)
+            && table_block::stored_checksum_matches(&stored);
+        reusable.then_some(StoredBlock {
+            contents: start.contents,
+            stored,
+        })
+    }
+
     fn head_window(&self, file: FileNum, request: ReadRequest) -> Option<&Window> {
         self.windows.iter().find(|window| {
             window.file == file && window.offset <= request.offset && request.offset < window.end()
@@ -1107,6 +1131,20 @@ impl Outputs {
         Ok(())
     }
 
+    fn cut_before(&mut self, key: InternalKey<'_>) -> Result<()> {
+        match &mut self.open {
+            Some(out) => out.builder.cut_before(key.as_bytes()),
+            None => Ok(()),
+        }
+    }
+
+    fn cut_reusing(&mut self, block: &StoredBlock) -> Result<()> {
+        match &mut self.open {
+            Some(out) => out.builder.cut_reusing(block),
+            None => Ok(()),
+        }
+    }
+
     fn add(&mut self, key: InternalKey<'_>, value: &[u8]) -> Result<()> {
         let opt = &self.opt;
         let out = self.open.get_or_insert_with(|| OpenOut {
@@ -1136,11 +1174,17 @@ enum Resume {
     Merged,
 }
 
+struct Passing {
+    block: StoredBlock,
+    left: usize,
+}
+
 struct CompactJob {
     compaction: Option<Compaction>,
     source: Source,
     input: MergingIter,
     filter: DropFilter,
+    passing: Option<Passing>,
     resume: Resume,
     produced: usize,
     cursor: OutputCursor,
@@ -1212,6 +1256,16 @@ impl CompactJob {
                 return err(ErrorKind::Internal, "a compaction is not running");
             };
 
+            if self.passing.is_none()
+                && let Some(start) = self.input.clear_block_start()
+            {
+                let left = start.entries;
+                if let Some(block) = self.source.stored_block(start) {
+                    self.out.cut_before(key)?;
+                    self.passing = Some(Passing { block, left });
+                }
+            }
+
             if self.cursor.should_stop_before(compaction, key) {
                 self.out.finish()?;
             }
@@ -1223,6 +1277,14 @@ impl CompactJob {
             let bytes = key.as_bytes().len() + val.len();
             if !drop {
                 self.out.add(key, val)?;
+            }
+            if let Some(passing) = &mut self.passing {
+                passing.left = passing.left.saturating_sub(1);
+                if passing.left == 0
+                    && let Some(passing) = self.passing.take()
+                {
+                    self.out.cut_reusing(&passing.block)?;
+                }
             }
             let poll = self.input.poll_advance();
             if !self.source.drive(&mut self.input, poll) {

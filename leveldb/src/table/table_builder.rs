@@ -1,13 +1,14 @@
 use crate::options::Options;
+use crate::table::block::BlockContents;
 use crate::table::block_builder::BlockBuilder;
 use crate::table::blockhandle::BlockHandle;
 use crate::table::filter::{InternalFilterPolicy, SharedFilterPolicy};
 use crate::table::filter_block::FilterBlockBuilder;
 use crate::table::format::{
-    FULL_FOOTER_LENGTH, Footer, TABLE_BLOCK_CKSUM_LEN, TABLE_BLOCK_COMPRESS_LEN,
+    BLOCK_TRAILER_LEN, FULL_FOOTER_LENGTH, Footer, TABLE_BLOCK_CKSUM_LEN, TABLE_BLOCK_COMPRESS_LEN,
 };
 use crate::util::cmp::Comparator;
-use crate::util::compressor::{Compressor, NO_COMPRESSION};
+use crate::util::compressor::{Compressor, NO_COMPRESSION, Scratch};
 use crate::util::crc;
 use crate::util::crc::mask_crc;
 use crate::util::error::{Error, ErrorKind, Result, err};
@@ -17,6 +18,7 @@ use std::io::Write;
 use std::mem;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use integer_encoding::FixedIntWriter;
 
 /// A table consists of DATA BLOCKs, META BLOCKs, a METAINDEX BLOCK, an INDEX BLOCK and a FOOTER.
@@ -46,6 +48,7 @@ struct BlockWriter<Dst: Write> {
     dst: Dst,
     offset: usize,
     max_block_size: usize,
+    scratch: Scratch,
 }
 
 impl<Dst: Write> BlockWriter<Dst> {
@@ -57,8 +60,11 @@ impl<Dst: Write> BlockWriter<Dst> {
         let compressed = match compressor {
             None => None,
             Some(_) if block.len() > self.max_block_size => None,
-            Some(compressor) => Some((compressor.id().get(), compressor.encode(block)?))
-                .filter(|(_, compressed)| compressed.len() < block.len() - block.len() / 8),
+            Some(compressor) => Some((
+                compressor.id().get(),
+                compressor.encode_with(block, &mut self.scratch)?,
+            ))
+            .filter(|(_, compressed)| compressed.len() < block.len() - block.len() / 8),
         };
         let (ctype, data) = match &compressed {
             Some((ctype, compressed)) => (*ctype, compressed.as_slice()),
@@ -79,6 +85,26 @@ impl<Dst: Write> BlockWriter<Dst> {
 
         Ok(handle)
     }
+
+    fn write_stored(&mut self, stored: &[u8]) -> Result<BlockHandle> {
+        let Some(size) = stored.len().checked_sub(BLOCK_TRAILER_LEN) else {
+            return err(
+                ErrorKind::Internal,
+                "a stored block is shorter than its trailer",
+            );
+        };
+        self.dst.write_all(stored)?;
+        let handle = BlockHandle::new(self.offset as u64, size as u64);
+        self.offset += stored.len();
+        Ok(handle)
+    }
+}
+
+/// A data block as an existing table stores it: `stored` is its payload and trailer, and
+/// `contents` what the payload decodes to.
+pub(crate) struct StoredBlock {
+    pub(crate) contents: BlockContents,
+    pub(crate) stored: Bytes,
 }
 
 impl<Dst: Write> TableBuilder<Dst> {
@@ -108,6 +134,7 @@ impl<Dst: Write> TableBuilder<Dst> {
                 dst,
                 offset: 0,
                 max_block_size,
+                scratch: Scratch::default(),
             },
             prev_block_last_key: vec![],
             num_entries: 0,
@@ -164,11 +191,79 @@ impl<Dst: Write> TableBuilder<Dst> {
             return Err(e);
         }
 
+        if let Err(e) = self.settle_pending(key) {
+            self.failed = Some(e.clone());
+            return Err(e);
+        }
+
         if let Some(filter_block) = &mut self.filter_block {
             filter_block.add_key(key);
         }
         self.num_entries += 1;
         self.data_block.add(key, val);
+        Ok(())
+    }
+
+    fn settle_pending(&mut self, next_key: &[u8]) -> Result<()> {
+        let Some((last, handle)) = self.pending.take() else {
+            return Ok(());
+        };
+        let sep = self.opt.cmp.find_shortest_sep(&last, next_key);
+        if self.opt.cmp.cmp(&sep, next_key) != Ordering::Less
+            || self.opt.cmp.cmp(&last, &sep) == Ordering::Greater
+        {
+            return err(
+                ErrorKind::InvalidArgument,
+                "TableBuilder: the index separator does not sort between its blocks",
+            );
+        }
+        self.add_index_entry(&sep, handle);
+        Ok(())
+    }
+
+    /// Ends the data block being built before `next_key`, as reaching the block size would.
+    pub(crate) fn cut_before(&mut self, next_key: &[u8]) -> Result<()> {
+        if let Some(ref e) = self.failed {
+            return Err(e.clone());
+        }
+        if self.data_block.entries() == 0 {
+            return Ok(());
+        }
+        self.write_data_block_before(next_key)
+            .inspect_err(|e| self.failed = Some(e.clone()))
+    }
+
+    /// Ends the data block being built. If it holds exactly the entries of `block`, the block's
+    /// stored bytes are written as they are instead of compressing it again. Its index entry
+    /// waits for the next key, or for the end of the table.
+    pub(crate) fn cut_reusing(&mut self, block: &StoredBlock) -> Result<()> {
+        if let Some(ref e) = self.failed {
+            return Err(e.clone());
+        }
+        if self.data_block.entries() == 0 {
+            return Ok(());
+        }
+        if self.pending.is_some() {
+            return err(
+                ErrorKind::Internal,
+                "TableBuilder: a block index entry is pending",
+            );
+        }
+        let built = mem::replace(&mut self.data_block, BlockBuilder::new(self.opt.clone()));
+        self.prev_block_last_key.clear();
+        self.prev_block_last_key.extend_from_slice(built.last_key());
+        let contents = built.finish()?;
+        let written = if *contents == *block.contents {
+            self.file.write_stored(&block.stored)
+        } else {
+            block_compressor(&self.opt)
+                .and_then(|compressor| self.file.write_block(&contents, compressor))
+        };
+        let handle = written.inspect_err(|e| self.failed = Some(e.clone()))?;
+        self.pending = Some((self.prev_block_last_key.clone(), handle));
+        if let Some(filter_block) = &mut self.filter_block {
+            filter_block.start_block(self.file.offset)?;
+        }
         Ok(())
     }
 
@@ -410,6 +505,7 @@ impl BlockRun {
                 dst: Vec::with_capacity(hint),
                 offset: 0,
                 max_block_size,
+                scratch: Scratch::default(),
             },
             blocks: Vec::new(),
             first_key: Vec::new(),

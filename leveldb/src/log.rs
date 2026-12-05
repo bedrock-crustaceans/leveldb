@@ -48,6 +48,8 @@ pub struct LogWriter {
     block_size: usize,
 }
 
+const _: () = assert!(BLOCK_SIZE > HEADER_SIZE);
+
 impl Default for LogWriter {
     fn default() -> LogWriter {
         LogWriter::new()
@@ -74,16 +76,16 @@ impl LogWriter {
     pub fn add_record(&mut self, mut record: &[u8]) {
         let mut first_frag = true;
         loop {
-            assert!(self.block_size > HEADER_SIZE);
-
-            let space_left = self.block_size - self.current_block_offset;
+            let space_left = self.block_size.saturating_sub(self.current_block_offset);
 
             if space_left < HEADER_SIZE {
                 self.dst.resize(self.dst.len() + space_left, 0);
                 self.current_block_offset = 0;
             }
 
-            let avail_for_data = self.block_size - self.current_block_offset - HEADER_SIZE;
+            let avail_for_data = self
+                .block_size
+                .saturating_sub(self.current_block_offset + HEADER_SIZE);
 
             let encoded_len = u16::try_from(record.len().min(avail_for_data)).unwrap_or(u16::MAX);
             let data_frag_len = usize::from(encoded_len);

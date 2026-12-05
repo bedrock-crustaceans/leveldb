@@ -197,6 +197,22 @@ pub fn read_table_block(
     )
 }
 
+/// Whether a block as a table stores it, payload and trailer, carries the checksum of its payload.
+pub fn stored_checksum_matches(stored: &[u8]) -> bool {
+    let Some((payload, trailer)) = stored
+        .len()
+        .checked_sub(BLOCK_TRAILER_LEN)
+        .and_then(|at| stored.split_at_checked(at))
+    else {
+        return false;
+    };
+    let Some((&kind, checksum)) = trailer.split_first() else {
+        return false;
+    };
+    u32::decode_fixed(checksum)
+        .is_some_and(|checksum| verify_table_block(payload, kind, unmask_crc(checksum)))
+}
+
 fn verify_table_block(data: &[u8], compression: u8, want: u32) -> bool {
     let mut digest = crc::digest();
     digest.update(data);

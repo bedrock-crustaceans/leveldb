@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::num::NonZeroU8;
 
 pub(crate) const NO_COMPRESSION: u8 = 0;
@@ -44,6 +45,18 @@ pub trait Compressor: Send + Sync {
     /// writing the table fails.
     fn encode(&self, block: &[u8]) -> crate::Result<Vec<u8>>;
 
+    /// Like [`encode`](Compressor::encode), with state kept between the blocks of one table, such
+    /// as a compression stream to reset instead of building it again for every block. Every call
+    /// with the same `scratch` comes from one table builder on one thread.
+    ///
+    /// # Errors
+    ///
+    /// As for [`encode`](Compressor::encode).
+    fn encode_with(&self, block: &[u8], scratch: &mut Scratch) -> crate::Result<Vec<u8>> {
+        let _ = scratch;
+        self.encode(block)
+    }
+
     /// Decompresses a block that `encode` produced, into at most `limit` bytes. The table builder
     /// never compresses a block longer than the limit, so a longer result means the block is
     /// damaged or was written with a larger limit; see
@@ -55,6 +68,33 @@ pub trait Compressor: Send + Sync {
     /// `limit` bytes, which reading the table reports for that block. The built-in compressors
     /// return `ErrorKind::Corruption`.
     fn decode(&self, block: &[u8], limit: usize) -> crate::Result<Vec<u8>>;
+}
+
+/// State a [`Compressor`] keeps between the blocks of one table, passed to
+/// [`Compressor::encode_with`].
+#[derive(Default)]
+pub struct Scratch(Option<Box<dyn Any + Send + Sync>>);
+
+impl Scratch {
+    /// Runs `f` on the state of type `T`, made with `make` if the scratch holds none or holds
+    /// another type.
+    pub fn with<T: Any + Send + Sync, R>(
+        &mut self,
+        make: impl FnOnce() -> T,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> R {
+        let held = self.0.take().and_then(|state| state.downcast::<T>().ok());
+        let mut state = held.unwrap_or_else(|| Box::new(make()));
+        let result = f(&mut state);
+        self.0 = Some(state);
+        result
+    }
+}
+
+impl std::fmt::Debug for Scratch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Scratch").field(&self.0.is_some()).finish()
+    }
 }
 
 /// The default for [`Options::max_block_size`](crate::Options::max_block_size): the largest size,
@@ -181,7 +221,11 @@ impl Compressor for ZlibCompressor {
     }
 
     fn encode(&self, block: &[u8]) -> crate::Result<Vec<u8>> {
-        deflate(block, self.level, true, "zlib")
+        deflate(block, self.level, true, "zlib", &mut Scratch::default())
+    }
+
+    fn encode_with(&self, block: &[u8], scratch: &mut Scratch) -> crate::Result<Vec<u8>> {
+        deflate(block, self.level, true, "zlib", scratch)
     }
 
     fn decode(&self, block: &[u8], limit: usize) -> crate::Result<Vec<u8>> {
@@ -227,7 +271,17 @@ impl Compressor for RawDeflateCompressor {
     }
 
     fn encode(&self, block: &[u8]) -> crate::Result<Vec<u8>> {
-        deflate(block, self.level, false, "raw deflate")
+        deflate(
+            block,
+            self.level,
+            false,
+            "raw deflate",
+            &mut Scratch::default(),
+        )
+    }
+
+    fn encode_with(&self, block: &[u8], scratch: &mut Scratch) -> crate::Result<Vec<u8>> {
+        deflate(block, self.level, false, "raw deflate", scratch)
     }
 
     fn decode(&self, block: &[u8], limit: usize) -> crate::Result<Vec<u8>> {
@@ -236,9 +290,54 @@ impl Compressor for RawDeflateCompressor {
 }
 
 #[cfg(feature = "zlib")]
-fn deflate(block: &[u8], level: u8, zlib_header: bool, codec: &str) -> crate::Result<Vec<u8>> {
-    use flate2::{Compress, Compression, FlushCompress, Status};
-    let mut compress = Compress::new(Compression::new(u32::from(level)), zlib_header);
+struct DeflateStream {
+    compress: flate2::Compress,
+    level: u8,
+    zlib_header: bool,
+}
+
+#[cfg(feature = "zlib")]
+impl DeflateStream {
+    fn new(level: u8, zlib_header: bool) -> DeflateStream {
+        DeflateStream {
+            compress: flate2::Compress::new(
+                flate2::Compression::new(u32::from(level)),
+                zlib_header,
+            ),
+            level,
+            zlib_header,
+        }
+    }
+}
+
+#[cfg(feature = "zlib")]
+fn deflate(
+    block: &[u8],
+    level: u8,
+    zlib_header: bool,
+    codec: &str,
+    scratch: &mut Scratch,
+) -> crate::Result<Vec<u8>> {
+    scratch.with(
+        || DeflateStream::new(level, zlib_header),
+        |stream| {
+            if stream.level == level && stream.zlib_header == zlib_header {
+                stream.compress.reset();
+            } else {
+                *stream = DeflateStream::new(level, zlib_header);
+            }
+            deflate_into(block, &mut stream.compress, codec)
+        },
+    )
+}
+
+#[cfg(feature = "zlib")]
+fn deflate_into(
+    block: &[u8],
+    compress: &mut flate2::Compress,
+    codec: &str,
+) -> crate::Result<Vec<u8>> {
+    use flate2::{FlushCompress, Status};
     let mut out = Vec::with_capacity(block.len() + block.len() / 1000 + 64);
     loop {
         let consumed = usize::try_from(compress.total_in()).unwrap_or(block.len());
@@ -329,6 +428,33 @@ mod tests {
                     .unwrap(),
                 b""
             );
+        }
+    }
+
+    #[cfg(feature = "zlib")]
+    #[test]
+    fn test_a_shared_scratch_encodes_each_block_as_a_fresh_stream_would() {
+        let blocks = [
+            b"first block first block first block".repeat(30),
+            b"second".repeat(200),
+            Vec::new(),
+            b"third block".repeat(50),
+        ];
+        let mut scratch = Scratch::default();
+        for compressor in [
+            &ZlibCompressor::new(6) as &dyn Compressor,
+            &RawDeflateCompressor::new(6),
+            &RawDeflateCompressor::new(1),
+            &ZlibCompressor::new(9),
+        ] {
+            for block in &blocks {
+                let reused = compressor.encode_with(block, &mut scratch).unwrap();
+                assert_eq!(reused, compressor.encode(block).unwrap());
+                assert_eq!(
+                    &compressor.decode(&reused, DEFAULT_MAX_BLOCK_SIZE).unwrap(),
+                    block
+                );
+            }
         }
     }
 

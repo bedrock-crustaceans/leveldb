@@ -1,4 +1,4 @@
-use crate::table::block::Block;
+use crate::table::block::{Block, BlockContents};
 use crate::table::table_reader::Table;
 use crate::util::error::{Error, ErrorKind, Result};
 use crate::util::iterator::LdbIterator;
@@ -32,6 +32,15 @@ pub enum Supplied {
 
 pub type Poll = std::result::Result<(), Need>;
 
+/// The data block an iterator just entered: it stands on the block's first entry.
+pub struct BlockStart {
+    pub file: FileNum,
+    pub request: ReadRequest,
+    pub contents: BlockContents,
+    pub last_key: Vec<u8>,
+    pub entries: usize,
+}
+
 pub fn mismatch() -> Error {
     Error::new(
         ErrorKind::InvalidArgument,
@@ -49,6 +58,9 @@ pub trait PollIterator {
         Err(mismatch())
     }
     fn entry(&self) -> Option<(&[u8], &[u8])>;
+    fn block_start(&self) -> Option<BlockStart> {
+        None
+    }
     fn is_valid(&self) -> bool;
     fn rewind(&mut self);
 
