@@ -8,6 +8,7 @@ use crate::table::table_block::{
     ReadRequest, decode_block_contents, decode_table_block, plan_block_read,
 };
 use crate::util::cmp::Comparator;
+use crate::util::compressor::Scratch;
 use crate::util::error::{Error, ErrorKind, Result, err};
 use crate::util::iterator::LdbIterator;
 use bytes::Bytes;
@@ -152,6 +153,7 @@ impl TableOpen {
             self.opt.verify_checksums,
             self.request,
             data,
+            &mut Scratch::default(),
         )?;
         if self.opt.filter_policy.is_none() {
             return Ok(Self::done(footer, index, None));
@@ -177,6 +179,7 @@ impl TableOpen {
                 self.opt.verify_checksums,
                 self.request,
                 data,
+                &mut Scratch::default(),
             )
         });
         let meta_block = match decoded {
@@ -243,6 +246,7 @@ impl TableOpen {
                 self.opt.verify_checksums,
                 self.request,
                 data,
+                &mut Scratch::default(),
             )
         });
         match contents {

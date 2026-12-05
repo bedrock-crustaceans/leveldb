@@ -9,6 +9,7 @@ use crate::table::block::Block;
 use crate::table::table_open::{Opening, TableOpen};
 use crate::table::table_reader::Table;
 use crate::util::cache::Cache;
+use crate::util::compressor::Scratch;
 use crate::util::error::{Error, Result};
 use crate::util::types::FileNum;
 use crate::versions::filename::ParsedName;
@@ -80,6 +81,7 @@ pub(super) struct Reads {
     tables: Cache<FileNum, Option<Arc<Table>>>,
     pub(super) block_stats: BlockCacheStats,
     decoding: Arc<Options>,
+    scratch: Scratch,
     blocks: Cache<(FileNum, u64), Block>,
     opening: FxHashMap<FileNum, TableOpening>,
     reading: FxHashMap<(FileNum, u64), BlockReading>,
@@ -104,6 +106,7 @@ impl Reads {
             tables: Cache::new(table_slots),
             block_stats: BlockCacheStats::default(),
             decoding: Arc::new(Table::internal_options(opt.clone())),
+            scratch: Scratch::default(),
             blocks: Cache::segmented(opt.block_cache_capacity),
             opening: FxHashMap::default(),
             reading: FxHashMap::default(),
@@ -414,7 +417,13 @@ impl Core {
         };
         let (request, verify) = (reading.request, reading.verify);
         if !Table::is_costly_decode(&self.reads.decoding, request, &bytes, verify) {
-            let block = Table::decode_block_with(&self.reads.decoding, request, bytes, verify);
+            let block = Table::decode_block_with(
+                &self.reads.decoding,
+                request,
+                bytes,
+                verify,
+                &mut self.reads.scratch,
+            );
             return self.block_decoded(ox, key, reading, block);
         }
         let id = ox.next_work_id();

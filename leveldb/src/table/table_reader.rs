@@ -10,6 +10,7 @@ use crate::table::table_open::{Opening, TableMeta, TableOpen};
 #[cfg(test)]
 use crate::table::table_open::{parse_footer, plan_footer_read};
 use crate::util::cmp::Comparator;
+use crate::util::compressor::Scratch;
 use crate::util::error::{self, Error, Result, err};
 use crate::util::iterator::LdbIterator;
 use crate::util::types::FileNum;
@@ -128,8 +129,9 @@ impl Table {
         request: ReadRequest,
         bytes: Bytes,
         verify_checksums: bool,
+        scratch: &mut Scratch,
     ) -> Result<Block> {
-        Table::decode_block_with(&self.opt, request, bytes, verify_checksums)
+        Table::decode_block_with(&self.opt, request, bytes, verify_checksums, scratch)
     }
 
     /// Whether decoding `bytes` is heavy enough to run as a job instead of inline.
@@ -139,7 +141,13 @@ impl Table {
         bytes: &[u8],
         verify_checksums: bool,
     ) -> bool {
-        table_block::is_costly_decode(request, bytes, verify_checksums, opt.inline_decode_limit)
+        table_block::is_costly_decode(
+            &opt.compressor_list,
+            request,
+            bytes,
+            verify_checksums,
+            opt.inline_decode_limit,
+        )
     }
 
     /// Decodes the block for `request` out of a larger `window` of file bytes, at `start`.
@@ -149,6 +157,7 @@ impl Table {
         window: &Bytes,
         start: usize,
         verify_checksums: bool,
+        scratch: &mut Scratch,
     ) -> Result<Block> {
         table_block::decode_table_block_from(
             self.opt.cmp.clone(),
@@ -157,6 +166,7 @@ impl Table {
             request,
             window,
             start,
+            scratch,
         )
     }
 
@@ -166,6 +176,7 @@ impl Table {
         request: ReadRequest,
         bytes: Bytes,
         verify_checksums: bool,
+        scratch: &mut Scratch,
     ) -> Result<Block> {
         table_block::decode_table_block(
             opt.cmp.clone(),
@@ -173,6 +184,7 @@ impl Table {
             verify_checksums,
             request,
             bytes,
+            scratch,
         )
     }
 
@@ -185,7 +197,7 @@ impl Table {
             );
         };
         let bytes = table_block::fetch(source, request);
-        self.decode_block(request, bytes, verify_checksums)
+        self.decode_block(request, bytes, verify_checksums, &mut Scratch::default())
     }
 
     #[cfg(test)]
@@ -260,22 +272,20 @@ impl Table {
     }
 
     /// Finds the data block that may hold `key`, or `None` if the index places `key` after every
-    /// block or the filter rules it out. `scratch` is a reusable buffer for the index seek.
-    pub fn locate_block(&self, key: &[u8], scratch: &mut Vec<u8>) -> Result<Option<BlockHandle>> {
-        let located = self
-            .indexblock
-            .seek_with(key, scratch, |last_in_block, h| {
-                if self.opt.cmp.cmp(key, last_in_block) == Ordering::Greater {
-                    return Ok(None);
-                }
-                match BlockHandle::decode(h) {
-                    Some((handle, _)) => Ok(Some(handle)),
-                    None => err(
-                        error::ErrorKind::Corruption,
-                        &format!("Couldn't decode corrupt blockhandle {h:?}"),
-                    ),
-                }
-            })?;
+    /// block or the filter rules it out.
+    pub fn locate_block(&self, key: &[u8]) -> Result<Option<BlockHandle>> {
+        let located = self.indexblock.seek_with(key, |last_in_block, h| {
+            if self.opt.cmp.cmp(key, last_in_block) == Ordering::Greater {
+                return Ok(None);
+            }
+            match BlockHandle::decode(h) {
+                Some((handle, _)) => Ok(Some(handle)),
+                None => err(
+                    error::ErrorKind::Corruption,
+                    &format!("Couldn't decode corrupt blockhandle {h:?}"),
+                ),
+            }
+        })?;
         let Some(handle) = located.transpose()?.flatten() else {
             return Ok(None);
         };
@@ -296,10 +306,9 @@ impl Table {
         &self,
         block: &Block,
         key: &[u8],
-        scratch: &mut Vec<u8>,
         saver: impl FnOnce(&[u8], &[u8]) -> Option<R>,
     ) -> Result<Option<R>> {
-        let found = block.seek_with(key, scratch, |k, v| {
+        let found = block.seek_with(key, |k, v| {
             (self.opt.cmp.cmp(k, key) >= Ordering::Equal)
                 .then(|| saver(k, v))
                 .flatten()
@@ -316,12 +325,11 @@ impl Table {
         key: &[u8],
         saver: impl FnOnce(&[u8], &[u8]) -> Option<R>,
     ) -> Result<Option<R>> {
-        let mut scratch = Vec::new();
-        let Some(handle) = self.locate_block(key, &mut scratch)? else {
+        let Some(handle) = self.locate_block(key)? else {
             return Ok(None);
         };
         let block = self.read_block(&handle, self.opt.verify_checksums)?;
-        self.get_in_block(&block, key, &mut scratch, saver)
+        self.get_in_block(&block, key, saver)
     }
 }
 

@@ -31,7 +31,6 @@ pub struct GetOp {
     stats: GetStats,
     first_file: Option<(FileMetaHandle, Level)>,
     stage: GetStage,
-    scratch: Vec<u8>,
 }
 
 impl GetOp {
@@ -48,7 +47,6 @@ impl GetOp {
             stats: GetStats::default(),
             first_file: None,
             stage: GetStage::Next,
-            scratch: Vec::new(),
         }
     }
 
@@ -97,9 +95,7 @@ impl GetOp {
     }
 
     fn search(&mut self, table: &Arc<Table>) -> Result<Option<GetStep>> {
-        let Some(handle) =
-            table.locate_block(self.key.internal_key().as_bytes(), &mut self.scratch)?
-        else {
+        let Some(handle) = table.locate_block(self.key.internal_key().as_bytes())? else {
             return Ok(None);
         };
         let request = table.plan_block(&handle)?;
@@ -122,7 +118,7 @@ impl GetOp {
     ) -> Result<Option<GetStep>> {
         let ikey = self.key.internal_key();
         let ukey = ikey.user_key();
-        let found = table.get_in_block(block, ikey.as_bytes(), &mut self.scratch, |k, v| {
+        let found = table.get_in_block(block, ikey.as_bytes(), |k, v| {
             let parsed = match InternalKey::from_bytes(k).parse() {
                 Ok(parsed) => parsed,
                 Err(e) => return Some(Err(e)),

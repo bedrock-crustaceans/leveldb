@@ -68,10 +68,42 @@ pub trait Compressor: Send + Sync {
     /// `limit` bytes, which reading the table reports for that block. The built-in compressors
     /// return `ErrorKind::Corruption`.
     fn decode(&self, block: &[u8], limit: usize) -> crate::Result<Vec<u8>>;
+
+    /// Like [`decode`](Compressor::decode), with state kept between the blocks one owner decodes,
+    /// such as a decompression stream to reset instead of building it again for every block.
+    /// Every call with the same `scratch` comes from one owner on one thread. The scratch may
+    /// have been used with another compressor, which replaces its state.
+    ///
+    /// # Errors
+    ///
+    /// As for [`decode`](Compressor::decode).
+    fn decode_with(
+        &self,
+        block: &[u8],
+        limit: usize,
+        scratch: &mut Scratch,
+    ) -> crate::Result<Vec<u8>> {
+        let _ = scratch;
+        self.decode(block, limit)
+    }
+
+    /// How much decoding a block costs next to copying it, as a multiplier on the stored size.
+    /// The engine multiplies a stored block's size by this weight and compares the result with
+    /// [`Options::inline_decode_limit`](crate::Options::inline_decode_limit): a block that
+    /// weighs more is decoded as a [`Job`](crate::engine::Job) instead of inline, so a larger
+    /// weight sends smaller blocks to jobs. Defaults to 8, the cost of inflating deflate data.
+    /// [`Options::decode_weight`](crate::Options::decode_weight) overrides it per compressor id.
+    fn decode_weight(&self) -> usize {
+        DEFAULT_DECODE_WEIGHT
+    }
 }
 
-/// State a [`Compressor`] keeps between the blocks of one table, passed to
-/// [`Compressor::encode_with`].
+/// The decode weight of a compressor that does not say otherwise, and of a block whose
+/// compressor is not registered.
+pub const DEFAULT_DECODE_WEIGHT: usize = 8;
+
+/// State a [`Compressor`] keeps between the blocks of one table or one decoding owner, passed to
+/// [`Compressor::encode_with`] and [`Compressor::decode_with`].
 #[derive(Default)]
 pub struct Scratch(Option<Box<dyn Any + Send + Sync>>);
 
@@ -114,9 +146,19 @@ impl Compressor for SnappyCompressor {
         Self::ID
     }
 
+    fn decode_weight(&self) -> usize {
+        1
+    }
+
     fn encode(&self, block: &[u8]) -> crate::Result<Vec<u8>> {
-        snap::raw::Encoder::new()
-            .compress_vec(block)
+        self.encode_with(block, &mut Scratch::default())
+    }
+
+    fn encode_with(&self, block: &[u8], scratch: &mut Scratch) -> crate::Result<Vec<u8>> {
+        scratch
+            .with(snap::raw::Encoder::new, |encoder| {
+                encoder.compress_vec(block)
+            })
             .map_err(|e| crate::Error::with_source(crate::ErrorKind::Io, "snappy encode failed", e))
     }
 
@@ -158,14 +200,44 @@ impl Compressor for ZstdCompressor {
         Self::ID
     }
 
+    fn decode_weight(&self) -> usize {
+        3
+    }
+
     fn encode(&self, block: &[u8]) -> crate::Result<Vec<u8>> {
-        zstd::bulk::compress(block, 3)
-            .map_err(|e| crate::Error::with_source(crate::ErrorKind::Io, "zstd encode failed", e))
+        self.encode_with(block, &mut Scratch::default())
+    }
+
+    fn encode_with(&self, block: &[u8], scratch: &mut Scratch) -> crate::Result<Vec<u8>> {
+        let fail = |e| crate::Error::with_source(crate::ErrorKind::Io, "zstd encode failed", e);
+        scratch.with(
+            || zstd::bulk::Compressor::new(3),
+            |compressor| match compressor {
+                Ok(compressor) => compressor.compress(block).map_err(fail),
+                Err(_) => zstd::bulk::compress(block, 3).map_err(fail),
+            },
+        )
     }
 
     fn decode(&self, block: &[u8], limit: usize) -> crate::Result<Vec<u8>> {
-        zstd::bulk::decompress(block, limit)
-            .map_err(|e| crate::Error::new(crate::ErrorKind::Corruption, &e.to_string()))
+        self.decode_with(block, limit, &mut Scratch::default())
+    }
+
+    fn decode_with(
+        &self,
+        block: &[u8],
+        limit: usize,
+        scratch: &mut Scratch,
+    ) -> crate::Result<Vec<u8>> {
+        let fail =
+            |e: std::io::Error| crate::Error::new(crate::ErrorKind::Corruption, &e.to_string());
+        scratch.with(
+            zstd::bulk::Decompressor::new,
+            |decompressor| match decompressor {
+                Ok(decompressor) => decompressor.decompress(block, limit).map_err(fail),
+                Err(_) => zstd::bulk::decompress(block, limit).map_err(fail),
+            },
+        )
     }
 }
 
@@ -222,7 +294,16 @@ impl Compressor for ZlibCompressor {
     }
 
     fn decode(&self, block: &[u8], limit: usize) -> crate::Result<Vec<u8>> {
-        inflate(block, limit, true, "zlib")
+        inflate(block, limit, true, "zlib", &mut Scratch::default())
+    }
+
+    fn decode_with(
+        &self,
+        block: &[u8],
+        limit: usize,
+        scratch: &mut Scratch,
+    ) -> crate::Result<Vec<u8>> {
+        inflate(block, limit, true, "zlib", scratch)
     }
 }
 
@@ -278,7 +359,16 @@ impl Compressor for RawDeflateCompressor {
     }
 
     fn decode(&self, block: &[u8], limit: usize) -> crate::Result<Vec<u8>> {
-        inflate(block, limit, false, "raw deflate")
+        inflate(block, limit, false, "raw deflate", &mut Scratch::default())
+    }
+
+    fn decode_with(
+        &self,
+        block: &[u8],
+        limit: usize,
+        scratch: &mut Scratch,
+    ) -> crate::Result<Vec<u8>> {
+        inflate(block, limit, false, "raw deflate", scratch)
     }
 }
 
@@ -349,9 +439,30 @@ fn deflate_into(
 }
 
 #[cfg(feature = "zlib")]
-fn inflate(block: &[u8], limit: usize, zlib_header: bool, codec: &str) -> crate::Result<Vec<u8>> {
-    use flate2::{Decompress, FlushDecompress, Status};
-    let mut decompress = Decompress::new(zlib_header);
+fn inflate(
+    block: &[u8],
+    limit: usize,
+    zlib_header: bool,
+    codec: &str,
+    scratch: &mut Scratch,
+) -> crate::Result<Vec<u8>> {
+    scratch.with(
+        || flate2::Decompress::new(zlib_header),
+        |decompress| {
+            decompress.reset(zlib_header);
+            inflate_into(block, limit, codec, decompress)
+        },
+    )
+}
+
+#[cfg(feature = "zlib")]
+fn inflate_into(
+    block: &[u8],
+    limit: usize,
+    codec: &str,
+    decompress: &mut flate2::Decompress,
+) -> crate::Result<Vec<u8>> {
+    use flate2::{FlushDecompress, Status};
     let mut out = Vec::with_capacity(block.len().saturating_mul(4).clamp(64, limit.max(64)));
     loop {
         let consumed = usize::try_from(decompress.total_in()).unwrap_or(block.len());
@@ -360,11 +471,13 @@ fn inflate(block: &[u8], limit: usize, zlib_header: bool, codec: &str) -> crate:
             .decompress_vec(rest, &mut out, FlushDecompress::Finish)
             .map_err(|e| codec_error(codec, "corrupted", &e))?;
         if status == Status::StreamEnd {
-            return if out.len() > limit {
-                Err(too_large(codec))
-            } else {
-                Ok(out)
-            };
+            if out.len() > limit {
+                return Err(too_large(codec));
+            }
+            if out.capacity() - out.len() > out.len() / 8 {
+                out.shrink_to_fit();
+            }
+            return Ok(out);
         }
         if out.len() < out.capacity() {
             return Err(crate::Error::new(
@@ -398,6 +511,59 @@ fn codec_error(codec: &str, what: &str, error: &dyn std::fmt::Display) -> crate:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_one_scratch_serves_many_blocks_and_compressors() {
+        let mut compressors: Vec<Box<dyn Compressor>> = vec![Box::new(SnappyCompressor)];
+        #[cfg(feature = "zlib")]
+        {
+            compressors.push(Box::new(ZlibCompressor::default()));
+            compressors.push(Box::new(RawDeflateCompressor::default()));
+        }
+        #[cfg(feature = "zstd")]
+        compressors.push(Box::new(ZstdCompressor));
+        let mut encode_scratch = Scratch::default();
+        let mut decode_scratch = Scratch::default();
+        for round in 0..3u8 {
+            for compressor in &compressors {
+                let data: Vec<u8> = (0..5000u32)
+                    .map(|i| u8::try_from(i % 13).unwrap_or(0).wrapping_add(round))
+                    .collect();
+                let encoded = compressor.encode_with(&data, &mut encode_scratch).unwrap();
+                let decoded = compressor
+                    .decode_with(&encoded, DEFAULT_MAX_BLOCK_SIZE, &mut decode_scratch)
+                    .unwrap();
+                assert_eq!(decoded, data);
+                let damaged = &encoded[..encoded.len() / 2];
+                assert!(
+                    compressor
+                        .decode_with(damaged, DEFAULT_MAX_BLOCK_SIZE, &mut decode_scratch)
+                        .is_err()
+                );
+                let again = compressor
+                    .decode_with(&encoded, DEFAULT_MAX_BLOCK_SIZE, &mut decode_scratch)
+                    .unwrap();
+                assert_eq!(again, data);
+            }
+        }
+    }
+
+    #[cfg(feature = "zlib")]
+    #[test]
+    fn test_inflated_blocks_do_not_keep_spare_capacity() {
+        for len in [0usize, 1, 100, 4096, 70_000, 300_000] {
+            let data: Vec<u8> = (0..len).map(|i| u8::try_from(i % 7).unwrap_or(0)).collect();
+            for compressor in [
+                &ZlibCompressor::default() as &dyn Compressor,
+                &RawDeflateCompressor::default(),
+            ] {
+                let encoded = compressor.encode(&data).unwrap();
+                let decoded = compressor.decode(&encoded, DEFAULT_MAX_BLOCK_SIZE).unwrap();
+                assert_eq!(decoded, data);
+                assert!(decoded.capacity() <= decoded.len() + decoded.len() / 8);
+            }
+        }
+    }
 
     #[cfg(feature = "zlib")]
     #[test]

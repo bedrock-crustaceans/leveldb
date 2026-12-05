@@ -3,7 +3,7 @@ use crate::table::block::{Block, BlockContents};
 use crate::table::blockhandle::BlockHandle;
 use crate::table::format::{BLOCK_TRAILER_LEN, TABLE_BLOCK_COMPRESS_LEN};
 use crate::util::cmp::Comparator;
-use crate::util::compressor::NO_COMPRESSION;
+use crate::util::compressor::{NO_COMPRESSION, Scratch};
 use crate::util::crc;
 use crate::util::crc::unmask_crc;
 use crate::util::error::{Error, ErrorKind, Result, err};
@@ -41,8 +41,9 @@ pub fn plan_block_read(location: &BlockHandle, source_size: usize) -> Result<Rea
 
 /// Whether decoding the stored block `bytes` is heavy enough to run as a job instead of inline:
 /// it must be compressed or checksummed, and weigh more than `inline_limit`, a compressed block
-/// counting eight times its stored size.
+/// counting its stored size times the decode weight of its compressor.
 pub fn is_costly_decode(
+    compressors: &CompressorList,
     request: ReadRequest,
     bytes: &[u8],
     verify_checksums: bool,
@@ -60,14 +61,12 @@ pub fn is_costly_decode(
     };
     let compressed = *kind != NO_COMPRESSION;
     let weight = if compressed {
-        COMPRESSED_DECODE_WEIGHT
+        compressors.decode_weight(*kind)
     } else {
         1
     };
     bytes.len().saturating_mul(weight) > inline_limit && (compressed || verify_checksums)
 }
-
-const COMPRESSED_DECODE_WEIGHT: usize = 8;
 
 enum Decoded {
     Stored(usize),
@@ -79,6 +78,7 @@ fn decode_payload(
     verify_checksums: bool,
     request: ReadRequest,
     combined: &[u8],
+    scratch: &mut Scratch,
 ) -> Result<Decoded> {
     if combined.len() != request.len {
         return err(ErrorKind::Io, "Failed to read complete block and trailer");
@@ -123,7 +123,7 @@ fn decode_payload(
         );
     };
     compressor
-        .decode(payload, compressors.max_block_size())
+        .decode_with(payload, compressors.max_block_size(), scratch)
         .map(Decoded::Inflated)
 }
 
@@ -133,8 +133,9 @@ pub fn decode_block_contents(
     verify_checksums: bool,
     request: ReadRequest,
     mut combined: Bytes,
+    scratch: &mut Scratch,
 ) -> Result<Bytes> {
-    match decode_payload(compressors, verify_checksums, request, &combined)? {
+    match decode_payload(compressors, verify_checksums, request, &combined, scratch)? {
         Decoded::Stored(data_size) => {
             combined.truncate(data_size);
             Ok(combined)
@@ -149,8 +150,9 @@ pub fn decode_table_block(
     verify_checksums: bool,
     request: ReadRequest,
     raw: Bytes,
+    scratch: &mut Scratch,
 ) -> Result<Block> {
-    let contents = decode_block_contents(compressors, verify_checksums, request, raw)?;
+    let contents = decode_block_contents(compressors, verify_checksums, request, raw, scratch)?;
     Block::new(cmp, BlockContents::from_bytes(contents))
 }
 
@@ -161,6 +163,7 @@ pub fn decode_table_block_from(
     request: ReadRequest,
     window: &Bytes,
     start: usize,
+    scratch: &mut Scratch,
 ) -> Result<Block> {
     let Some(combined) = start
         .checked_add(request.len)
@@ -168,7 +171,8 @@ pub fn decode_table_block_from(
     else {
         return err(ErrorKind::Io, "Failed to read complete block and trailer");
     };
-    let contents = match decode_payload(compressors, verify_checksums, request, combined)? {
+    let contents = match decode_payload(compressors, verify_checksums, request, combined, scratch)?
+    {
         Decoded::Stored(data_size) => BlockContents::shared(window, start, data_size)
             .ok_or_else(|| Error::new(ErrorKind::Corruption, "block lies outside its window"))?,
         Decoded::Inflated(bytes) => BlockContents::new(bytes),
@@ -199,6 +203,7 @@ pub fn read_table_block(
         verify_checksums,
         request,
         fetch(&Bytes::copy_from_slice(src), request),
+        &mut Scratch::default(),
     )
 }
 
@@ -261,6 +266,7 @@ mod tests {
             request,
             &window,
             10,
+            &mut Scratch::default(),
         )
         .unwrap();
         let copied = decode_table_block(
@@ -269,6 +275,7 @@ mod tests {
             false,
             request,
             Bytes::from(bytes),
+            &mut Scratch::default(),
         )
         .unwrap();
 
@@ -346,14 +353,28 @@ mod tests {
     #[test]
     fn test_a_compressed_block_counts_more_than_its_stored_size() {
         let limit = 8 * 1024;
+        let list = CompressorList::default();
         let (request, small) = stored(2 * 1024, 4);
-        assert!(is_costly_decode(request, &small, false, limit));
+        assert!(is_costly_decode(&list, request, &small, false, limit));
         let (request, tiny) = stored(512, 4);
-        assert!(!is_costly_decode(request, &tiny, false, limit));
+        assert!(!is_costly_decode(&list, request, &tiny, false, limit));
         let (request, plain) = stored(2 * 1024, NO_COMPRESSION);
-        assert!(!is_costly_decode(request, &plain, true, limit));
+        assert!(!is_costly_decode(&list, request, &plain, true, limit));
         let (request, plain) = stored(16 * 1024, NO_COMPRESSION);
-        assert!(!is_costly_decode(request, &plain, false, limit));
-        assert!(is_costly_decode(request, &plain, true, limit));
+        assert!(!is_costly_decode(&list, request, &plain, false, limit));
+        assert!(is_costly_decode(&list, request, &plain, true, limit));
+    }
+
+    #[test]
+    fn test_the_decode_weight_follows_the_compressor_and_its_override() {
+        let limit = 8 * 1024;
+        let snappy = crate::util::compressor::SnappyCompressor::ID;
+        let mut list = CompressorList::default();
+        let (request, block) = stored(4 * 1024, snappy.get());
+        assert!(!is_costly_decode(&list, request, &block, false, limit));
+        list.set_weight(snappy, 8);
+        assert!(is_costly_decode(&list, request, &block, false, limit));
+        list.set_weight(snappy, 1);
+        assert!(!is_costly_decode(&list, request, &block, false, limit));
     }
 }

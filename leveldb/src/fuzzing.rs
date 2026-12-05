@@ -108,12 +108,10 @@ pub fn table(data: &[u8]) {
         it.advance();
         let _ = it.status();
         let _ = t.approx_offset_of(&ik);
-        if let Ok(Some(h)) = t.locate_block(&ik, &mut Vec::new()) {
+        if let Ok(Some(h)) = t.locate_block(&ik) {
             if let Ok(req) = t.plan_block(&h) {
                 if let Ok(block) = t.load_block(req, mode & 2 != 0) {
-                    let _ = t.get_in_block(&block, &ik, &mut Vec::new(), |k, v| {
-                        Some((k.len(), v.len()))
-                    });
+                    let _ = t.get_in_block(&block, &ik, |k, v| Some((k.len(), v.len())));
                 }
             }
         }

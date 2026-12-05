@@ -219,11 +219,25 @@ impl Options {
     }
 
     /// Sets the stored block size below which decoding runs inline in the engine instead of as a
-    /// [`Job`](crate::engine::Job), 8 KiB by default. A compressed block counts eight times its
-    /// stored size, as inflating it costs about as much as the larger block it expands to.
+    /// [`Job`](crate::engine::Job), 8 KiB by default. A compressed block counts its stored size
+    /// times the [decode weight](Compressor::decode_weight) of its compressor, 1 for Snappy and 8
+    /// for deflate, as inflating costs about as much as handling the larger block it expands to.
+    /// [`Options::decode_weight`] changes a compressor's weight.
     #[must_use]
     pub fn inline_decode_limit(mut self, inline_decode_limit: usize) -> Options {
         self.inline_decode_limit = inline_decode_limit;
+        self
+    }
+
+    /// Overrides the decode weight of the compressor registered under `id`, see
+    /// [`Compressor::decode_weight`]. The engine decodes a stored block inline when its size
+    /// times this weight is at most [`inline_decode_limit`](Options::inline_decode_limit), so
+    /// with the default limit of 8 KiB and a weight of 8, blocks up to 1 KiB decode inline, and
+    /// with a weight of 1, blocks up to 8 KiB do. Blocks stored without compression weigh 1.
+    /// Applies to ids registered before or after this call.
+    #[must_use]
+    pub fn decode_weight(mut self, id: NonZeroU8, weight: usize) -> Options {
+        Arc::make_mut(&mut self.compressor_list).set_weight(id, weight);
         self
     }
 
@@ -637,6 +651,7 @@ impl WriteOptions {
 #[derive(Clone)]
 pub(crate) struct CompressorList {
     compressors: [Option<Arc<dyn Compressor>>; 256],
+    weights: [Option<usize>; 256],
     max_block_size: usize,
 }
 
@@ -645,6 +660,7 @@ impl CompressorList {
         const INIT: Option<Arc<dyn Compressor>> = None;
         Self {
             compressors: [INIT; 256],
+            weights: [None; 256],
             max_block_size: compressor::DEFAULT_MAX_BLOCK_SIZE,
         }
     }
@@ -656,6 +672,21 @@ impl CompressorList {
         self.compressors
             .get_mut(usize::from(compressor.id().get()))
             .and_then(|slot| slot.replace(Arc::new(compressor)))
+    }
+
+    pub(crate) fn set_weight(&mut self, id: NonZeroU8, weight: usize) {
+        if let Some(slot) = self.weights.get_mut(usize::from(id.get())) {
+            *slot = Some(weight);
+        }
+    }
+
+    pub(crate) fn decode_weight(&self, id: u8) -> usize {
+        self.weights
+            .get(usize::from(id))
+            .copied()
+            .flatten()
+            .or_else(|| self.get(id).ok().map(Compressor::decode_weight))
+            .unwrap_or(compressor::DEFAULT_DECODE_WEIGHT)
     }
 
     pub(crate) fn max_block_size(&self) -> usize {
@@ -795,5 +826,22 @@ mod tests {
         assert!(selected.compressor_list.contains(id));
         assert_eq!(selected.compressor, Some(id));
         assert_eq!(selected.no_compression().compressor, None);
+    }
+
+    #[test]
+    fn test_decode_weight_defaults_and_overrides() {
+        let id = NonZeroU8::new(9).unwrap();
+        let snappy = compressor::SnappyCompressor::ID;
+        let options = Options::default().register_compressor(Id9);
+        assert_eq!(options.compressor_list.decode_weight(snappy.get()), 1);
+        assert_eq!(options.compressor_list.decode_weight(id.get()), 8);
+        assert_eq!(options.compressor_list.decode_weight(77), 8);
+        let tuned = options.decode_weight(id, 2).decode_weight(snappy, 5);
+        assert_eq!(tuned.compressor_list.decode_weight(id.get()), 2);
+        assert_eq!(tuned.compressor_list.decode_weight(snappy.get()), 5);
+        let late = Options::default()
+            .decode_weight(id, 3)
+            .register_compressor(Id9);
+        assert_eq!(late.compressor_list.decode_weight(id.get()), 3);
     }
 }

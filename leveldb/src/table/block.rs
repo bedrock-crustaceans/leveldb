@@ -1,11 +1,13 @@
 use std::cmp::Ordering;
-use std::mem;
 
 use crate::util::cmp::Comparator;
 use crate::util::error::{ErrorKind, Result, err};
 use crate::util::iterator::LdbIterator;
 
 use integer_encoding::FixedInt;
+
+mod key_buf;
+use key_buf::KeyBuf;
 
 use bytes::Bytes;
 
@@ -164,28 +166,24 @@ impl Block {
         BlockIter {
             block: self.contents.clone(),
             cmp: self.cmp.clone(),
-            cursor: Cursor::new(self.restarts_off, self.num_restarts, Vec::new()),
+            cursor: Cursor::new(self.restarts_off, self.num_restarts),
         }
     }
 
     /// Finds the first entry at or after `key` and returns what `found` makes of its key and
-    /// value, or `None` if there is no such entry. The key is assembled in `scratch`, so a caller
-    /// seeking many blocks reuses one buffer instead of allocating per seek.
+    /// value, or `None` if there is no such entry.
     pub fn seek_with<R>(
         &self,
         key: &[u8],
-        scratch: &mut Vec<u8>,
         found: impl FnOnce(&[u8], &[u8]) -> R,
     ) -> Result<Option<R>> {
-        let mut cursor = Cursor::new(self.restarts_off, self.num_restarts, mem::take(scratch));
+        let mut cursor = Cursor::new(self.restarts_off, self.num_restarts);
         cursor.seek(&self.contents, &self.cmp, key);
-        let result = cursor.status().map(|()| {
+        cursor.status().map(|()| {
             cursor
                 .current_entry(&self.contents)
                 .map(|(k, v)| found(k, v))
-        });
-        *scratch = cursor.key;
-        result
+        })
     }
 
     #[cfg(test)]
@@ -225,21 +223,20 @@ struct Cursor {
     offset: usize,
     current_entry_offset: usize,
 
-    key: Vec<u8>,
+    key: KeyBuf,
     val_offset: Option<usize>,
     exhausted: bool,
     error: Option<&'static str>,
 }
 
 impl Cursor {
-    fn new(restarts_off: usize, num_restarts: usize, mut key: Vec<u8>) -> Cursor {
-        key.clear();
+    fn new(restarts_off: usize, num_restarts: usize) -> Cursor {
         Cursor {
             restarts_off,
             num_restarts,
             offset: 0,
             current_entry_offset: 0,
-            key,
+            key: KeyBuf::new(),
             val_offset: None,
             exhausted: false,
             error: None,
@@ -475,23 +472,15 @@ impl BlockIter {
     /// The last key and the number of entries of the whole block, independent of the iterator's
     /// position, or `None` if the block is empty or corrupt.
     pub fn last_key_and_entries(&self) -> Option<(Vec<u8>, usize)> {
-        let mut scan = Cursor::new(
-            self.cursor.restarts_off,
-            self.cursor.num_restarts,
-            Vec::new(),
-        );
+        let mut scan = Cursor::new(self.cursor.restarts_off, self.cursor.num_restarts);
         let mut entries = 0;
         while scan.advance(&self.block) {
             entries += 1;
         }
         scan.status().ok()?;
-        let mut last = Cursor::new(
-            self.cursor.restarts_off,
-            self.cursor.num_restarts,
-            Vec::new(),
-        );
+        let mut last = Cursor::new(self.cursor.restarts_off, self.cursor.num_restarts);
         last.seek_to_last(&self.block);
-        last.valid().then_some((last.key, entries))
+        last.valid().then(|| (last.key.into_vec(), entries))
     }
 }
 

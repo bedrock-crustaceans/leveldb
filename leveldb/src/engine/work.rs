@@ -12,7 +12,7 @@ use crate::table::table_block;
 use crate::table::table_builder::{BlockRun, Run, StoredBlock, TableBuilder};
 use crate::table::table_reader::Table;
 use crate::util::cmp::Comparator;
-use crate::util::compressor::NO_COMPRESSION;
+use crate::util::compressor::{NO_COMPRESSION, Scratch};
 use crate::util::error::{Error, ErrorKind, Result, err};
 use crate::util::iterator::LdbIterator;
 use crate::util::key_types::{InternalKey, InternalKeyBuf, LookupKey};
@@ -338,6 +338,7 @@ impl Job {
                     prefetch: false,
                     pending: None,
                     failed: None,
+                    scratch: Scratch::default(),
                 },
                 input,
                 filter: DropFilter::new(smallest_seq, opt.paranoid_checks),
@@ -671,6 +672,7 @@ impl DecodeJob {
             self.request,
             std::mem::take(&mut self.bytes),
             self.verify,
+            &mut Scratch::default(),
         )
     }
 }
@@ -863,6 +865,7 @@ struct Source {
     prefetch: bool,
     pending: Option<Need>,
     failed: Option<Error>,
+    scratch: Scratch,
 }
 
 impl Source {
@@ -907,12 +910,18 @@ impl Source {
                     (window.file == file).then(|| (window.bytes.clone(), window.offset, start))
                 });
                 if let Some((bytes, window_offset, start)) = found {
-                    let block = table.decode_block_from(request, &bytes, start, verify)?;
+                    let block = table.decode_block_from(
+                        request,
+                        &bytes,
+                        start,
+                        verify,
+                        &mut self.scratch,
+                    )?;
                     self.served(file, request, window_offset, bytes.len(), table.size());
                     return Ok(Some(Supplied::Block(block)));
                 }
                 if let Some(spliced) = self.splice(file, request) {
-                    let block = table.decode_block(request, spliced, verify)?;
+                    let block = table.decode_block(request, spliced, verify, &mut self.scratch)?;
                     return Ok(Some(Supplied::Block(block)));
                 }
                 if let Some(read) = self
