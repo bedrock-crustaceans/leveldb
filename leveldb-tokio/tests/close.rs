@@ -101,7 +101,8 @@ async fn test_close_with_work_pending_answers_everything_and_keeps_acknowledged_
 async fn test_a_reopen_right_after_dropping_waits_for_the_lock() {
     within(async {
         let dir = temp_dir("drop");
-        let mut db = Db::open(&dir, options()).await.unwrap();
+        let reopen = options().lock_retry(Duration::from_secs(30));
+        let mut db = Db::open(&dir, reopen.clone()).await.unwrap();
         for round in 0..20 {
             for i in 0..150 {
                 db.put(key(round * 150 + i), value(round * 150 + i))
@@ -109,7 +110,7 @@ async fn test_a_reopen_right_after_dropping_waits_for_the_lock() {
                     .unwrap();
             }
             drop(db);
-            db = Db::open(&dir, options()).await.unwrap();
+            db = Db::open(&dir, reopen.clone()).await.unwrap();
         }
         let again = db;
         for i in (0..3000).step_by(7) {

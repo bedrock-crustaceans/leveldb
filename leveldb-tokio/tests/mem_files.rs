@@ -150,3 +150,24 @@ mod zipped {
         assert_eq!(error.kind(), ErrorKind::Corruption);
     }
 }
+
+#[tokio::test]
+async fn test_databases_share_one_io_pool() {
+    use leveldb_tokio::files::IoPool;
+    use std::sync::Arc;
+
+    let pool = Arc::new(IoPool::new(2).unwrap());
+    let options = || Options::default().create_if_missing(true);
+    let first = Db::open_with_pool(MemFiles::new(), options(), pool.clone())
+        .await
+        .unwrap();
+    let second = Db::open_with_pool(MemFiles::new(), options(), pool.clone())
+        .await
+        .unwrap();
+    first.put("a", "1").await.unwrap();
+    second.put("a", "2").await.unwrap();
+    first.close().await.unwrap();
+    assert_eq!(second.get("a").await.unwrap(), Some(b"2".to_vec()));
+    second.close().await.unwrap();
+    assert_eq!(pool.threads(), 2);
+}

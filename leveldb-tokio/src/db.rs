@@ -1,7 +1,7 @@
 use crate::files::{Files, MemFiles, StdFiles};
-use crate::task::{Command, Tag, closed, spawn};
+use crate::task::{Command, closed, spawn};
 use leveldb::cursor::{Bounds, Entry, IterReply, Page, Scan, ScanInput, Scanned};
-use leveldb::engine::{FromResponse, IterId, IterStep, Request, Response};
+use leveldb::engine::{FromResponse, IterId, IterStep, OpId, Request, Response};
 use leveldb::{
     Error, ErrorKind, Options, Property, ReadOptions, Result, SequenceNumber, WriteBatch,
     WriteOptions,
@@ -21,34 +21,33 @@ use tokio::sync::oneshot;
 
 struct Inner {
     commands: mpsc::UnboundedSender<Command>,
-    tags: AtomicU64,
+    ids: Arc<AtomicU64>,
 }
 
 impl Inner {
     fn submit(
         &self,
         request: Request,
-    ) -> Result<(oneshot::Receiver<Result<Response>>, Option<Tag>)> {
+    ) -> Result<(oneshot::Receiver<Result<Response>>, Option<OpId>)> {
         let (reply, answer) = oneshot::channel();
-        let cancel = request
-            .is_cancellable()
-            .then(|| Tag(self.tags.fetch_add(1, Ordering::Relaxed)));
+        let op = self.next_op();
+        let cancellable = request.is_cancellable();
         self.commands
             .send(Command::Submit {
+                op,
                 request,
                 reply: Some(reply),
-                cancel,
             })
             .map_err(|_| closed())?;
-        Ok((answer, cancel))
+        Ok((answer, cancellable.then_some(op)))
+    }
+
+    fn next_op(&self) -> OpId {
+        OpId(self.ids.fetch_add(1, Ordering::Relaxed))
     }
 
     fn fire(&self, request: Request) {
-        let _ = self.commands.send(Command::Submit {
-            request,
-            reply: None,
-            cancel: None,
-        });
+        let _ = self.commands.send(Command::Fire(request));
     }
 
     fn call<T: FromResponse + 'static>(&self, request: Request) -> Pending<T> {
@@ -93,7 +92,7 @@ impl Inner {
 struct Answer {
     receiver: oneshot::Receiver<Result<Response>>,
     commands: mpsc::UnboundedSender<Command>,
-    cancel: Option<Tag>,
+    cancel: Option<OpId>,
     answered: bool,
 }
 
@@ -119,8 +118,8 @@ impl Drop for Answer {
             Ok(Ok(response)) => response.release(),
             Ok(Err(_)) => None,
             Err(_) => {
-                if let Some(tag) = self.cancel {
-                    let _ = self.commands.send(Command::Cancel(tag));
+                if let Some(op) = self.cancel {
+                    let _ = self.commands.send(Command::Cancel(op));
                 }
                 None
             }
@@ -128,11 +127,7 @@ impl Drop for Answer {
         let Some(request) = request else {
             return;
         };
-        let _ = self.commands.send(Command::Submit {
-            request,
-            reply: None,
-            cancel: None,
-        });
+        let _ = self.commands.send(Command::Fire(request));
     }
 }
 
@@ -339,13 +334,27 @@ impl Db {
         options: Options,
         io_threads: usize,
     ) -> Result<Db> {
+        Db::open_with_pool(files, options, Arc::new(IoPool::new(io_threads)?)).await
+    }
+
+    /// Opens the database on `files` like [`open_with`](Db::open_with), running its file
+    /// operations on `pool`. Several databases can share one pool, so the number of threads does
+    /// not grow with the number of databases. The database keeps the pool alive, and the last
+    /// holder to drop it joins its threads.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`open`](Db::open) does, and if the call is not within a tokio runtime.
+    pub async fn open_with_pool(
+        files: impl Files,
+        options: Options,
+        pool: Arc<IoPool>,
+    ) -> Result<Db> {
         let (commands, received) = mpsc::unbounded_channel();
         let (opened, open_result) = oneshot::channel();
-        spawn(files, options, received, opened, io_threads)?;
-        let inner = Arc::new(Inner {
-            commands,
-            tags: AtomicU64::new(0),
-        });
+        let ids = Arc::new(AtomicU64::new(0));
+        spawn(files, options, received, opened, pool, ids.clone())?;
+        let inner = Arc::new(Inner { commands, ids });
         open_result.await.map_err(|_| closed())??;
         Ok(Db { inner })
     }
@@ -963,7 +972,7 @@ mod tests {
     use super::*;
     use crate::task::Reply;
 
-    fn unanswered(cancel: Option<Tag>) -> (Answer, Reply, mpsc::UnboundedReceiver<Command>) {
+    fn unanswered(cancel: Option<OpId>) -> (Answer, Reply, mpsc::UnboundedReceiver<Command>) {
         let (reply, receiver) = oneshot::channel();
         let (commands, submitted) = mpsc::unbounded_channel();
         let answer = Answer {
@@ -977,25 +986,22 @@ mod tests {
 
     #[test]
     fn test_a_reply_sent_after_the_answer_is_dropped_comes_back_to_the_task() {
-        let (answer, reply, mut submitted) = unanswered(Some(Tag(1)));
+        let (answer, reply, mut submitted) = unanswered(Some(OpId(1)));
         drop(answer);
-        assert!(matches!(submitted.try_recv(), Ok(Command::Cancel(Tag(1)))));
+        assert!(matches!(submitted.try_recv(), Ok(Command::Cancel(OpId(1)))));
         let late = reply.send(Ok(Response::Value(None)));
         assert!(late.is_err(), "the task would think the caller took it");
     }
 
     #[test]
     fn test_an_iterator_answered_before_the_drop_is_closed_by_the_answer() {
-        let (answer, reply, mut submitted) = unanswered(Some(Tag(2)));
+        let (answer, reply, mut submitted) = unanswered(Some(OpId(2)));
         let iterator = leveldb::engine::IterId(7);
         reply.send(Ok(Response::Iterator(iterator))).unwrap();
         drop(answer);
         assert!(matches!(
             submitted.try_recv(),
-            Ok(Command::Submit {
-                request: Request::CloseIterator(id),
-                ..
-            }) if id == iterator
+            Ok(Command::Fire(Request::CloseIterator(id))) if id == iterator
         ));
         assert!(submitted.try_recv().is_err());
     }

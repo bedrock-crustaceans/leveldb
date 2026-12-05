@@ -1,33 +1,11 @@
 use crate::files::{Files, StdFiles};
-use leveldb::{
-    Destroy, Error, ErrorKind, Maintenance, MaintenanceInput, MaintenanceOutput, Options, Repair,
-    Result,
-};
+use leveldb::{Destroy, Error, ErrorKind, Maintenance, Options, Repair, Result};
 
-use leveldb_files::Handles;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use leveldb_files::{remove_db_dir, run_maintenance};
 use std::path::Path;
 
-fn run(files: &impl Files, mut machine: impl Maintenance) -> Result<()> {
-    let mut handles = Handles::new();
-    loop {
-        match machine.poll() {
-            Some(MaintenanceOutput::Io(id, request)) => {
-                let result = catch_unwind(AssertUnwindSafe(|| handles.execute(files, request)))
-                    .unwrap_or_else(|_| {
-                        Err(Error::new(ErrorKind::Internal, "a file operation panicked"))
-                    });
-                machine.handle(MaintenanceInput::Completed(id, result));
-            }
-            Some(MaintenanceOutput::Working) => {}
-            Some(MaintenanceOutput::Finished(result)) => return result,
-            None => return Err(Error::new(ErrorKind::Corruption, "the maintenance stalled")),
-        }
-    }
-}
-
 async fn run_blocking(files: impl Files, machine: impl Maintenance + Send + 'static) -> Result<()> {
-    tokio::task::spawn_blocking(move || run(&files, machine))
+    tokio::task::spawn_blocking(move || run_maintenance(&files, machine))
         .await
         .unwrap_or_else(|_| Err(Error::new(ErrorKind::Internal, "the maintenance panicked")))
 }
@@ -67,11 +45,7 @@ pub async fn destroy(path: impl AsRef<Path>) -> Result<()> {
         return Ok(());
     }
     destroy_with(StdFiles::new(path.clone())).await?;
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = std::fs::remove_file(path.join("LOG.old"));
-        let _ = std::fs::remove_dir(path);
-    })
-    .await;
+    let _ = tokio::task::spawn_blocking(move || remove_db_dir(&path)).await;
     Ok(())
 }
 

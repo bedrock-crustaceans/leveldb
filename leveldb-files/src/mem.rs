@@ -332,18 +332,20 @@ impl MemFiles {
     #[cfg(feature = "zip")]
     pub fn from_zip_with(bytes: &[u8], prefix: &str, limits: ZipLimits) -> Result<MemFiles> {
         use std::io::Read;
-        let corrupt = |e: zip::result::ZipError| {
-            Error::new(ErrorKind::Corruption, &format!("bad zip archive: {e}"))
-        };
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(corrupt)?;
+        let corrupt =
+            |e: rawzip::Error| Error::new(ErrorKind::Corruption, &format!("bad zip archive: {e}"));
+        let archive = rawzip::ZipArchive::from_slice(bytes).map_err(corrupt)?;
+        let mut listing = archive.entries();
         let mut entries = Vec::new();
         let mut total = 0_usize;
-        for index in 0..archive.len() {
-            let entry = archive.by_index(index).map_err(corrupt)?;
-            if !entry.is_file() {
+        while let Some(record) = listing.next_entry().map_err(corrupt)? {
+            if record.is_dir() {
                 continue;
             }
-            let full = entry.name().map_err(corrupt)?.into_owned();
+            let Ok(path) = record.file_path().try_normalize() else {
+                continue;
+            };
+            let full = path.as_ref().to_owned();
             let Some(name) = full.strip_prefix(prefix) else {
                 continue;
             };
@@ -355,9 +357,25 @@ impl MemFiles {
             {
                 continue;
             }
-            let budget = limits.max_entry.min(limits.max_total - total);
+            let budget = limits.max_entry.min(limits.max_total.saturating_sub(total));
+            let local = archive.get_entry(record.wayfinder()).map_err(corrupt)?;
             let mut contents = Vec::new();
-            entry.take(budget as u64 + 1).read_to_end(&mut contents)?;
+            match record.compression_method() {
+                rawzip::CompressionMethod::STORE => local
+                    .verifying_reader(local.data())
+                    .take(budget as u64 + 1)
+                    .read_to_end(&mut contents)?,
+                rawzip::CompressionMethod::DEFLATE => local
+                    .verifying_reader(flate2::bufread::DeflateDecoder::new(local.data()))
+                    .take(budget as u64 + 1)
+                    .read_to_end(&mut contents)?,
+                other => {
+                    return Err(Error::new(
+                        ErrorKind::Corruption,
+                        &format!("{full} uses unsupported zip compression {other:?}"),
+                    ));
+                }
+            };
             if contents.len() > budget {
                 return Err(Error::new(
                     ErrorKind::InvalidArgument,

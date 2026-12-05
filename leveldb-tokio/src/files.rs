@@ -8,5 +8,5 @@
 #[cfg(feature = "zip")]
 pub use leveldb_files::ZipLimits;
 pub use leveldb_files::{
-    FileId, Files, IoDone, IoRequest, IoResult, MemFiles, MemHandle, StdFiles, StdHandle,
+    FileId, Files, IoDone, IoPool, IoRequest, IoResult, MemFiles, MemHandle, StdFiles, StdHandle,
 };

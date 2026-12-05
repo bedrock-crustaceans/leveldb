@@ -35,3 +35,17 @@ fn regression_host20_zip_limits_count_inflated_bytes_and_skip_other_names() {
     let total = ZipLimits::new(1 << 20, 1 << 19);
     assert!(MemFiles::from_zip_with(&bomb("db/000005.ldb", 1), "db/", total).is_err());
 }
+
+#[test]
+fn test_zip_stored_entries_are_read_and_other_names_are_skipped() {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    writer.start_file("other/000005.ldb", stored).unwrap();
+    writer.write_all(b"skipped").unwrap();
+    writer.start_file("db/000007.ldb", stored).unwrap();
+    writer.write_all(b"kept").unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    let files = MemFiles::from_zip(&bytes, "db/").unwrap().files();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files.values().next().unwrap(), b"kept");
+}

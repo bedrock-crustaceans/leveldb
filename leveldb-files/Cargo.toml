@@ -18,14 +18,18 @@ boxcar = "0.2"
 crossbeam-channel = "0.5"
 rustc-hash.workspace = true
 memmap2 = { version = "0.9", optional = true }
-zip = { version = "=9.7.0", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
+rawzip = { version = "0.5", optional = true }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [features]
 mmap = ["dep:memmap2"]
-zip = ["dep:zip"]
+zip = ["dep:rawzip", "dep:flate2"]
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
+
+[dev-dependencies]
+zip = { version = "9.7", default-features = false, features = ["deflate-flate2-zlib-rs"] }

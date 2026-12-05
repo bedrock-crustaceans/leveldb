@@ -5,6 +5,9 @@
 //! request into a call and its [`IoResult`]. [`StdFiles`] works on a directory and [`MemFiles`]
 //! keeps everything in memory, and is the seam for tests and fault injection.
 //!
+//! [`run_maintenance`] drives a repair or destroy machine on a [`Files`], and [`step_job`] steps a
+//! background [`Job`](leveldb::engine::Job).
+//!
 //! [`IoPool`] runs [`Work`] on long-lived threads of its own, for hosts that keep file operations
 //! off their event loop.
 //!
@@ -25,13 +28,17 @@
 
 mod files;
 mod handles;
+mod job;
 mod lock;
+mod maintenance;
 mod mem;
 mod pool;
 
 pub use files::{Files, StdFiles, StdHandle};
 pub use handles::{Gained, Handles, Prepared, Work};
+pub use job::{Stepped, step_job};
 pub use leveldb::engine::{Bytes, FileId, IoDone, IoRequest, IoResult};
+pub use maintenance::{remove_db_dir, run_maintenance};
 #[cfg(feature = "zip")]
 pub use mem::ZipLimits;
 pub use mem::{MemFiles, MemHandle};

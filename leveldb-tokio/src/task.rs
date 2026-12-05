@@ -1,11 +1,11 @@
 use crate::exec::Executor;
 use crate::files::Files;
 use leveldb::engine::{
-    Engine, Input, Job, JobReport, JobStep, OpId, Ops, Output, Request, Response, Routed, Time,
-    WorkId,
+    Engine, Input, Job, JobReport, OpId, Ops, Output, Request, Response, Routed, Time, WorkId,
 };
 use leveldb::{Error, ErrorKind, Options, Result};
 
+use leveldb_files::{IoPool, Stepped, step_job};
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -19,27 +19,20 @@ static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) type Reply = oneshot::Sender<Result<Response>>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Tag(pub(crate) u64);
-
 pub(crate) enum Command {
     Submit {
+        op: OpId,
         request: Request,
         reply: Option<Reply>,
-        cancel: Option<Tag>,
     },
-    Cancel(Tag),
-}
-
-struct Waiter {
-    reply: Reply,
-    cancel: Option<Tag>,
+    Fire(Request),
+    Cancel(OpId),
 }
 
 struct Held {
+    op: OpId,
     request: Request,
     reply: Option<Reply>,
-    cancel: Option<Tag>,
 }
 
 pub(crate) fn closed() -> Error {
@@ -64,8 +57,8 @@ struct Task<F: Files> {
     commands: mpsc::UnboundedReceiver<Command>,
     reports: mpsc::Receiver<JobEvent>,
     report_sender: mpsc::Sender<JobEvent>,
-    ops: Ops<Waiter>,
-    cancellable: FxHashMap<Tag, OpId>,
+    ops: Ops<Reply>,
+    ids: Arc<AtomicU64>,
     opened: Option<oneshot::Sender<Result<()>>>,
     jobs: FxHashMap<WorkId, RunningJob>,
     disconnected: bool,
@@ -82,7 +75,8 @@ pub(crate) fn spawn<F: Files>(
     options: Options,
     commands: mpsc::UnboundedReceiver<Command>,
     opened: oneshot::Sender<Result<()>>,
-    io_threads: usize,
+    pool: Arc<IoPool>,
+    ids: Arc<AtomicU64>,
 ) -> Result<()> {
     let runtime = Handle::try_current().map_err(|_| {
         Error::new(
@@ -90,7 +84,7 @@ pub(crate) fn spawn<F: Files>(
             "a database must be opened within a tokio runtime",
         )
     })?;
-    let task = Task::new(files, options, commands, opened, io_threads)?;
+    let task = Task::new(files, options, commands, opened, pool, ids)?;
     drop(runtime.spawn(task.run()));
     Ok(())
 }
@@ -109,7 +103,8 @@ impl<F: Files> Task<F> {
         options: Options,
         commands: mpsc::UnboundedReceiver<Command>,
         opened: oneshot::Sender<Result<()>>,
-        io_threads: usize,
+        pool: Arc<IoPool>,
+        ids: Arc<AtomicU64>,
     ) -> Result<Task<F>> {
         let tag = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
         let max_write_bytes = options.max_queued_write_bytes_limit();
@@ -118,12 +113,12 @@ impl<F: Files> Task<F> {
         let (report_sender, reports) = mpsc::channel(JOB_REPORTS_IN_FLIGHT);
         Ok(Task {
             engine,
-            exec: Executor::new(files, io_threads)?,
+            exec: Executor::new(files, pool),
             commands,
             reports,
             report_sender,
             ops: Ops::new(),
-            cancellable: FxHashMap::default(),
+            ids,
             opened: Some(opened),
             jobs: FxHashMap::default(),
             disconnected: false,
@@ -168,7 +163,7 @@ impl<F: Files> Task<F> {
                 }
             }
             if self.disconnected && self.engine.needs_close() {
-                self.submit(Request::Close { flush: false }, None);
+                self.submit(Request::Close { flush: false });
             }
         }
     }
@@ -207,25 +202,25 @@ impl<F: Files> Task<F> {
             self.admit_held();
         }
         let release = match self.ops.route(op, result) {
-            Routed::Deliver(waiter, result) => {
-                if let Some(tag) = waiter.cancel {
-                    self.cancellable.remove(&tag);
-                }
-                match waiter.reply.send(result) {
-                    Err(Ok(response)) => response.release(),
-                    _ => None,
-                }
-            }
+            Routed::Deliver(waiter, result) => match waiter.send(result) {
+                Err(Ok(response)) => response.release(),
+                _ => None,
+            },
             Routed::Release(request) => Some(request),
             Routed::Dropped => None,
         };
         if let Some(request) = release {
-            self.submit(request, None);
+            self.submit(request);
         }
     }
 
-    fn submit(&mut self, request: Request, reply: Option<Reply>) {
-        self.submit_tagged(request, reply, None);
+    fn next_op(&self) -> OpId {
+        OpId(self.ids.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn submit(&mut self, request: Request) {
+        let op = self.next_op();
+        self.submit_as(op, request, None);
     }
 
     fn write_admissible(&self) -> bool {
@@ -240,34 +235,26 @@ impl<F: Files> Task<F> {
             let Some(held) = self.held.pop_front() else {
                 return;
             };
-            self.start(held.request, held.reply, held.cancel);
+            self.start(held.op, held.request, held.reply);
         }
     }
 
-    fn submit_tagged(&mut self, request: Request, reply: Option<Reply>, cancel: Option<Tag>) {
+    fn submit_as(&mut self, op: OpId, request: Request, reply: Option<Reply>) {
         let over_cap = matches!(request, Request::Write { .. }) && !self.write_admissible();
         if !self.held.is_empty() || over_cap {
-            self.held.push_back(Held {
-                request,
-                reply,
-                cancel,
-            });
+            self.held.push_back(Held { op, request, reply });
             return;
         }
-        self.start(request, reply, cancel);
+        self.start(op, request, reply);
     }
 
-    fn start(&mut self, request: Request, reply: Option<Reply>, cancel: Option<Tag>) {
+    fn start(&mut self, op: OpId, request: Request, reply: Option<Reply>) {
         let write_bytes = match &request {
             Request::Write { batch, .. } => Some(batch.approximate_size()),
             _ => None,
         };
-        let op = match reply {
-            Some(reply) => self.ops.track(&request, Waiter { reply, cancel }),
-            None => self.ops.untracked(),
-        };
-        if let Some(tag) = cancel {
-            self.cancellable.insert(tag, op);
+        if let Some(reply) = reply {
+            self.ops.track_as(op, &request, reply);
         }
         if let Some(bytes) = write_bytes {
             self.write_bytes = self.write_bytes.saturating_add(bytes);
@@ -278,22 +265,17 @@ impl<F: Files> Task<F> {
 
     fn accept(&mut self, command: Command) {
         match command {
-            Command::Submit {
-                request,
-                reply,
-                cancel,
-            } => self.submit_tagged(request, reply, cancel),
-            Command::Cancel(tag) => self.cancel(tag),
+            Command::Submit { op, request, reply } => self.submit_as(op, request, reply),
+            Command::Fire(request) => self.submit(request),
+            Command::Cancel(op) => self.cancel(op),
         }
     }
 
-    fn cancel(&mut self, tag: Tag) {
-        let Some(op) = self.cancellable.remove(&tag) else {
-            self.held.retain(|held| held.cancel != Some(tag));
-            return;
-        };
+    fn cancel(&mut self, op: OpId) {
+        self.held.retain(|held| held.op != op);
         if let (_, Some(cancel)) = self.ops.abandon(op) {
-            self.start(cancel, None, None);
+            let cancel_op = self.next_op();
+            self.start(cancel_op, cancel, None);
         }
     }
 
@@ -333,20 +315,17 @@ impl<F: Files> Task<F> {
 }
 
 fn run_job(id: WorkId, mut job: Job, stop: &AtomicBool, reports: &mpsc::Sender<JobEvent>) {
-    loop {
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        let report = match job.step() {
-            JobStep::More => continue,
-            JobStep::Wait => {
-                let report = JobReport::Wait(job);
-                let _ = reports.blocking_send(JobEvent { id, report });
+    while !stop.load(Ordering::Acquire) {
+        let report = match step_job(&mut job) {
+            Stepped::More => continue,
+            Stepped::Wait => {
+                let _ = reports.blocking_send(JobEvent {
+                    id,
+                    report: JobReport::Wait(job),
+                });
                 return;
             }
-            JobStep::ReadAhead(ahead) => JobReport::ReadAhead(ahead),
-            JobStep::Output(table) => JobReport::Output(table),
-            JobStep::Done(output) => JobReport::Done(output),
+            Stepped::Report(report) => report,
         };
         let done = matches!(report, JobReport::Done(_));
         if reports.blocking_send(JobEvent { id, report }).is_err() || done {
@@ -374,15 +353,24 @@ mod tests {
         let (_, received) = mpsc::unbounded_channel();
         let (opened, _) = oneshot::channel();
         let options = Options::default().create_if_missing(true);
-        Task::new(MemFiles::new(), options, received, opened, 1).unwrap()
+        let pool = Arc::new(IoPool::new(1).unwrap());
+        Task::new(
+            MemFiles::new(),
+            options,
+            received,
+            opened,
+            pool,
+            Arc::new(AtomicU64::new(0)),
+        )
+        .unwrap()
     }
 
-    fn read(task: &mut Task<MemFiles>, tag: u64) -> oneshot::Receiver<Result<Response>> {
+    fn read(task: &mut Task<MemFiles>, op: u64) -> oneshot::Receiver<Result<Response>> {
         let (reply, answer) = oneshot::channel();
         task.accept(Command::Submit {
+            op: OpId(op),
             request: Request::get(b"k", None, ReadOptions::default()),
             reply: Some(reply),
-            cancel: Some(Tag(tag)),
         });
         answer
     }
@@ -390,26 +378,30 @@ mod tests {
     #[test]
     fn test_a_cancel_command_abandons_only_the_read_it_names() {
         let mut task = task();
-        let mut first = read(&mut task, 1);
-        let mut second = read(&mut task, 2);
-        assert_eq!(task.cancellable.len(), 2);
-        task.accept(Command::Cancel(Tag(1)));
-        assert_eq!(task.cancellable.len(), 1);
+        let mut first = read(&mut task, 1000);
+        let mut second = read(&mut task, 1001);
+        task.accept(Command::Cancel(OpId(1000)));
         assert_eq!(first.try_recv().unwrap_err(), TryRecvError::Closed);
         assert_eq!(second.try_recv().unwrap_err(), TryRecvError::Empty);
-        task.accept(Command::Cancel(Tag(1)));
-        assert_eq!(task.cancellable.len(), 1);
+        task.accept(Command::Cancel(OpId(1000)));
+        assert_eq!(second.try_recv().unwrap_err(), TryRecvError::Empty);
     }
 
     #[test]
-    fn test_an_answered_read_forgets_its_cancel_tag() {
+    fn test_an_answered_read_is_delivered_under_its_caller_assigned_id() {
         let mut task = task();
-        let mut answer = read(&mut task, 7);
-        let op = task.cancellable[&Tag(7)];
-        task.route(op, Ok(Response::Value(None)));
-        assert!(task.cancellable.is_empty());
+        let mut answer = read(&mut task, 1007);
+        task.route(OpId(1007), Ok(Response::Value(None)));
         assert!(matches!(answer.try_recv(), Ok(Ok(Response::Value(None)))));
-        task.accept(Command::Cancel(Tag(7)));
-        assert!(task.cancellable.is_empty());
+        task.accept(Command::Cancel(OpId(1007)));
+        assert!(task.ops.is_empty());
+    }
+
+    #[test]
+    fn test_ids_the_task_picks_do_not_collide_with_the_handles() {
+        let task = task();
+        let first = task.next_op();
+        let second = task.next_op();
+        assert_ne!(first, second);
     }
 }

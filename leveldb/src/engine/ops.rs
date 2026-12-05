@@ -79,6 +79,19 @@ impl<P> Ops<P> {
         op
     }
 
+    /// Registers `request` under the id `op` the caller picked, whose answer goes to `waiter`.
+    /// Use it instead of [`track`](Ops::track) when ids come from somewhere shared, and keep
+    /// them unique among pending requests.
+    pub fn track_as(&mut self, op: OpId, request: &Request, waiter: P) {
+        self.pending.insert(
+            op,
+            Op {
+                waiter: Some(waiter),
+                cancellable: request.is_cancellable(),
+            },
+        );
+    }
+
     /// Numbers a request nobody waits for; its answer is [`Routed::Dropped`].
     pub fn untracked(&mut self) -> OpId {
         let op = OpId(self.next);
@@ -139,6 +152,18 @@ mod tests {
         assert!(matches!(
             ops.route(b, Ok(Response::Iterator(IterId(3)))),
             Routed::Release(Request::CloseIterator(IterId(3)))
+        ));
+        assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn test_ops_track_as_delivers_under_the_given_id() {
+        let mut ops = Ops::new();
+        ops.track_as(OpId(40), &get(), "a");
+        assert!(!ops.is_empty());
+        assert!(matches!(
+            ops.route(OpId(40), Ok(Response::Value(None))),
+            Routed::Deliver("a", Ok(Response::Value(None)))
         ));
         assert!(ops.is_empty());
     }
