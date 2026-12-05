@@ -537,3 +537,38 @@ fn test_the_first_group_after_a_switch_syncs_the_unsynced_old_log() {
         driver.trace
     );
 }
+
+#[test]
+fn test_flushes_built_in_parts_keep_every_write_across_a_reopen() {
+    let mut driver = MemHost::new();
+    let opt = small_buffer().flush_parts(3).bloom_filter(10);
+    let mut engine = open(&mut driver, opt.clone());
+    let value = |i: u64| format!("value-{i}-{}", "x".repeat((i % 97) as usize)).into_bytes();
+    for i in 0..600_u64 {
+        let key = format!("key{i:05}");
+        call(
+            &mut driver,
+            &mut engine,
+            i + 1,
+            put(key.as_bytes(), &value(i)),
+        )
+        .unwrap();
+    }
+    call(&mut driver, &mut engine, 10_000, Request::Flush).unwrap();
+    assert!(tables(&driver).len() > 1);
+    call(
+        &mut driver,
+        &mut engine,
+        10_001,
+        Request::Close { flush: true },
+    )
+    .unwrap();
+    let mut engine = open(&mut driver, opt);
+    for i in 0..600_u64 {
+        let key = format!("key{i:05}");
+        match call(&mut driver, &mut engine, 20_000 + i, get(key.as_bytes())).unwrap() {
+            Response::Value(found) => assert_eq!(found, Some(value(i)), "{key}"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}

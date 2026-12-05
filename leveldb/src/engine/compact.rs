@@ -172,7 +172,7 @@ impl Core {
             return;
         }
         if self.is_flush_work(id) {
-            self.flush_built(ox, output);
+            self.flush_built(ox, id, output);
             return;
         }
         let failed = self.failed.is_some();

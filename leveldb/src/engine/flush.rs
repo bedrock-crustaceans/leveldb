@@ -4,6 +4,7 @@ use crate::engine::io::{FileScript, IoRequest, IoResult};
 use crate::engine::manifest::Committer;
 use crate::engine::memtable::MemTable;
 use crate::engine::work::{Job, JobOutput, WorkId};
+use crate::table::table_builder::Run;
 use crate::util::error::{Error, ErrorKind, Result};
 use crate::util::types::FileNum;
 use crate::versions::Staged;
@@ -30,6 +31,7 @@ pub(super) struct Flush {
     new_wal: FileNum,
     old_wal: FileNum,
     work: Option<WorkId>,
+    parts: Vec<(WorkId, Option<Run>)>,
     table: Option<TableOut>,
     started: Option<Time>,
     output: Option<(Level, usize)>,
@@ -67,6 +69,7 @@ impl Core {
             new_wal,
             old_wal: self.write.wal_number,
             work: None,
+            parts: Vec::new(),
             table: None,
             started: Some(ox.now()),
             output: None,
@@ -115,12 +118,21 @@ impl Core {
                 self.write.wal = crate::log::LogWriter::new();
                 self.write.wal_number = flush.new_wal;
                 let frozen = self.memtables.freeze(MemTable::new(self.opt.cmp.clone()));
-                let id = WorkId(ox.next_work);
-                ox.next_work += 1;
-                flush.work = Some(id);
                 flush.step = Step::Building;
-                ox.out
-                    .push_back(Output::Work(id, Job::flush(self.opt.clone(), frozen)));
+                if self.opt.flush_parts > 1 {
+                    for job in Job::flush_parts(&self.opt, &frozen, self.opt.flush_parts) {
+                        let id = WorkId(ox.next_work);
+                        ox.next_work += 1;
+                        flush.parts.push((id, None));
+                        ox.out.push_back(Output::Work(id, job));
+                    }
+                } else {
+                    let id = WorkId(ox.next_work);
+                    ox.next_work += 1;
+                    flush.work = Some(id);
+                    ox.out
+                        .push_back(Output::Work(id, Job::flush(self.opt.clone(), frozen)));
+                }
                 self.pump_writes(ox);
             }
             Step::WritingTable => {
@@ -188,23 +200,60 @@ impl Core {
     }
 
     pub(super) fn abandon_flush_job(&mut self, ox: &mut Outbox) {
-        if let Some(id) = self
-            .flush
-            .active
-            .as_mut()
-            .and_then(|flush| flush.work.take())
-        {
+        let Some(flush) = self.flush.active.as_mut() else {
+            return;
+        };
+        if let Some(id) = flush.work.take() {
             ox.out.push_back(Output::Abandon(id));
+        }
+        for (id, run) in std::mem::take(&mut flush.parts) {
+            if run.is_none() {
+                ox.out.push_back(Output::Abandon(id));
+            }
         }
     }
 
-    pub(super) fn flush_built(&mut self, ox: &mut Outbox, output: JobOutput) {
-        if let Some(flush) = self.flush.active.as_mut() {
-            flush.work = None;
-        }
-        if let Err(e) = self.flush_table_ready(ox, output) {
+    pub(super) fn flush_built(&mut self, ox: &mut Outbox, id: WorkId, output: JobOutput) {
+        let is_part = self
+            .flush
+            .active
+            .as_ref()
+            .is_some_and(|flush| flush.parts.iter().any(|(part, _)| *part == id));
+        let result = if is_part {
+            self.flush_part_built(ox, id, output)
+        } else {
+            if let Some(flush) = self.flush.active.as_mut() {
+                flush.work = None;
+            }
+            self.flush_table_ready(ox, output)
+        };
+        if let Err(e) = result {
+            self.abandon_flush_job(ox);
             self.latch_failure(ox, &e);
         }
+    }
+
+    fn flush_part_built(&mut self, ox: &mut Outbox, id: WorkId, output: JobOutput) -> Result<()> {
+        let run = output.into_flush_part()?;
+        let Some(flush) = self.flush.active.as_mut() else {
+            return Ok(());
+        };
+        if let Some((_, slot)) = flush.parts.iter_mut().find(|(part, _)| *part == id) {
+            *slot = Some(run);
+        }
+        if flush.parts.iter().any(|(_, run)| run.is_none()) {
+            return Ok(());
+        }
+        let runs = std::mem::take(&mut flush.parts)
+            .into_iter()
+            .filter_map(|(_, run)| run)
+            .collect();
+        let id = WorkId(ox.next_work);
+        ox.next_work += 1;
+        flush.work = Some(id);
+        ox.out
+            .push_back(Output::Work(id, Job::assemble(self.opt.clone(), runs)));
+        Ok(())
     }
 
     fn flush_table_ready(&mut self, ox: &mut Outbox, output: JobOutput) -> Result<()> {
@@ -234,10 +283,9 @@ impl Core {
     }
 
     pub(super) fn is_flush_work(&self, id: WorkId) -> bool {
-        self.flush
-            .active
-            .as_ref()
-            .is_some_and(|flush| flush.work == Some(id))
+        self.flush.active.as_ref().is_some_and(|flush| {
+            flush.work == Some(id) || flush.parts.iter().any(|(part, _)| *part == id)
+        })
     }
 
     fn submit_flush_manifest(&mut self, ox: &mut Outbox) {

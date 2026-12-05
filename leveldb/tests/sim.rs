@@ -2185,6 +2185,9 @@ fn gen_opts(rng: &mut Rng, durability: Durability, max_open: usize) -> Options {
     if rng.chance(150) {
         opts = opts.max_queued_write_bytes(*rng.pick(&[200usize, 2000, 20000]));
     }
+    if rng.chance(300) {
+        opts = opts.flush_parts(*rng.pick(&[2usize, 3, 5]));
+    }
     opts
 }
 

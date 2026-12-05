@@ -37,6 +37,7 @@ pub struct TableBuilder<Dst: Write> {
     data_block: BlockBuilder,
     index_block: BlockBuilder,
     filter_block: Option<FilterBlockBuilder>,
+    pending: Option<(Vec<u8>, BlockHandle)>,
 
     failed: Option<Error>,
 }
@@ -113,6 +114,7 @@ impl<Dst: Write> TableBuilder<Dst> {
             data_block,
             filter_block,
             index_block: BlockBuilder::new(index_opt),
+            pending: None,
             failed: None,
         }
     }
@@ -211,6 +213,77 @@ impl<Dst: Write> TableBuilder<Dst> {
         Ok(())
     }
 
+    fn add_index_entry(&mut self, sep: &[u8], handle: BlockHandle) {
+        let mut handle_enc = [0_u8; BlockHandle::MAX_ENCODED_LEN];
+        let encoded = handle.encode_to(&mut handle_enc);
+        self.index_block.add(sep, encoded);
+    }
+
+    /// Appends the data blocks of a run built by [`BlockRun`], whose keys sort after everything
+    /// in the table so far. A table built from runs takes no entries through `add`.
+    pub(crate) fn append_run(&mut self, run: Run) -> Result<()> {
+        if let Some(ref e) = self.failed {
+            return Err(e.clone());
+        }
+        if self.data_block.entries() > 0 {
+            return err(
+                ErrorKind::Internal,
+                "TableBuilder: a run cannot follow entries added one by one",
+            );
+        }
+        if run.entries == 0 {
+            return Ok(());
+        }
+        if let Some((last, handle)) = self.pending.take() {
+            if self.opt.cmp.cmp(&last, &run.first_key) != Ordering::Less {
+                return err(
+                    ErrorKind::InvalidArgument,
+                    "TableBuilder: runs must be appended in strictly increasing key order",
+                );
+            }
+            let sep = self.opt.cmp.find_shortest_sep(&last, &run.first_key);
+            if self.opt.cmp.cmp(&sep, &run.first_key) != Ordering::Less
+                || self.opt.cmp.cmp(&last, &sep) == Ordering::Greater
+            {
+                return err(
+                    ErrorKind::InvalidArgument,
+                    "TableBuilder: the index separator between runs is out of order",
+                );
+            }
+            self.add_index_entry(&sep, handle);
+        }
+        let base = self.file.offset;
+        self.file.dst.write_all(&run.bytes)?;
+        let mut key = 0;
+        for block in &run.blocks {
+            let start = base + usize::try_from(block.handle.offset()).unwrap_or(usize::MAX);
+            let handle = BlockHandle::new(start as u64, block.handle.size());
+            if let Some(filter_block) = &mut self.filter_block {
+                filter_block.start_block(start)?;
+                while key < block.keys_end {
+                    let from = match key.checked_sub(1) {
+                        Some(prev) => run.key_ends.get(prev).copied(),
+                        None => Some(0),
+                    };
+                    let range = from.zip(run.key_ends.get(key).copied());
+                    let Some(stored) = range.and_then(|(from, to)| run.keys.get(from..to)) else {
+                        return err(ErrorKind::Internal, "TableBuilder: a run lost its keys");
+                    };
+                    filter_block.add_key(stored);
+                    key += 1;
+                }
+            }
+            match &block.sep {
+                Some(sep) => self.add_index_entry(sep, handle),
+                None => self.pending = Some((run.last_key.clone(), handle)),
+            }
+        }
+        self.file.offset += run.bytes.len();
+        self.num_entries += run.entries;
+        self.prev_block_last_key = run.last_key;
+        Ok(())
+    }
+
     #[cfg(test)]
     /// Writes the remaining blocks and the footer, flushes `dst` and returns the table size.
     pub fn finish(self) -> Result<usize> {
@@ -225,6 +298,14 @@ impl<Dst: Write> TableBuilder<Dst> {
     fn write_tail(mut self) -> Result<(usize, Dst)> {
         if let Some(e) = self.failed {
             return Err(e);
+        }
+
+        if let Some((last, handle)) = self.pending.take() {
+            let sep = self.opt.cmp.find_short_succ(&last);
+            self.add_index_entry(&sep, handle);
+            if let Some(filter_block) = &mut self.filter_block {
+                filter_block.start_block(self.file.offset)?;
+            }
         }
 
         if self.data_block.entries() > 0 {
@@ -262,6 +343,153 @@ impl<Dst: Write> TableBuilder<Dst> {
         file.offset += buf.len();
         file.dst.flush()?;
         Ok((file.offset, file.dst))
+    }
+}
+
+/// The compressed data blocks of one stretch of a table, built apart from the rest so that
+/// stretches can be built at the same time, and joined with [`TableBuilder::append_run`].
+pub(crate) struct Run {
+    bytes: Vec<u8>,
+    blocks: Vec<RunBlock>,
+    keys: Vec<u8>,
+    key_ends: Vec<usize>,
+    first_key: Vec<u8>,
+    last_key: Vec<u8>,
+    entries: usize,
+}
+
+impl Run {
+    pub(crate) fn entries(&self) -> usize {
+        self.entries
+    }
+
+    pub(crate) fn first_key(&self) -> &[u8] {
+        &self.first_key
+    }
+
+    pub(crate) fn last_key(&self) -> &[u8] {
+        &self.last_key
+    }
+
+    pub(crate) fn size(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+struct RunBlock {
+    handle: BlockHandle,
+    sep: Option<Vec<u8>>,
+    keys_end: usize,
+}
+
+/// Builds a [`Run`]: data blocks only, compressed as the table builder would, keeping the keys a
+/// filter needs and the index separators between its own blocks.
+pub(crate) struct BlockRun {
+    opt: Options,
+    file: BlockWriter<Vec<u8>>,
+    data_block: BlockBuilder,
+    blocks: Vec<RunBlock>,
+    keys: Option<(Vec<u8>, Vec<usize>)>,
+    first_key: Vec<u8>,
+    prev_block_last_key: Vec<u8>,
+    entries: usize,
+}
+
+impl BlockRun {
+    pub(crate) fn new(mut opt: Options, hint: usize) -> BlockRun {
+        opt.cmp = Comparator::internal(opt.cmp.clone());
+        let max_block_size = opt.compressor_list.max_block_size();
+        BlockRun {
+            keys: opt
+                .filter_policy
+                .is_some()
+                .then(|| (Vec::new(), Vec::new())),
+            data_block: BlockBuilder::new(opt.clone()),
+            opt,
+            file: BlockWriter {
+                dst: Vec::with_capacity(hint),
+                offset: 0,
+                max_block_size,
+            },
+            blocks: Vec::new(),
+            first_key: Vec::new(),
+            prev_block_last_key: Vec::new(),
+            entries: 0,
+        }
+    }
+
+    pub(crate) fn add(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
+        let last_key = if self.data_block.entries() > 0 {
+            Some(self.data_block.last_key())
+        } else if self.entries > 0 {
+            Some(self.prev_block_last_key.as_slice())
+        } else {
+            None
+        };
+        if let Some(last_key) = last_key
+            && self.opt.cmp.cmp(last_key, key) != Ordering::Less
+        {
+            return err(
+                ErrorKind::InvalidArgument,
+                "BlockRun::add: keys must be added in strictly increasing order",
+            );
+        }
+        if self.data_block.entries() > 0 && self.data_block.size_estimate() >= self.opt.block_size {
+            let sep = self
+                .opt
+                .cmp
+                .find_shortest_sep(self.data_block.last_key(), key);
+            if self.opt.cmp.cmp(&sep, key) != Ordering::Less {
+                return err(
+                    ErrorKind::InvalidArgument,
+                    "BlockRun: the index separator does not sort before the next block",
+                );
+            }
+            self.write_block(Some(sep))?;
+        }
+        if self.entries == 0 {
+            self.first_key.extend_from_slice(key);
+        }
+        if let Some((keys, ends)) = &mut self.keys {
+            keys.extend_from_slice(key);
+            ends.push(keys.len());
+        }
+        self.entries += 1;
+        self.data_block.add(key, val);
+        Ok(())
+    }
+
+    fn write_block(&mut self, sep: Option<Vec<u8>>) -> Result<()> {
+        let block = mem::replace(&mut self.data_block, BlockBuilder::new(self.opt.clone()));
+        self.prev_block_last_key.clear();
+        self.prev_block_last_key.extend_from_slice(block.last_key());
+        let contents = block.finish()?;
+        let handle = self
+            .file
+            .write_block(&contents, block_compressor(&self.opt)?)?;
+        let keys_end = self.keys.as_ref().map_or(0, |(_, ends)| ends.len());
+        self.blocks.push(RunBlock {
+            handle,
+            sep,
+            keys_end,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<Run> {
+        if self.data_block.entries() > 0 {
+            self.write_block(None)?;
+        }
+        let (keys, key_ends) = self.keys.unwrap_or_default();
+        Ok(Run {
+            bytes: self.file.dst,
+            blocks: self.blocks,
+            keys,
+            key_ends,
+            first_key: self.first_key,
+            last_key: self.prev_block_last_key,
+            entries: self.entries,
+        })
     }
 }
 

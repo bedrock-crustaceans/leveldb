@@ -5,7 +5,7 @@ use crate::engine::merging_iter::MergingIter;
 use crate::engine::sansio::{Need, Poll, PollIterator, ReadRequest, Supplied, mismatch};
 use crate::options::Options;
 use crate::table::block::Block;
-use crate::table::table_builder::TableBuilder;
+use crate::table::table_builder::{BlockRun, Run, TableBuilder};
 use crate::table::table_reader::Table;
 use crate::util::cmp::Comparator;
 use crate::util::error::{Error, ErrorKind, Result, err};
@@ -201,6 +201,8 @@ pub(crate) enum JobData {
 
 enum Kind {
     Flush(Box<FlushJob>),
+    FlushPart(Box<FlushPartJob>),
+    Assemble(Box<AssembleJob>),
     Compact(Box<CompactJob>),
     Decode(Box<DecodeJob>),
     Spent(JobKind),
@@ -210,6 +212,8 @@ impl fmt::Debug for Job {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match &self.kind {
             Kind::Flush(_) => "flush",
+            Kind::FlushPart(_) => "flush part",
+            Kind::Assemble(_) => "flush assembly",
             Kind::Compact(_) => "compaction",
             Kind::Decode(_) => "decode",
             Kind::Spent(_) => "finished",
@@ -239,6 +243,51 @@ impl Job {
                 first: None,
                 last: Vec::new(),
             })),
+            held: Vec::new(),
+        }
+    }
+
+    /// The jobs that build one flush's table in `parts` stretches of about equal size, to be run
+    /// at the same time, each answering with a [`Run`] for [`Job::assemble`]. Fewer jobs come
+    /// back when the memtable holds fewer entries than `parts`.
+    pub(crate) fn flush_parts(opt: &Options, mem: &Arc<MemTable>, parts: usize) -> Vec<Job> {
+        let total = mem.payload_bytes().max(1);
+        let parts = parts.max(1);
+        let mut bounds: Vec<Vec<u8>> = Vec::with_capacity(parts);
+        let mut seen = 0usize;
+        let mut entries = mem.entries_after(None).peekable();
+        while let Some((key, value)) = entries.next() {
+            seen += key.len() + value.len();
+            if bounds.len() + 1 < parts
+                && entries.peek().is_some()
+                && seen.saturating_mul(parts) >= total.saturating_mul(bounds.len() + 1)
+            {
+                bounds.push(key.to_vec());
+            }
+        }
+        let mut jobs = Vec::with_capacity(bounds.len() + 1);
+        let mut after = None;
+        for until in bounds.into_iter().map(Some).chain(std::iter::once(None)) {
+            jobs.push(Job {
+                kind: Kind::FlushPart(Box::new(FlushPartJob {
+                    cmp: Comparator::internal(opt.cmp.clone()),
+                    opt: opt.clone(),
+                    mem: mem.clone(),
+                    run: None,
+                    last: after.clone(),
+                    until: until.clone(),
+                    hint: total / parts / 8,
+                })),
+                held: Vec::new(),
+            });
+            after = until;
+        }
+        jobs
+    }
+
+    pub(crate) fn assemble(opt: Options, runs: Vec<Run>) -> Job {
+        Job {
+            kind: Kind::Assemble(Box::new(AssembleJob { opt, runs })),
             held: Vec::new(),
         }
     }
@@ -310,7 +359,11 @@ impl Job {
                 blocking: job.source.demand,
                 reads: std::mem::take(&mut job.source.outgoing),
             },
-            Kind::Flush(_) | Kind::Decode(_) | Kind::Spent(_) => Wants {
+            Kind::Flush(_)
+            | Kind::FlushPart(_)
+            | Kind::Assemble(_)
+            | Kind::Decode(_)
+            | Kind::Spent(_) => Wants {
                 blocking: None,
                 reads: Vec::new(),
             },
@@ -321,7 +374,11 @@ impl Job {
     pub(crate) fn input_ranges(&self) -> usize {
         match &self.kind {
             Kind::Compact(job) => job.source.held(),
-            Kind::Flush(_) | Kind::Decode(_) | Kind::Spent(_) => 0,
+            Kind::Flush(_)
+            | Kind::FlushPart(_)
+            | Kind::Assemble(_)
+            | Kind::Decode(_)
+            | Kind::Spent(_) => 0,
         }
     }
 
@@ -335,7 +392,7 @@ impl Job {
     #[must_use]
     pub fn kind(&self) -> JobKind {
         match &self.kind {
-            Kind::Flush(_) => JobKind::Flush,
+            Kind::Flush(_) | Kind::FlushPart(_) | Kind::Assemble(_) => JobKind::Flush,
             Kind::Compact(_) => JobKind::Compaction,
             Kind::Decode(_) => JobKind::Decode,
             Kind::Spent(kind) => *kind,
@@ -365,6 +422,10 @@ impl Job {
             Kind::Flush(job) => job
                 .step(&mut pace)
                 .map(|result| Stepped::Done(Product::Flush(result))),
+            Kind::FlushPart(job) => job
+                .step(&mut pace)
+                .map(|result| Stepped::Done(Product::FlushPart(result))),
+            Kind::Assemble(job) => Some(Stepped::Done(Product::Flush(job.run()))),
             Kind::Compact(job) => job.step(&mut pace),
             Kind::Decode(job) => Some(Stepped::Done(Product::Decode(job.run()))),
             Kind::Spent(_) => Some(Stepped::Done(Product::failed(
@@ -426,8 +487,14 @@ pub struct JobOutput {
 impl fmt::Debug for JobOutput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let outcome = match &*self.product {
-            Product::Flush(Ok(_)) | Product::Compact(Ok(_)) | Product::Decode(Ok(_)) => "ok",
-            Product::Flush(Err(_)) | Product::Compact(Err(_)) | Product::Decode(Err(_)) => "failed",
+            Product::Flush(Ok(_))
+            | Product::FlushPart(Ok(_))
+            | Product::Compact(Ok(_))
+            | Product::Decode(Ok(_)) => "ok",
+            Product::Flush(Err(_))
+            | Product::FlushPart(Err(_))
+            | Product::Compact(Err(_))
+            | Product::Decode(Err(_)) => "failed",
         };
         f.debug_struct("JobOutput")
             .field("outcome", &outcome)
@@ -444,6 +511,7 @@ enum Stepped {
 
 enum Product {
     Flush(Result<Option<TableFile>>),
+    FlushPart(Result<Run>),
     Compact(Result<Box<Merged>>),
     Decode(Result<Block>),
 }
@@ -481,14 +549,22 @@ impl JobOutput {
     pub(crate) fn into_flush(self) -> Result<Option<TableFile>> {
         match *self.product {
             Product::Flush(result) => result,
-            Product::Compact(_) | Product::Decode(_) => Err(mismatch()),
+            Product::FlushPart(_) | Product::Compact(_) | Product::Decode(_) => Err(mismatch()),
+        }
+    }
+
+    pub(crate) fn into_flush_part(self) -> Result<Run> {
+        match *self.product {
+            Product::FlushPart(result) => result,
+            Product::Flush(Err(e)) => Err(e),
+            Product::Flush(Ok(_)) | Product::Compact(_) | Product::Decode(_) => Err(mismatch()),
         }
     }
 
     pub(crate) fn into_block(self) -> Result<Block> {
         match *self.product {
             Product::Decode(result) => result,
-            Product::Flush(_) | Product::Compact(_) => Err(mismatch()),
+            Product::Flush(_) | Product::FlushPart(_) | Product::Compact(_) => Err(mismatch()),
         }
     }
 
@@ -511,7 +587,7 @@ impl JobOutput {
     pub(crate) fn into_merged(self) -> Result<Merged> {
         match *self.product {
             Product::Compact(result) => result.map(|merged| *merged),
-            Product::Flush(_) | Product::Decode(_) => Err(mismatch()),
+            Product::Flush(_) | Product::FlushPart(_) | Product::Decode(_) => Err(mismatch()),
         }
     }
 }
@@ -627,6 +703,82 @@ impl FlushJob {
                 largest: InternalKeyBuf::from_vec(std::mem::take(&mut self.last)),
                 bytes: sink.into_chunks(),
             })
+        }))
+    }
+}
+
+struct FlushPartJob {
+    opt: Options,
+    cmp: Comparator,
+    mem: Arc<MemTable>,
+    run: Option<BlockRun>,
+    last: Option<Vec<u8>>,
+    until: Option<Vec<u8>>,
+    hint: usize,
+}
+
+impl FlushPartJob {
+    fn step(&mut self, pace: &mut Pace) -> Option<Result<Run>> {
+        let run = self
+            .run
+            .get_or_insert_with(|| BlockRun::new(self.opt.clone(), self.hint));
+        let mut stopped = false;
+        let mut last = None;
+        for (key, value) in self.mem.entries_after(self.last.as_deref()) {
+            if self
+                .until
+                .as_deref()
+                .is_some_and(|until| self.cmp.cmp(key, until) == std::cmp::Ordering::Greater)
+            {
+                break;
+            }
+            last = Some(key);
+            if let Err(e) = run.add(key, value) {
+                return Some(Err(e));
+            }
+            if pace.spent(key.len() + value.len()) {
+                stopped = true;
+                break;
+            }
+        }
+        if let Some(key) = last {
+            let held = self.last.get_or_insert_with(Vec::new);
+            held.clear();
+            held.extend_from_slice(key);
+        }
+        if stopped {
+            return None;
+        }
+        let run = self.run.take()?;
+        Some(run.finish())
+    }
+}
+
+struct AssembleJob {
+    opt: Options,
+    runs: Vec<Run>,
+}
+
+impl AssembleJob {
+    fn run(&mut self) -> Result<Option<TableFile>> {
+        let runs = std::mem::take(&mut self.runs);
+        let size: usize = runs.iter().map(Run::size).sum();
+        let mut filled = runs.into_iter().filter(|run| run.entries() > 0).peekable();
+        let Some(smallest) = filled.peek().map(|run| run.first_key().to_vec()) else {
+            return Ok(None);
+        };
+        let mut builder = TableBuilder::new(self.opt.clone(), ChunkSink::new(size + IO_CHUNK));
+        let mut largest = Vec::new();
+        for run in filled {
+            largest.clear();
+            largest.extend_from_slice(run.last_key());
+            builder.append_run(run)?;
+        }
+        let (_, sink) = builder.finish_with_dst()?;
+        Ok(Some(TableFile {
+            smallest: InternalKeyBuf::from_vec(smallest),
+            largest: InternalKeyBuf::from_vec(largest),
+            bytes: sink.into_chunks(),
         }))
     }
 }
@@ -1087,6 +1239,129 @@ impl CompactJob {
 mod tests {
     use super::*;
     use crate::util::key_types::ValueType;
+
+    fn mixed_memtable(opt: &Options, count: usize) -> Arc<MemTable> {
+        let mut mem = MemTable::new(opt.cmp.clone());
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for i in 0..count {
+            let len = 1 + usize::try_from(state % 3000).unwrap();
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let value: Vec<u8> = (0..len)
+                .map(|j| {
+                    if j % 5 == 0 {
+                        state.to_le_bytes()[0]
+                    } else {
+                        b'v'
+                    }
+                })
+                .collect();
+            let kind = if i % 11 == 0 {
+                ValueType::TypeDeletion
+            } else {
+                ValueType::TypeValue
+            };
+            assert!(mem.add(
+                SequenceNumber::of(i as u64 + 1),
+                kind,
+                format!("key{i:06}").as_bytes(),
+                &value,
+            ));
+        }
+        Arc::new(mem)
+    }
+
+    fn finished(job: Job) -> JobOutput {
+        match job.run() {
+            JobReport::Done(output) => output,
+            other => panic!("the job did not finish: {other:?}"),
+        }
+    }
+
+    fn table_of(opt: &Options, file: &TableFile) -> Arc<Table> {
+        let bytes = file.bytes.concat();
+        let size = bytes.len();
+        Table::new(FileNum::of(1), opt.clone(), Bytes::from(bytes), size).unwrap()
+    }
+
+    fn contents(table: &Arc<Table>) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut iter = table.iter();
+        let mut out = Vec::new();
+        while let Some(entry) = iter.next() {
+            out.push(entry);
+        }
+        iter.status().unwrap();
+        out
+    }
+
+    #[test]
+    fn test_a_flush_built_in_parts_reads_back_as_one_built_whole() {
+        let opt = Options::default()
+            .bloom_filter(10)
+            .block_size(4096)
+            .flush_parts(4);
+        let mem = mixed_memtable(&opt, 3000);
+        let whole = finished(Job::flush(opt.clone(), mem.clone()))
+            .into_flush()
+            .unwrap()
+            .unwrap();
+        let parts = Job::flush_parts(&opt, &mem, 4);
+        assert_eq!(parts.len(), 4);
+        let runs: Vec<Run> = parts
+            .into_iter()
+            .map(|job| finished(job).into_flush_part().unwrap())
+            .collect();
+        assert!(runs.iter().all(|run| run.entries() > 0));
+        let built = finished(Job::assemble(opt.clone(), runs))
+            .into_flush()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            built.smallest.as_key().as_bytes(),
+            whole.smallest.as_key().as_bytes()
+        );
+        assert_eq!(
+            built.largest.as_key().as_bytes(),
+            whole.largest.as_key().as_bytes()
+        );
+        let (whole, built) = (table_of(&opt, &whole), table_of(&opt, &built));
+        let expected = contents(&whole);
+        assert_eq!(expected.len(), 3000);
+        assert_eq!(contents(&built), expected);
+        for (key, value) in &expected {
+            let found = built.get_with(key, |_, v| Some(v.to_vec())).unwrap();
+            assert_eq!(found.as_ref(), Some(value));
+        }
+    }
+
+    #[test]
+    fn test_flush_parts_cover_an_empty_or_tiny_memtable() {
+        let opt = Options::default();
+        let empty = Arc::new(MemTable::new(opt.cmp.clone()));
+        let runs: Vec<Run> = Job::flush_parts(&opt, &empty, 4)
+            .into_iter()
+            .map(|job| finished(job).into_flush_part().unwrap())
+            .collect();
+        assert!(
+            finished(Job::assemble(opt.clone(), runs))
+                .into_flush()
+                .unwrap()
+                .is_none()
+        );
+        let tiny = mixed_memtable(&opt, 2);
+        let jobs = Job::flush_parts(&opt, &tiny, 8);
+        assert!(jobs.len() <= 2);
+        let runs: Vec<Run> = jobs
+            .into_iter()
+            .map(|job| finished(job).into_flush_part().unwrap())
+            .collect();
+        let table = finished(Job::assemble(opt.clone(), runs))
+            .into_flush()
+            .unwrap()
+            .unwrap();
+        assert_eq!(contents(&table_of(&opt, &table)).len(), 2);
+    }
 
     fn flush_of_large_values(count: usize) -> Job {
         let opt = Options::default();

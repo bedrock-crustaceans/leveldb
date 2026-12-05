@@ -61,6 +61,7 @@ pub struct Options {
     pub(crate) block_cache_capacity: usize,
     pub(crate) block_size: usize,
     pub(crate) inline_decode_limit: usize,
+    pub(crate) flush_parts: usize,
     pub(crate) block_restart_interval: usize,
     pub(crate) compressor: Option<NonZeroU8>,
 
@@ -98,6 +99,7 @@ impl Default for Options {
             block_cache_capacity: BLOCK_CACHE_CAPACITY,
             block_size: BLOCK_MAX_SIZE,
             inline_decode_limit: INLINE_DECODE_LIMIT,
+            flush_parts: 1,
             block_restart_interval: 16,
             compressor: Some(compressor::SnappyCompressor::ID),
             compressor_list: Arc::new(CompressorList::default()),
@@ -220,6 +222,16 @@ impl Options {
     #[must_use]
     pub fn inline_decode_limit(mut self, inline_decode_limit: usize) -> Options {
         self.inline_decode_limit = inline_decode_limit;
+        self
+    }
+
+    /// Splits each memtable flush into up to `parts` jobs over separate key ranges, which build
+    /// their compressed blocks at the same time when the host runs jobs in parallel, and a short
+    /// job that joins them into the one table a flush writes. 1, the default, builds the table in
+    /// a single job; 0 is treated as 1 and values above 16 as 16.
+    #[must_use]
+    pub fn flush_parts(mut self, parts: usize) -> Options {
+        self.flush_parts = parts.clamp(1, 16);
         self
     }
 
@@ -500,6 +512,7 @@ impl fmt::Debug for Options {
             .field("block_cache_capacity", &self.block_cache_capacity)
             .field("block_size", &self.block_size)
             .field("inline_decode_limit", &self.inline_decode_limit)
+            .field("flush_parts", &self.flush_parts)
             .field("block_restart_interval", &self.block_restart_interval)
             .field("compressor", &self.compressor)
             .field("compressor_list", &self.compressor_list)
