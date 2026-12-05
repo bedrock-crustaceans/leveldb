@@ -11,6 +11,7 @@ It starts no thread. Every file operation runs on the thread that calls `drive`,
 - `lend_job()` hands out a flush or compaction as a `JobRunner`, whose `step()` does one bounded slice (at most 64 entries or 256 KiB).
 - `lend_io()` hands out a sync, open, listing, disk read or table write as an `IoRunner`, whose `run()` carries it out.
 - `set_lending(true)` makes `drive` leave that work for the two calls above; results come back the next time it is driven.
+- `set_lend_decodes(true)`, with lending on, lends block decodes too, ahead of flushes and compactions, for pool threads that answer sooner than the next `drive` would.
 - `LevelDbPlugin::default().with_offload(Offload::TaskPools)` does all of it, spawning jobs on Bevy's `AsyncComputeTaskPool` and file operations on its `IoTaskPool`. The `frame_budget` example compares it with running everything in the frame: on Windows the median frame drops from about 1.7 ms to 0.1 ms, at the cost of disk reads answering a frame or two later.
 
 The database can take lent work back until it starts: `wait` and dropping the database do, so a runner nobody runs never deadlocks them.

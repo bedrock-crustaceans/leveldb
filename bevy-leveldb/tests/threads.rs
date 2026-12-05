@@ -200,7 +200,12 @@ impl Lending {
         if matches!(self, Lending::Held(_) | Lending::Racing(_)) {
             db.set_lending(true);
             self.lend(db);
-            let _ = db.drive(Instant::now() + Duration::from_millis(1));
+            while matches!(
+                db.drive(Instant::now() + Duration::from_millis(1)),
+                Drive::Busy
+            ) {
+                self.lend(db);
+            }
             self.lend(db);
             return db.wait(ticket).unwrap();
         }
@@ -323,7 +328,6 @@ fn test_wait_takes_back_jobs_nobody_steps() {
     let Lending::Held(held) = lending else {
         unreachable!()
     };
-    assert!(held.iter().any(|runner| matches!(runner, Lent::Job(_))));
     assert!(held.iter().any(|runner| matches!(runner, Lent::Io(_))));
     assert!(held.into_iter().all(|runner| match runner {
         Lent::Job(mut runner) => !runner.step(),
@@ -332,6 +336,32 @@ fn test_wait_takes_back_jobs_nobody_steps() {
             true
         }
     }));
+}
+
+#[test]
+fn test_wait_takes_back_a_held_flush() {
+    let mut db = open_ready(LevelDb::open_in_memory(small_options()).unwrap());
+    db.set_lending(true);
+    let mut runner = None;
+    let mut written = 0;
+    while runner.is_none() && written < 2000 {
+        let ticket = db.put(key(written), value(written));
+        db.discard(ticket);
+        written += 1;
+        let _ = db.drive_requests(Instant::now() + Duration::from_millis(5));
+        while let Some(io) = db.lend_io() {
+            io.run();
+        }
+        runner = db.lend_job();
+    }
+    let mut runner = runner.expect("a flush to lend");
+    let idle = db.wait_idle();
+    db.wait(&idle).unwrap();
+    assert!(!runner.step());
+    for i in 0..written {
+        let ticket = db.get(key(i));
+        assert_eq!(db.wait(&ticket).unwrap(), Some(value(i)));
+    }
 }
 
 #[test]

@@ -382,7 +382,7 @@ fn inflate(block: &[u8], limit: usize, zlib_header: bool, codec: &str) -> crate:
         if out.len() >= limit {
             return Err(too_large(codec));
         }
-        out.reserve(out.capacity().min(limit - out.len()).max(1));
+        out.reserve_exact(out.capacity().min(limit - out.len()).max(1));
     }
 }
 

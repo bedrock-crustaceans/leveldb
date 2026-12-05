@@ -228,9 +228,9 @@ impl Options {
     }
 
     /// Splits each memtable flush into up to `parts` jobs over separate key ranges, which build
-    /// their compressed blocks at the same time when the host runs jobs in parallel, and a short
-    /// job that joins them into the one table a flush writes. 1, the default, builds the table in
-    /// a single job; 0 is treated as 1 and values above 16 as 16.
+    /// their compressed blocks at the same time when the host runs jobs in parallel, and a job
+    /// that joins them, one part per step, into the one table a flush writes. 1, the default,
+    /// builds the table in a single job; 0 is treated as 1 and values above 16 as 16.
     #[must_use]
     pub fn flush_parts(mut self, parts: usize) -> Options {
         self.flush_parts = parts.clamp(1, 16);

@@ -294,7 +294,7 @@ impl Job {
 
     pub(crate) fn assemble(opt: Options, runs: Vec<Run>) -> Job {
         Job {
-            kind: Kind::Assemble(Box::new(AssembleJob { opt, runs })),
+            kind: Kind::Assemble(Box::new(AssembleJob::new(opt, runs))),
             held: Vec::new(),
         }
     }
@@ -436,7 +436,9 @@ impl Job {
             Kind::FlushPart(job) => job
                 .step(&mut pace)
                 .map(|result| Stepped::Done(Product::FlushPart(result))),
-            Kind::Assemble(job) => Some(Stepped::Done(Product::Flush(job.run()))),
+            Kind::Assemble(job) => job
+                .step()
+                .map(|result| Stepped::Done(Product::Flush(result))),
             Kind::Compact(job) => job.step(&mut pace),
             Kind::Decode(job) => Some(Stepped::Done(Product::Decode(job.run()))),
             Kind::Spent(_) => Some(Stepped::Done(Product::failed(
@@ -766,28 +768,49 @@ impl FlushPartJob {
 
 struct AssembleJob {
     opt: Options,
-    runs: Vec<Run>,
+    size: usize,
+    runs: std::vec::IntoIter<Run>,
+    table: Option<Assembled>,
+}
+
+struct Assembled {
+    builder: TableBuilder<ChunkSink>,
+    smallest: Vec<u8>,
+    largest: Vec<u8>,
 }
 
 impl AssembleJob {
-    fn run(&mut self) -> Result<Option<TableFile>> {
-        let runs = std::mem::take(&mut self.runs);
-        let size: usize = runs.iter().map(Run::size).sum();
-        let mut filled = runs.into_iter().filter(|run| run.entries() > 0).peekable();
-        let Some(smallest) = filled.peek().map(|run| run.first_key().to_vec()) else {
+    fn new(opt: Options, runs: Vec<Run>) -> AssembleJob {
+        AssembleJob {
+            opt,
+            size: runs.iter().map(Run::size).sum(),
+            runs: runs.into_iter(),
+            table: None,
+        }
+    }
+
+    fn step(&mut self) -> Option<Result<Option<TableFile>>> {
+        let Some(run) = self.runs.find(|run| run.entries() > 0) else {
+            return Some(self.finish());
+        };
+        let table = self.table.get_or_insert_with(|| Assembled {
+            builder: TableBuilder::new(self.opt.clone(), ChunkSink::new(self.size + IO_CHUNK)),
+            smallest: run.first_key().to_vec(),
+            largest: Vec::new(),
+        });
+        table.largest.clear();
+        table.largest.extend_from_slice(run.last_key());
+        table.builder.append_run(run).err().map(Err)
+    }
+
+    fn finish(&mut self) -> Result<Option<TableFile>> {
+        let Some(table) = self.table.take() else {
             return Ok(None);
         };
-        let mut builder = TableBuilder::new(self.opt.clone(), ChunkSink::new(size + IO_CHUNK));
-        let mut largest = Vec::new();
-        for run in filled {
-            largest.clear();
-            largest.extend_from_slice(run.last_key());
-            builder.append_run(run)?;
-        }
-        let (_, sink) = builder.finish_with_dst()?;
+        let (_, sink) = table.builder.finish_with_dst()?;
         Ok(Some(TableFile {
-            smallest: InternalKeyBuf::from_vec(smallest),
-            largest: InternalKeyBuf::from_vec(largest),
+            smallest: InternalKeyBuf::from_vec(table.smallest),
+            largest: InternalKeyBuf::from_vec(table.largest),
             bytes: sink.into_chunks(),
         }))
     }
@@ -933,8 +956,8 @@ impl Source {
         })?;
         let kind = *stored.get(stored.len().checked_sub(BLOCK_TRAILER_LEN)?)?;
         let configured = self.opt.compressor.map_or(NO_COMPRESSION, NonZeroU8::get);
-        let reusable = (kind == configured || kind == NO_COMPRESSION)
-            && table_block::stored_checksum_matches(&stored);
+        let reusable = kind == configured
+            && (self.opt.paranoid_checks || table_block::stored_checksum_matches(&stored));
         reusable.then_some(StoredBlock {
             contents: start.contents,
             stored,

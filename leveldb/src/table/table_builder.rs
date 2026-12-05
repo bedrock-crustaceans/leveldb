@@ -252,7 +252,9 @@ impl<Dst: Write> TableBuilder<Dst> {
         let built = mem::replace(&mut self.data_block, BlockBuilder::new(self.opt.clone()));
         self.prev_block_last_key.clear();
         self.prev_block_last_key.extend_from_slice(built.last_key());
-        let contents = built.finish()?;
+        let contents = built
+            .finish()
+            .inspect_err(|e| self.failed = Some(e.clone()))?;
         let written = if *contents == *block.contents {
             self.file.write_stored(&block.stored)
         } else {
@@ -262,7 +264,9 @@ impl<Dst: Write> TableBuilder<Dst> {
         let handle = written.inspect_err(|e| self.failed = Some(e.clone()))?;
         self.pending = Some((self.prev_block_last_key.clone(), handle));
         if let Some(filter_block) = &mut self.filter_block {
-            filter_block.start_block(self.file.offset)?;
+            filter_block
+                .start_block(self.file.offset)
+                .inspect_err(|e| self.failed = Some(e.clone()))?;
         }
         Ok(())
     }
@@ -320,6 +324,11 @@ impl<Dst: Write> TableBuilder<Dst> {
         if let Some(ref e) = self.failed {
             return Err(e.clone());
         }
+        self.append_unchecked(run)
+            .inspect_err(|e| self.failed = Some(e.clone()))
+    }
+
+    fn append_unchecked(&mut self, run: Run) -> Result<()> {
         if self.data_block.entries() > 0 {
             return err(
                 ErrorKind::Internal,
