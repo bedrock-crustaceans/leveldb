@@ -391,7 +391,6 @@ fn test_version_empty_user_key_is_not_unbounded() {
 fn test_version_overlapping_inputs() {
     let v = make_version().0;
 
-    time_test!("overlapping-inputs");
     {
         let from = LookupKey::new("aab".as_bytes(), SequenceNumber::MAX);
         let to = LookupKey::new("aae".as_bytes(), SequenceNumber::of(0));
@@ -462,7 +461,6 @@ fn test_version_get_first_file_hit_no_charge() {
 
 #[test]
 fn test_version_key_ordering() {
-    time_test!();
     let fmh = new_file(1, &[1, 0, 0], 0, &[2, 0, 0], 1);
     let cmp = InternalKeyCmp(Comparator::Bytewise);
 
@@ -496,8 +494,6 @@ fn test_version_key_ordering() {
 
 #[test]
 fn test_version_file_overlaps() {
-    time_test!();
-
     let files_disjoint = [
         new_file(1, &[2, 0, 0], 0, &[3, 0, 0], 1),
         new_file(2, &[3, 0, 1], 0, &[4, 0, 0], 1),

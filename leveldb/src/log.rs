@@ -93,7 +93,9 @@ impl LogWriter {
 
             let encoded_len = u16::try_from(record.len().min(avail_for_data)).unwrap_or(u16::MAX);
             let data_frag_len = usize::from(encoded_len);
-            let (fragment, remaining) = record.split_at(data_frag_len);
+            let Some((fragment, remaining)) = record.split_at_checked(data_frag_len) else {
+                break;
+            };
 
             let recordtype = if first_frag && data_frag_len == record.len() {
                 RecordType::Full

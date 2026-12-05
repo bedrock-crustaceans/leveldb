@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
+
 use std::sync::Arc;
 
 /// Encapsulates a filter algorithm allowing to search for keys more efficiently.
@@ -56,8 +58,8 @@ impl BloomPolicy {
         }
 
         if !rest.is_empty() {
-            for (i, b) in rest.iter().enumerate() {
-                h = h.wrapping_add(u32::from(*b) << (8 * i));
+            for (b, shift) in rest.iter().zip([0u32, 8, 16]) {
+                h = h.wrapping_add(u32::from(*b) << shift);
             }
 
             h = h.wrapping_mul(m);
@@ -77,13 +79,14 @@ impl FilterPolicy for BloomPolicy {
             .map_or(MAX_BLOOM_BITS, |bits| bits.min(MAX_BLOOM_BITS))
             .max(64)
             .div_ceil(8)
-            * 8;
+            .saturating_mul(8);
         let bytes = bits as usize / 8;
 
         let start = dst.len();
-        dst.resize(start + bytes, 0);
+        let end = start.saturating_add(bytes);
+        dst.resize(end, 0);
         dst.push(self.k);
-        let Some(filter) = dst.get_mut(start..start + bytes) else {
+        let Some(filter) = dst.get_mut(start..end) else {
             return;
         };
 
@@ -91,7 +94,10 @@ impl FilterPolicy for BloomPolicy {
             let mut h = Self::bloom_hash(key);
             let delta = h.rotate_left(15);
             for _ in 0..self.k {
-                let bitpos = (h % bits) as usize;
+                let Some(rem) = h.checked_rem(bits) else {
+                    return;
+                };
+                let bitpos = rem as usize;
                 if let Some(byte) = filter.get_mut(bitpos / 8) {
                     *byte |= 1 << (bitpos % 8);
                 }
@@ -119,7 +125,10 @@ impl FilterPolicy for BloomPolicy {
         let mut h = Self::bloom_hash(key);
         let delta = h.rotate_left(15);
         for _ in 0..k {
-            let bitpos = (h % bits) as usize;
+            let Some(rem) = h.checked_rem(bits) else {
+                return true;
+            };
+            let bitpos = rem as usize;
             let Some(byte) = filter_adj.get(bitpos / 8) else {
                 return true;
             };

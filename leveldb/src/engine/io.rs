@@ -222,7 +222,9 @@ impl std::io::Write for ChunkSink {
                 self.full.push(std::mem::replace(&mut self.current, next));
             }
             let room = IO_CHUNK - self.current.len();
-            let (head, rest) = data.split_at(room.min(data.len()));
+            let Some((head, rest)) = data.split_at_checked(room.min(data.len())) else {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            };
             self.current.extend_from_slice(head);
             data = rest;
         }

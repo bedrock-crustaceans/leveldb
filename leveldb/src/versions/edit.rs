@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
+
 use crate::util::coding::put_varint;
 use crate::util::error::{ErrorKind, Result, err};
 use crate::util::key_types::{InternalKey, InternalKeyBuf};
@@ -64,10 +66,9 @@ fn read_log_num(reader: &mut &[u8], field: &str) -> Result<Option<FileNum>> {
 
 fn read_length_prefixed(reader: &mut &[u8], field: &str) -> Result<Vec<u8>> {
     let len: usize = read_varint(reader, field)?;
-    if len > reader.len() {
+    let Some((data, rest)) = reader.split_at_checked(len) else {
         return corruption(&format!("Length of {field} exceeds input"));
-    }
-    let (data, rest) = reader.split_at(len);
+    };
     *reader = rest;
     Ok(data.to_vec())
 }

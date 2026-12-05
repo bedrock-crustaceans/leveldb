@@ -29,7 +29,6 @@ zlib = ["dep:flate2"]
 
 [dev-dependencies]
 rand = "0.10"
-time-test = "0.3"
 proptest = "1.11"
 
 [lints.rust]

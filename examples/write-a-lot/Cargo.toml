@@ -3,6 +3,8 @@ name = "write-a-lot"
 version = "0.1.0"
 authors = ["bedrock-crustaceans"]
 edition = "2024"
+license.workspace = true
+publish = false
 
 [dependencies]
 leveldb-tokio = { path = "../../leveldb-tokio" }

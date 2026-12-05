@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
+
 use std::any::Any;
 use std::num::NonZeroU8;
 
@@ -421,7 +423,12 @@ fn deflate_into(
     codec: &str,
 ) -> crate::Result<Vec<u8>> {
     use flate2::{FlushCompress, Status};
-    let mut out = Vec::with_capacity(block.len() + block.len() / 1000 + 64);
+    let mut out = Vec::with_capacity(
+        block
+            .len()
+            .saturating_add(block.len() / 1000)
+            .saturating_add(64),
+    );
     loop {
         let consumed = usize::try_from(compress.total_in()).unwrap_or(block.len());
         let status = compress
@@ -474,7 +481,7 @@ fn inflate_into(
             if out.len() > limit {
                 return Err(too_large(codec));
             }
-            if out.capacity() - out.len() > out.len() / 8 {
+            if out.capacity().saturating_sub(out.len()) > out.len() / 8 {
                 out.shrink_to_fit();
             }
             return Ok(out);
@@ -488,7 +495,7 @@ fn inflate_into(
         if out.len() >= limit {
             return Err(too_large(codec));
         }
-        out.reserve_exact(out.capacity().min(limit - out.len()).max(1));
+        out.reserve_exact(out.capacity().min(limit.saturating_sub(out.len())).max(1));
     }
 }
 

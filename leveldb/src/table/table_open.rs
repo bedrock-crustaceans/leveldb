@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
+
 use crate::options::Options;
 use crate::table::block::{Block, BlockContents};
 use crate::table::blockhandle::BlockHandle;
@@ -67,7 +69,7 @@ impl Tail {
     fn slice(&self, request: ReadRequest) -> Option<Bytes> {
         let start = usize::try_from(request.offset.checked_sub(self.offset)?).ok()?;
         let end = start.checked_add(request.len)?;
-        (end <= self.bytes.len()).then(|| self.bytes.slice(start..end))
+        crate::util::coding::slice_within(&self.bytes, start, end)
     }
 }
 
@@ -88,7 +90,7 @@ impl TableOpen {
             file_size,
             stage: Stage::Tail,
             request: ReadRequest {
-                offset: (file_size - len) as u64,
+                offset: file_size.saturating_sub(len) as u64,
                 len,
             },
             tail: None,
@@ -278,7 +280,7 @@ pub fn plan_footer_read(file_size: usize) -> Result<ReadRequest> {
         return err(ErrorKind::Corruption, "file is too short to be an sstable");
     }
     Ok(ReadRequest {
-        offset: (file_size - FULL_FOOTER_LENGTH) as u64,
+        offset: file_size.saturating_sub(FULL_FOOTER_LENGTH) as u64,
         len: FULL_FOOTER_LENGTH,
     })
 }

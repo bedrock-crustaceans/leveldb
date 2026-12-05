@@ -6,7 +6,7 @@ use std::fs;
 
 fn main() {
     let out = std::env::args().nth(1).unwrap();
-    for d in ["table", "log", "edit_batch", "engine"] {
+    for d in ["table", "log", "edit_batch", "engine", "repair"] {
         fs::create_dir_all(format!("{out}/{d}")).unwrap();
     }
     for (i, c) in [0u8, 1, 2, 3, 4].into_iter().enumerate() {
@@ -99,6 +99,33 @@ fn main() {
             &table.1,
         );
         fs::write(format!("{out}/engine/{name}"), &img).unwrap();
+        for extra in [0x24u8, 0x3d, 0x3a, 0x2b] {
+            let mut variant = img.clone();
+            variant.push(extra);
+            fs::write(format!("{out}/engine/{name}_x{extra:02x}"), &variant).unwrap();
+        }
+        fs::write(format!("{out}/repair/{name}"), &img).unwrap();
+        let bare = pack(
+            flags,
+            [manifest.0 as u8, log.0 as u8, table.0 as u8],
+            &[],
+            &[],
+            &log.1,
+            &table.1,
+        );
+        fs::write(format!("{out}/repair/{name}_no_manifest"), &bare).unwrap();
+        let mut damaged = table.1.clone();
+        let middle = damaged.len() / 2;
+        damaged.truncate(middle);
+        let torn = pack(
+            flags,
+            [manifest.0 as u8, log.0 as u8, table.0 as u8],
+            &manifest.1,
+            &[],
+            &log.1,
+            &damaged,
+        );
+        fs::write(format!("{out}/repair/{name}_torn_table"), &torn).unwrap();
         eprintln!(
             "{name}: m={} l={} t={} sizes {} {} {} {}",
             manifest.0,

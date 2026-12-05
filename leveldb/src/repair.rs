@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
+
 use crate::engine::io::{
     ChunkSink, Chunks, FileId, FileScript, IO_CHUNK, IoDone, IoGate, IoId, IoRequest, IoResult,
     Syncs,
@@ -73,7 +75,7 @@ impl Emitter {
 
     fn next_id(&mut self) -> IoId {
         let id = IoId(self.next);
-        self.next += 1;
+        self.next = self.next.saturating_add(1);
         id
     }
 
@@ -363,7 +365,7 @@ impl LogJob {
 
     fn build(&mut self) -> Option<Result<Option<Chunks>>> {
         let builder = self.builder.as_mut()?;
-        let mut added = 0;
+        let mut added = 0usize;
         let mut last = None;
         for (key, value) in self
             .mem
@@ -373,7 +375,7 @@ impl LogJob {
             if let Err(e) = builder.add(key, value) {
                 return Some(Err(e));
             }
-            added += 1;
+            added = added.saturating_add(1);
             last = Some(key);
         }
         if added == STEP_ENTRIES {
@@ -439,7 +441,7 @@ impl ScanJob {
                     continue;
                 }
             };
-            self.entries += 1;
+            self.entries = self.entries.saturating_add(1);
             if self.smallest.is_none() {
                 self.smallest = Some(key.clone());
             }

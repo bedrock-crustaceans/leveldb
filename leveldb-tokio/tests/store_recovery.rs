@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 mod support;
 
 use std::sync::Arc;

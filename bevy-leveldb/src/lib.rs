@@ -110,6 +110,8 @@
 //! let (mut db, get) = worker.join().unwrap();
 //! assert_eq!(db.wait(&get).unwrap().as_deref(), Some(&b"value"[..]));
 //! ```
+#![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 #![warn(missing_docs, missing_debug_implementations)]
 #![cfg_attr(
     not(test),
@@ -118,7 +120,19 @@
         clippy::expect_used,
         clippy::panic,
         clippy::indexing_slicing,
-        clippy::unreachable
+        clippy::unreachable,
+        clippy::string_slice,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::panic_in_result_fn,
+        clippy::unwrap_in_result,
+        clippy::get_unwrap,
+        clippy::exit,
+        clippy::unchecked_time_subtraction,
+        clippy::fallible_impl_from,
+        clippy::mem_forget,
+        clippy::large_stack_arrays,
+        clippy::disallowed_methods
     )
 )]
 

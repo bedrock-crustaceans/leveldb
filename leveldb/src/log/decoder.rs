@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
+
 use super::{BLOCK_SIZE, Dropped, HEADER_SIZE, RecordType};
 use crate::util::crc::{self, unmask_crc};
 use crate::util::error::{Error, ErrorKind};
@@ -164,7 +166,11 @@ impl LogDecoder {
     }
 
     fn available(&self) -> usize {
-        self.buf.len() - self.pos
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    fn block_left(&self) -> usize {
+        self.block_size.saturating_sub(self.block_offset)
     }
 
     fn short(&self) -> Physical {
@@ -178,7 +184,7 @@ impl LogDecoder {
     fn start_resync(&mut self, reason: ResyncReason) {
         self.resync = Some(Resync {
             reason,
-            wanted: self.block_size - self.block_offset,
+            wanted: self.block_left(),
             drained: 0,
         });
         self.block_offset = 0;
@@ -190,10 +196,10 @@ impl LogDecoder {
             .buf
             .len()
             .saturating_sub(self.pos)
-            .min(resync.wanted - resync.drained);
-        self.pos += take;
-        self.offset_in_file += take;
-        resync.drained += take;
+            .min(resync.wanted.saturating_sub(resync.drained));
+        self.pos = self.pos.saturating_add(take);
+        self.offset_in_file = self.offset_in_file.saturating_add(take);
+        resync.drained = resync.drained.saturating_add(take);
         let complete = resync.drained == resync.wanted;
         if !complete && !self.finished {
             return Some(Physical::NeedMore);
@@ -208,13 +214,18 @@ impl LogDecoder {
                 if drained < wanted {
                     Physical::Eof
                 } else {
-                    self.report(HEADER_SIZE + drained, "bad record length");
+                    self.report(HEADER_SIZE.saturating_add(drained), "bad record length");
                     Physical::Bad
                 }
             }
             ResyncReason::ZeroPadding => Physical::Bad,
             ResyncReason::Checksum { record_len } => {
-                self.report(HEADER_SIZE + record_len + drained, "checksum mismatch");
+                self.report(
+                    HEADER_SIZE
+                        .saturating_add(record_len)
+                        .saturating_add(drained),
+                    "checksum mismatch",
+                );
                 Physical::Bad
             }
         })
@@ -225,27 +236,28 @@ impl LogDecoder {
             return outcome;
         }
 
-        if self.block_size - self.block_offset < HEADER_SIZE {
-            let trailer = self.block_size - self.block_offset;
+        if self.block_left() < HEADER_SIZE {
+            let trailer = self.block_left();
             if self.available() < trailer {
                 return self.short();
             }
-            self.pos += trailer;
-            self.offset_in_file += trailer;
+            self.pos = self.pos.saturating_add(trailer);
+            self.offset_in_file = self.offset_in_file.saturating_add(trailer);
             self.block_offset = 0;
         }
 
         if self.available() < HEADER_SIZE {
             return self.short();
         }
-        let Some(&[c0, c1, c2, c3, l0, l1, typ]) = self.buf.get(self.pos..self.pos + HEADER_SIZE)
+        let Some(&[c0, c1, c2, c3, l0, l1, typ]) =
+            self.buf.get(self.pos..self.pos.saturating_add(HEADER_SIZE))
         else {
             return self.short();
         };
         let checksum = u32::from_le_bytes([c0, c1, c2, c3]);
         let length = usize::from(u16::from_le_bytes([l0, l1]));
 
-        if length > self.block_size - self.block_offset - HEADER_SIZE {
+        if length > self.block_left().saturating_sub(HEADER_SIZE) {
             self.consume_header();
             self.start_resync(ResyncReason::BadLength);
             return self.next_physical();
@@ -257,14 +269,14 @@ impl LogDecoder {
             return self.next_physical();
         }
 
-        if self.available() < HEADER_SIZE + length {
+        if self.available() < HEADER_SIZE.saturating_add(length) {
             return self.short();
         }
         self.consume_header();
         let payload_start = self.pos;
-        self.pos += length;
-        self.block_offset += length;
-        self.offset_in_file += length;
+        self.pos = self.pos.saturating_add(length);
+        self.block_offset = self.block_offset.saturating_add(length);
+        self.offset_in_file = self.offset_in_file.saturating_add(length);
 
         if self.checksums
             && !check_integrity(typ, payload(&self.buf, payload_start, length), checksum)
@@ -283,14 +295,15 @@ impl LogDecoder {
     }
 
     fn consume_header(&mut self) {
-        self.pos += HEADER_SIZE;
-        self.block_offset += HEADER_SIZE;
-        self.offset_in_file += HEADER_SIZE;
+        self.pos = self.pos.saturating_add(HEADER_SIZE);
+        self.block_offset = self.block_offset.saturating_add(HEADER_SIZE);
+        self.offset_in_file = self.offset_in_file.saturating_add(HEADER_SIZE);
     }
 }
 
 fn payload(buf: &[u8], start: usize, length: usize) -> &[u8] {
-    buf.get(start..start + length).unwrap_or_default()
+    buf.get(start..start.saturating_add(length))
+        .unwrap_or_default()
 }
 
 fn check_integrity(typ: u8, data: &[u8], expected: u32) -> bool {

@@ -960,7 +960,8 @@ impl Source {
             let from = window
                 .start_of(start.request)
                 .filter(|_| window.file == start.file)?;
-            Some(window.bytes.slice(from..from + start.request.len))
+            let to = from.checked_add(start.request.len)?;
+            crate::util::coding::slice_within(&window.bytes, from, to)
         })?;
         let kind = *stored.get(stored.len().checked_sub(BLOCK_TRAILER_LEN)?)?;
         let configured = self.opt.compressor.map_or(NO_COMPRESSION, NonZeroU8::get);

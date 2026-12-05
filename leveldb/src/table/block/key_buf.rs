@@ -34,7 +34,9 @@ impl KeyBuf {
             KeyBuf::Inline { bytes, len } => {
                 let end = len.saturating_add(part.len());
                 if let Some(room) = bytes.get_mut(*len..end) {
-                    room.copy_from_slice(part);
+                    room.iter_mut()
+                        .zip(part)
+                        .for_each(|(slot, byte)| *slot = *byte);
                     *len = end;
                     return;
                 }

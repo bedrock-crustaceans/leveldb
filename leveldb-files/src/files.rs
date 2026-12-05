@@ -157,6 +157,7 @@ impl StdFiles {
     /// map files, such as some network shares, fail the open of a table instead.
     #[cfg(feature = "mmap")]
     #[must_use]
+    #[allow(unsafe_code)]
     pub unsafe fn new_mapped(dir: impl Into<PathBuf>) -> StdFiles {
         StdFiles {
             dir: dir.into(),
@@ -321,7 +322,7 @@ impl Files for StdFiles {
         if let Opened::Mapped(map) = &handle.0 {
             let start = usize::try_from(offset).unwrap_or(usize::MAX).min(map.len());
             let end = start.saturating_add(len).min(map.len());
-            return Ok(map.slice(start..end));
+            return Ok(mapped_slice(map, start, end));
         }
         let mut buf = vec![0; len];
         let filled = read_at(handle.file()?, offset, &mut buf)?;
@@ -364,4 +365,11 @@ impl Files for StdFiles {
     fn sync_dir(&self) -> Result<()> {
         sync_dir(&self.dir)
     }
+}
+
+#[cfg(feature = "mmap")]
+#[allow(clippy::disallowed_methods)]
+fn mapped_slice(map: &Bytes, start: usize, end: usize) -> Bytes {
+    let end = end.min(map.len());
+    map.slice(start.min(end)..end)
 }

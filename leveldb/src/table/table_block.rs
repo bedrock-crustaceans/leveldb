@@ -184,7 +184,7 @@ pub fn decode_table_block_from(
 pub fn fetch(src: &Bytes, request: ReadRequest) -> Bytes {
     let start = usize::try_from(request.offset).map_or(src.len(), |off| off.min(src.len()));
     let end = start.saturating_add(request.len).min(src.len());
-    src.slice(start..end)
+    crate::util::coding::slice_within(src, start, end).unwrap_or_default()
 }
 
 #[cfg(test)]

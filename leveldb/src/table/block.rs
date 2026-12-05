@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
+
 use std::cmp::Ordering;
 
 use crate::util::cmp::Comparator;
@@ -37,9 +39,7 @@ impl BlockContents {
     #[must_use]
     pub fn shared(buffer: &Bytes, start: usize, len: usize) -> Option<BlockContents> {
         let end = start.checked_add(len)?;
-        (end <= buffer.len()).then(|| BlockContents {
-            bytes: buffer.slice(start..end),
-        })
+        crate::util::coding::slice_within(buffer, start, end).map(|bytes| BlockContents { bytes })
     }
 }
 
@@ -63,7 +63,7 @@ impl AsRef<[u8]> for BlockContents {
     }
 }
 
-#[allow(clippy::inline_always)]
+#[allow(clippy::inline_always, clippy::arithmetic_side_effects)]
 #[inline(always)]
 fn decode_varint_usize(buf: &[u8]) -> Option<(usize, usize)> {
     let mut result: u64 = 0;
@@ -82,6 +82,7 @@ fn decode_varint_usize(buf: &[u8]) -> Option<(usize, usize)> {
 }
 
 #[inline]
+#[allow(clippy::arithmetic_side_effects)]
 fn parse_entry_at(
     block: &[u8],
     offset: usize,
@@ -202,13 +203,15 @@ fn valid_restarts(block: &[u8]) -> Option<(usize, usize)> {
     if len < 4 {
         return None;
     }
-    let restarts = u32::decode_fixed(block.get(len - 4..)?)? as usize;
-    let max_restarts = (len - 4) / 4;
+    let tail = len.checked_sub(4)?;
+    let restarts = u32::decode_fixed(block.get(tail..)?)? as usize;
+    let max_restarts = tail / 4;
     if restarts == 0 || restarts > max_restarts {
         return None;
     }
-    let restarts_off = len - 4 - 4 * restarts;
-    if u32::decode_fixed(block.get(restarts_off..restarts_off + 4)?)? != 0 {
+    let restarts_off = tail.checked_sub(restarts.checked_mul(4)?)?;
+    let first = block.get(restarts_off..restarts_off.checked_add(4)?)?;
+    if u32::decode_fixed(first)? != 0 {
         return None;
     }
     Some((restarts_off, restarts))
@@ -229,6 +232,7 @@ struct Cursor {
     error: Option<&'static str>,
 }
 
+#[allow(clippy::arithmetic_side_effects)]
 impl Cursor {
     fn new(restarts_off: usize, num_restarts: usize) -> Cursor {
         Cursor {
@@ -475,7 +479,7 @@ impl BlockIter {
         let mut scan = Cursor::new(self.cursor.restarts_off, self.cursor.num_restarts);
         let mut entries = 0;
         while scan.advance(&self.block) {
-            entries += 1;
+            entries = usize::saturating_add(entries, 1);
         }
         scan.status().ok()?;
         let mut last = Cursor::new(self.cursor.restarts_off, self.cursor.num_restarts);

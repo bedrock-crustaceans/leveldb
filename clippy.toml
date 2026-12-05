@@ -1,0 +1,12 @@
+# Product names that `doc_markdown` would otherwise want in backticks.
+doc-valid-idents = ["LevelDB", "RocksDB", "SSTable", "SSTables", "MemTable", "MemTables", ".."]
+
+disallowed-methods = [
+  { path = "slice::split_at", reason = "panics when mid is out of bounds, use split_at_checked" },
+  { path = "slice::split_at_mut", reason = "panics when mid is out of bounds, use split_at_mut_checked" },
+  { path = "slice::copy_from_slice", reason = "panics on length mismatch, copy through a fixed-size array reference" },
+  { path = "bytes::Bytes::slice", reason = "panics on out-of-range bounds, use leveldb::util::slice_within" },
+  { path = "bytes::Bytes::split_to", reason = "panics when at is out of bounds" },
+  { path = "bytes::Bytes::split_off", reason = "panics when at is out of bounds" },
+  { path = "bytes::Buf::advance", reason = "panics when cnt exceeds the remaining length" },
+]

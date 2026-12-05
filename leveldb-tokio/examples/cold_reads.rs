@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use leveldb_tokio::{Db, Options, WriteBatch};
 use std::path::Path;
 use std::sync::Arc;

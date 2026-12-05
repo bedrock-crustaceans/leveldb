@@ -299,10 +299,8 @@ mod tests {
 
     #[test]
     fn test_test_util_ldbiter_properties() {
-        time_test!();
         let v;
         {
-            time_test!("init");
             v = vec![
                 ("abc".as_bytes(), "def".as_bytes()),
                 ("abd".as_bytes(), "deg".as_bytes()),

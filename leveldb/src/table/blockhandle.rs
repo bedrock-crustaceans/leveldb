@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
+
 use integer_encoding::VarInt;
 
 /// Contains an offset and a length (or size); can be efficiently encoded in to varints. This is
@@ -28,7 +30,7 @@ impl BlockHandle {
                 offset: off,
                 size: sz,
             },
-            offsize + szsize,
+            offsize.checked_add(szsize)?,
         ))
     }
 
@@ -47,9 +49,11 @@ impl BlockHandle {
     /// Encodes the handle into the start of `dst` and returns the bytes that were written.
     pub fn encode_to<'a>(&self, dst: &'a mut [u8; Self::MAX_ENCODED_LEN]) -> &'a [u8] {
         let off = self.offset.encode_var(dst);
-        let (_, rest) = dst.split_at_mut(off);
+        let Some((_, rest)) = dst.split_at_mut_checked(off) else {
+            return &[];
+        };
         let size = self.size.encode_var(rest);
-        dst.get(..off + size).unwrap_or_default()
+        dst.get(..off.saturating_add(size)).unwrap_or_default()
     }
 }
 

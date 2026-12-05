@@ -12,7 +12,7 @@ fn gen_string(n: usize) -> String {
 }
 
 async fn write(store: &Db, n: usize) {
-    time_test::time_test!("write");
+    let started = std::time::Instant::now();
     for i in 0..n {
         let (k, v) = (gen_string(KEY_LEN), gen_string(VAL_LEN));
 
@@ -24,14 +24,14 @@ async fn write(store: &Db, n: usize) {
     }
 
     {
-        time_test::time_test!("write-flush");
         store.flush().await.unwrap();
     }
+    println!("write: {:?}", started.elapsed());
 }
 
 async fn read(store: &Db, n: usize) -> usize {
     let mut succ = 0;
-    time_test::time_test!("read");
+    let started = std::time::Instant::now();
     for _ in 0..n {
         let k = gen_string(KEY_LEN);
 
@@ -39,6 +39,7 @@ async fn read(store: &Db, n: usize) -> usize {
             succ += 1;
         }
     }
+    println!("read: {:?}", started.elapsed());
     succ
 }
 

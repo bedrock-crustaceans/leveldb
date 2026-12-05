@@ -104,8 +104,8 @@ impl Builder {
         for level in Level::all() {
             sort_files_by_smallest(cmp, &mut self.added[level]);
             let basefiles = &base.files[level];
-            debug_assert!(basefiles.windows(2).all(|w| {
-                matches!(w, [a, b] if cmp.compare(a.smallest.as_key(), b.smallest.as_key()) != Ordering::Greater)
+            debug_assert!(basefiles.is_sorted_by(|a, b| {
+                cmp.compare(a.smallest.as_key(), b.smallest.as_key()) != Ordering::Greater
             }));
             v.files[level].reserve(basefiles.len() + self.added[level].len());
 

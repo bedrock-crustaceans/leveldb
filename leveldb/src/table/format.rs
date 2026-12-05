@@ -49,7 +49,9 @@ impl Footer {
     pub fn encode(&self) -> [u8; FULL_FOOTER_LENGTH] {
         let mut out = [0u8; FULL_FOOTER_LENGTH];
         let mut handle = [0u8; BlockHandle::MAX_ENCODED_LEN];
-        let (head, magic) = out.split_at_mut(FOOTER_LENGTH);
+        let Some((head, magic)) = out.split_at_mut_checked(FOOTER_LENGTH) else {
+            return out;
+        };
         let mut cursor = head.iter_mut();
         for block_handle in [&self.meta_index, &self.index] {
             for (&byte, dst) in block_handle

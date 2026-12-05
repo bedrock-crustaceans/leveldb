@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
+
 use crate::util::cmp::Cmp;
 use crate::util::coding::put_varint;
 use crate::util::error::{ErrorKind, Result, err};
@@ -162,7 +164,7 @@ impl<'a> InternalKey<'a> {
 
     fn split(self) -> Option<(UserKey<'a>, Tag)> {
         let ukey_len = self.0.len().checked_sub(U64_SPACE)?;
-        let (ukey, tag) = self.0.split_at(ukey_len);
+        let (ukey, tag) = self.0.split_at_checked(ukey_len)?;
         let tag: [u8; U64_SPACE] = tag.try_into().ok()?;
         Some((UserKey::from_bytes(ukey), Tag(u64::from_le_bytes(tag))))
     }
@@ -207,7 +209,7 @@ impl InternalKeyBuf {
     /// The internal key of `ukey` at `seq` with type `t`.
     pub fn new<'a>(ukey: impl Into<UserKey<'a>>, seq: SequenceNumber, t: ValueType) -> Self {
         let ukey = ukey.into().as_bytes();
-        let mut bytes = Vec::with_capacity(ukey.len() + U64_SPACE);
+        let mut bytes = Vec::with_capacity(ukey.len().saturating_add(U64_SPACE));
         append_internal_key(&mut bytes, ukey, seq, t);
         InternalKeyBuf(bytes)
     }
@@ -297,8 +299,12 @@ impl LookupKey {
 
     pub fn new_full<'a>(k: impl Into<UserKey<'a>>, s: SequenceNumber, t: ValueType) -> LookupKey {
         let k = k.into().as_bytes();
-        let internal_keylen = k.len() + U64_SPACE;
-        let mut key = Vec::with_capacity(k.len() + internal_keylen.required_space() + U64_SPACE);
+        let internal_keylen = k.len().saturating_add(U64_SPACE);
+        let mut key = Vec::with_capacity(
+            k.len()
+                .saturating_add(internal_keylen.required_space())
+                .saturating_add(U64_SPACE),
+        );
         put_varint(&mut key, internal_keylen);
         key.extend_from_slice(k);
         key.extend_from_slice(&Tag::pack(s, t).to_u64().to_le_bytes());

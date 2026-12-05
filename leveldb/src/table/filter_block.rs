@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
+
 use crate::table::block::BlockContents;
 use crate::table::filter::SharedFilterPolicy;
 use crate::util::error::{ErrorKind, Result, err};
@@ -39,7 +41,10 @@ impl FilterBlockBuilder {
     }
 
     pub fn size_estimate(&self) -> usize {
-        self.filters.len() + 4 * self.filter_offsets.len() + 4 + 1
+        self.filters
+            .len()
+            .saturating_add(self.filter_offsets.len().saturating_mul(4))
+            .saturating_add(5)
     }
 
     pub fn filter_name(&self) -> &'static str {
@@ -110,7 +115,12 @@ impl FilterBlockBuilder {
         let Ok(offsets_offset) = u32::try_from(result.len()) else {
             return too_large();
         };
-        result.reserve(4 * self.filter_offsets.len() + 5);
+        result.reserve(
+            self.filter_offsets
+                .len()
+                .saturating_mul(4)
+                .saturating_add(5),
+        );
 
         for offset in self.filter_offsets {
             let Ok(offset) = u32::try_from(offset) else {
@@ -161,7 +171,11 @@ impl FilterBlockReader {
         if offsets_offset > filters_len || u32::from(base_lg2) >= u64::BITS {
             return None;
         }
-        Some((base_lg2, offsets_offset, (filters_len - offsets_offset) / 4))
+        Some((
+            base_lg2,
+            offsets_offset,
+            filters_len.saturating_sub(offsets_offset) / 4,
+        ))
     }
 
     /// Returns number of filters
@@ -171,8 +185,10 @@ impl FilterBlockReader {
     }
 
     fn offset_of(&self, i: usize) -> Option<usize> {
-        let offset_offset = self.offsets_offset + 4 * i;
-        let bytes = self.block.get(offset_offset..offset_offset + 4)?;
+        let offset_offset = i.checked_mul(4)?.checked_add(self.offsets_offset)?;
+        let bytes = self
+            .block
+            .get(offset_offset..offset_offset.checked_add(4)?)?;
         u32::decode_fixed(bytes).map(|offset| offset as usize)
     }
 
@@ -189,9 +205,10 @@ impl FilterBlockReader {
 
         let index = usize::try_from(get_filter_index(blk_offset, self.filter_base_lg2));
         if let Some(index) = index.ok().filter(|&index| index < self.num) {
-            let (Some(filter_begin), Some(filter_end)) =
-                (self.offset_of(index), self.offset_of(index + 1))
-            else {
+            let (Some(filter_begin), Some(filter_end)) = (
+                self.offset_of(index),
+                self.offset_of(index.saturating_add(1)),
+            ) else {
                 return true;
             };
 

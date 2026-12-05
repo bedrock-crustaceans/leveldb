@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
+
 use crate::engine::memtable::MemTable;
 use crate::integer_encoding::{FixedInt, VarInt};
 use crate::util::coding::put_varint;
@@ -111,8 +113,12 @@ impl WriteBatch {
     }
 
     fn set_count(&mut self, count: u32) {
-        if let Some(slot) = self.entries.get_mut(COUNT_OFFSET..COUNT_OFFSET + 4) {
-            slot.copy_from_slice(&count.to_le_bytes());
+        if let Some(slot) = self
+            .entries
+            .get_mut(COUNT_OFFSET..)
+            .and_then(<[u8]>::first_chunk_mut::<4>)
+        {
+            *slot = count.to_le_bytes();
         }
     }
 
@@ -126,8 +132,12 @@ impl WriteBatch {
     }
 
     pub(crate) fn set_sequence(&mut self, sequence: SequenceNumber) {
-        if let Some(slot) = self.entries.get_mut(SEQNUM_OFFSET..SEQNUM_OFFSET + 8) {
-            slot.copy_from_slice(&sequence.get().to_le_bytes());
+        if let Some(slot) = self
+            .entries
+            .get_mut(SEQNUM_OFFSET..)
+            .and_then(<[u8]>::first_chunk_mut::<8>)
+        {
+            *slot = sequence.get().to_le_bytes();
         }
     }
 
@@ -192,13 +202,13 @@ impl WriteBatch {
                     "WriteBatch sequence numbers out of range",
                 );
             };
-            found += 1;
+            found = found.saturating_add(1);
             let inserted = match value {
                 Some(value) => memtable.add(seq, ValueType::TypeValue, key, value),
                 None => memtable.add(seq, ValueType::TypeDeletion, key, b""),
             };
             if !inserted {
-                duplicates += 1;
+                duplicates = duplicates.saturating_add(1);
             }
         }
         if found != self.count() {
@@ -252,7 +262,7 @@ impl<'a> WriteBatchIter<'a> {
         let Some((len, width)) = buf.get(self.ix..).and_then(usize::decode_var) else {
             return err(ErrorKind::Corruption, "bad WriteBatch length prefix");
         };
-        self.ix += width;
+        self.ix = self.ix.saturating_add(width);
         let Some(bytes) = self
             .ix
             .checked_add(len)
@@ -260,7 +270,7 @@ impl<'a> WriteBatchIter<'a> {
         else {
             return err(ErrorKind::Corruption, "truncated WriteBatch record");
         };
-        self.ix += len;
+        self.ix = self.ix.saturating_add(len);
         Ok(bytes)
     }
 }
@@ -284,7 +294,7 @@ impl<'a> Iterator for WriteBatchIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let &tag = self.batch.entries.get(self.ix)?;
-        self.ix += 1;
+        self.ix = self.ix.saturating_add(1);
         let record = self.read_record(tag);
         if record.is_err() {
             self.ix = self.batch.entries.len();
