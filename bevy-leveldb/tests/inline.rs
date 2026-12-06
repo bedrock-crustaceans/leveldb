@@ -275,6 +275,27 @@ fn drain(db: &mut LevelDb, mut scan: bevy_leveldb::PagedScan) -> Vec<Vec<u8>> {
 }
 
 #[test]
+fn test_a_scan_waits_for_the_open_and_ends_with_its_error() {
+    let dir = TempDir::new("scan-missing");
+    let options = Options::default().create_if_missing(false);
+    let mut db = LevelDb::open(dir.path(), options).unwrap();
+    let mut scan = db.iter();
+    assert!(scan.poll(&mut db).is_pending());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let result = loop {
+        match scan.poll(&mut db) {
+            std::task::Poll::Ready(result) => break result,
+            std::task::Poll::Pending => {
+                assert!(Instant::now() < deadline, "the scan never finished");
+                pump(&mut db);
+            }
+        }
+    };
+    assert!(result.unwrap().is_err());
+    assert!(scan.is_done());
+}
+
+#[test]
 fn test_paged_scans_walk_ranges_and_prefixes_across_flushed_tables() {
     let mut db = mem(small_options());
     for i in 0..400 {
