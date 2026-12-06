@@ -126,21 +126,14 @@ struct CacheEntry<K, T> {
     segment: Segment,
 }
 
-/// A cache with a byte budget, like LevelDB's `LRUCache` (a single shard of its
-/// `ShardedLRUCache`). Based on a `HashMap`; the elements are linked in order to support the
-/// eviction ordering.
-///
-/// The cache capacity is a BYTE budget: each entry is inserted with a `charge` (its byte size) and
-/// the cache evicts entries while the summed `usage` exceeds `cap`.
+/// An LRU cache with a byte budget. Each entry is inserted with a `charge` in bytes, and entries
+/// are evicted while the total charge exceeds the capacity.
 ///
 /// [`Cache::new`] is a plain LRU. [`Cache::segmented`] is a segmented LRU: new entries enter a
-/// probation segment and a second hit promotes them to a protected segment limited to a fraction
-/// of the capacity, so a one-pass scan only ever displaces other probation entries. Overflow of
-/// the protected segment demotes its least recently used entries to the front of probation, and
-/// eviction takes probation's least recently used entry first.
+/// probation segment and a second hit promotes them to a protected segment, so a one-pass scan
+/// only displaces other probation entries.
 ///
-/// The cache has a single owner and needs `&mut self` for every operation that touches the
-/// ordering.
+/// The cache has a single owner. Operations that touch the ordering take `&mut self`.
 pub struct Cache<K, T> {
     probation: LRUList<K>,
     protected: LRUList<K>,
@@ -154,14 +147,13 @@ pub struct Cache<K, T> {
 const PROTECTED_PERCENT: usize = 80;
 
 impl<K: Copy + Eq + Hash, T> Cache<K, T> {
-    /// Creates a plain LRU cache with the given capacity, expressed as a byte budget. The cache
-    /// evicts the least-recently-used entries while the total charge of cached entries exceeds
-    /// `capacity`. A zero capacity disables caching: nothing is ever retained.
+    /// Creates a plain LRU cache with a byte budget of `capacity`. A capacity of 0 retains
+    /// nothing.
     pub fn new(capacity: usize) -> Cache<K, T> {
         Cache::with_protected(capacity, 0)
     }
 
-    /// Creates a segmented LRU cache whose protected segment holds up to 80% of `capacity` bytes.
+    /// Creates a segmented LRU cache whose protected segment may hold 80% of `capacity`.
     pub fn segmented(capacity: usize) -> Cache<K, T> {
         Cache::with_protected(capacity, capacity / 100 * PROTECTED_PERCENT)
     }
@@ -178,17 +170,17 @@ impl<K: Copy + Eq + Hash, T> Cache<K, T> {
         }
     }
 
-    /// How many entries the cache currently contains.
+    /// The number of entries.
     pub fn count(&self) -> usize {
         self.probation.count() + self.protected.count()
     }
 
-    /// The current byte usage of this cache (the sum of all entries' charges).
+    /// The total charge of all entries.
     pub fn usage(&self) -> usize {
         self.usage
     }
 
-    /// The capacity of this cache, expressed as a byte budget.
+    /// The byte budget.
     pub fn cap(&self) -> usize {
         self.cap
     }
@@ -198,17 +190,14 @@ impl<K: Copy + Eq + Hash, T> Cache<K, T> {
         self.protected_usage
     }
 
-    /// Insert a new element into the cache, charged `charge` bytes against the cache's capacity.
-    ///
-    /// After insertion, elements are evicted while the cache's total byte usage exceeds its
-    /// capacity. Note that an entry whose charge by itself exceeds the capacity is still
-    /// inserted, unless the capacity is 0; it then gets evicted by the next insert (it survives
-    /// only as the single entry until then).
+    /// Inserts an element charged `charge` bytes, then evicts entries while usage exceeds the
+    /// capacity. An entry larger than the capacity is still inserted, unless the capacity is 0,
+    /// and is evicted by the next insert.
     pub fn insert(&mut self, key: &K, elem: T, charge: usize) {
         self.insert_evicting(key, elem, charge, |_| {});
     }
 
-    /// Like [`insert`](Cache::insert), calling `evicted` with the key of each entry it evicts.
+    /// Like [`insert`](Cache::insert), and calls `evicted` with the key of each evicted entry.
     pub fn insert_evicting(&mut self, key: &K, elem: T, charge: usize, mut evicted: impl FnMut(K)) {
         if self.cap == 0 {
             return;
@@ -248,9 +237,8 @@ impl<K: Copy + Eq + Hash, T> Cache<K, T> {
         }
     }
 
-    /// Retrieve a copy of an element from the cache, marking it recently used. In a segmented
-    /// cache a hit in probation promotes the element to the protected segment.
-    /// If the element has been preempted from the cache in the meantime, this returns None.
+    /// Returns a copy of an element and marks it recently used. In a segmented cache a hit in
+    /// probation promotes the element. Returns `None` if the key is not cached.
     pub fn get(&mut self, key: &K) -> Option<T>
     where
         T: Clone,
@@ -279,7 +267,7 @@ impl<K: Copy + Eq + Hash, T> Cache<K, T> {
         }
     }
 
-    /// Retrieve a copy of an element without changing the eviction order.
+    /// Returns a copy of an element without changing the eviction order.
     pub fn peek(&self, key: &K) -> Option<T>
     where
         T: Clone,

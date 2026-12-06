@@ -13,8 +13,8 @@ use integer_encoding::FixedInt;
 
 pub use crate::engine::sansio::ReadRequest;
 
-/// The read that fetches the block at `location` and its trailer, or Corruption if it extends past
-/// `source_size`.
+/// The read that fetches the block at `location` and its trailer. Fails with `Corruption` if it
+/// extends past `source_size`.
 pub fn plan_block_read(location: &BlockHandle, source_size: usize) -> Result<ReadRequest> {
     let len = usize::try_from(location.size()).ok().and_then(|data_size| {
         let total_read_size = data_size.checked_add(BLOCK_TRAILER_LEN)?;
@@ -39,9 +39,9 @@ pub fn plan_block_read(location: &BlockHandle, source_size: usize) -> Result<Rea
     })
 }
 
-/// Whether decoding the stored block `bytes` is heavy enough to run as a job instead of inline:
-/// it must be compressed or checksummed, and weigh more than `inline_limit`, a compressed block
-/// counting its stored size times the decode weight of its compressor.
+/// Whether decoding the stored block `bytes` should run as a job instead of inline. That is when
+/// it is compressed or checksummed and weighs more than `inline_limit`. A compressed block weighs
+/// its stored size times the decode weight of its compressor.
 pub fn is_costly_decode(
     compressors: &CompressorList,
     request: ReadRequest,

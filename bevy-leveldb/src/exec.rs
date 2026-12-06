@@ -22,14 +22,13 @@ fn run_slot(slot: &Receiver<Task>) -> bool {
     }
 }
 
-/// A file operation lent out by [`LevelDb::lend_io`](crate::LevelDb::lend_io): a sync, an open,
-/// a listing, a disk read or a table write, to be run on any thread or task.
+/// A file operation lent out by [`LevelDb::lend_io`](crate::LevelDb::lend_io): a sync, open, listing,
+/// disk read or table write. It can run on any thread or task.
 ///
-/// [`run`](IoRunner::run) carries the operation out, blocking the calling thread for as long as
-/// the file system takes, and passes the result back to the database, which picks it up the next
-/// time it is driven. As with a [`JobRunner`](crate::JobRunner), the database can take the
-/// operation back and run it itself until `run` starts: [`wait`](crate::LevelDb::wait) and
-/// dropping the database do. Dropping the runner gives the operation back.
+/// [`run`](IoRunner::run) blocks the calling thread for as long as the file system takes and hands
+/// the result to the database, which picks it up the next time it is driven. Until `run` starts, the
+/// database can take the operation back, as [`wait`](crate::LevelDb::wait) and dropping the database
+/// do. Dropping the runner also gives the operation back.
 pub struct IoRunner {
     id: IoId,
     slot: Receiver<Task>,

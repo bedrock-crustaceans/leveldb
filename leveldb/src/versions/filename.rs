@@ -3,7 +3,7 @@ use crate::util::types::FileNum;
 
 use std::path::Path;
 
-/// A file of a database directory, as [`parse_file_name`] recognises it from its name.
+/// A file of a database directory, as recognised by [`parse_file_name`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ParsedName {
     Log(FileNum),
@@ -27,7 +27,7 @@ impl ParsedName {
         }
     }
 
-    /// The name the file has in a database directory, which [`parse_file_name`] reads back.
+    /// The file's name in a database directory.
     #[must_use]
     pub fn file_name(self) -> String {
         match self {
@@ -41,8 +41,8 @@ impl ParsedName {
         }
     }
 
-    /// The older name a table may still have on disk, `NNNNNN.sst`; a host opening a table
-    /// falls back to it when [`file_name`](ParsedName::file_name) does not exist.
+    /// The older name a table may have on disk, `NNNNNN.sst`. A host opening a table falls back
+    /// to it when [`file_name`](ParsedName::file_name) does not exist.
     #[must_use]
     pub fn legacy_file_name(self) -> Option<String> {
         match self {

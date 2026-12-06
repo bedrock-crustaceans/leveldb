@@ -13,13 +13,12 @@ enum State {
     Stepping(DbIterId, Ticket<IterReply>),
 }
 
-/// A scan over a range of keys that a caller advances by polling it on a [`LevelDb`], without
-/// blocking, fetching a page of entries at a time.
+/// A scan over a range of keys, advanced by polling it on a [`LevelDb`] without blocking. It fetches
+/// a page of entries at a time.
 ///
 /// Build one with [`LevelDb::range`], [`LevelDb::prefix`] or [`LevelDb::iter`], optionally
-/// [`rev`](PagedScan::rev) it, and call [`poll`](PagedScan::poll) whenever the database may have
-/// made progress. The scan opens its iterator on the first poll and releases it when it ends or
-/// is dropped.
+/// [`rev`](PagedScan::rev) it, and call [`poll`](PagedScan::poll) whenever the database may have made
+/// progress. The iterator opens on the first poll and is released when the scan ends or is dropped.
 #[must_use = "a scan does nothing until it is polled"]
 pub struct PagedScan {
     scan: Scan,
@@ -67,9 +66,9 @@ impl PagedScan {
         self.scan.is_done()
     }
 
-    /// Advances the scan: `Ready(Some(Ok(entry)))` is the next entry, `Ready(Some(Err(e)))` is
-    /// the error that ended the scan, `Ready(None)` is the end, and `Pending` means the answer
-    /// of the database is not there yet. Poll again after driving it.
+    /// Advances the scan. `Ready(Some(Ok(entry)))` is the next entry, `Ready(Some(Err(e)))` is the
+    /// error that ended the scan, `Ready(None)` is the end, and `Pending` means the answer is not
+    /// there yet. Poll again after driving the database.
     pub fn poll(&mut self, db: &mut LevelDb) -> Poll<Option<Result<Entry>>> {
         loop {
             let (id, input) = match std::mem::replace(&mut self.state, State::Idle) {

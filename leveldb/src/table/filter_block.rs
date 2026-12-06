@@ -13,13 +13,12 @@ fn get_filter_index(offset: u64, base_lg2: u8) -> u64 {
     offset >> base_lg2
 }
 
-/// A Filter Block is built like this:
+/// Builds a filter block:
 ///
-/// [filter0, filter1, filter2, ..., offset of filter0, offset of filter1, ..., offset of offsets
-/// array, log2 of `FILTER_BASE`]
+/// `[filter0, filter1, ..., offset of filter0, offset of filter1, ..., offset of offsets array,
+/// log2 of FILTER_BASE]`
 ///
-/// where offsets are 4 bytes, offset of offsets is 4 bytes, and log2 of `FILTER_BASE` is 1 byte.
-/// Two consecutive filter offsets may be the same.
+/// Offsets are 4 bytes each and the log2 is 1 byte. Consecutive filter offsets may be equal.
 pub struct FilterBlockBuilder {
     policy: SharedFilterPolicy,
     filters: Vec<u8>,
@@ -98,8 +97,9 @@ impl FilterBlockBuilder {
 
     /// Returns the finished filter block.
     ///
-    /// Fails with `InvalidArgument` if the filters take 4 GiB or more, which the block format's
-    /// u32 offsets cannot address.
+    /// # Errors
+    ///
+    /// Fails with `InvalidArgument` if the filters take 4 GiB or more.
     pub fn finish(mut self) -> Result<Vec<u8>> {
         if !self.key_starts.is_empty() {
             self.generate_filter()?;
@@ -178,7 +178,7 @@ impl FilterBlockReader {
         ))
     }
 
-    /// Returns number of filters
+    /// The number of filters.
     #[cfg(test)]
     pub fn num(&self) -> usize {
         self.num
@@ -192,12 +192,8 @@ impl FilterBlockReader {
         u32::decode_fixed(bytes).map(|offset| offset as usize)
     }
 
-    /// `blk_offset` is the offset of the block containing key. Returns whether the key matches the
-    /// filter for the block at `blk_offset`.
-    ///
-    /// Any corruption or inconsistency is treated conservatively as "may match" (true): the caller
-    /// then reads the data block and compares the key. A bloom filter may only return false when it
-    /// is certain the key is absent, so degrading to true on uncertainty is always correct.
+    /// Whether `key` may be in the data block at `blk_offset`. Corruption or inconsistency
+    /// counts as a possible match.
     pub fn key_may_match(&self, blk_offset: u64, key: &[u8]) -> bool {
         if self.num == 0 {
             return true;

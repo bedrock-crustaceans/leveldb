@@ -2,21 +2,16 @@
 
 use std::sync::Arc;
 
-/// Encapsulates a filter algorithm allowing to search for keys more efficiently.
-///
-/// Policies are shared by every thread using a database, hence
-/// `Send + Sync`.
+/// A filter algorithm that lets reads skip blocks that cannot hold a key.
 pub trait FilterPolicy: Send + Sync {
-    /// Returns a string identifying this policy. A table records the name of the policy its filter
-    /// block was built with, and is only filtered by a policy of the same name; change the name
-    /// whenever the filter encoding changes incompatibly.
+    /// The name of this policy. A table is only filtered by a policy with the name its filter
+    /// block was built with, so change the name when the filter encoding changes incompatibly.
     fn name(&self) -> &'static str;
-    /// Appends a filter that summarizes `keys` to `dst`. `dst` may already hold other filters,
-    /// which must be left untouched. `keys` may contain duplicates.
+    /// Appends a filter for `keys` to `dst`, leaving existing bytes untouched. `keys` may contain
+    /// duplicates.
     fn create_filter(&self, keys: &[&[u8]], dst: &mut Vec<u8>);
-    /// Returns whether `key` may be in the set of keys `filter` (as appended by `create_filter`)
-    /// was built from. It must return true for every key of that set; it should return false for
-    /// most other keys.
+    /// Whether `key` may be in the set `filter` was built from. It must return true for every
+    /// key of that set and should return false for most others.
     fn key_may_match(&self, key: &[u8], filter: &[u8]) -> bool;
 }
 
@@ -26,7 +21,7 @@ const BLOOM_SEED: u32 = 0xbc9f_1d34;
 
 const MAX_BLOOM_BITS: u32 = !7;
 
-/// A filter policy using a bloom filter internally.
+/// A filter policy that uses a bloom filter.
 #[derive(Clone, Debug)]
 pub struct BloomPolicy {
     bits_per_key: u32,
@@ -34,7 +29,7 @@ pub struct BloomPolicy {
 }
 
 impl BloomPolicy {
-    /// Returns a new `BloomPolicy` using `bits_per_key` bits of filter per key.
+    /// Creates a policy with `bits_per_key` bits per key.
     #[must_use]
     pub fn new(bits_per_key: u32) -> BloomPolicy {
         let k = (bits_per_key.saturating_mul(69) / 100).clamp(1, 30);
@@ -141,8 +136,7 @@ impl FilterPolicy for BloomPolicy {
     }
 }
 
-/// A filter policy wrapping another policy, which it applies to the user keys of internal keys. An
-/// internal key is a user key followed by 8 bytes that encode a tag and a sequence number.
+/// A filter policy that wraps another and applies it to the user keys of internal keys.
 #[derive(Clone)]
 pub struct InternalFilterPolicy {
     user: SharedFilterPolicy,

@@ -1,14 +1,11 @@
-//! A sans-io LevelDB engine in pure Rust. It reads and writes
-//! the same files as the C++ implementation and follows its design closely.
+//! A sans-io LevelDB engine in pure Rust, compatible with the files of the C++ implementation.
 //!
-//! This is the core of a family of crates. It reasons about I/O but never performs it, never
-//! spawns a thread and never reads the clock: the database is an [`engine::Engine`] state machine
-//! that a caller feeds with requests, file results, finished jobs and the time, and that tells
-//! the caller which file operations to carry out, which jobs to run, what to answer and what
-//! to wait for. `leveldb-tokio` and `bevy-leveldb` drive it with file executors of their own.
+//! The database is an [`engine::Engine`] state machine. It performs no I/O, spawns no threads
+//! and never reads the clock. The caller feeds it requests, file results, finished jobs and the
+//! time, and it says which file operations to carry out, which jobs to run and what to answer.
+//! `leveldb-tokio` and `bevy-leveldb` are ready-made hosts.
 //!
-//! Opening a database that does not exist fails unless [`Options::create_if_missing`] is set, as
-//! in LevelDB.
+//! Opening a database that does not exist fails unless [`Options::create_if_missing`] is set.
 //!
 //! ```no_run
 //! use leveldb::engine::{Engine, Input, IoRequest, IoResult, OpId, Output, Request, Time};
@@ -38,8 +35,7 @@
 //! # Repair
 //!
 //! [`Repair`] rebuilds a database whose manifest is lost or corrupt from the files that can
-//! still be read, and [`Destroy`] deletes one; both are handle/poll machines over the engine's
-//! I/O requests.
+//! still be read. [`Destroy`] deletes a database. Both are driven like the engine.
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 #![warn(missing_docs, missing_debug_implementations)]

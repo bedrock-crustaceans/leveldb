@@ -117,7 +117,7 @@ impl Version {
     }
 
     /// Lists every level and its files, one per line, as
-    /// ` <number>:<size>[<smallest> .. <largest>]` (LevelDB's `Version::DebugString`).
+    /// ` <number>:<size>[<smallest> .. <largest>]`.
     pub fn debug_string(&self) -> String {
         let mut acc = String::new();
         for (level, files) in self.files.iter_levels() {
@@ -174,8 +174,8 @@ impl Version {
         level
     }
 
-    /// Returns the first file overlapping `key` and its level if more than one file overlaps it:
-    /// the file a read sample charges a seek to.
+    /// The first file overlapping `key` and its level, if more than one file overlaps it. A read
+    /// sample charges a seek to that file.
     pub fn sample_read(&self, key: InternalKey<'_>) -> Option<(FileMetaHandle, Level)> {
         let ukey = key.user_key();
         let mut contained_in = 0;
@@ -224,8 +224,8 @@ impl Version {
         max
     }
 
-    /// Returns true if the specified level's files overlap the range [smallest;
-    /// largest]. A `None` bound leaves that end of the range unbounded.
+    /// Whether the level's files overlap the range [smallest; largest]. A `None` bound leaves
+    /// that end unbounded.
     pub fn overlap_in_level<'a>(
         &self,
         level: Level,
@@ -239,8 +239,8 @@ impl Version {
         }
     }
 
-    /// Returns all files that may contain keys between `begin` and `end`. A `None` bound leaves
-    /// that end of the range unbounded.
+    /// All files that may contain keys between `begin` and `end`. A `None` bound leaves that end
+    /// unbounded.
     pub fn overlapping_inputs(
         &self,
         level: Level,

@@ -16,12 +16,10 @@ use crate::lock::{LockFile, lock_dir};
 
 /// Carries out the file operations of a database.
 ///
-/// Every method takes `&self` and may be called from several threads at once, in any order: the
-/// engine only issues operations that may overlap. The state a database keeps between operations
-/// is not in the implementation but in its [`Handle`](Files::Handle)s, which the host owns in a
-/// [`Handles`](crate::Handles) table: it passes the handle of a file along with each read, append
-/// or sync, and drops it when the engine closes the file or releases the lock. An implementation
-/// holds no locks of its own for handles.
+/// Methods take `&self` and may be called from several threads at once. State between operations
+/// lives in the [`Handle`](Files::Handle)s, which the host keeps in a [`Handles`](crate::Handles)
+/// table. The host passes a file's handle to each read, append or sync, and drops it when the
+/// engine closes the file or releases the lock.
 pub trait Files: Send + Sync + 'static {
     /// An open file, or the lock on the database. Dropping the lock handle releases the lock.
     type Handle: Send + Sync + 'static;
@@ -77,10 +75,8 @@ pub trait Files: Send + Sync + 'static {
     /// Fails if the read fails.
     fn read(&self, handle: &Self::Handle, offset: u64, len: usize) -> Result<Bytes>;
 
-    /// Appends `data` to the end of the file `handle` opened, taking the buffer by value so an
-    /// in-memory host can keep it as is. A host that only writes it returns `Some(data)` once
-    /// written, and the engine clears and reuses it for later writes; a host that keeps the
-    /// bytes returns `None`.
+    /// Appends `data` to the file `handle` opened. Returns `Some(data)` if the buffer was only
+    /// written and can be reused, or `None` if the implementation kept it.
     ///
     /// # Errors
     ///
@@ -127,8 +123,7 @@ pub trait Files: Send + Sync + 'static {
 /// Files in a directory of the file system. The directory is created when the lock is taken.
 ///
 /// [`StdFiles::new`] reads table files with a system call per block. With the `mmap` feature,
-/// [`StdFiles::new_mapped`] memory-maps them instead, as `LevelDB` does on 64-bit platforms, and
-/// hands out reads as shared slices of the mapping without copying.
+/// [`StdFiles::new_mapped`] memory-maps them and serves reads as slices of the mapping.
 #[derive(Clone, Debug)]
 pub struct StdFiles {
     dir: PathBuf,
@@ -150,11 +145,10 @@ impl StdFiles {
     ///
     /// # Safety
     ///
-    /// The database never changes a table file after writing it, but anything else that writes
-    /// to or truncates a table file while it is mapped (another process, a sync tool) is
-    /// undefined behavior, and truncation can crash the process. The caller promises that nothing
-    /// outside this database touches the directory while it is open. File systems that cannot
-    /// map files, such as some network shares, fail the open of a table instead.
+    /// Writing to or truncating a table file while it is mapped is undefined behavior, and
+    /// truncation can crash the process. The caller must ensure nothing outside this database
+    /// touches the directory while it is open. File systems that cannot map files, such as some
+    /// network shares, fail the open of a table.
     #[cfg(feature = "mmap")]
     #[must_use]
     #[allow(unsafe_code)]

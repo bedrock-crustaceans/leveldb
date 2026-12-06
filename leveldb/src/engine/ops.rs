@@ -4,8 +4,8 @@ use crate::util::error::Result;
 use rustc_hash::FxHashMap;
 
 impl Response {
-    /// The request that gives back what this answer holds, for an answer nobody takes: closing
-    /// a new iterator or releasing a new snapshot.
+    /// The request that releases what this answer holds: closing a new iterator or releasing a new
+    /// snapshot.
     #[must_use]
     pub fn release(&self) -> Option<Request> {
         match self {
@@ -21,8 +21,7 @@ impl Response {
 pub enum Routed<P> {
     /// To the caller waiting with this payload.
     Deliver(P, Result<Response>),
-    /// Nobody waits for it and it holds an iterator or a snapshot: submit this request to give
-    /// it back.
+    /// Nobody waits for it and it holds an iterator or snapshot. Submit this request to release it.
     Release(Request),
     /// Nobody waits for it and it holds nothing.
     Dropped,
@@ -33,9 +32,10 @@ struct Op<P> {
     cancellable: bool,
 }
 
-/// A host's table of the requests it submitted: it numbers them, keeps a payload (such as a
-/// reply channel) for each one a caller waits on, and decides what happens to answers whose
-/// caller went away. It does no I/O.
+/// A host's table of submitted requests.
+///
+/// It numbers requests, keeps a payload (such as a reply channel) for each one a caller waits on,
+/// and decides what happens to answers whose caller went away.
 pub struct Ops<P> {
     pending: FxHashMap<OpId, Op<P>>,
     next: u64,
@@ -99,9 +99,9 @@ impl<P> Ops<P> {
         op
     }
 
-    /// Forgets the waiter of `op`, whose caller went away, and returns its payload with the
-    /// [`Request::Cancel`] to submit if the request is still pending and can be cancelled. The
-    /// answer, when it comes, is released instead of delivered.
+    /// Forgets the waiter of `op`, whose caller went away. Returns its payload and, if the request
+    /// is pending and cancellable, the [`Request::Cancel`] to submit. The answer is released
+    /// instead of delivered.
     pub fn abandon(&mut self, op: OpId) -> (Option<P>, Option<Request>) {
         let Some(entry) = self.pending.get_mut(&op) else {
             return (None, None);

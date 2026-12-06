@@ -15,17 +15,16 @@ pub type FileId = ParsedName;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct IoId(pub u64);
 
-/// Where a host should carry out an [`IoRequest`], decided by the engine. The class is advice
-/// for scheduling only: a host that runs every request in one place stays correct.
+/// Where a host should carry out an [`IoRequest`]. This is scheduling advice only. A host may run
+/// every request in one place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IoClass {
-    /// Cheap enough to run on the thread that drives the engine: an append to a log or a
-    /// MANIFEST, a close or an unlock, and a read when
-    /// [`Options::inline_reads`](crate::Options::inline_reads) is set.
+    /// Cheap enough for the thread that drives the engine: log and MANIFEST appends, closes,
+    /// unlocks, and reads when [`Options::inline_reads`](crate::Options::inline_reads) is set.
     Inline,
-    /// May block for a long time, such as a sync, a read from disk or writing out a table: run it
-    /// off the thread that drives the engine.
+    /// May block for a long time, such as a sync, a disk read or a table write. Run it off the
+    /// thread that drives the engine.
     Pooled,
 }
 
@@ -42,10 +41,9 @@ impl IoClass {
 
 /// A file operation the engine asks the caller to carry out.
 ///
-/// The engine emits a request only when it may run at the same time as every request it emitted
-/// earlier and has not yet seen completed, so a host may carry out the requests it has been given
-/// in any order and concurrently. Requests that must not overlap, such as an append and the sync
-/// that follows it, are emitted one after the other, each after the previous completed.
+/// Outstanding requests may be carried out in any order and concurrently. Requests that must not
+/// overlap, such as an append and the sync after it, are emitted only after the previous one
+/// completed.
 #[derive(Debug)]
 pub enum IoRequest {
     /// Takes the exclusive lock on the database, creating the directory if needed. Fails if
@@ -55,31 +53,32 @@ pub enum IoRequest {
     Unlock,
     /// Lists the database files present. Answered with [`IoDone::Listing`].
     List,
-    /// Opens a file for reading and keeps the handle until [`IoRequest::Close`]. The engine opens
-    /// a table before its first [`IoRequest::Read`] and closes the least recently read one before
-    /// it opens more tables than the table cache holds, before it removes the file and when the
-    /// database closes, so a host needs no eviction policy of its own. The logs and the manifest
-    /// are opened the same way for the one pass that replays them. Never more reading handles
-    /// than the table cache holds are open at once: an open is not emitted before the close that
-    /// makes room for it has completed. Handles opened for writing are not counted against that
-    /// budget: the engine closes them as soon as it is done with them, a table right after its
-    /// last append or sync, so only the WAL, the MANIFEST and the tables being written are open
-    /// at any time.
+    /// Opens a file for reading and keeps the handle until [`IoRequest::Close`].
+    ///
+    /// The engine opens a table before its first [`IoRequest::Read`]. It closes the least recently
+    /// read table before opening more than the table cache holds, before removing the file and
+    /// when the database closes, so the host needs no eviction policy. Logs and the MANIFEST are
+    /// opened this way for the one pass that replays them.
+    ///
+    /// Reading handles never exceed the table cache size. An open is not emitted until the close
+    /// that makes room for it has completed. Handles opened for writing do not count against that
+    /// limit and are closed as soon as the engine is done with them.
     Open(FileId),
-    /// Opens an existing file for appending and keeps the handle until [`IoRequest::Close`]. The
-    /// engine uses it to continue a reused log or MANIFEST.
+    /// Opens an existing file for appending and keeps the handle until [`IoRequest::Close`]. Used
+    /// to continue a reused log or MANIFEST.
     OpenAppend(FileId),
-    /// Drops the handle the host holds for a file, whether [`IoRequest::Open`],
-    /// [`IoRequest::OpenAppend`] or [`IoRequest::Create`] made it. Every handle the host holds was
-    /// opened by one of those and is closed by exactly one `Close`, and no handle outlives
-    /// [`IoRequest::Unlock`]. A host fails a `Close` of a file it holds no handle for; the engine
-    /// treats the handle as gone either way.
+    /// Drops the handle held for a file, however it was opened ([`IoRequest::Open`],
+    /// [`IoRequest::OpenAppend`] or [`IoRequest::Create`]).
+    ///
+    /// Each handle is closed by exactly one `Close`, and none outlives [`IoRequest::Unlock`]. A
+    /// host fails a `Close` for a file it holds no handle for. The engine treats the handle as gone
+    /// either way.
     Close(FileId),
     /// Reads a whole file without a handle. Answered with [`IoDone::Data`].
     ReadAll(FileId),
-    /// Reads up to `len` bytes of a file from `offset` through the handle of
-    /// [`IoRequest::Open`]; fewer if the file ends first. Answered with [`IoDone::Data`]. A host
-    /// fails the request if it holds no handle for the file.
+    /// Reads up to `len` bytes from `offset` through the handle of [`IoRequest::Open`], fewer if
+    /// the file ends first. Answered with [`IoDone::Data`]. A host fails the request if it holds
+    /// no handle for the file.
     Read {
         /// The file to read.
         file: FileId,
@@ -109,11 +108,12 @@ pub enum IoRequest {
     /// Moves a file out of the way into the `lost` directory instead of deleting it. The engine
     /// closes it first.
     Archive(FileId),
-    /// Makes the directory entries of the database durable: the files created, renamed and
-    /// removed so far survive a power loss with the names they have now. The engine sends it
-    /// under [`Durability::Full`] before a MANIFEST record or `CURRENT` can name a new file,
-    /// and after `CURRENT` is renamed into place. A host whose files have no directory to sync,
-    /// such as one in memory, answers [`IoDone::Done`].
+    /// Makes the directory entries durable, so files created, renamed and removed so far survive
+    /// a power loss.
+    ///
+    /// Sent under [`Durability::Full`] before a MANIFEST record or `CURRENT` names a new file, and
+    /// after `CURRENT` is renamed into place. A host with no directory to sync, such as an
+    /// in-memory one, answers [`IoDone::Done`].
     SyncDir,
 }
 
@@ -126,10 +126,9 @@ pub enum IoDone {
     Listing(Vec<FileId>),
     /// The bytes read by [`IoRequest::ReadAll`] or [`IoRequest::Read`].
     Data(bytes::Bytes),
-    /// The request was an [`IoRequest::Append`]. Hand back the buffer it carried, once it is
-    /// written and no longer needed, so the engine can reuse it for later writes. Answering with
-    /// [`IoDone::Done`] instead is valid and only costs the reuse, which is right for a host that
-    /// keeps the buffer itself.
+    /// The answer to an [`IoRequest::Append`], returning the buffer it carried once it is written.
+    /// The engine reuses it for later writes. Answering [`IoDone::Done`] instead is valid and only
+    /// loses the reuse.
     Appended(Vec<u8>),
 }
 

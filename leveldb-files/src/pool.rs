@@ -25,10 +25,9 @@ pub struct Completed<H> {
 
 /// Long-lived threads that run file operations.
 ///
-/// [`run`](IoPool::run) queues a [`Work`] and the sink it is given receives the [`Completed`] on a
-/// pool thread, so a host decides how completions get back to its loop, for instance by sending
-/// them on a channel. Dropping the pool lets the threads finish everything queued and joins them,
-/// so no file operation outlives it.
+/// [`run`](IoPool::run) queues a [`Work`] and passes the [`Completed`] to a callback on a pool
+/// thread, for example to send it on a channel. Dropping the pool finishes everything queued and
+/// joins the threads.
 #[derive(Debug)]
 pub struct IoPool {
     sender: Option<Sender<Task>>,
@@ -36,8 +35,7 @@ pub struct IoPool {
 }
 
 impl IoPool {
-    /// The thread count to use unless a host knows better: the available parallelism, within 4
-    /// and 16.
+    /// A default thread count: the available parallelism, clamped to 4 to 16.
     #[must_use]
     pub fn default_threads() -> usize {
         available_parallelism()
@@ -78,10 +76,9 @@ impl IoPool {
         self.threads.len()
     }
 
-    /// Queues `work` to run on `files`, then calls `done` with what it produced. A panic in the
-    /// file operation becomes an [`ErrorKind::Internal`] result. `done` runs on a pool thread and
-    /// must not panic: the pool survives it, but the completion is lost and the engine waits for
-    /// it forever.
+    /// Queues `work` to run on `files`, then calls `done` with the result. A panic in the file
+    /// operation becomes an [`ErrorKind::Internal`] result. `done` runs on a pool thread and must
+    /// not panic, or the completion is lost and the engine waits for it forever.
     pub fn run<F: Files>(
         &self,
         files: Arc<F>,

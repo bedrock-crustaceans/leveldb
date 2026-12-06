@@ -212,8 +212,8 @@ impl<T, A: Iterator<Item = T>, B: Iterator<Item = T>> Iterator for Either<A, B> 
 const BYTEWISE_OVERHEAD: usize = size_of::<Bytewise>();
 const CUSTOM_OVERHEAD: usize = size_of::<Custom>();
 
-/// The writes not yet in a table, ordered by internal key: user key, then newest first. It is
-/// plain data owned by the engine; readers that outlive a borrow go through a [`MemCursor`].
+/// The writes not yet in a table, ordered by user key, then newest first. Readers that outlive a
+/// borrow use a [`MemCursor`].
 pub struct MemTable {
     entries: Entries,
     cmp: Comparator,
@@ -335,8 +335,7 @@ impl MemTable {
         self.entries_after(None)
     }
 
-    /// The entries after the one with internal key `after` (all of them if it is `None`), in
-    /// order, so that a long scan can be resumed in slices.
+    /// The entries after the one with internal key `after_key`, or all of them if it is `None`.
     pub fn entries_after(&self, after_key: Option<&[u8]>) -> impl Iterator<Item = (&[u8], &[u8])> {
         match &self.entries {
             Entries::Bytewise(set) => Either::A(after(set, &self.cmp, after_key)),
@@ -352,11 +351,11 @@ enum Place {
     Stopped(Error),
 }
 
-/// A position in one memtable that holds nothing of it but a copy of the current entry and the id
-/// of the memtable. Every move looks the entry it lands on up in the memtable it is given, so the
-/// memtable may change or be replaced between moves.
+/// A position in one memtable. It holds a copy of the current entry and the memtable's id, and
+/// looks up each entry it moves to in the memtable it is given, so the memtable may change or be
+/// replaced between moves.
 ///
-/// This cursor does not skip deleted entries.
+/// It does not skip deleted entries.
 pub struct MemCursor {
     id: u64,
     place: Place,

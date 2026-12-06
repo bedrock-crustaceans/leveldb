@@ -2,7 +2,7 @@
 name = "bevy-leveldb"
 description = "A LevelDB database for Bevy that the caller drives, built on the sans-io leveldb engine"
 readme = "README.md"
-keywords = ["LevelDB", "key-value", "bevy", "minecraft", "bedrock"]
+keywords = ["LevelDB", "key-value", "database", "bevy"]
 publish = true
 version.workspace = true
 authors.workspace = true

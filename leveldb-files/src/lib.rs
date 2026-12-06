@@ -1,15 +1,12 @@
 //! The file backends shared by the leveldb hosts.
 //!
 //! The engine asks for file operations as [`IoRequest`]s. A host carries them out through a
-//! [`Files`] implementation, and keeps the open files in a [`Handles`] table that turns each
-//! request into a call and its [`IoResult`]. [`StdFiles`] works on a directory and [`MemFiles`]
-//! keeps everything in memory, and is the seam for tests and fault injection.
+//! [`Files`] implementation, with a [`Handles`] table keeping the open files and producing each
+//! [`IoResult`]. [`StdFiles`] works on a directory and [`MemFiles`] keeps everything in memory.
 //!
-//! [`run_maintenance`] drives a repair or destroy machine on a [`Files`], and [`step_job`] steps a
-//! background [`Job`](leveldb::engine::Job).
-//!
-//! [`IoPool`] runs [`Work`] on long-lived threads of its own, for hosts that keep file operations
-//! off their event loop.
+//! [`run_maintenance`] drives a repair or destroy machine, and [`step_job`] steps a background
+//! [`Job`](leveldb::engine::Job). [`IoPool`] runs [`Work`] on its own threads, to keep file
+//! operations off an event loop.
 //!
 //! Features: `mmap` adds the unsafe [`StdFiles::new_mapped`], and `zip` adds
 //! [`MemFiles::from_zip`].

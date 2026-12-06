@@ -1,11 +1,10 @@
 use crate::util::error::{ErrorKind, Result, err};
 use std::num::NonZeroU64;
 
-/// The sequence number of a write: every entry of a database is tagged with one, and a
+/// The sequence number of a write. Every entry is tagged with one, and a
 /// [`Snapshot`](crate::Snapshot) sees the entries up to its own.
 ///
-/// A sequence number is at most 2<sup>56</sup> − 1, so that it fits into an entry's tag next to the
-/// entry's type.
+/// A sequence number is at most 2<sup>56</sup> - 1.
 #[repr(transparent)]
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SequenceNumber(u64);
@@ -13,7 +12,7 @@ pub struct SequenceNumber(u64);
 impl SequenceNumber {
     /// The sequence number 0, before any write.
     pub const ZERO: SequenceNumber = SequenceNumber(0);
-    /// The largest sequence number, 2<sup>56</sup> − 1.
+    /// The largest sequence number, 2<sup>56</sup> - 1.
     pub const MAX: SequenceNumber = SequenceNumber((1 << 56) - 1);
 
     /// Returns `n` as a sequence number, or `None` if it is greater than [`SequenceNumber::MAX`].
@@ -26,7 +25,7 @@ impl SequenceNumber {
         }
     }
 
-    /// Unwraps `SequenceNumber::new(n)`; for tests that name sequence numbers by value.
+    /// Unwraps `SequenceNumber::new(n)`.
     ///
     /// # Panics
     ///
@@ -37,7 +36,7 @@ impl SequenceNumber {
         SequenceNumber::new(n).expect("sequence number out of range")
     }
 
-    /// Returns the number.
+    /// The number.
     #[must_use]
     pub const fn get(self) -> u64 {
         self.0
@@ -71,10 +70,9 @@ impl From<SequenceNumber> for u64 {
     }
 }
 
-/// The unique (sequential) number of a database file: a table, WAL, MANIFEST or temporary file.
+/// The unique number of a database file: a table, WAL, MANIFEST or temporary file.
 ///
-/// Numbers start at 1. Where there may be no file, e.g. no previous WAL, an `Option<FileNum>`
-/// stands for it, and the MANIFEST records `None` as 0, as LevelDB does.
+/// Numbers start at 1. The MANIFEST records an absent `Option<FileNum>` as 0.
 #[repr(transparent)]
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileNum(NonZeroU64);
@@ -89,7 +87,7 @@ impl FileNum {
         }
     }
 
-    /// Unwraps `FileNum::new(n)`; for tests that name files by number.
+    /// Unwraps `FileNum::new(n)`.
     ///
     /// # Panics
     ///
@@ -106,8 +104,7 @@ impl FileNum {
         self.0.get()
     }
 
-    /// The number after this one. There is none after `u64::MAX`; a database never gets there,
-    /// so that takes a corrupt MANIFEST or a foreign file, and fails with `Corruption`.
+    /// The next file number.
     ///
     /// # Errors
     ///

@@ -301,8 +301,8 @@ impl MergingIter {
         self.run(mem)
     }
 
-    /// The data block the merge just entered, if every entry in it comes out before any other
-    /// child's next entry, so that the block's entries are the merge's next ones.
+    /// The data block the merge just entered, if all its entries come before any other child's next
+    /// entry.
     pub(super) fn clear_block_start(&self) -> Option<BlockStart> {
         let Position::Fwd(ix) = self.pos else {
             return None;

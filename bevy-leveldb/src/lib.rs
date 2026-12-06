@@ -1,11 +1,12 @@
-//! A LevelDB database for Bevy that the caller drives. It runs no thread of its own: the sans-io
-//! [`leveldb`] engine lives in a [`LevelDb`] resource together with a file executor, and file
-//! operations, compaction and write delays advance inline on whichever thread calls
-//! [`LevelDb::drive`], which the [`LevelDbPlugin`] does every frame.
+//! A LevelDB database for Bevy, driven by the caller. It starts no thread.
 //!
-//! Requests return a [`Ticket`] and never block. A read answered from the memtable is already
-//! answered when the method returns; a write needs a drive for its log append. [`LevelDb::wait`]
-//! drives until a ticket has its answer, for tools and tests:
+//! The [`leveldb`] engine lives in a [`LevelDb`] resource. File operations, compaction and write
+//! delays run inline on the thread that calls [`LevelDb::drive`], which the [`LevelDbPlugin`] does
+//! every frame.
+//!
+//! Requests return a [`Ticket`] and never block. A read served from the memtable is answered when the
+//! method returns. A write needs a drive for its log append. [`LevelDb::wait`] drives until a ticket
+//! is answered, for tools and tests:
 //!
 //! ```
 //! use bevy_leveldb::LevelDb;
@@ -23,9 +24,9 @@
 //!
 //! # Iterating
 //!
-//! `iter()`, `range(lo..hi)` and `prefix(p)`, with `.rev()`, return a [`PagedScan`] that fetches a
-//! page of entries at a time. Poll it with the resource whenever it may have made progress: it
-//! yields entries that are ready and `Poll::Pending` while a page is on its way.
+//! `iter()`, `range(lo..hi)` and `prefix(p)`, each optionally followed by `.rev()`, return a
+//! [`PagedScan`]. Poll it with the resource whenever the database may have made progress. It yields
+//! ready entries and `Poll::Pending` while a page is on its way.
 //!
 //! ```
 //! use bevy_leveldb::LevelDb;
@@ -55,10 +56,9 @@
 //!
 //! # Driving
 //!
-//! [`LevelDb::drive`] takes a deadline and returns a [`Drive`] that says when to call it again. It
-//! takes one bounded item at a time (one file operation or one job step), runs it on the calling
-//! thread and checks the clock before each, so a call overruns the deadline by at most one item
-//! and nothing runs once it has passed. With the plugin:
+//! [`LevelDb::drive`] takes a deadline and returns a [`Drive`] saying when to call it again. It works
+//! one item at a time (a file operation or a job step) on the calling thread and checks the clock
+//! before each, so it overruns the deadline by at most one item. With the plugin:
 //!
 //! ```
 //! use bevy_app::App;
@@ -73,28 +73,29 @@
 //!
 //! # Driving from your own scheduler
 //!
-//! A game with a cooperative scheduler can skip the plugin and run the driver as its tasks: map
-//! [`Drive::Idle`] to "done", [`Drive::Busy`] to "run again now" and [`Drive::At`] to "run again at
-//! that instant", and call it again whenever a request was made.
-//! [`LevelDb::drive_requests`] answers requests, runs file operations and steps block decodes, and
-//! steps the flush job when writers are about to stall; [`LevelDb::drive_jobs`] steps flushes and
+//! A game with its own scheduler can skip the plugin and call the driver from its tasks. Treat
+//! [`Drive::Idle`] as done, [`Drive::Busy`] as run again now and [`Drive::At`] as run again at that
+//! instant. Call it again after every request.
+//!
+//! [`LevelDb::drive_requests`] answers requests, runs file operations and block decodes, and steps
+//! the flush job when writers are about to stall. [`LevelDb::drive_jobs`] steps flushes and
 //! compactions, never decodes. Register them as two tasks of different priority, or call
-//! [`LevelDb::drive`] for both together.
+//! [`LevelDb::drive`] for both.
 //!
 //! # Background jobs elsewhere
 //!
-//! Flushes, compactions and the slow file operations can run off the driving thread:
-//! [`LevelDb::lend_job`] hands out a job as a [`JobRunner`] to step anywhere, [`LevelDb::lend_io`]
-//! hands out a sync, open, listing or disk read as an [`IoRunner`], and [`LevelDb::set_lending`]
-//! with a [`Lending`] policy keeps `drive` from doing that work itself. A host that sleeps between
-//! drives gives [`LevelDb::set_waker`] a waker, which lent work wakes when it comes back. [`Offload::TaskPools`] makes the plugin spawn jobs
-//! on Bevy's `AsyncComputeTaskPool` and file operations on its `IoTaskPool`.
+//! Flushes, compactions and slow file operations can run off the driving thread.
+//! [`LevelDb::lend_job`] hands out a job as a [`JobRunner`], [`LevelDb::lend_io`] hands out a sync,
+//! open, listing or disk read as an [`IoRunner`], and [`LevelDb::set_lending`] takes a [`Lending`]
+//! policy that stops `drive` from doing that work itself. A host that sleeps between drives can pass
+//! [`LevelDb::set_waker`] a waker, which lent work wakes when it comes back.
+//!
+//! [`Offload::TaskPools`] makes the plugin run jobs on Bevy's `AsyncComputeTaskPool` and file
+//! operations on its `IoTaskPool`.
 //!
 //! # Choosing the thread
 //!
-//! The caller of `drive` chooses where the work runs. A [`LevelDb`] is `Send`, so it can also be
-//! moved into a thread or task you own and driven there, with the results read back wherever you
-//! like:
+//! A [`LevelDb`] is `Send`, so you can move it into a thread or task of your own and drive it there:
 //!
 //! ```
 //! use bevy_leveldb::LevelDb;

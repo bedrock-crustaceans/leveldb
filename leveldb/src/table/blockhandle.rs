@@ -2,13 +2,8 @@
 
 use integer_encoding::VarInt;
 
-/// Contains an offset and a length (or size); can be efficiently encoded in to varints. This is
-/// used typically as file-internal pointer in table (SSTable) files. For example, the index block
-/// in an SSTable is a block of (key = largest key in block) -> (value = encoded block handle of
-/// block).
-///
-/// Both fields are varint64s on disk, so they are kept as `u64`; readers convert them to `usize`
-/// only after checking them against the file size.
+/// The offset and size of a block in a table file. Both are varint64s on disk, so they are kept
+/// as `u64`.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockHandle {
     offset: u64,
@@ -19,8 +14,7 @@ impl BlockHandle {
     /// The longest possible encoding: two 10-byte varint64s.
     pub const MAX_ENCODED_LEN: usize = 20;
 
-    /// Decodes a block handle from `from` and returns a block handle
-    /// together with how many bytes were read from the slice.
+    /// Decodes a block handle from `from` and returns it with the number of bytes read.
     pub fn decode(from: &[u8]) -> Option<(BlockHandle, usize)> {
         let (off, offsize) = u64::decode_var(from)?;
         let (sz, szsize) = u64::decode_var(from.get(offsize..)?)?;
@@ -46,7 +40,7 @@ impl BlockHandle {
         self.size
     }
 
-    /// Encodes the handle into the start of `dst` and returns the bytes that were written.
+    /// Encodes the handle into the start of `dst` and returns the bytes written.
     pub fn encode_to<'a>(&self, dst: &'a mut [u8; Self::MAX_ENCODED_LEN]) -> &'a [u8] {
         let off = self.offset.encode_var(dst);
         let Some((_, rest)) = dst.split_at_mut_checked(off) else {

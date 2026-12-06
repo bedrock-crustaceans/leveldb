@@ -5,8 +5,7 @@ use crate::table::block::BlockContents;
 use crate::util::coding::put_varint;
 use crate::util::error::{ErrorKind, Result, err};
 
-/// `BlockBuilder` contains functionality for building a block consisting of consecutive key-value
-/// entries.
+/// Builds a block of consecutive key/value entries.
 pub struct BlockBuilder {
     opt: Options,
     buffer: Vec<u8>,
@@ -98,10 +97,11 @@ impl BlockBuilder {
         self.counter += 1;
     }
 
-    /// Appends the restart array to the entries and returns the finished block.
+    /// Appends the restart array and returns the finished block.
     ///
-    /// Fails with `InvalidArgument` if a restart point lies 4 GiB or more into the block, which
-    /// the block format's u32 restart offsets cannot address.
+    /// # Errors
+    ///
+    /// Fails with `InvalidArgument` if a restart point lies 4 GiB or more into the block.
     pub fn finish(mut self) -> Result<BlockContents> {
         let too_large = || {
             err(

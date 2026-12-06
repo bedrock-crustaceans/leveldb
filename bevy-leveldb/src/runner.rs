@@ -11,18 +11,16 @@ pub(crate) enum Report {
     Returned(WorkId),
 }
 
-/// A block decode, flush or compaction lent out by
-/// [`LevelDb::lend_job`](crate::LevelDb::lend_job), to be stepped on any thread or task.
+/// A block decode, flush or compaction lent out by [`LevelDb::lend_job`](crate::LevelDb::lend_job).
+/// It can be stepped on any thread or task.
 ///
-/// Each [`step`](JobRunner::step) does one bounded slice of the job, at most 64 entries or
-/// 64 KiB of keys and values, and passes what the job produced back to the database, which picks
-/// it up the next time it is driven. Keep stepping while `step` returns `true`; yield between
-/// steps to share the thread.
+/// Each [`step`](JobRunner::step) does one slice of the job, at most 64 entries or 64 KiB of keys and
+/// values, and hands the result to the database, which picks it up the next time it is driven. Keep
+/// stepping while `step` returns `true`, and yield between steps to share the thread.
 ///
-/// Between steps the job waits in a slot the database can also take it from: when the engine
-/// abandons it, when the database is dropped, and when [`wait`](crate::LevelDb::wait) finds
-/// nothing else to do, so a runner that is not stepped delays background work but never
-/// deadlocks. Dropping the runner gives the job back as well.
+/// Between steps the database can take the job back: when the engine abandons it, when the database
+/// is dropped, and when [`wait`](crate::LevelDb::wait) has nothing else to do. A runner that is not
+/// stepped delays background work but never deadlocks. Dropping the runner also gives the job back.
 pub struct JobRunner {
     id: WorkId,
     kind: JobKind,

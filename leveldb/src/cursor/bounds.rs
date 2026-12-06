@@ -5,17 +5,17 @@ use std::cmp::Ordering;
 use std::ops::{Bound, RangeBounds};
 
 /// The keys an iterator yields: those between `lower` and `upper`, each inclusive, exclusive or
-/// open, that also start with `prefix` if there is one. The engine compares the bounds with the
-/// database's comparator.
+/// open, and starting with `prefix` if there is one. Bounds are compared with the database's
+/// comparator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bounds {
     /// Where the keys start.
     pub lower: Bound<Vec<u8>>,
     /// Where the keys end.
     pub upper: Bound<Vec<u8>>,
-    /// A prefix every key has. It needs a comparator that keeps the keys of a prefix together
-    /// and says where they end, as the default bytewise order does; with any other an iterator
-    /// with a prefix fails with `InvalidArgument`.
+    /// A prefix every key must have. The comparator must keep the keys of a prefix together and
+    /// say where they end, as the bytewise order does. Otherwise the iterator fails with
+    /// `InvalidArgument`.
     pub prefix: Option<Vec<u8>>,
 }
 
@@ -44,8 +44,8 @@ fn key_of(bound: &Bound<Vec<u8>>) -> Option<&[u8]> {
     }
 }
 
-/// The tighter of two bounds on the same side of a range. `wanted` is how a compares to b when a is
-/// the tighter one.
+/// The tighter of two bounds on the same side of a range. `wanted` is how `a` compares to `b`
+/// when `a` is the tighter one.
 fn tighter(
     cmp: &Comparator,
     a: Bound<Vec<u8>>,

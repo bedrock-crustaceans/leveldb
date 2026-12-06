@@ -5,8 +5,8 @@ use leveldb::{Error, ErrorKind, Maintenance, MaintenanceInput, MaintenanceOutput
 use std::path::Path;
 
 /// Drives a [`Repair`](leveldb::Repair) or [`Destroy`](leveldb::Destroy) machine to the end on the
-/// calling thread, carrying out its file requests on `files`. A panic in `files` fails the
-/// request with [`ErrorKind::Internal`] instead of unwinding into the caller.
+/// calling thread, running its file requests on `files`. A panic in `files` fails the request
+/// with [`ErrorKind::Internal`].
 ///
 /// # Errors
 ///

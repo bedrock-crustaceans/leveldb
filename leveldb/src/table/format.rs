@@ -13,7 +13,7 @@ pub const TABLE_BLOCK_COMPRESS_LEN: usize = 1;
 /// The length of the masked CRC in a block trailer.
 pub const TABLE_BLOCK_CKSUM_LEN: usize = 4;
 
-/// Footer is a helper for encoding/decoding a table footer.
+/// A table footer.
 #[derive(Debug, Clone, Copy)]
 pub struct Footer {
     pub meta_index: BlockHandle,
@@ -28,9 +28,8 @@ impl Footer {
         }
     }
 
-    /// Decodes a footer from `from`. Returns None if the buffer is too short or the magic number
-    /// doesn't match (i.e. the input is not a valid sstable / is corrupt). Callers translate the
-    /// None into a `ErrorKind::Corruption` error.
+    /// Decodes a footer from `from`. Returns `None` if the buffer is too short or the magic number
+    /// does not match.
     pub fn decode(from: &[u8]) -> Option<Footer> {
         if from.len() < FULL_FOOTER_LENGTH
             || from.get(FOOTER_LENGTH..) != Some(MAGIC_FOOTER_ENCODED.as_slice())

@@ -39,24 +39,21 @@ pub enum MaintenanceInput {
 #[derive(Debug)]
 pub enum MaintenanceOutput {
     /// Asks the caller to carry out a file operation and report it with
-    /// [`MaintenanceInput::Completed`]. Like the engine, the machine only emits a request that
-    /// may run at the same time as all it emitted earlier and has not seen completed, so the
-    /// requests may be carried out in any order.
+    /// [`MaintenanceInput::Completed`]. Outstanding requests may be carried out in any order.
     Io(IoId, IoRequest),
-    /// One bounded unit of CPU work was done and more remains. The caller polls again whenever
-    /// it has time, and may yield to other work in between.
+    /// A bounded unit of CPU work was done and more remains. Poll again, yielding to other work
+    /// first if needed.
     Working,
-    /// The machine is done with this result. Nothing follows.
+    /// The machine is done. Nothing follows.
     Finished(Result<()>),
 }
 
-/// A maintenance state machine, [`Repair`] or [`Destroy`], so a host drives both with one loop.
+/// A maintenance state machine, [`Repair`] or [`Destroy`], so one loop can drive both.
 pub trait Maintenance {
     /// Takes the next message, or `None` if the machine waits for a completion.
     fn poll(&mut self) -> Option<MaintenanceOutput>;
 
-    /// Reports a result. A result for a request that is not outstanding is ignored and logged
-    /// as a warning.
+    /// Reports a result. A result for a request that is not outstanding is ignored.
     fn handle(&mut self, input: MaintenanceInput);
 }
 
@@ -90,7 +87,7 @@ impl Emitter {
     }
 }
 
-/// Holds back requests so that only one is outstanding at a time.
+/// Keeps one request outstanding at a time.
 struct SerialIo {
     emit: Emitter,
     gate: IoGate<()>,
@@ -140,12 +137,11 @@ enum DestroyStage {
     Done,
 }
 
-/// Deletes every file of a database, leaving other files alone, as a state machine.
+/// Deletes every file of a database and leaves other files alone.
 ///
-/// Take the first request with [`poll`](Maintenance::poll), report each result with
-/// [`handle`](Maintenance::handle), and stop at [`MaintenanceOutput::Finished`], which carries the
-/// lock error if the database is open and otherwise the first error of deleting a file. The
-/// machine performs no I/O itself.
+/// Take messages with [`poll`](Maintenance::poll), report results with
+/// [`handle`](Maintenance::handle), and stop at [`MaintenanceOutput::Finished`]. Its result is
+/// the lock error if the database is open, otherwise the first error from deleting a file.
 pub struct Destroy {
     io: SerialIo,
     stage: DestroyStage,
@@ -164,7 +160,7 @@ impl Default for Destroy {
 }
 
 impl Destroy {
-    /// Starts destroying the database; the first request is ready to be polled.
+    /// Starts destroying the database.
     #[must_use]
     pub fn new() -> Destroy {
         let mut io = SerialIo::new();
@@ -293,7 +289,7 @@ impl Numbers {
     }
 }
 
-/// A table whose entries were all read: its manifest entry and its highest sequence number.
+/// A fully read table: its manifest entry and highest sequence number.
 struct Scanned {
     meta: NewFile,
     max_sequence: SequenceNumber,
@@ -589,7 +585,7 @@ enum RepairStage {
     Done,
 }
 
-/// The files a repair still has to convert, scan or archive, and the tables it has recovered.
+/// The files a repair still has to process, and the tables recovered so far.
 #[derive(Default)]
 struct Plan {
     logs: VecDeque<FileNum>,
@@ -599,26 +595,22 @@ struct Plan {
     scanned: Vec<Scanned>,
 }
 
-/// Repairs a database, recovering as much data as possible, as a state machine.
+/// Repairs a database, recovering as much data as possible.
 ///
-/// Every log is converted into a table. Every table is scanned, always verifying checksums, for
-/// its key range and rebuilt under a new number from its readable entries if some blocks are
-/// damaged. A new MANIFEST with a fresh number then lists all recovered tables at level 0 and is
-/// installed as CURRENT. Only afterwards are the logs, damaged tables and old MANIFESTs archived,
-/// so a crash before CURRENT leaves the old database intact. Archived files are moved aside,
-/// never deleted. Afterwards the database opens normally; data in irrecoverably damaged files is
-/// lost.
+/// Every log is converted into a table. Every table is scanned with checksums verified, and
+/// rebuilt from its readable entries if some blocks are damaged. A new MANIFEST then lists all
+/// recovered tables at level 0 and is installed as CURRENT. Only after that are the logs, damaged
+/// tables and old MANIFESTs moved aside, never deleted. A crash before CURRENT is installed
+/// leaves the old database intact. Data in irrecoverably damaged files is lost.
 ///
-/// Drive it like the engine: take messages with [`poll`](Maintenance::poll), report each completed
-/// request with [`handle`](Maintenance::handle), and stop at [`MaintenanceOutput::Finished`]. Scanning
-/// logs and tables and rebuilding damaged tables run in bounded units of 64 entries, one per
-/// `poll` that answers [`MaintenanceOutput::Working`], so a cooperative host can interleave other
-/// work. The machine reads no clock and performs no I/O itself.
+/// Take messages with [`poll`](Maintenance::poll), report results with
+/// [`handle`](Maintenance::handle), and stop at [`MaintenanceOutput::Finished`]. CPU work runs in
+/// units of 64 entries, one per `poll` that answers [`MaintenanceOutput::Working`].
 ///
-/// The final result fails with `Io` if the storage holds no files, with `Corruption` if a file
-/// is numbered `u64::MAX`, and with the error of listing, reading or archiving the files or of
-/// writing and installing the new MANIFEST. Logs and tables that fail with `Corruption` are
-/// skipped or archived rather than failing the repair; any other error aborts it.
+/// The result fails with `Io` if the storage holds no files, `Corruption` if a file is numbered
+/// `u64::MAX`, or the error of listing, reading or archiving files or of installing the new
+/// MANIFEST. Logs and tables that fail with `Corruption` are skipped or archived. Any other
+/// error aborts the repair.
 pub struct Repair {
     opt: Options,
     scan_opt: Options,
@@ -638,8 +630,7 @@ impl std::fmt::Debug for Repair {
 }
 
 impl Repair {
-    /// Starts repairing the database described by `options`; the first request is ready to be
-    /// polled.
+    /// Starts repairing the database described by `options`.
     ///
     /// # Errors
     ///

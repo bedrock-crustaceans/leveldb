@@ -5,7 +5,7 @@ use crate::util::iterator::LdbIterator;
 
 use std::cmp::Ordering;
 
-/// `TestLdbIter` is an `LdbIterator` over a vector, to be used for testing purposes.
+/// An `LdbIterator` over a vector.
 pub struct TestLdbIter<'a> {
     v: Vec<(&'a [u8], &'a [u8])>,
     pos: TestPos,
@@ -78,7 +78,7 @@ impl PollIterator for TestLdbIter<'_> {
     }
 }
 
-/// `LdbIteratorIter` implements `std::iter::Iterator` for an `LdbIterator`.
+/// Adapts an `LdbIterator` to `std::iter::Iterator`.
 pub struct LdbIteratorIter<'a, It: 'a> {
     inner: &'a mut It,
 }
@@ -96,8 +96,7 @@ impl<It: LdbIterator> Iterator for LdbIteratorIter<'_, It> {
     }
 }
 
-/// This shared test takes an iterator with exactly four elements and tests that it fulfills the
-/// generic iterator properties. Every iterator defined in this code base should pass this test.
+/// Checks that an iterator with exactly four elements fulfills the generic iterator properties.
 pub fn test_iterator_properties<It: LdbIterator>(mut it: It) {
     assert!(!it.valid());
     assert!(it.advance());
@@ -165,14 +164,9 @@ pub fn test_iterator_properties<It: LdbIterator>(mut it: It) {
     assert!(!it.valid());
 }
 
-/// Checks an `LdbIterator` implementation against a sorted `BTreeMap` model via a forward scan, a
-/// backward scan, and 200 randomized Next/SeekToFirst/Seek/Prev/SeekToLast-equivalent operations,
-/// asserting the iterator's position always matches the model's. `make_iter` must return a fresh
-/// iterator over the same underlying data on each call. This is the shared model-checking core
-/// used for both `Block` and `Table` iterator tests.
-///
-/// Only existing keys are seeked (not the gaps between them), which still exercises the
-/// Seek/lower_bound-equivalence at every present key.
+/// Checks an `LdbIterator` against a sorted `BTreeMap` model with a forward scan, a backward
+/// scan and 200 randomized operations. `make_iter` must return a fresh iterator over the same
+/// data on each call. Only existing keys are seeked.
 pub fn test_iterator_matches_model<It: LdbIterator>(
     model: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     mut make_iter: impl FnMut() -> It,

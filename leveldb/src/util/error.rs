@@ -4,37 +4,34 @@ use std::io;
 use std::result;
 use std::sync::Arc;
 
-/// `ErrorKind` describes the failure modes of database operations.
-///
-/// It displays as its variant name, e.g. `NotFound`.
+/// The kind of a database [`Error`]. It displays as its variant name, such as `NotFound`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ErrorKind {
-    /// The thing to create already exists.
+    /// The item to create already exists.
     AlreadyExists,
-    /// Stored data is malformed, for instance a checksum does not match.
+    /// Stored data is malformed, such as a checksum mismatch.
     Corruption,
-    /// A file operation failed for a reason that has no more specific kind.
+    /// A file operation failed for a reason with no more specific kind.
     Io,
-    /// The caller passed something that is not valid for the operation.
+    /// An argument is not valid for the operation.
     InvalidArgument,
-    /// The database lock could not be taken because another process holds it.
+    /// Another process holds the database lock.
     Locked,
     /// The file or database does not exist.
     NotFound,
-    /// The operation is not available, such as a compressor id that is not registered.
+    /// The operation is not available, such as an unregistered compressor id.
     NotSupported,
     /// The operating system denied access.
     PermissionDenied,
-    /// The database is closed, or is closing, and no longer accepts requests.
+    /// The database is closed or closing and accepts no requests.
     Closed,
-    /// A write was refused because too many writes are already waiting to be applied; see
+    /// A write was refused because too many writes are queued. See
     /// [`Options::max_queued_write_bytes`](crate::Options::max_queued_write_bytes). Retry later.
     Busy,
-    /// The operation was cancelled by [`Request::Cancel`](crate::engine::Request::Cancel).
+    /// The operation was cancelled with [`Request::Cancel`](crate::engine::Request::Cancel).
     Cancelled,
-    /// A failure of the machinery around the database rather than of the data, such as a job that
-    /// panicked.
+    /// A failure outside the data itself, such as a job that panicked.
     Internal,
 }
 
@@ -44,13 +41,10 @@ impl Display for ErrorKind {
     }
 }
 
-/// Error is the error type of this crate: an [`ErrorKind`], a human-readable message and an
-/// optional underlying cause.
+/// The error type of this crate: an [`ErrorKind`], a message and an optional cause.
 ///
-/// The message does not repeat the kind; `Display` renders `"{kind}: {message}"`, or just the
-/// kind if the message is empty. Errors are cloneable because the engine reports a latched
-/// failure to every request it fails. Equality compares the kind and the message, not the
-/// source.
+/// `Display` renders `"{kind}: {message}"`, or just the kind if the message is empty. Equality
+/// compares the kind and message, not the source.
 #[derive(Clone, Debug)]
 pub struct Error {
     kind: ErrorKind,
@@ -83,7 +77,7 @@ impl error::Error for Error {
 }
 
 impl Error {
-    /// Returns an error with the given kind and message.
+    /// Creates an error with the given kind and message.
     #[must_use]
     pub fn new(kind: ErrorKind, msg: &str) -> Error {
         Error {
@@ -93,7 +87,7 @@ impl Error {
         }
     }
 
-    /// Returns an error with the given kind and message that was caused by `source`.
+    /// Returns an error with the given kind and message, caused by `source`.
     #[must_use]
     pub fn with_source<E>(kind: ErrorKind, msg: &str, source: E) -> Error
     where
@@ -118,7 +112,7 @@ impl Error {
         &self.message
     }
 
-    /// Prepends `msg` to the message, keeping the kind and the source.
+    /// Prepends `msg` to the message. The kind and source are kept.
     #[must_use]
     pub fn annotate<S: AsRef<str>>(self, msg: S) -> Error {
         let message = if self.message.is_empty() {
@@ -130,10 +124,8 @@ impl Error {
     }
 }
 
-/// LevelDB's result type.
-///
-/// The error type defaults to [`Error`] but can be overridden, so a glob import of this crate
-/// does not break uses of the prelude's two-parameter `Result`:
+/// The result type of this crate. The error type defaults to [`Error`] but can be overridden, so
+/// a glob import of this crate keeps two-parameter `Result` working:
 ///
 /// ```
 /// use leveldb::*;
@@ -149,7 +141,7 @@ impl Error {
 /// ```
 pub type Result<T, E = Error> = result::Result<T, E>;
 
-/// err returns a new Error wrapped in a Result.
+/// Returns `Err` with a new [`Error`] of the given kind and message.
 pub fn err<T>(kind: ErrorKind, msg: &str) -> Result<T> {
     Err(Error::new(kind, msg))
 }

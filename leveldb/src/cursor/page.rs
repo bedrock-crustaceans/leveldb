@@ -1,9 +1,8 @@
 use crate::util::coding::slice_within;
 use bytes::{Bytes, BytesMut};
 
-/// A key and a value, each a slice of the buffer it came from. Keeping one keeps that whole
-/// buffer alive: for an entry of a [`Page`], the page's bytes, at most the `max_bytes` it was
-/// asked for plus one entry.
+/// A key and a value, each a slice of the buffer it came from. Keeping one keeps the whole
+/// buffer alive.
 pub type Entry = (Bytes, Bytes);
 
 pub(crate) fn copy_entry(key: &[u8], value: &[u8]) -> Entry {
@@ -15,15 +14,13 @@ pub(crate) fn copy_entry(key: &[u8], value: &[u8]) -> Entry {
 }
 
 /// The entries one [`IterStep::Next`](crate::engine::IterStep::Next) or
-/// [`IterStep::Prev`](crate::engine::IterStep::Prev) moved over, kept in one shared byte buffer
-/// with the offsets of each key and value, so a page costs a fixed number of allocations
-/// however many entries it holds. The entries it hands out as [`Entry`] are slices of that
-/// buffer and copy nothing.
+/// [`IterStep::Prev`](crate::engine::IterStep::Prev) moved over, kept in one shared byte buffer.
+/// An [`Entry`] taken from a page is a slice of that buffer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Page {
     bytes: Bytes,
     ends: Ends,
-    /// Whether the iterator ran out of entries, so there are no more in that direction.
+    /// Whether the iterator ran out of entries in that direction.
     pub exhausted: bool,
 }
 
@@ -157,8 +154,8 @@ impl Page {
         ))
     }
 
-    /// Entry `index` as slices of the page's buffer, if there is one. Copies nothing, and keeps
-    /// the whole buffer alive while the entry is held.
+    /// Entry `index` as slices of the page's buffer, if there is one. Keeping it keeps the whole
+    /// buffer alive.
     #[must_use]
     pub fn get_entry(&self, index: usize) -> Option<Entry> {
         let (start, key_end, value_end) = self.bounds(index)?;
@@ -179,7 +176,7 @@ impl Page {
         (0..self.len()).map(|index| self.entry(index))
     }
 
-    /// The entries, in order, as slices of the page's buffer. Copies nothing.
+    /// The entries, in order, as slices of the page's buffer.
     pub fn into_entries(self) -> impl ExactSizeIterator<Item = Entry> {
         (0..self.len()).map(move |index| {
             let entry = self.get_entry(index);

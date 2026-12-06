@@ -476,8 +476,9 @@ pub(super) enum Waiting {
 }
 
 /// The database as a state machine. [`handle`](Engine::handle) takes an [`Input`] and
-/// [`poll`](Engine::poll) yields the resulting [`Output`]s; the engine never blocks and does no
-/// I/O itself. See the [module documentation](crate::engine) for how to drive it.
+/// [`poll`](Engine::poll) yields the resulting [`Output`]s.
+///
+/// See the [module documentation](crate::engine) for how to drive it.
 pub struct Engine {
     pub(super) opt: Options,
     pub(super) state: State,
@@ -568,14 +569,15 @@ impl std::fmt::Debug for Engine {
 }
 
 impl Engine {
-    /// Starts opening the database described by `opt`, which is checked and clipped first like
-    /// [`Options::default`] values are meant to be. The first outputs ask for the I/O of
-    /// recovery; [`Output::Ready`] reports how it ended. Requests submitted before then wait.
+    /// Starts opening the database described by `opt`.
+    ///
+    /// The first outputs ask for the I/O of recovery. [`Output::Ready`] reports how the open ended.
+    /// Requests submitted before then wait.
     ///
     /// # Errors
     ///
-    /// Fails with `InvalidArgument` if `opt` cannot work, for instance because its compressor is
-    /// not registered in its compressor list.
+    /// Fails with `InvalidArgument` if `opt` is invalid, for example if its compressor is not in
+    /// its compressor list.
     pub fn open(opt: Options, now: Time) -> Result<Engine> {
         let opt = opt.sanitized()?;
         let span = crate::options::database_span(&opt);
@@ -710,11 +712,9 @@ impl Engine {
         self.ox.respond(op, response);
     }
 
-    /// The instant at which the engine wants to be sent [`Input::Tick`], if it does. A host
-    /// sleeps until it after every poll and keeps no timer of its own: the engine sets it to slow
-    /// writers while level 0 is crowded and to retry a database lock that is still held, and
-    /// clears it when it no longer matters, on close and on failure included. An early or stale
-    /// tick is ignored, so a host may tick whenever it wakes.
+    /// When the engine wants to be sent [`Input::Tick`], if at all.
+    ///
+    /// A host sleeps until this instant after every poll. Early or stale ticks are ignored.
     #[must_use]
     pub fn deadline(&self) -> Option<Time> {
         match &self.state {
@@ -799,8 +799,8 @@ impl Engine {
         }
     }
 
-    /// Whether the database is open: true from a successful open until a close or a failure of the
-    /// open has ended it. A close that is still under way counts as open, but it refuses requests.
+    /// Whether the database is open, from a successful open until a close or failure ends it.
+    /// A close still under way counts as open but refuses requests.
     #[must_use]
     pub fn is_ready(&self) -> bool {
         matches!(self.state, State::Ready(_))
@@ -812,8 +812,8 @@ impl Engine {
         matches!(self.state, State::Opening(_))
     }
 
-    /// The error that failed the running database, if one did. Every later write and background
-    /// task fails with it until the database is reopened; reads still work.
+    /// The error that failed the running database, if any. Later writes and background tasks fail
+    /// with it. Reads still work.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn failure(&self) -> Option<&Error> {
@@ -832,14 +832,14 @@ impl Engine {
         }
     }
 
-    /// Whether a [`Request::Close`] finished, so the database lock is released.
+    /// Whether a [`Request::Close`] finished and the database lock is released.
     #[must_use]
     pub fn is_closed(&self) -> bool {
         matches!(self.state, State::Closed)
     }
 
-    /// Whether the engine still holds or is taking the database lock and no [`Request::Close`]
-    /// was submitted, so a host going away must submit one.
+    /// Whether the engine holds or is taking the database lock and no [`Request::Close`] was
+    /// submitted. A host shutting down must submit one.
     #[must_use]
     pub fn needs_close(&self) -> bool {
         !self.close_requested && matches!(self.state, State::Opening(_) | State::Ready(_))

@@ -1,13 +1,12 @@
-//! Drives a `LevelDb` from a cooperative, single-threaded scheduler instead of the plugin.
+//! Drives a `LevelDb` from a cooperative, single-threaded scheduler.
 //!
-//! The database owns no thread: file operations, flushes and compactions all run inline on the
-//! thread that calls the two driver calls below. Each call takes a time budget and returns a
-//! `Drive` that the scheduler turns into a wake decision for its task.
+//! The database owns no thread. File operations, flushes and compactions run inline on the thread
+//! that calls the two driver calls below. Each call takes a time budget and returns a `Drive` that
+//! the scheduler turns into a wake decision.
 //!
-//! The budgets are soft: the clock is read between items, and one item, such as an fsync or a
-//! table write, can take milliseconds on its own. The example prints how often each task overran
-//! twice its budget. Move the database into a thread or task of your own, or lend its jobs with
-//! `LevelDb::lend_job`, when the frame thread must never wait on the disk.
+//! Budgets are soft. One item, such as an fsync or a table write, can take milliseconds. The
+//! example prints how often each task overran twice its budget. If the frame thread must never
+//! wait on the disk, move the database to its own thread or use `LevelDb::lend_job`.
 
 use bevy_leveldb::{Drive, LevelDb, Options, Ticket};
 use std::time::{Duration, Instant};

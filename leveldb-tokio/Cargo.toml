@@ -2,7 +2,7 @@
 name = "leveldb-tokio"
 description = "An async LevelDB database on tokio, built on the sans-io leveldb engine"
 readme = "README.md"
-keywords = ["LevelDB", "key-value", "database", "minecraft", "bedrock"]
+keywords = ["LevelDB", "key-value", "database", "async", "tokio"]
 publish = true
 version.workspace = true
 authors.workspace = true

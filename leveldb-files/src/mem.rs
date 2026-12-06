@@ -145,8 +145,7 @@ impl Drop for MemHandle {
     }
 }
 
-/// Bounds on what [`MemFiles::from_zip_with`] inflates, so a small archive cannot claim
-/// unbounded memory. Sizes count the bytes actually inflated, not the sizes the archive declares.
+/// Limits on how much [`MemFiles::from_zip_with`] inflates, counted in bytes actually inflated.
 #[cfg(feature = "zip")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ZipLimits {
@@ -173,17 +172,12 @@ impl Default for ZipLimits {
     }
 }
 
-/// Files that live in memory only. Clones share the same files, so a test can keep one to look at
+/// Files that live in memory only. Clones share the same files, so a test can keep one to inspect
 /// or change what the database wrote.
 ///
-/// It holds no locks: the set of files is replaced atomically and a file is an append-only list
-/// of chunks.
-///
-/// It also models what survives a power loss, see [`crash`](MemFiles::crash): a file is durable up
-/// to the length it had at its last [`sync`](Files::sync).
-///
-/// The names that exist are durable the moment they change, so [`sync_dir`](Files::sync_dir) does
-/// nothing.
+/// It models power loss, see [`crash`](MemFiles::crash): a file is durable up to its length at the
+/// last [`sync`](Files::sync). File names are durable as soon as they change, so
+/// [`sync_dir`](Files::sync_dir) does nothing.
 #[derive(Clone, Default)]
 pub struct MemFiles {
     shared: Arc<Shared>,
@@ -249,8 +243,8 @@ impl MemFiles {
         Ok(MemFiles::from_files(files))
     }
 
-    /// Reads the database in directory `dir` into memory, ignoring files that are not part of a
-    /// database and subdirectories. Whether the result is a usable database is left to open.
+    /// Reads the database in directory `dir` into memory, ignoring other files and
+    /// subdirectories.
     ///
     /// # Errors
     ///
@@ -266,17 +260,15 @@ impl MemFiles {
         MemFiles::from_named(entries)
     }
 
-    /// Writes the files into directory `dir`, creating it if needed, so that a crash leaves
-    /// either no database or a complete one: each file is written under a temporary name, synced
-    /// and renamed, `CURRENT` last, and the directory is synced at the end.
+    /// Writes the files into directory `dir`, creating it if needed. A crash leaves either no
+    /// database or a complete one.
     ///
-    /// Files in `dir` that are not database files are left alone, and a leftover `*.saving`
-    /// file from an earlier crashed save is overwritten.
+    /// Files in `dir` that are not database files are left alone.
     ///
     /// # Errors
     ///
-    /// Fails with `InvalidArgument` if `dir` already holds database files, so that two databases
-    /// are never mixed, and with an IO error if writing fails.
+    /// Fails with `InvalidArgument` if `dir` already holds database files, and with an I/O error
+    /// if writing fails.
     pub fn save(&self, dir: impl AsRef<Path>) -> Result<()> {
         let dir = dir.as_ref();
         std::fs::create_dir_all(dir)?;
@@ -451,8 +443,7 @@ impl MemFiles {
         self.shared.open.load(Ordering::Acquire)
     }
 
-    /// Releases the lock, as a process that died while holding it would. The handle of the dead
-    /// holder does nothing when dropped later, so it cannot release a lock taken since.
+    /// Releases the lock, as a process that died while holding it would.
     pub fn unlock(&self) {
         self.shared.holder.store(0, Ordering::Release);
     }

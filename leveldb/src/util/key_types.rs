@@ -283,9 +283,8 @@ impl fmt::Debug for UserKeyBuf {
     }
 }
 
-/// A `LookupKey` is the first part of a memtable key, consisting of `[keylen: varint32, key: *u8,
-/// tag: u64]`.
-/// `keylen` is the length of key plus 8 (for the tag; this for LevelDB compatibility)
+/// The first part of a memtable key: `[keylen: varint32, key: *u8, tag: u64]`. `keylen` is the
+/// length of the key plus 8 for the tag.
 #[derive(Clone, Debug)]
 pub struct LookupKey {
     key: Vec<u8>,
@@ -315,7 +314,7 @@ impl LookupKey {
         }
     }
 
-    /// Returns only the user key portion.
+    /// The user key.
     pub fn user_key(&self) -> UserKey<'_> {
         UserKey::from_bytes(
             self.key
@@ -324,14 +323,13 @@ impl LookupKey {
         )
     }
 
-    /// Returns key and tag.
+    /// The user key and tag.
     pub fn internal_key(&self) -> InternalKey<'_> {
         InternalKey::from_bytes(self.key.get(self.key_offset..).unwrap_or_default())
     }
 }
 
-/// `cmp_internal_key` efficiently compares keys in `InternalKey` format by only parsing the parts
-/// that are actually needed for a comparison.
+/// Compares two internal keys, parsing only the parts a comparison needs.
 pub fn cmp_internal_key<C: Cmp + ?Sized>(
     ucmp: &C,
     a: InternalKey<'_>,
@@ -348,7 +346,7 @@ pub fn cmp_internal_key<C: Cmp + ?Sized>(
 }
 
 /// Formats an internal key as `'<user key>' @ <seq> : <type>`, or `(bad)<key>` if it does not
-/// parse (LevelDB's `InternalKey::DebugString`).
+/// parse.
 pub fn debug_internal_key(ikey: InternalKey<'_>) -> String {
     if let Some((ukey, tag)) = ikey.split()
         && let Some(typ) = tag.value_type()

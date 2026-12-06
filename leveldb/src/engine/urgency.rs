@@ -1,9 +1,9 @@
 use crate::engine::core::{Core, Engine, State};
 use crate::versions::level::Level;
 
-/// Why the database needs its background work to progress soon, from [`Engine::needs_progress`].
-/// Variants are listed from the most to the least severe, and the engine reports the first that
-/// holds.
+/// Why the database needs background work soon, from [`Engine::needs_progress`].
+///
+/// Variants run from most to least severe. The engine reports the first that holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Urgency {
@@ -44,8 +44,8 @@ impl Core {
 }
 
 impl Engine {
-    /// Why the engine wants background work to run soon, or `None` if nothing is pressing. Call
-    /// it after driving the engine to decide how much time to give the next slice.
+    /// Why the engine wants background work to run soon, or `None` if nothing is pressing. Call it
+    /// after driving the engine to decide how much time to give the next slice.
     #[must_use]
     pub fn needs_progress(&self) -> Option<Urgency> {
         match &self.state {
@@ -55,8 +55,8 @@ impl Engine {
     }
 
     /// Whether a [`Request::Write`](crate::engine::Request::Write) submitted now would be accepted
-    /// rather than fail with [`ErrorKind::Busy`](crate::ErrorKind::Busy). It is `true` while the
-    /// engine is still opening, and `false` once it has failed or closed.
+    /// instead of failing with [`ErrorKind::Busy`](crate::ErrorKind::Busy). `true` while opening,
+    /// `false` once failed or closed.
     #[must_use]
     pub fn can_write(&self) -> bool {
         match &self.state {

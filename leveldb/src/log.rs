@@ -35,15 +35,15 @@ impl TryFrom<u8> for RecordType {
     }
 }
 
-/// A stretch of the log that the decoder skipped because it did not hold a valid record.
+/// A stretch of the log that the decoder skipped because it held no valid record.
 #[derive(Debug)]
 pub struct Dropped {
     pub bytes: usize,
     pub reason: Error,
 }
 
-/// Frames records into 32 KiB blocks of a write-ahead log or MANIFEST, buffering the bytes until
-/// they are taken.
+/// Frames records into 32 KiB blocks for a write-ahead log or MANIFEST and buffers the bytes
+/// until they are taken.
 pub struct LogWriter {
     dst: Vec<u8>,
     current_block_offset: usize,
@@ -68,15 +68,14 @@ impl LogWriter {
         }
     }
 
-    /// A writer that appends at `off` in an existing log file, which must have the default block
-    /// size.
+    /// A writer that appends at `off` in an existing log file with the default block size.
     pub fn new_with_off(off: usize) -> LogWriter {
         let mut w = LogWriter::new();
         w.current_block_offset = off % BLOCK_SIZE;
         w
     }
 
-    /// Appends `record`, split into fragments where it crosses a block boundary.
+    /// Appends `record`, fragmenting it across block boundaries.
     pub fn add_record(&mut self, mut record: &[u8]) {
         let mut first_frag = true;
         loop {

@@ -21,14 +21,10 @@ use std::sync::Arc;
 use bytes::Bytes;
 use integer_encoding::FixedIntWriter;
 
-/// A table consists of DATA BLOCKs, META BLOCKs, a METAINDEX BLOCK, an INDEX BLOCK and a FOOTER.
+/// Builds a table: data blocks, meta blocks, a metaindex block, an index block and a footer.
 ///
-/// DATA BLOCKs, META BLOCKs, INDEX BLOCK and METAINDEX BLOCK are built using the code in
-/// the `block` module.
-///
-/// The FOOTER consists of a `BlockHandle` that points to the metaindex block, another pointing to
-/// the index block, padding to fill up to 40 B and at the end the 8B magic number
-/// 0xdb4775248b80fb57.
+/// The footer holds a block handle for the metaindex block, one for the index block, padding up
+/// to 40 bytes, and the 8-byte magic number `0xdb4775248b80fb57`.
 pub struct TableBuilder<Dst: Write> {
     opt: Options,
     file: BlockWriter<Dst>,
@@ -101,16 +97,15 @@ impl<Dst: Write> BlockWriter<Dst> {
 }
 
 /// A data block as an existing table stores it: `stored` is its payload and trailer, and
-/// `contents` what the payload decodes to.
+/// `contents` is what the payload decodes to.
 pub(crate) struct StoredBlock {
     pub(crate) contents: BlockContents,
     pub(crate) stored: Bytes,
 }
 
 impl<Dst: Write> TableBuilder<Dst> {
-    /// Create a new table builder.
-    /// The comparator in opt will be wrapped in a `InternalKeyCmp`, and the filter policy
-    /// in an `InternalFilterPolicy`.
+    /// Creates a table builder for internal keys. The comparator and filter policy of `opt` are
+    /// wrapped for internal keys.
     pub fn new(mut opt: Options, dst: Dst) -> TableBuilder<Dst> {
         opt.cmp = Comparator::internal(opt.cmp.clone());
         opt.filter_policy = opt
@@ -119,7 +114,7 @@ impl<Dst: Write> TableBuilder<Dst> {
         TableBuilder::new_raw(opt, dst)
     }
 
-    /// Like `new()`, but doesn't wrap the comparator in an `InternalKeyCmp` (for testing)
+    /// Like `new`, without wrapping the comparator for internal keys.
     pub fn new_raw(opt: Options, dst: Dst) -> TableBuilder<Dst> {
         let index_opt = Options {
             block_restart_interval: 1,
@@ -163,7 +158,7 @@ impl<Dst: Write> TableBuilder<Dst> {
             + FULL_FOOTER_LENGTH
     }
 
-    /// Add a key to the table. The key has to sort strictly after the last one added.
+    /// Adds an entry. The key must sort strictly after the last one added.
     pub fn add(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
         if let Some(ref e) = self.failed {
             return Err(e.clone());
@@ -236,8 +231,7 @@ impl<Dst: Write> TableBuilder<Dst> {
     }
 
     /// Ends the data block being built. If it holds exactly the entries of `block`, the block's
-    /// stored bytes are written as they are instead of compressing it again. Its index entry
-    /// waits for the next key, or for the end of the table.
+    /// stored bytes are written as they are instead of being compressed again.
     pub(crate) fn cut_reusing(&mut self, block: &StoredBlock) -> Result<()> {
         if let Some(ref e) = self.failed {
             return Err(e.clone());
@@ -440,8 +434,8 @@ impl<Dst: Write> TableBuilder<Dst> {
     }
 }
 
-/// The compressed data blocks of one stretch of a table, built apart from the rest so that
-/// stretches can be built at the same time, and joined with [`TableBuilder::append_run`].
+/// The compressed data blocks of one stretch of a table, built separately and joined with
+/// [`TableBuilder::append_run`].
 pub(crate) struct Run {
     bytes: Vec<u8>,
     blocks: Vec<RunBlock>,
@@ -476,8 +470,8 @@ struct RunBlock {
     keys_end: usize,
 }
 
-/// Builds a [`Run`]: data blocks only, compressed as the table builder would, keeping the keys a
-/// filter needs and the index separators between its own blocks.
+/// Builds a [`Run`]: data blocks only, with the keys a filter needs and the index separators
+/// between its blocks.
 pub(crate) struct BlockRun {
     opt: Options,
     file: BlockWriter<Vec<u8>>,

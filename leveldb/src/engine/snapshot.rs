@@ -7,9 +7,9 @@ use crate::util::types::SequenceNumber;
 
 /// The state of a database at one point in time, answered by `Request::GetSnapshot`.
 ///
-/// It is plain data with an identity of its own. It pins the versions it sees until it is given
-/// back with `Request::ReleaseSnapshot`; copies share that one release, and releasing it again
-/// does nothing. Reading as of a released snapshot fails with `InvalidArgument`.
+/// It pins the versions it sees until released with `Request::ReleaseSnapshot`. Copies share one
+/// release, and releasing again does nothing. Reading as of a released snapshot fails with
+/// `InvalidArgument`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Snapshot {
     id: u64,
@@ -33,8 +33,7 @@ impl std::fmt::Debug for Snapshot {
     }
 }
 
-/// The live snapshots of one database, by id, and how many are live at each sequence number so
-/// the oldest one is found in order, like upstream's ordered list. Owned by one place, no lock.
+/// The live snapshots of one database, by id, with a count per sequence number.
 pub struct SnapshotList {
     live: FxHashMap<u64, SequenceNumber>,
     snapshots: BTreeMap<SequenceNumber, usize>,
@@ -107,10 +106,8 @@ impl SnapshotList {
         self.snapshots.is_empty()
     }
 
-    /// Fails with `InvalidArgument` unless `snapshot` was taken from this list and is not released
-    /// yet.
-    /// This list pins neither a foreign nor a released snapshot, so compaction could drop the
-    /// entries a read as of it would need.
+    /// Fails with `InvalidArgument` unless `snapshot` was taken from this list and is not released.
+    /// Compaction could drop entries a foreign or released snapshot needs.
     pub fn check_live(&self, snapshot: &Snapshot) -> Result<()> {
         if self.owner != snapshot.owner {
             return err(

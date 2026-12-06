@@ -102,7 +102,7 @@ pub struct VersionEdit {
     pub last_seq: Option<SequenceNumber>,
 
     pub compaction_ptrs: Vec<CompactionPointer>,
-    /// Ordered, so that the deleted files are encoded in a deterministic order, as in LevelDB.
+    /// Ordered so that encoding is deterministic.
     pub deleted: BTreeSet<(Level, FileNum)>,
     pub new_files: Vec<(Level, NewFile)>,
 }
@@ -133,9 +133,7 @@ impl VersionEdit {
         self.comparator = Some(name.to_string());
     }
 
-    /// Returns the comparator name recorded in this edit, if any. Used by
-    /// `Recovery::feed` to validate that a reopened DB uses the same comparator it was created
-    /// with.
+    /// The comparator name recorded in this edit, if any.
     pub fn comparator_name(&self) -> Option<&str> {
         self.comparator.as_deref()
     }
@@ -163,7 +161,7 @@ impl VersionEdit {
         });
     }
 
-    /// Encode this `VersionEdit` into a buffer.
+    /// Encodes this edit into a buffer.
     pub fn encode(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(256);
 

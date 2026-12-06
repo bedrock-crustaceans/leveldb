@@ -35,11 +35,9 @@ pub struct GetOp {
 
 impl GetOp {
     /// Starts a search for `key`. Every later call must pass the same `Version`, which the caller
-    /// keeps alive until the search is done, or its files may be deleted as obsolete.
+    /// must keep alive until the search is done.
     ///
-    /// The `GetStats` the search ends with records the first file consulted if at least two files
-    /// were, whether the key was found, deleted or missing. The engine charges that file a seek,
-    /// which is what drives seek compaction.
+    /// If the search consulted at least two files, its `GetStats` records the first one.
     pub fn start(key: LookupKey) -> GetOp {
         GetOp {
             key,

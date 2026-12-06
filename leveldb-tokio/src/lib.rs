@@ -1,20 +1,18 @@
 //! An async LevelDB database on tokio.
 //!
-//! [`Db`] is a cheap, cloneable handle whose methods are natively async. One tokio task owns a
-//! sans-io [`Engine`](leveldb::engine::Engine) and the handles reach it over a channel. The task
-//! waits for commands, for the completion of the file operations the engine asks for, for the
-//! reports of its flush and compaction jobs and for the engine's deadline. The file operations run
-//! through a [`Files`](files::Files) implementation: log and MANIFEST appends, closes and unlocks
-//! inline in the task, everything else on long-lived io threads the database owns. The jobs, which
-//! build and compress tables, run in slices on tokio's blocking pool, so the database task keeps
-//! answering requests while a compaction runs. While earlier writes not yet answered hold more than
-//! [`Options::max_queued_write_bytes`], the task keeps every later request in call order and
-//! hands them to the engine as those are answered, so a write never fails with `Busy` and no
-//! request reaches the engine ahead of one called before it. A write that fills the
-//! memtable waits for the running flush, so await each write before reading what it wrote, as
-//! the async methods do anyway. Requests are submitted when a method is called, not when its
-//! future is first polled. Dropping the last handle closes the database in the background without
-//! flushing; `close().await` or [`Db::shutdown`] flushes and releases the lock before returning.
+//! [`Db`] is a cloneable handle with async methods. One tokio task owns a sans-io
+//! [`Engine`](leveldb::engine::Engine) and the handles talk to it over a channel.
+//!
+//! File operations run through a [`Files`](files::Files) implementation. Log and MANIFEST appends
+//! run inline in the task and everything else on io threads. Flush and compaction jobs run on
+//! tokio's blocking pool, so requests are still answered during a compaction.
+//!
+//! Requests are sent when a method is called, not when its future is polled, and run in call order.
+//! Writes are queued instead of failing with `Busy` when too many bytes are waiting
+//! ([`Options::max_queued_write_bytes`]).
+//!
+//! Dropping the last handle closes the database in the background without flushing.
+//! `close().await` or [`Db::shutdown`] flushes and releases the lock first.
 //!
 //! ```no_run
 //! # async fn run() -> leveldb_tokio::Result<()> {
@@ -28,10 +26,9 @@
 //! # }
 //! ```
 //!
-//! `iter()`, `range(lo..hi)` and `prefix(p)`, with `.rev()`, return [`Entries`], a
-//! [`futures_core::Stream`] that fetches a page of entries at a time (and has an inherent
-//! `next().await`). [`Db::snapshot`] returns a [`Snapshot`] with the same read methods, and
-//! [`Db::cursor`] a [`Cursor`] to seek with.
+//! `iter()`, `range(lo..hi)` and `prefix(p)` return [`Entries`], a [`futures_core::Stream`] that
+//! also has `next().await`. Add `.rev()` to go backwards. [`Db::snapshot`] returns a [`Snapshot`]
+//! with the same read methods, and [`Db::cursor`] returns a [`Cursor`] to seek with.
 //!
 //! ```no_run
 //! # async fn run() -> leveldb_tokio::Result<()> {

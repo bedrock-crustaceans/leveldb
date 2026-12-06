@@ -1,8 +1,8 @@
 //! A tiny HTTP key/value server on leveldb-tokio.
 //!
-//! `GET /kvs/get/<key>` returns the value (404 if absent); `PUT` or `POST /kvs/put/<key>` stores
-//! the request body, whose size must be given by `Content-Length`. Keys are taken verbatim from
-//! the path. Each connection carries one request, and requests are served one at a time.
+//! `GET /kvs/get/<key>` returns the value, or 404 if absent. `PUT` or `POST /kvs/put/<key>` stores
+//! the request body, which needs a `Content-Length`. Keys are taken verbatim from the path. Each
+//! connection carries one request.
 
 use std::io;
 

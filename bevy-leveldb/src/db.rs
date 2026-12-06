@@ -25,26 +25,25 @@ static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 const WAIT_SLICE: Duration = Duration::from_millis(5);
 const OUTSTANDING_HINT: Duration = Duration::from_millis(1);
 
-/// What a [`LevelDb`] lends out instead of doing it inside the drive calls; see
+/// What a [`LevelDb`] lends out instead of doing it inside the drive calls. See
 /// [`LevelDb::set_lending`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Lending {
-    /// Nothing is lent: the drive calls run every file operation and job step themselves.
+    /// Nothing is lent. The drive calls run every file operation and job step themselves.
     #[default]
     Off,
-    /// Flushes and compactions are left for [`LevelDb::lend_job`], even a flush writers wait for.
-    /// File operations and block decodes still run inside the drive calls, so reads never depend
-    /// on the host lending.
+    /// Flushes and compactions are left for [`LevelDb::lend_job`], including a flush that writers
+    /// wait for. File operations and block decodes still run inside the drive calls.
     Jobs,
-    /// [`Jobs`](Lending::Jobs), and the file operations the engine marks pooled, a sync, an open,
-    /// a listing, a disk read or a table write, are held for [`LevelDb::lend_io`]. Block decodes
-    /// still run inside the drive calls. A host that picks this must call
-    /// [`lend_io`](LevelDb::lend_io), or every read stalls.
+    /// [`Jobs`](Lending::Jobs), plus the file operations the engine marks pooled (a sync, open,
+    /// listing, disk read or table write), which are held for [`LevelDb::lend_io`]. Block decodes
+    /// still run inside the drive calls. The host must call [`lend_io`](LevelDb::lend_io), or every
+    /// read stalls.
     JobsAndIo,
-    /// [`JobsAndIo`](Lending::JobsAndIo), and block decodes are lent too, ahead of flushes and
-    /// compactions, so the drive calls step no job at all. For a host whose pool threads answer
-    /// sooner than its next drive would.
+    /// [`JobsAndIo`](Lending::JobsAndIo), plus block decodes, which are lent ahead of flushes and
+    /// compactions. The drive calls then step no job at all. For hosts whose pool threads answer
+    /// sooner than their next drive.
     Everything,
 }
 
@@ -65,40 +64,36 @@ impl Lending {
 /// What [`LevelDb::drive`] found left to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Drive {
-    /// Nothing is ready and no deadline is pending. Drive again after making a request, and, if a
-    /// waker was given to [`set_waker`](LevelDb::set_waker), when it fires for lent work that
-    /// came back.
+    /// Nothing is ready and no deadline is pending. Drive again after making a request, or when the
+    /// waker given to [`set_waker`](LevelDb::set_waker) fires for lent work that came back.
     Idle,
     /// Work is ready: a file operation to run, a job step to take or a request to release. Drive
     /// again as soon as there is time.
     Busy,
-    /// Nothing is ready to run. Drive again at this instant: the engine's deadline, a delay that
-    /// slows writers down or a database lock retry. Without a waker, soon if lent work is out.
+    /// Nothing is ready. Drive again at this instant: the engine's deadline, a writer delay or a
+    /// database lock retry. Without a waker, also soon if lent work is out.
     At(Instant),
 }
 
-/// A database that the caller drives. It owns the sans-io engine, the file executor and every
-/// open handle and never blocks except in [`wait`](LevelDb::wait). It starts no thread.
+/// A database that the caller drives. It owns the sans-io engine, the file executor and every open
+/// handle. It starts no thread and blocks only in [`wait`](LevelDb::wait).
 ///
-/// Make requests with the methods below, each of which returns a [`Ticket`], and call
-/// [`drive`](LevelDb::drive) regularly so file operations run, answers arrive and background
-/// flushes and compactions advance; the [`LevelDbPlugin`](crate::LevelDbPlugin) does it every
-/// frame. Fetch results with [`take`](LevelDb::take). File operations, block decodes, flushes and
-/// compactions run inline on the calling thread, so the thread that drives is the thread that
-/// does the work: drive it from a system, from a scheduler task, or move the database into a
-/// thread or task of your own and drive it there. Flushes and compactions can also be lent out
-/// with [`lend_job`](LevelDb::lend_job) and stepped wherever you like.
+/// Each request method returns a [`Ticket`]. Call [`drive`](LevelDb::drive) regularly so file
+/// operations run, answers arrive and background work advances; the
+/// [`LevelDbPlugin`](crate::LevelDbPlugin) does this every frame. Fetch results with
+/// [`take`](LevelDb::take). The work runs on the thread that drives, so drive from a system, from a
+/// scheduler task, or from a thread or task you moved the database into. Flushes and compactions can
+/// instead be lent with [`lend_job`](LevelDb::lend_job).
 ///
-/// A request observes the writes that were applied when it was made. A write is applied when its
-/// ticket resolves, so take the ticket of a write before reading what it wrote, or set
+/// A request observes the writes applied when it was made. A write is applied when its ticket
+/// resolves, so take a write's ticket before reading what it wrote, or set
 /// [`ReadOptions::wait_for_pending_writes`].
 ///
-/// Requests made before the database has finished opening wait inside the engine and run once it
-/// is ready; if the open failed they all resolve to the open error. See
-/// [`is_ready`](LevelDb::is_ready) and [`open_error`](LevelDb::open_error).
+/// Requests made before the open finishes wait in the engine. If the open fails, they all resolve to
+/// the open error. See [`is_ready`](LevelDb::is_ready) and [`open_error`](LevelDb::open_error).
 ///
-/// Dropping a database closes it without flushing, so the write-ahead log keeps the unflushed
-/// writes recoverable, and returns once the database lock is released. Use
+/// Dropping the database closes it without flushing and returns once the lock is released.
+/// Unflushed writes stay in the log and are recovered on the next open. Use
 /// [`close`](LevelDb::close) to flush first.
 #[derive(Resource)]
 pub struct LevelDb {
@@ -147,14 +142,13 @@ impl Drop for LevelDb {
 }
 
 impl LevelDb {
-    /// Opens the database in the directory `path`, creating it if `options` allow it.
-    ///
-    /// The open is driven like every request: see [`is_ready`](LevelDb::is_ready).
+    /// Opens the database in the directory `path`, creating it if `options` allow. Driven like every
+    /// request; see [`is_ready`](LevelDb::is_ready).
     ///
     /// # Errors
     ///
-    /// Fails if `options` are rejected, for instance for naming an unregistered compressor. Errors
-    /// of the directory itself surface through [`open_error`](LevelDb::open_error).
+    /// Fails if `options` are rejected, for instance by naming an unregistered compressor. Errors
+    /// from the directory itself surface through [`open_error`](LevelDb::open_error).
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<LevelDb> {
         let options = options.default_label(path.as_ref().display().to_string());
         LevelDb::open_with(StdFiles::new(path.as_ref()), options)
@@ -207,14 +201,14 @@ impl LevelDb {
         self.engine.open_error()
     }
 
-    /// Whether a write submitted now would be accepted rather than fail with
-    /// [`ErrorKind::Busy`]; see [`Engine::can_write`].
+    /// Whether a write submitted now would be accepted instead of failing with [`ErrorKind::Busy`].
+    /// See [`Engine::can_write`].
     #[must_use]
     pub fn can_write(&self) -> bool {
         self.engine.can_write()
     }
 
-    /// Why the engine wants its background work to run soon, or `None` if nothing is pressing; see
+    /// Why the engine wants background work to run soon, or `None` if nothing is pressing. See
     /// [`Engine::needs_progress`].
     #[must_use]
     pub fn needs_progress(&self) -> Option<Urgency> {
@@ -401,37 +395,34 @@ impl LevelDb {
         ran || took
     }
 
-    /// Lends the next file operation the engine marks pooled, a sync, an open, a listing, a disk
-    /// read or a table write, to be run on any thread or task with the returned [`IoRunner`], or
-    /// `None` if none is waiting. Operations are only held for lending while
-    /// the [`Lending`] policy lends them ([`JobsAndIo`](Lending::JobsAndIo) or
-    /// [`Everything`](Lending::Everything)); log and MANIFEST appends, closes and the unlock always
-    /// run on the driving thread.
+    /// Lends the next file operation the engine marks pooled (a sync, open, listing, disk read or
+    /// table write) as an [`IoRunner`], or `None` if none is waiting. Operations are held for lending
+    /// only under [`JobsAndIo`](Lending::JobsAndIo) or [`Everything`](Lending::Everything). Log and
+    /// MANIFEST appends, closes and the unlock always run on the driving thread.
     pub fn lend_io(&mut self) -> Option<IoRunner> {
         self.exec.lend()
     }
 
-    /// How many lent file operations are out, run or not, whose results the database has not
-    /// picked up yet.
+    /// How many lent file operations are out, run or not, whose results the database has not picked
+    /// up.
     #[must_use]
     pub fn lent_io(&self) -> usize {
         self.exec.lent()
     }
 
-    /// How many lent jobs are out: lent with [`lend_job`](LevelDb::lend_job) and not yet finished,
-    /// waiting for data or given back.
+    /// How many lent jobs are out: lent and not yet finished, waiting for data or given back.
     #[must_use]
     pub fn lent_jobs(&self) -> usize {
         self.lent.len()
     }
 
     /// Chooses what the drive calls leave for [`lend_job`](LevelDb::lend_job) and
-    /// [`lend_io`](LevelDb::lend_io) instead of doing themselves; see [`Lending`]. Work waiting to
-    /// be lent does not make [`drive`](LevelDb::drive) answer [`Drive::Busy`], so lend it whenever
-    /// [`wants_drive`](LevelDb::wants_drive) says there is work. A host that picks a policy lending
-    /// something must lend it, or that work never runs while it only drives:
-    /// [`wait`](LevelDb::wait) and dropping the database still run it. [`Lending::Off`] by
-    /// default.
+    /// [`lend_io`](LevelDb::lend_io). See [`Lending`]. Defaults to [`Lending::Off`].
+    ///
+    /// Work waiting to be lent does not make [`drive`](LevelDb::drive) answer [`Drive::Busy`], so
+    /// lend whenever [`wants_drive`](LevelDb::wants_drive) says there is work. Lent work that is
+    /// never run stalls, except under [`wait`](LevelDb::wait) and when the database is dropped, which
+    /// still run it.
     pub fn set_lending(&mut self, lending: Lending) {
         self.lending = lending;
     }
@@ -442,29 +433,26 @@ impl LevelDb {
         self.lending
     }
 
-    /// Gives the database a waker to wake when lent work comes back: every
-    /// [`JobRunner`] and [`IoRunner`] lent after this call wakes it once it has passed a result
-    /// to the database or given its work back. A host that sleeps between drives can then sleep
-    /// until the waker fires instead of polling: while a waker is set, [`drive`](LevelDb::drive)
-    /// no longer answers [`Drive::At`] just because lent work is out, only for the engine's own
-    /// deadlines, and answers [`Drive::Idle`] when nothing else is pending. Lend after every drive
-    /// call and before sleeping, since work waiting to be lent never makes `drive` answer
-    /// [`Drive::Busy`]. The waker is also woken when the driving thread itself runs a lent
-    /// operation, which is harmless.
+    /// Gives the database a waker. Every [`JobRunner`] and [`IoRunner`] lent after this call wakes it
+    /// once it has passed a result to the database or given its work back. A host that sleeps between
+    /// drives can then sleep until the waker fires.
+    ///
+    /// While a waker is set, [`drive`](LevelDb::drive) answers [`Drive::At`] only for the engine's
+    /// own deadlines, and [`Drive::Idle`] when nothing else is pending. Lend after every drive and
+    /// before sleeping.
     pub fn set_waker(&mut self, waker: Waker) {
         self.exec.set_waker(waker.clone());
         self.lent.set_waker(waker.clone());
         self.waker = Some(waker);
     }
 
-    /// Lends the next flush or compaction, flushes first, to be stepped on any thread or task with
-    /// the returned [`JobRunner`], or `None` if none is waiting. Block decodes are lent only under
-    /// [`Lending::Everything`], and then first; otherwise [`drive`](LevelDb::drive) runs them.
+    /// Lends the next flush or compaction, flushes first, as a [`JobRunner`], or `None` if none is
+    /// waiting. Block decodes are lent only under [`Lending::Everything`], and then first.
     ///
-    /// What the runner produces reaches the engine the next time the database is driven, so keep
-    /// driving while jobs are out: [`wants_drive`](LevelDb::wants_drive) stays `true` and
+    /// The runner's output reaches the engine the next time the database is driven, so keep driving
+    /// while jobs are out. [`wants_drive`](LevelDb::wants_drive) stays `true` and
     /// [`drive`](LevelDb::drive) answers [`Drive::At`] until they are back, unless a waker is set
-    /// with [`set_waker`](LevelDb::set_waker). See [`set_lending`](LevelDb::set_lending) to keep
+    /// with [`set_waker`](LevelDb::set_waker). See [`set_lending`](LevelDb::set_lending) to stop
     /// `drive` from stepping the jobs itself.
     pub fn lend_job(&mut self) -> Option<JobRunner> {
         let lane = if self.lending.lends_decodes() {
@@ -555,48 +543,44 @@ impl LevelDb {
         self.status(mode, lending)
     }
 
-    /// Makes progress on everything until `deadline`, on the calling thread: releases dropped
-    /// tickets, snapshots and iterators, ends writer delays that are due, runs the file operations
-    /// the engine asked for and steps the block decode, flush and compaction jobs, decodes first,
-    /// then flushes.
+    /// Makes progress on everything until `deadline`, on the calling thread. It releases dropped
+    /// tickets, snapshots and iterators, ends due writer delays, runs the file operations the engine
+    /// asked for and steps block decodes, then flushes and compactions.
     ///
-    /// The work is taken one item at a time, an item being one file operation or one job step (a
-    /// chunk of at most 64 KiB or about 64 entries of a merge), and the clock is read before
-    /// each. A call overruns the deadline by at most one item, and nothing runs once it has
-    /// passed. See [`Drive`] for what the return value asks of the caller.
-    /// [`drive_requests`](LevelDb::drive_requests) and [`drive_jobs`](LevelDb::drive_jobs) split
-    /// the work for hosts with two priorities: use both, or this.
+    /// Work is taken one item at a time, a file operation or a job step of at most 64 KiB or about 64
+    /// entries, and the clock is read before each. A call overruns the deadline by at most one item.
+    /// See [`Drive`] for the return value. [`drive_requests`](LevelDb::drive_requests) and
+    /// [`drive_jobs`](LevelDb::drive_jobs) split the work for hosts with two priorities. Use both, or
+    /// this.
     pub fn drive(&mut self, deadline: Instant) -> Drive {
         self.run(deadline, JobLane::Everything, self.lending)
     }
 
-    /// Like [`drive`](LevelDb::drive), for the latency-sensitive side: it releases, runs file
-    /// operations and ends delays, steps block decode jobs, which requests wait for, and steps the
-    /// flush job only while [`Engine::flush_urgent`] says writers are stalled on it. Other jobs wait
-    /// for [`drive_jobs`](LevelDb::drive_jobs).
+    /// Like [`drive`](LevelDb::drive), for the latency-sensitive side. It releases, runs file
+    /// operations, ends delays and steps block decodes, which requests wait for. It steps the flush
+    /// job only while [`Engine::flush_urgent`] says writers are stalled on it. Other jobs wait for
+    /// [`drive_jobs`](LevelDb::drive_jobs).
     pub fn drive_requests(&mut self, deadline: Instant) -> Drive {
         self.run(deadline, JobLane::Requests, self.lending)
     }
 
-    /// Like [`drive`](LevelDb::drive), for the background side: it steps the flush and compaction
-    /// jobs, flushes first, never a block decode, and like every drive call it also releases,
-    /// runs file operations and ends delays. Block decodes, which requests wait for, are left to
-    /// [`drive_requests`](LevelDb::drive_requests), so a host that calls only this never answers
-    /// a read that needs a decode. Under a [`Lending`] policy other than [`Lending::Off`] the jobs
-    /// are lent, so it steps none.
+    /// Like [`drive`](LevelDb::drive), for the background side. It steps flush and compaction jobs,
+    /// flushes first, and never block decodes, which are left to
+    /// [`drive_requests`](LevelDb::drive_requests). A host that calls only this never answers a read
+    /// that needs a decode. Under a [`Lending`] policy other than [`Lending::Off`] the jobs are lent,
+    /// so it steps none.
     pub fn drive_jobs(&mut self, deadline: Instant) -> Drive {
         self.run(deadline, JobLane::Background, self.lending)
     }
 
-    /// Drives the database until `ticket` has its answer, consuming the ticket and taking the answer, sleeping while only a
-    /// writer delay is pending. For tools and tests that have nothing else to do. Rather than
-    /// wait for lent jobs it takes them back and steps them itself, so it never depends on another
-    /// thread or task making progress.
+    /// Drives the database until `ticket` has its answer, then consumes the ticket and takes the
+    /// answer. Sleeps while only a writer delay is pending. For tools and tests that have nothing
+    /// else to do. Lent jobs are taken back and stepped here, so it never depends on another thread.
     ///
     /// # Errors
     ///
     /// Fails with the error of the request, and with [`ErrorKind::Internal`] if the database goes
-    /// idle without answering, which no request does.
+    /// idle without answering.
     pub fn wait<T: TicketValue>(&mut self, mut ticket: Ticket<T>) -> Result<T> {
         loop {
             if let Some(result) = self.take(&mut ticket) {
@@ -634,8 +618,8 @@ impl LevelDb {
         }
     }
 
-    /// Whether the result of `ticket` is ready to be taken. A ticket of another database is
-    /// done at once, since taking it fails.
+    /// Whether the result of `ticket` is ready to be taken. A ticket of another database counts as
+    /// ready, since taking it fails.
     #[must_use]
     pub fn is_done<T>(&self, ticket: &Ticket<T>) -> bool {
         if !ticket.is_from(&self.releases) {
@@ -647,9 +631,9 @@ impl LevelDb {
         }
     }
 
-    /// Takes the result of `ticket`, or `None` while it is pending or after it was taken. A
-    /// ticket of another database fails with [`ErrorKind::InvalidArgument`] and keeps its own
-    /// result for its database.
+    /// Takes the result of `ticket`, or `None` while it is pending or after it was taken. A ticket of
+    /// another database fails with [`ErrorKind::InvalidArgument`] and keeps its result for its own
+    /// database.
     pub fn take<T: TicketValue>(&mut self, ticket: &mut Ticket<T>) -> Option<Result<T>> {
         if !ticket.is_from(&self.releases) {
             return Some(Err(Error::new(
@@ -687,7 +671,7 @@ impl LevelDb {
 
     /// Applies `batch` atomically.
     ///
-    /// The ticket fails with the I/O error that stopped the write. The database then refuses
+    /// The ticket fails with the I/O error that stopped the write, after which the database refuses
     /// further writes.
     pub fn write(&mut self, batch: WriteBatch) -> Ticket<()> {
         self.write_with(batch, WriteOptions::default())
@@ -740,8 +724,8 @@ impl LevelDb {
         self.request(Request::get(key, None, options))
     }
 
-    /// Reads the values of `keys` with one lookup each; the ticket resolves to the values in the
-    /// order of `keys` once all lookups finished, or to the first error.
+    /// Reads the values of `keys`, one lookup each. The ticket resolves to the values in the order of
+    /// `keys`, or to the first error.
     pub fn get_many(
         &mut self,
         keys: impl IntoIterator<Item = impl AsRef<[u8]>>,
@@ -780,8 +764,8 @@ impl LevelDb {
         self.request(Request::Flush)
     }
 
-    /// Compacts the entries between `from` and `to` (the whole database for `None` bounds) down
-    /// to the deepest level they reach; the ticket resolves when that is done.
+    /// Compacts the entries between `from` and `to` (the whole database for `None` bounds) down to
+    /// the deepest level they reach. The ticket resolves when done.
     pub fn compact_range(&mut self, from: Option<&[u8]>, to: Option<&[u8]>) -> Ticket<()> {
         self.request(Request::compact_range(from, to))
     }
@@ -797,14 +781,14 @@ impl LevelDb {
         self.request(Request::WaitIdle)
     }
 
-    /// Reads `property`, which is `None` if the database has no such property, such as a level
+    /// Reads `property`, which is `None` if the database has no such property, for instance a level
     /// it does not have.
     pub fn property(&mut self, property: Property) -> Ticket<Option<String>> {
         self.request(Request::property(property))
     }
 
-    /// Reads the property called `name` (`leveldb.stats`, for instance), which is `None` if
-    /// there is no such property. [`property`](LevelDb::property) names the ones that exist.
+    /// Reads the property called `name` (`leveldb.stats`, for instance), or `None` if there is no
+    /// such property. [`property`](LevelDb::property) names the ones that exist.
     pub fn property_raw(&mut self, name: &str) -> Ticket<Option<String>> {
         self.request(Request::property_raw(name))
     }
@@ -819,14 +803,14 @@ impl LevelDb {
         self.request(Request::snapshot(options))
     }
 
-    /// Reads as of `snapshot`: the view has the read methods of the database, and releases
-    /// nothing: the snapshot is released when it and its clones are dropped.
+    /// Reads as of `snapshot`. The view has the read methods of the database and releases nothing.
+    /// The snapshot is released when it and its clones are dropped.
     pub fn at<'a>(&'a mut self, snapshot: &'a Snapshot) -> At<'a> {
         At { db: self, snapshot }
     }
 
-    /// Opens a cursor over the current state, for stepping the engine iterator yourself with the
-    /// methods of its [`DbIterId`]. It points at no entry until it is moved.
+    /// Opens a cursor over the current state, to step the engine iterator yourself with the methods
+    /// of its [`DbIterId`]. It points at no entry until moved.
     pub fn cursor(&mut self) -> Ticket<DbIterId> {
         self.cursor_with(&Bounds::all(), ReadOptions::default())
     }
@@ -856,10 +840,10 @@ impl LevelDb {
     /// Flushes the memtable to a table and releases the database lock. Later requests fail with
     /// [`ErrorKind::Closed`].
     ///
-    /// Writes already submitted complete, unless one is stalled on a full level 0, which fails
-    /// with [`ErrorKind::Closed`] with the writes behind it. Other requests that are still
-    /// waiting fail with [`ErrorKind::Closed`]. The ticket fails with the error that stopped the
-    /// flush; the lock is released regardless.
+    /// Submitted writes complete, except one stalled on a full level 0, which fails with
+    /// [`ErrorKind::Closed`] along with the writes behind it. Other waiting requests fail with
+    /// [`ErrorKind::Closed`]. The ticket fails with the error that stopped the flush. The lock is
+    /// released either way.
     pub fn close(&mut self) -> Ticket<()> {
         self.request(Request::Close { flush: true })
     }
@@ -879,8 +863,8 @@ impl At<'_> {
 
     /// Reads the value of `key` as of the snapshot.
     ///
-    /// The ticket fails if a table the lookup needs cannot be read or is corrupt, and if the
-    /// snapshot is from another database.
+    /// The ticket fails if a table the lookup needs cannot be read or is corrupt, or if the snapshot
+    /// is from another database.
     pub fn get(&mut self, key: impl AsRef<[u8]>) -> Ticket<Option<Vec<u8>>> {
         self.get_with(key, ReadOptions::default())
     }

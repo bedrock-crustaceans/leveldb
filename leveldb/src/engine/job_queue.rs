@@ -2,24 +2,24 @@ use crate::engine::work::{Job, JobKind, WorkId};
 
 use std::collections::VecDeque;
 
-/// Which jobs a host is willing to run at the moment, given to [`JobQueue::next`].
+/// Which jobs a host is willing to run now, passed to [`JobQueue::next`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobLane {
-    /// Only what requests are waiting for: block decodes, and the flush while
-    /// [`Engine::flush_urgent`](crate::engine::Engine::flush_urgent) says writers are stalled
-    /// on it.
+    /// Only what requests wait for: block decodes, and the flush while
+    /// [`Engine::flush_urgent`](crate::engine::Engine::flush_urgent) says writers are stalled.
     Requests,
     /// Every job: decodes first, then flushes, then compactions.
     Everything,
-    /// The background work: flushes, then compactions, never a decode. For a host that hands
-    /// these to other threads and keeps decodes, which requests wait for, where it answers them.
+    /// Flushes, then compactions, never decodes. For a host that runs these on other threads and
+    /// keeps decodes close to where it answers requests.
     Background,
 }
 
-/// The jobs a host holds but is not running, in the order it should step them: block decodes,
-/// which requests are parked on, then flushes, which writers wait for, then compactions. A host
-/// that steps jobs a slice at a time takes one with [`JobQueue::next`], steps it, and gives it
-/// back with [`JobQueue::resume`] if it has more to do, so it stays at the front of its kind.
+/// The jobs a host holds but is not running, ordered block decodes first, then flushes, then
+/// compactions.
+///
+/// A host that steps jobs in slices takes one with [`JobQueue::next`], steps it, and returns it
+/// with [`JobQueue::resume`] if it has more to do.
 #[derive(Debug, Default)]
 pub struct JobQueue {
     decodes: VecDeque<(WorkId, Job)>,

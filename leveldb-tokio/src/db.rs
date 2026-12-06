@@ -166,13 +166,11 @@ enum State<T> {
     Done,
 }
 
-/// A request that the database task has been given and may not have answered yet. It is a
-/// [`Future`] that resolves to the result.
+/// A future for a request already sent to the database task.
 ///
-/// The request was submitted when the method that returned this was called, so it reaches the
-/// database in call order whether or not this is ever polled. Dropping it gives up the result: a
-/// write still runs, a read that has not been answered yet is cancelled, and an iterator that it
-/// would have opened is closed.
+/// The request is sent when the method is called, so requests run in call order even if the
+/// future is never polled. Dropping it discards the result: a write still runs, a pending read is
+/// cancelled and an iterator it would have opened is closed.
 #[must_use = "dropping a request gives up its result and cancels a read that is still waiting"]
 pub struct Pending<T> {
     state: State<T>,
@@ -254,29 +252,22 @@ impl<T> Future for Pending<T> {
     }
 }
 
-/// A handle to a database, which a tokio task runs.
+/// A handle to a database run by a tokio task.
 ///
-/// Every request method hands its request to the database task when it is called, not when the
-/// future it returns is first polled, and returns a future that completes when the task has
-/// answered. Requests copy their arguments, so the futures borrow nothing and are `'static`:
-/// calling several methods before awaiting any of them submits the requests together, in call
-/// order. Dropping a future gives up its result; a write still runs, a read that has not been
-/// answered is cancelled and an iterator it would have opened is closed.
+/// Each request method sends its request when called and returns a [`Pending`] future. The futures
+/// are `'static` and borrow nothing, so several requests can be made before awaiting any of them.
 ///
-/// Clones share the database. The task stops when the last handle (the database, its clones or
-/// its iterators) is dropped.
+/// Clones share the database. The task stops when the last handle, clone or iterator is dropped.
 ///
 /// # Closing and dropping
 ///
-/// [`close`](Db::close) and [`shutdown`](Db::shutdown) flush the memtable to a table, release the
-/// database lock and complete only once it is released, so the database can be opened again
-/// right away.
+/// [`close`](Db::close) and [`shutdown`](Db::shutdown) flush the memtable, release the database
+/// lock and complete once it is released.
 ///
-/// Dropping the last handle closes the database without flushing: the unflushed writes stay in
-/// the write-ahead log and are recovered at the next open. A drop cannot await, so the task does
-/// this in the background; an open in the same process retries the lock for
-/// [`Options::lock_retry`](leveldb::Options::lock_retry) instead of failing at once with
-/// [`ErrorKind::Locked`](leveldb::ErrorKind::Locked).
+/// Dropping the last handle closes the database in the background without flushing. Unflushed
+/// writes stay in the write-ahead log and are recovered at the next open. An open in the same
+/// process retries the lock for [`Options::lock_retry`](leveldb::Options::lock_retry) before
+/// failing with [`ErrorKind::Locked`](leveldb::ErrorKind::Locked).
 #[derive(Clone)]
 pub struct Db {
     inner: Arc<Inner>,
@@ -291,8 +282,7 @@ impl std::fmt::Debug for Db {
 impl Db {
     /// Opens the database in the directory `path`, creating it if `options` allow it.
     ///
-    /// Must be called within a tokio runtime. File operations run inline or on io threads the
-    /// database owns, and flush and compaction jobs on the runtime's blocking pool.
+    /// Must be called within a tokio runtime.
     ///
     /// # Errors
     ///
@@ -322,8 +312,8 @@ impl Db {
         Db::open_with_io_threads(files, options, IoPool::default_threads()).await
     }
 
-    /// Opens the database on `files` like [`open_with`](Db::open_with), with `io_threads` threads
-    /// of its own for the file operations that may block.
+    /// Like [`open_with`](Db::open_with), with `io_threads` threads of its own for blocking file
+    /// operations.
     ///
     /// # Errors
     ///
@@ -337,10 +327,8 @@ impl Db {
         Db::open_with_pool(files, options, Arc::new(IoPool::new(io_threads)?)).await
     }
 
-    /// Opens the database on `files` like [`open_with`](Db::open_with), running its file
-    /// operations on `pool`. Several databases can share one pool, so the number of threads does
-    /// not grow with the number of databases. The database keeps the pool alive, and the last
-    /// holder to drop it joins its threads.
+    /// Like [`open_with`](Db::open_with), running file operations on `pool`. Several databases can
+    /// share one pool.
     ///
     /// # Errors
     ///
@@ -419,13 +407,9 @@ impl Db {
         self.inner.call(Request::delete(key, options))
     }
 
-    /// Flushes the memtable to a table and releases the database lock, so the database can be
-    /// opened again even while handles to this one are still alive. Later requests on any handle
-    /// fail with [`ErrorKind::Closed`](leveldb::ErrorKind::Closed). The future completes once the
-    /// lock is released.
-    ///
-    /// Dropping the last handle releases the lock too, but without flushing and in the
-    /// background; see [`Db`].
+    /// Flushes the memtable and releases the database lock, even if other handles are alive.
+    /// Later requests on any handle fail with [`ErrorKind::Closed`](leveldb::ErrorKind::Closed).
+    /// Completes once the lock is released.
     ///
     /// # Errors
     ///
@@ -434,8 +418,7 @@ impl Db {
         self.inner.call(Request::Close { flush: true })
     }
 
-    /// Closes the database as [`close`](Db::close) does, consuming this handle. The future
-    /// completes once the lock is released, so the database can be opened again at once.
+    /// Closes the database like [`close`](Db::close), consuming this handle.
     ///
     /// # Errors
     ///
@@ -466,8 +449,7 @@ impl Db {
         self.inner.call(Request::get(key, None, options))
     }
 
-    /// Reads the values of `keys`, resolving to them in the order of `keys`, with one lookup each.
-    /// The lookups are submitted together, when this is called.
+    /// Reads the values of `keys`, returned in the same order.
     ///
     /// # Errors
     ///
@@ -551,8 +533,7 @@ impl Db {
         self.inner.call(Request::property_raw(name))
     }
 
-    /// Takes a snapshot of the current state: a view that reads as of this moment however the
-    /// database changes after, and releases the state when it and its clones are dropped.
+    /// Takes a snapshot of the current state.
     ///
     /// # Errors
     ///
@@ -585,12 +566,10 @@ impl Db {
         self.entries(Bounds::all())
     }
 
-    /// Streams the entries whose keys are in `range`, in key order, as of now. Chain
-    /// [`rev`](Entries::rev) to go backwards.
+    /// Streams the entries whose keys are in `range`, in key order. Use [`rev`](Entries::rev) to
+    /// go backwards.
     ///
-    /// The stream opens when it is first polled, fetches a page of entries at a time, and a read
-    /// error is its last item. It does not borrow the database, and it sees the data as of the
-    /// moment it opened.
+    /// The stream sees the data as of its first poll. A read error is its last item.
     pub fn range<K: AsRef<[u8]>>(&self, range: impl RangeBounds<K>) -> Entries {
         self.entries(Bounds::range(range))
     }
@@ -605,8 +584,7 @@ impl Db {
         Entries::new(self.inner.clone(), Scan::new(bounds), None)
     }
 
-    /// Creates a seekable cursor over the current state, for callers that seek and step both ways
-    /// instead of streaming.
+    /// Creates a seekable cursor over the current state.
     ///
     /// # Errors
     ///
@@ -629,11 +607,9 @@ fn open_cursor(inner: &Arc<Inner>, request: Request) -> Pending<Cursor> {
     }
 }
 
-/// A view of a database as of the moment [`Db::snapshot`] took it. Its reads return what the
-/// database held then, whatever is written since.
+/// A view of the database as of the moment [`Db::snapshot`] took it.
 ///
-/// The snapshot is released when the view and its clones are dropped. It keeps the database
-/// alive, like a stream does.
+/// The snapshot is released when it and its clones are dropped. It keeps the database alive.
 #[derive(Clone)]
 pub struct Snapshot {
     lease: Arc<Lease>,
@@ -746,19 +722,18 @@ impl Snapshot {
     }
 }
 
-/// A seekable cursor over the entries of a database, in key order. Each movement completes with
-/// the entry it lands on, or `None` if there is none. It sees the data as of the moment it was
-/// created, or of its snapshot.
+/// A seekable cursor over the entries of a database, in key order.
 ///
-/// The movements act on the engine iterator one entry at a time, which costs a round trip each.
-/// [`advance_page`](Cursor::advance_page) and [`prev_page`](Cursor::prev_page) move over
-/// many entries in one. To stream, use [`Db::range`], [`Db::prefix`] or [`Db::iter`].
+/// Each movement resolves to the entry it lands on, or `None` if there is none. The cursor sees
+/// the data as of its creation, or of its snapshot.
 ///
-/// Once a movement fails, every later movement fails with the same error. Open a new cursor to
-/// read on.
+/// Each single-entry movement is a round trip. Use [`advance_page`](Cursor::advance_page) and
+/// [`prev_page`](Cursor::prev_page) to move over many entries at once, or [`Db::range`],
+/// [`Db::prefix`] and [`Db::iter`] to stream.
 ///
-/// Movements started together run in the order they were started. Dropping a movement before it
-/// completes does not undo it: it still runs, and the cursor is where it left it.
+/// After a movement fails, every later movement fails with the same error.
+///
+/// Movements run in the order they were started. A dropped movement still runs.
 pub struct Cursor {
     inner: Arc<Inner>,
     id: IterId,
@@ -779,13 +754,10 @@ enum Phase {
     Stepping(Cursor, Pending<IterReply>),
 }
 
-/// A stream of entries of a [`Db`], from [`Db::iter`], [`Db::range`] or [`Db::prefix`]. It
-/// yields `Result<Entry>`, a key and a value as slices of the page they came from, and a read error
-/// is its last item. Keeping an entry keeps its page alive.
+/// A stream of `Result<Entry>` from [`Db::iter`], [`Db::range`] or [`Db::prefix`].
 ///
-/// It implements [`Stream`]; [`next`](Entries::next) awaits the next item without a stream
-/// extension trait. It opens when first polled and fetches a page of entries at a time. Dropping
-/// it releases its engine iterator.
+/// It implements [`Stream`], and [`next`](Entries::next) works without a stream extension trait.
+/// A read error is the last item. Keeping an entry keeps its page of data alive.
 #[must_use = "streams do nothing until they are polled"]
 pub struct Entries {
     inner: Arc<Inner>,

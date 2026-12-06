@@ -1,34 +1,33 @@
 use std::fmt;
 
-/// A property of a database that can be read, such as with `Request::property`.
+/// A readable property of a database, such as through `Request::property`.
 ///
-/// Each answers with text. The names that the engine understands are `leveldb.` followed by the
-/// name in each variant, and a request with any other name is answered with `None`.
+/// Each property answers with text. Its name is `leveldb.` followed by the name shown on the
+/// variant. An unknown name is answered with `None`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Property {
-    /// The number of table files at a level, as a decimal number (`num-files-at-level<N>`). A
-    /// level the database does not have has no value.
+    /// The number of table files at a level (`num-files-at-level<N>`). A level the database does
+    /// not have has no value.
     NumFilesAtLevel(usize),
-    /// A table of the files, bytes and compaction work of each level (`stats`).
+    /// A table of files, bytes and compaction work per level (`stats`).
     Stats,
-    /// A listing of the table files of every level (`sstables`).
+    /// The table files of every level (`sstables`).
     SsTables,
-    /// The hits, misses and hit rate of the block cache (`block-cache`).
+    /// Hits, misses and hit rate of the block cache (`block-cache`).
     BlockCache,
-    /// The bytes of memory that memtables and the block cache hold
-    /// (`approximate-memory-usage`).
+    /// Bytes of memory held by memtables and the block cache (`approximate-memory-usage`).
     ApproximateMemoryUsage,
-    /// The iterators open now (`num-iterators`).
+    /// The number of open iterators (`num-iterators`).
     NumIterators,
-    /// The snapshots live now (`num-snapshots`).
+    /// The number of live snapshots (`num-snapshots`).
     NumSnapshots,
-    /// How many times open iterators pin a memtable (`memtable-pins`).
+    /// The number of memtable pins held by open iterators (`memtable-pins`).
     MemtablePins,
 }
 
 impl Property {
-    /// The name the engine knows the property by, such as `leveldb.stats`.
+    /// The property name, such as `leveldb.stats`.
     #[must_use]
     pub fn name(&self) -> String {
         self.to_string()

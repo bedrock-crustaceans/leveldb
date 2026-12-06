@@ -5,7 +5,7 @@ use std::num::NonZeroU8;
 
 pub(crate) const NO_COMPRESSION: u8 = 0;
 
-/// A compression method for table blocks. A custom one:
+/// A compression method for table blocks. Implementations must be `Send + Sync`.
 ///
 /// ```
 /// # use std::num::NonZeroU8;
@@ -30,26 +30,23 @@ pub(crate) const NO_COMPRESSION: u8 = 0;
 /// let options = Options::default().compressor(CustomCompressor);
 /// ```
 ///
-/// Compressors are shared by every thread using a database, hence `Send + Sync`. Register one
-/// with [`Options::register_compressor`](crate::Options::register_compressor) or select it with
-/// [`Options::compressor`](crate::Options::compressor).
+/// Register one with [`Options::register_compressor`](crate::Options::register_compressor) or
+/// select it with [`Options::compressor`](crate::Options::compressor).
 pub trait Compressor: Send + Sync {
-    /// The compression type stored with every block this compressor writes, from 1 to 255. Id 0
-    /// marks uncompressed blocks, so it is not available.
+    /// The compression type stored with every block this compressor writes. Id 0 marks
+    /// uncompressed blocks, so it is not available.
     fn id(&self) -> NonZeroU8;
 
-    /// Compresses a table block. The table keeps the result only if it is smaller than the block
-    /// by more than 1/8; otherwise the block is stored uncompressed.
+    /// Compresses a table block. The result is kept only if it is more than 1/8 smaller than the
+    /// block. Otherwise the block is stored uncompressed.
     ///
     /// # Errors
     ///
-    /// Returns an error if the block cannot be compressed. The table builder passes it on, so
-    /// writing the table fails.
+    /// Returns an error if the block cannot be compressed. Writing the table then fails.
     fn encode(&self, block: &[u8]) -> crate::Result<Vec<u8>>;
 
-    /// Like [`encode`](Compressor::encode), with state kept between the blocks of one table, such
-    /// as a compression stream to reset instead of building it again for every block. Every call
-    /// with the same `scratch` comes from one table builder on one thread.
+    /// Like [`encode`](Compressor::encode), with state kept between the blocks of one table.
+    /// All calls with the same `scratch` come from one table builder on one thread.
     ///
     /// # Errors
     ///
@@ -59,22 +56,18 @@ pub trait Compressor: Send + Sync {
         self.encode(block)
     }
 
-    /// Decompresses a block that `encode` produced, into at most `limit` bytes. The table builder
-    /// never compresses a block longer than the limit, so a longer result means the block is
-    /// damaged or was written with a larger limit; see
+    /// Decompresses a block produced by `encode` into at most `limit` bytes. See
     /// [`Options::max_block_size`](crate::Options::max_block_size).
     ///
     /// # Errors
     ///
     /// Returns an error if `block` is not valid compressed data or would decompress to more than
-    /// `limit` bytes, which reading the table reports for that block. The built-in compressors
-    /// return `ErrorKind::Corruption`.
+    /// `limit` bytes. The built-in compressors return `ErrorKind::Corruption`.
     fn decode(&self, block: &[u8], limit: usize) -> crate::Result<Vec<u8>>;
 
-    /// Like [`decode`](Compressor::decode), with state kept between the blocks one owner decodes,
-    /// such as a decompression stream to reset instead of building it again for every block.
-    /// Every call with the same `scratch` comes from one owner on one thread. The scratch may
-    /// have been used with another compressor, which replaces its state.
+    /// Like [`decode`](Compressor::decode), with state kept between the blocks one owner decodes.
+    /// All calls with the same `scratch` come from one owner on one thread. The scratch may have
+    /// been used with another compressor.
     ///
     /// # Errors
     ///
@@ -89,29 +82,27 @@ pub trait Compressor: Send + Sync {
         self.decode(block, limit)
     }
 
-    /// How much decoding a block costs next to copying it, as a multiplier on the stored size.
-    /// The engine multiplies a stored block's size by this weight and compares the result with
-    /// [`Options::inline_decode_limit`](crate::Options::inline_decode_limit): a block that
-    /// weighs more is decoded as a [`Job`](crate::engine::Job) instead of inline, so a larger
-    /// weight sends smaller blocks to jobs. Defaults to 8, the cost of inflating deflate data.
+    /// How costly decoding a block is compared with copying it. A block whose stored size times
+    /// this weight exceeds
+    /// [`Options::inline_decode_limit`](crate::Options::inline_decode_limit) is decoded as a
+    /// [`Job`](crate::engine::Job) instead of inline. Defaults to 8.
     /// [`Options::decode_weight`](crate::Options::decode_weight) overrides it per compressor id.
     fn decode_weight(&self) -> usize {
         DEFAULT_DECODE_WEIGHT
     }
 }
 
-/// The decode weight of a compressor that does not say otherwise, and of a block whose
-/// compressor is not registered.
+/// The default decode weight, also used for blocks whose compressor is not registered.
 pub const DEFAULT_DECODE_WEIGHT: usize = 8;
 
-/// State a [`Compressor`] keeps between the blocks of one table or one decoding owner, passed to
-/// [`Compressor::encode_with`] and [`Compressor::decode_with`].
+/// State a [`Compressor`] keeps between blocks, passed to [`Compressor::encode_with`] and
+/// [`Compressor::decode_with`].
 #[derive(Default)]
 pub struct Scratch(Option<Box<dyn Any + Send + Sync>>);
 
 impl Scratch {
-    /// Runs `f` on the state of type `T`, made with `make` if the scratch holds none or holds
-    /// another type.
+    /// Runs `f` on the state of type `T`. The state is made with `make` if the scratch holds none
+    /// or holds another type.
     pub fn with<T: Any + Send + Sync, R>(
         &mut self,
         make: impl FnOnce() -> T,
@@ -131,11 +122,10 @@ impl std::fmt::Debug for Scratch {
     }
 }
 
-/// The default for [`Options::max_block_size`](crate::Options::max_block_size): the largest size,
-/// in bytes, a compressed block may decompress to.
+/// The default for [`Options::max_block_size`](crate::Options::max_block_size).
 pub const DEFAULT_MAX_BLOCK_SIZE: usize = 128 * 1024 * 1024;
 
-/// A compressor that compresses data with Google's Snappy. Its id is `1`, as in LevelDB.
+/// A Snappy compressor with id `1`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SnappyCompressor;
 
@@ -181,12 +171,10 @@ impl Compressor for SnappyCompressor {
     }
 }
 
-/// A compressor that compresses data with Zstandard (zstd).
+/// A Zstandard compressor with id `2`, the id LevelDB uses for zstd.
 ///
-/// Its id is `2`, matching the on-disk compression type used by
-/// canonical LevelDB for zstd. Only available when the `zstd` feature is enabled, and not
-/// registered by default, since zlib shares its id: register it with `Options::compressor`
-/// or `Options::register_compressor`.
+/// Requires the `zstd` feature. It is not registered by default because zlib shares its id.
+/// Register it with `Options::compressor` or `Options::register_compressor`.
 #[cfg(feature = "zstd")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ZstdCompressor;
@@ -243,17 +231,16 @@ impl Compressor for ZstdCompressor {
     }
 }
 
-/// The zlib level a [`ZlibCompressor`] or [`RawDeflateCompressor`] uses unless given another.
+/// The default level of [`ZlibCompressor`] and [`RawDeflateCompressor`].
 #[cfg(feature = "zlib")]
 pub const DEFAULT_ZLIB_LEVEL: u8 = 6;
 
-/// A compressor that writes zlib streams (deflate with the zlib header and checksum).
+/// A compressor that writes zlib streams, with id `2`.
 ///
-/// Its id is `2`, the id some LevelDB forks store zlib blocks under. Canonical
-/// LevelDB uses `2` for zstd, so it is not registered by default: register it with
-/// [`Options::register_compressor`](crate::Options::register_compressor) or select it with
-/// [`Options::compressor`](crate::Options::compressor), and not together with
-/// `ZstdCompressor`. Only available when the `zlib` feature is enabled.
+/// Requires the `zlib` feature. It is not registered by default because LevelDB uses id `2` for
+/// zstd. Register it with [`Options::register_compressor`](crate::Options::register_compressor)
+/// or select it with [`Options::compressor`](crate::Options::compressor), but not together with
+/// `ZstdCompressor`.
 #[cfg(feature = "zlib")]
 #[derive(Debug, Clone, Copy)]
 pub struct ZlibCompressor {
@@ -264,8 +251,7 @@ pub struct ZlibCompressor {
 impl ZlibCompressor {
     pub(crate) const ID: NonZeroU8 = NonZeroU8::new(2).unwrap();
 
-    /// A zlib compressor at `level`, from 0 (store) to 9 (smallest); larger levels are capped at
-    /// 9.
+    /// A zlib compressor at `level`, from 0 (store) to 9 (smallest). Larger levels are capped.
     #[must_use]
     pub fn new(level: u8) -> Self {
         Self {
@@ -309,10 +295,9 @@ impl Compressor for ZlibCompressor {
     }
 }
 
-/// A compressor that writes raw deflate streams, with no zlib header or checksum.
+/// A compressor that writes raw deflate streams, with id `4`.
 ///
-/// Its id is `4`, the id some LevelDB forks store raw deflate blocks under. It is
-/// not registered by default. Only available when the `zlib` feature is enabled.
+/// Requires the `zlib` feature. It is not registered by default.
 #[cfg(feature = "zlib")]
 #[derive(Debug, Clone, Copy)]
 pub struct RawDeflateCompressor {
@@ -323,8 +308,8 @@ pub struct RawDeflateCompressor {
 impl RawDeflateCompressor {
     pub(crate) const ID: NonZeroU8 = NonZeroU8::new(4).unwrap();
 
-    /// A raw deflate compressor at `level`, from 0 (store) to 9 (smallest); larger levels are
-    /// capped at 9.
+    /// A raw deflate compressor at `level`, from 0 (store) to 9 (smallest). Larger levels are
+    /// capped.
     #[must_use]
     pub fn new(level: u8) -> Self {
         Self {

@@ -42,9 +42,8 @@ impl Visit for Message {
     }
 }
 
-/// A [`tracing_subscriber`] layer that writes the events of one database to its `LOG` file, one
-/// line each, in LevelDB's format: `YYYY/MM/DD-HH:MM:SS.ffffff message`. Create it with
-/// [`log_file`].
+/// A [`tracing_subscriber`] layer that writes a database's events to its `LOG` file, one per line
+/// as `YYYY/MM/DD-HH:MM:SS.ffffff message`. Create it with [`log_file`].
 pub struct LogFile {
     db: String,
     file: File,
@@ -58,12 +57,12 @@ impl fmt::Debug for LogFile {
     }
 }
 
-/// Returns a layer that writes the events of the database in the directory `path` to
-/// `<path>/LOG`, after renaming a previous `LOG` to `LOG.old`.
+/// Returns a layer that writes the events of the database in `path` to `<path>/LOG`. A previous
+/// `LOG` is renamed to `LOG.old`.
 ///
-/// The layer only records events inside the `leveldb` span whose `db` field is `path` as
-/// [`Path::display`] prints it, which is what [`Db::open`](crate::Db::open) uses as the label
-/// unless [`Options::label`](leveldb::Options::label) names another. Install it with
+/// Only events inside the `leveldb` span whose `db` field is `path` as [`Path::display`] prints
+/// it are recorded. That is the label [`Db::open`](crate::Db::open) uses unless
+/// [`Options::label`](leveldb::Options::label) is set. Install it with
 /// `tracing_subscriber::registry().with(log_file(path)?)`.
 ///
 /// # Errors

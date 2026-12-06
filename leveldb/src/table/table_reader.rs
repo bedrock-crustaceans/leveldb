@@ -30,13 +30,12 @@ fn read_footer(src: &[u8], size: usize) -> Result<Footer> {
 pub struct TableReadOptions {
     /// Verify the checksum of every data block read from the file.
     pub verify_checksums: bool,
-    /// Step over data blocks that cannot be read instead of stopping at the first one, as
-    /// LevelDB's `TwoLevelIterator` does; `status()` still reports the first error. Only meant for
-    /// salvaging what is left of a damaged table.
+    /// Steps over data blocks that cannot be read instead of stopping at the first one.
+    /// `status()` still reports the first error. Meant for salvaging a damaged table.
     pub skip_unreadable_blocks: bool,
 }
 
-/// A table reader. It is shared (`Arc`) by the table cache and by every iterator over it.
+/// A table reader, shared by the table cache and every iterator over it.
 pub struct Table {
     file_num: FileNum,
     file_size: usize,
@@ -68,8 +67,8 @@ impl Table {
         Ok(Table::from_open(file_num, opt, size, meta, Some(file)))
     }
 
-    /// Builds a reader from the parts of an opened table. Without a `source`, blocks must be
-    /// supplied by the owner, as the engine does.
+    /// Builds a reader from the parts of an opened table. Without a `source`, the owner must
+    /// supply blocks.
     pub fn from_open(
         file_num: FileNum,
         opt: Arc<Options>,
@@ -88,9 +87,8 @@ impl Table {
         })
     }
 
-    /// Creates a new table reader operating on internal keys (i.e., `InternalKey`). This means
-    /// that a different comparator (`InternalKeyCmp`) and a different filter policy
-    /// (`InternalFilterPolicy`) are used.
+    /// Returns `opt` adapted to read tables of internal keys, with the internal key comparator
+    /// and filter policy.
     pub fn internal_options(mut opt: Options) -> Options {
         opt.cmp = Comparator::internal(opt.cmp.clone());
         opt.filter_policy = opt
@@ -219,7 +217,7 @@ impl Table {
         blocks
     }
 
-    /// Returns the offset of the block that contains `key`.
+    /// The offset of the block that contains `key`.
     pub fn approx_offset_of(&self, key: &[u8]) -> usize {
         let mut iter = self.indexblock.iter();
 
@@ -232,7 +230,7 @@ impl Table {
         usize::try_from(offset).unwrap_or(usize::MAX)
     }
 
-    /// Returns an iterator over the table that reads its data blocks as `read_opts` says.
+    /// Returns an iterator over the table that reads data blocks as `read_opts` says.
     pub fn iter_with(self: &Arc<Self>, read_opts: TableReadOptions) -> TableIterator {
         TableIterator {
             current_block: None,
@@ -253,8 +251,7 @@ impl Table {
         })
     }
 
-    /// Like `iter`, but verifies the checksum of every block it reads from the file, whatever
-    /// `Options::verify_checksums` says.
+    /// Like `iter`, but always verifies checksums.
     pub fn verifying_iter(self: &Arc<Self>) -> TableIterator {
         self.iter_with(TableReadOptions {
             verify_checksums: true,
@@ -299,9 +296,7 @@ impl Table {
     }
 
     /// Returns what `saver` makes of the first entry at or after `key` in `block`, or `None` if
-    /// there is no such entry or `saver` declines it. The entry need not match `key`: with internal
-    /// keys it is the newest version of the user key at or below the sequence number, if there
-    /// is one, but may be another user key, so `saver` decides.
+    /// there is none or `saver` declines it. The entry need not match `key`, so `saver` decides.
     pub fn get_in_block<R>(
         &self,
         block: &Block,
@@ -316,9 +311,8 @@ impl Table {
         Ok(found.flatten())
     }
 
-    /// Looks `key` up, as LevelDB's `Table::InternalGet`: returns what `saver` makes of the first
-    /// entry at or after `key` in the block that would hold it, or `None` if there is none or the
-    /// filter rules `key` out.
+    /// Returns what `saver` makes of the first entry at or after `key` in the block that would
+    /// hold it, or `None` if there is none or the filter rules `key` out.
     #[cfg(test)]
     pub fn get_with<R>(
         &self,
@@ -333,8 +327,7 @@ impl Table {
     }
 }
 
-/// This iterator is a two-level iterator (LevelDB's `TwoLevelIterator`); it uses an index block in
-/// order to get an offset hint into the data blocks.
+/// A two-level iterator over a table: the index block locates the data blocks.
 pub struct TableIterator {
     table: Arc<Table>,
     read_opts: TableReadOptions,

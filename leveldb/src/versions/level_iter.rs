@@ -108,8 +108,7 @@ impl LevelIter {
         }
     }
 
-    /// Makes the iterator verify block checksums whatever the tables' options say (see
-    /// `Table::verifying_iter`).
+    /// Makes the iterator verify block checksums whatever the tables' options say.
     pub fn verifying_checksums(mut self) -> LevelIter {
         self.verify_checksums = true;
         self

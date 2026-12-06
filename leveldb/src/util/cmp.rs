@@ -8,32 +8,29 @@ use std::sync::Arc;
 /// A shared, thread-safe comparator.
 pub type SharedCmp = Arc<dyn Cmp>;
 
-/// Comparator trait, supporting types that can be nested (i.e., add additional functionality on
-/// top of an inner comparator)
+/// A key ordering. Implementations can wrap an inner comparator.
 pub trait Cmp: Send + Sync {
-    /// Compare to byte strings, bytewise.
+    /// Compares two byte strings.
     fn cmp(&self, a: &[u8], b: &[u8]) -> Ordering;
 
-    /// Return the shortest byte string that compares "Greater" to the first argument and "Less" to
-    /// the second one.
+    /// Returns a short byte string that compares greater than `from` and less than `to`.
     fn find_shortest_sep(&self, from: &[u8], to: &[u8]) -> Vec<u8>;
-    /// Return the shortest byte string that compares "Greater" to the argument.
+    /// Returns a short byte string that compares greater than `key`.
     fn find_short_succ(&self, key: &[u8]) -> Vec<u8>;
 
-    /// A unique identifier for a comparator. A comparator wrapper (like `MemtableKeyCmp`) may
-    /// return the id of its inner comparator.
+    /// A unique identifier for the comparator. A wrapper may return its inner comparator's id.
     fn id(&self) -> &'static str;
 
-    /// Where the keys that start with `prefix` end, if this order keeps them together right
-    /// after `prefix` itself: the bound every such key is below. `None`, the default, means the
-    /// order does not, and an iterator over a prefix fails with `InvalidArgument`.
+    /// The bound that every key starting with `prefix` is below, if the order keeps those keys
+    /// together right after `prefix`. `None`, the default, means it does not, and an iterator
+    /// over a prefix fails with `InvalidArgument`.
     fn prefix_upper(&self, prefix: &[u8]) -> Option<Bound<Vec<u8>>> {
         let _ = prefix;
         None
     }
 }
 
-/// The default byte-wise comparator.
+/// The default bytewise comparator.
 #[derive(Clone, Debug)]
 pub struct DefaultCmp;
 
@@ -191,8 +188,8 @@ impl Cmp for Comparator {
     }
 }
 
-/// Orders internal keys: by user key (using the wrapped user comparator), then by descending
-/// sequence number. As a `Cmp`, it is the comparator of tables holding internal keys.
+/// Orders internal keys by user key using the wrapped comparator, then by descending sequence
+/// number.
 #[derive(Clone)]
 pub struct InternalKeyCmp(pub(crate) Comparator);
 

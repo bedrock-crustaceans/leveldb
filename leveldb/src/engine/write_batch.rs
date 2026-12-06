@@ -15,13 +15,10 @@ const HEADER_SIZE: usize = 12;
 
 /// A set of puts and deletes that `Db::write` applies atomically.
 ///
-/// The serialized form ([`as_bytes`](WriteBatch::as_bytes)) is LevelDB's, as stored in the
-/// write-ahead log (with the respective length in bytes):
-///
-/// [seq: 8, count: 4] followed by `count` records of
-/// [tag: 1, keylen: ~var, key: keylen, vallen: ~var, val: vallen]
-///
-/// The 12-byte header is always present.
+/// The serialized form ([`as_bytes`](WriteBatch::as_bytes)) is the LevelDB write-ahead log format.
+/// A 12-byte header holds the sequence number (8 bytes) and the record count (4 bytes). Each record
+/// is a 1-byte tag, a varint key length and the key, then for puts a varint value length and the
+/// value.
 #[derive(Clone)]
 pub struct WriteBatch {
     entries: Vec<u8>,
@@ -82,8 +79,8 @@ impl WriteBatch {
         Ok(())
     }
 
-    /// Adds an entry to a `WriteBatch`, to be added to the database. A batch holds fewer than
-    /// `u32::MAX` entries; a write of one that reaches it fails with `InvalidArgument`.
+    /// Adds a put of `key` with `value`. A write of a batch with `u32::MAX` or more entries fails with
+    /// `InvalidArgument`.
     pub fn put(&mut self, key: &[u8], value: &[u8]) {
         self.entries.push(ValueType::TypeValue as u8);
         push_length_prefixed(&mut self.entries, key);
@@ -91,15 +88,14 @@ impl WriteBatch {
         self.set_count(self.count().saturating_add(1));
     }
 
-    /// Marks an entry to be deleted from the database.
+    /// Adds a delete of `key`.
     pub fn delete(&mut self, key: &[u8]) {
         self.entries.push(ValueType::TypeDeletion as u8);
         push_length_prefixed(&mut self.entries, key);
         self.set_count(self.count().saturating_add(1));
     }
 
-    /// Empties the batch back to its 12-byte header, so it can be reused for further `put`,
-    /// `delete` and `append` calls.
+    /// Empties the batch so it can be reused.
     pub fn clear(&mut self) {
         self.entries.clear();
         self.entries.resize(HEADER_SIZE, 0);

@@ -34,8 +34,8 @@ pub struct Compaction {
 }
 
 impl Compaction {
-    /// Plans a compaction of `inputs` from `level` into the level below, over the `base_files` of the
-    /// version it starts from. Returns `None` if `level` is the last level.
+    /// Plans a compaction of `inputs` from `level` into the level below, over the `base_files` of
+    /// the version it starts from. Returns `None` if `level` is the last level.
     pub fn new(
         opt: &Options,
         base_files: PerLevel<Vec<FileMetaHandle>>,
@@ -62,7 +62,7 @@ impl Compaction {
         self.level
     }
 
-    /// The level this compaction writes to, the one below `level`.
+    /// The level this compaction writes to.
     pub fn output_level(&self) -> Level {
         self.output_level
     }
@@ -71,7 +71,7 @@ impl Compaction {
         &self.inputs
     }
 
-    /// The smallest and largest user keys over all inputs: the span the output tables cover.
+    /// The smallest and largest user keys over all inputs.
     pub fn input_span(&self) -> Option<(UserKeyBuf, UserKeyBuf)> {
         let mut files = self.inputs.level.iter().chain(&self.inputs.next);
         let first = files.next()?;
@@ -101,13 +101,12 @@ impl Compaction {
         self.edit
     }
 
-    /// Takes the edit out, leaving an empty one, so the compaction can be shared while its edit
-    /// is completed elsewhere.
+    /// Takes the edit out, leaving an empty one.
     pub fn take_edit(&mut self) -> VersionEdit {
         std::mem::take(&mut self.edit)
     }
 
-    /// Marks the current input files as deleted in the inner `VersionEdit`.
+    /// Marks the input files as deleted in the inner edit.
     #[cfg(test)]
     pub fn add_input_deletions(&mut self) {
         let mut edit = std::mem::take(&mut self.edit);
@@ -115,7 +114,7 @@ impl Compaction {
         self.edit = edit;
     }
 
-    /// Marks the current input files as deleted in `edit`.
+    /// Marks the input files as deleted in `edit`.
     pub fn add_input_deletions_to(&self, edit: &mut VersionEdit) {
         let inputs = [
             (self.level, &self.inputs.level),
@@ -140,8 +139,7 @@ impl Compaction {
     }
 }
 
-/// How far a compaction's output, written in key order, has advanced through the files of the
-/// deeper levels.
+/// How far a compaction's output has advanced through the files of the deeper levels.
 #[derive(Default)]
 pub struct OutputCursor {
     level_ixs: PerLevel<usize>,
@@ -151,9 +149,8 @@ pub struct OutputCursor {
 }
 
 impl OutputCursor {
-    /// Checks whether the given key may exist in levels higher than `c`'s level plus 2. I.e.,
-    /// whether the levels for this compaction are the last ones to contain the key. Keys must be
-    /// passed in increasing order.
+    /// Whether no level below the compaction's output level can hold `k`. Keys must be passed in
+    /// increasing order.
     pub fn is_base_level_for(&mut self, c: &Compaction, k: UserKey<'_>) -> bool {
         let Some(grandparent_level) = c.output_level.next() else {
             return true;
@@ -179,8 +176,8 @@ impl OutputCursor {
         true
     }
 
-    /// Returns whether `c`'s current output file should end before `k`, so that it does not
-    /// overlap too many grandparent bytes. Keys must be passed in increasing order.
+    /// Whether `c`'s output file should end before `k` to avoid overlapping too many grandparent
+    /// bytes. Keys must be passed in increasing order.
     pub fn should_stop_before(&mut self, c: &Compaction, k: InternalKey<'_>) -> bool {
         while let Some(grandparent) = c.grandparents.get(self.grandparent_ix)
             && c.icmp.compare(k, grandparent.largest.as_key()) == Ordering::Greater

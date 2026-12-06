@@ -194,8 +194,8 @@ impl LdbIterator for Driven<'_> {
     }
 }
 
-/// Writes a table with the given number and contents (must be sorted!) into `store`. The
-/// sequence numbers given to keys start with `startseq`.
+/// Writes a table with the given number and sorted contents into `store`. Sequence numbers start
+/// at `startseq`.
 pub fn write_table(
     store: &mut TableStore,
     contents: &[(&[u8], &[u8], ValueType)],

@@ -119,10 +119,9 @@ impl<H> Work<H> {
 
 /// The handles a database holds open: the readers and writers by file, and the lock.
 ///
-/// It is pure bookkeeping. A host either calls [`execute`](Handles::execute), which runs a request
-/// to completion on the calling thread, or splits it into [`prepare`](Handles::prepare), running
-/// the [`Work`] wherever it likes, and [`absorb`](Handles::absorb) of the handle it gained.
-/// A request for a file without the handle it needs fails instead of opening one.
+/// A host either calls [`execute`](Handles::execute) to run a request on the calling thread, or
+/// calls [`prepare`](Handles::prepare), runs the [`Work`] elsewhere and passes the handle it
+/// gained to [`absorb`](Handles::absorb). A request for a file that is not open fails.
 #[derive(Debug)]
 pub struct Handles<H> {
     readers: FxHashMap<FileId, Arc<H>>,

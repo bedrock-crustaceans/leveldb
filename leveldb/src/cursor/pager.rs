@@ -48,13 +48,10 @@ enum Direction {
     Backward,
 }
 
-/// A cursor over an engine iterator that fetches a page of entries at a time and answers
-/// movements from it.
+/// A cursor over an engine iterator that fetches a page of entries at a time.
 ///
-/// It is the state only: [`start`](Pager::start) a movement, perform the step it asks for on the
-/// iterator, and [`accept`](Pager::accept) the result, until the plan is [`Plan::Ready`]. The
-/// engine iterator runs ahead of the cursor by the buffered entries, so a movement against the
-/// direction of the page starts with a seek back to the cursor, which the pager issues itself.
+/// [`start`](Pager::start) a movement, perform the step it asks for on the iterator, and
+/// [`accept`](Pager::accept) the result, until the plan is [`Plan::Ready`].
 #[derive(Debug)]
 pub struct Pager {
     page: Page,
@@ -75,7 +72,7 @@ impl Default for Pager {
 }
 
 impl Pager {
-    /// Creates a cursor that has not moved yet and fetches pages of [`PAGE_ENTRIES`] entries or
+    /// Creates a cursor that has not moved yet, with pages of [`PAGE_ENTRIES`] entries or
     /// [`PAGE_BYTES`] bytes.
     #[must_use]
     pub fn new() -> Pager {
@@ -105,8 +102,8 @@ impl Pager {
         self.page.get(self.at?)
     }
 
-    /// The entry the cursor points at as slices of the page it came from, if any. Keeping it keeps
-    /// that page's buffer alive.
+    /// The entry the cursor points at as slices of its page, if any. Keeping them keeps the
+    /// page's buffer alive.
     #[must_use]
     pub fn current_entry(&self) -> Option<Entry> {
         self.page.get_entry(self.at?)
@@ -245,16 +242,15 @@ pub enum Scanned {
     End,
 }
 
-/// The state of a scan that turns a seekable cursor into a standard iterator over all entries,
-/// forward or in reverse, fetching a page at a time.
+/// A scan over all entries in a range, forward or in reverse, fetching a page at a time.
 ///
 /// Build it with [`new`](Scan::new) and the builder methods, then [`poll`](Scan::poll) it with
-/// [`ScanInput::Next`] to begin each item. Open the iterator or perform the step each poll asks
-/// for, and poll again with the result, until the poll yields an item or ends.
+/// [`ScanInput::Next`] to begin each item. Perform the step each poll asks for and poll again
+/// with the result, until the poll yields an item or ends.
 ///
-/// The iterator it opens belongs to the host, which learns its id from the
-/// [`Response::Iterator`](crate::engine::Response::Iterator) answer and closes it with
-/// [`Request::CloseIterator`] once the scan ends or is given up; until then it counts against
+/// The host owns the iterator the scan opens. It gets the id from the
+/// [`Response::Iterator`](crate::engine::Response::Iterator) answer and must close it with
+/// [`Request::CloseIterator`] when the scan ends or is abandoned. Until then it counts against
 /// [`Options::max_iterators`](crate::Options::max_iterators).
 #[derive(Debug, Default)]
 pub struct Scan {

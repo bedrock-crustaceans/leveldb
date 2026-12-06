@@ -18,24 +18,20 @@ const BLOCK_CACHE_CAPACITY: usize = 8 * MB;
 const INLINE_DECODE_LIMIT: usize = 8 * KB;
 const WRITE_BUFFER_SIZE: usize = 4 * MB;
 
-/// How hard the database tries to make its files survive a crash of the operating system or a
-/// power loss. See [`Options::durability`].
+/// Whether the database syncs its files to disk. See [`Options::durability`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Durability {
-    /// LevelDB behaviour: tables, the MANIFEST and `CURRENT` are synced before they are relied on,
-    /// and the write-ahead log is synced for writes that ask for it.
+    /// Tables, the MANIFEST and `CURRENT` are synced before use, and the write-ahead log is synced
+    /// for writes that ask for it.
     #[default]
     Full,
-    /// No fsync anywhere, and the `sync` flag of a write is ignored. Data is safe against a crash
-    /// of the process, because the operating system still holds it, but not against a crash of the
-    /// operating system or a power loss: recent writes can be lost, and the database can be left
-    /// pointing at incomplete tables, so it may need `repair` afterwards.
+    /// Never syncs, and ignores the `sync` flag of writes. Data survives a process crash but not
+    /// an operating system crash or power loss. After one, recent writes can be lost and the
+    /// database may need `repair`.
     None,
 }
 
-/// Options contains general parameters for a LevelDB instance. It is a builder: start from
-/// `Options::default()` and chain the setters. The defaults are defined in the `Default`
-/// implementation.
+/// General parameters for a database. Start from `Options::default()` and chain the setters.
 ///
 /// ```
 /// # use leveldb::Options;
@@ -132,13 +128,12 @@ impl Options {
         self
     }
 
-    /// Creates the database if it does not exist; otherwise opening a missing database fails.
-    /// Defaults to `false`.
+    /// Creates the database if it does not exist. Defaults to `false`, so opening a missing
+    /// database fails.
     ///
-    /// A database exists when its directory has a `CURRENT` file. As in LevelDB, creating one
-    /// replays any write-ahead logs already in the directory and deletes tables and MANIFESTs
-    /// left without a `CURRENT`, such as those of an interrupted first open. Repair a database
-    /// that lost its `CURRENT` instead of opening it, or its tables are lost.
+    /// A database exists when its directory has a `CURRENT` file. Creating one replays any
+    /// write-ahead logs in the directory and deletes tables and MANIFESTs that have no `CURRENT`.
+    /// To recover a database that lost its `CURRENT`, repair it instead, or its tables are lost.
     #[must_use]
     pub fn create_if_missing(mut self, create_if_missing: bool) -> Options {
         self.create_if_missing = create_if_missing;
@@ -152,50 +147,49 @@ impl Options {
         self
     }
 
-    /// Makes corruption found while replaying the write-ahead log at open, or while reading
-    /// tables during compaction, an error instead of being skipped.
+    /// Fails on corruption found while replaying the log at open or reading tables during
+    /// compaction, instead of skipping it.
     #[must_use]
     pub fn paranoid_checks(mut self, paranoid_checks: bool) -> Options {
         self.paranoid_checks = paranoid_checks;
         self
     }
 
-    /// Verifies the CRC of every block read from a table before the block is used. Defaults to
-    /// `false`, as in LevelDB.
+    /// Verifies the CRC of every block read from a table. Defaults to `false`.
     #[must_use]
     pub fn verify_checksums(mut self, verify_checksums: bool) -> Options {
         self.verify_checksums = verify_checksums;
         self
     }
 
-    /// Sets the bytes of data the in-memory table holds before it is written out to a table,
-    /// clipped to 512 bytes through 1 GiB.
+    /// Sets how many bytes the memtable holds before it is flushed to a table. Clamped to 512
+    /// bytes through 1 GiB.
     #[must_use]
     pub fn write_buffer_size(mut self, write_buffer_size: usize) -> Options {
         self.write_buffer_size = write_buffer_size;
         self
     }
 
-    /// Sets the open file budget, clipped to `[74, 50000]` when the database is opened.
+    /// Sets the open file budget. Clamped to 74 through 50000 when the database is opened.
     #[must_use]
     pub fn max_open_files(mut self, max_open_files: usize) -> Options {
         self.max_open_files = max_open_files;
         self
     }
 
-    /// The queued write byte limit as set by [`max_queued_write_bytes`](Options::max_queued_write_bytes).
+    /// The limit set by [`max_queued_write_bytes`](Options::max_queued_write_bytes).
     #[must_use]
     pub fn max_queued_write_bytes_limit(&self) -> usize {
         self.max_queued_write_bytes
     }
 
-    /// The open file budget as set, before it is clipped when the database is opened.
+    /// The budget as set, before clamping.
     #[must_use]
     pub fn max_open_files_limit(&self) -> usize {
         self.max_open_files
     }
 
-    /// Sets the size in bytes at which compaction starts a new table, clipped to 512 bytes
+    /// Sets the size in bytes at which compaction starts a new table. Clamped to 512 bytes
     /// through 1 GiB.
     #[must_use]
     pub fn max_file_size(mut self, max_file_size: usize) -> Options {
@@ -203,14 +197,14 @@ impl Options {
         self
     }
 
-    /// Sets the byte budget of the block cache; 0 disables block caching.
+    /// Sets the byte budget of the block cache. 0 disables it.
     #[must_use]
     pub fn block_cache_capacity(mut self, block_cache_capacity: usize) -> Options {
         self.block_cache_capacity = block_cache_capacity;
         self
     }
 
-    /// Sets the uncompressed size in bytes at which a table closes a data block, clipped to 64
+    /// Sets the uncompressed size in bytes at which a table closes a data block. Clamped to 64
     /// bytes through 4 MiB.
     #[must_use]
     pub fn block_size(mut self, block_size: usize) -> Options {
@@ -218,65 +212,63 @@ impl Options {
         self
     }
 
-    /// Sets the stored block size below which decoding runs inline in the engine instead of as a
-    /// [`Job`](crate::engine::Job), 8 KiB by default. A compressed block counts its stored size
-    /// times the [decode weight](Compressor::decode_weight) of its compressor, 1 for Snappy and 8
-    /// for deflate, as inflating costs about as much as handling the larger block it expands to.
-    /// [`Options::decode_weight`] changes a compressor's weight.
+    /// Sets the stored block size up to which a block is decoded inline instead of as a
+    /// [`Job`](crate::engine::Job). Defaults to 8 KiB.
+    ///
+    /// A compressed block counts as its stored size times the
+    /// [decode weight](Compressor::decode_weight) of its compressor. Change a weight with
+    /// [`Options::decode_weight`].
     #[must_use]
     pub fn inline_decode_limit(mut self, inline_decode_limit: usize) -> Options {
         self.inline_decode_limit = inline_decode_limit;
         self
     }
 
-    /// Overrides the decode weight of the compressor registered under `id`, see
-    /// [`Compressor::decode_weight`]. The engine decodes a stored block inline when its size
-    /// times this weight is at most [`inline_decode_limit`](Options::inline_decode_limit), so
-    /// with the default limit of 8 KiB and a weight of 8, blocks up to 1 KiB decode inline, and
-    /// with a weight of 1, blocks up to 8 KiB do. Blocks stored without compression weigh 1.
-    /// Applies to ids registered before or after this call.
+    /// Overrides the [decode weight](Compressor::decode_weight) of the compressor registered
+    /// under `id`, whether it is registered before or after this call.
+    ///
+    /// A block is decoded inline when its stored size times the weight is at most
+    /// [`inline_decode_limit`](Options::inline_decode_limit). Uncompressed blocks weigh 1.
     #[must_use]
     pub fn decode_weight(mut self, id: NonZeroU8, weight: usize) -> Options {
         Arc::make_mut(&mut self.compressor_list).set_weight(id, weight);
         self
     }
 
-    /// Splits each memtable flush into up to `parts` jobs over separate key ranges, which build
-    /// their compressed blocks at the same time when the host runs jobs in parallel, and a job
-    /// that joins them, one part per step, into the one table a flush writes. 1, the default,
-    /// builds the table in a single job; 0 is treated as 1 and values above 16 as 16.
+    /// Splits each memtable flush into up to `parts` jobs over separate key ranges, so a host
+    /// that runs jobs in parallel can build blocks concurrently. Defaults to 1. Clamped to 1
+    /// through 16.
     #[must_use]
     pub fn flush_parts(mut self, parts: usize) -> Options {
         self.flush_parts = parts.clamp(1, 16);
         self
     }
 
-    /// Splits each compaction into up to `parts` jobs over separate key ranges, which merge and
-    /// compress at the same time when the host runs jobs in parallel. A compaction is split only
-    /// into parts of at least [`max_file_size`](Options::max_file_size) input each. 1, the default,
-    /// merges in a single job; 0 is treated as 1 and values above 16 as 16.
+    /// Splits each compaction into up to `parts` jobs over separate key ranges, so a host that
+    /// runs jobs in parallel can merge concurrently. Each part has at least
+    /// [`max_file_size`](Options::max_file_size) of input. Defaults to 1. Clamped to 1 through 16.
     #[must_use]
     pub fn compaction_parts(mut self, parts: usize) -> Options {
         self.compaction_parts = parts.clamp(1, 16);
         self
     }
 
-    /// Sets the number of keys between restart points in a block; 0 is treated as 1.
+    /// Sets the number of keys between restart points in a block. 0 is treated as 1.
     #[must_use]
     pub fn block_restart_interval(mut self, block_restart_interval: usize) -> Options {
         self.block_restart_interval = block_restart_interval;
         self
     }
 
-    /// Appends to the last write-ahead log found at open instead of starting a new one, if every
-    /// record of it replayed cleanly.
+    /// Appends to the last write-ahead log at open instead of starting a new one, if it replayed
+    /// cleanly.
     #[must_use]
     pub fn reuse_logs(mut self, reuse_logs: bool) -> Options {
         self.reuse_logs = reuse_logs;
         self
     }
 
-    /// Appends to the existing MANIFEST at open instead of writing a new one, while it is smaller
+    /// Appends to the existing MANIFEST at open instead of writing a new one, if it is smaller
     /// than `max_file_size`.
     #[must_use]
     pub fn reuse_manifest(mut self, reuse_manifest: bool) -> Options {
@@ -284,21 +276,21 @@ impl Options {
         self
     }
 
-    /// Sets whether the engine asks for fsyncs at all. Defaults to [`Durability::Full`].
+    /// Sets whether files are synced. Defaults to [`Durability::Full`].
     #[must_use]
     pub fn durability(mut self, durability: Durability) -> Options {
         self.durability = durability;
         self
     }
 
-    /// Advanced. Syncs a table after every 256 KiB chunk appended to it instead of once at the end.
+    /// Syncs a table after every 256 KiB appended to it instead of once at the end.
     #[must_use]
     pub fn sync_each_chunk(mut self, sync_each_chunk: bool) -> Options {
         self.sync_each_chunk = sync_each_chunk;
         self
     }
 
-    /// Sets the bytes of writes that may wait to be applied before a new write fails with
+    /// Sets how many bytes of writes may be queued. Past that, a new write fails with
     /// [`ErrorKind::Busy`](crate::ErrorKind::Busy).
     #[must_use]
     pub fn max_queued_write_bytes(mut self, max_queued_write_bytes: usize) -> Options {
@@ -306,14 +298,11 @@ impl Options {
         self
     }
 
-    /// Marks table reads [`IoClass::Inline`](crate::engine::IoClass::Inline), so a host runs
-    /// them on the thread that drives the engine instead of handing them to a pool. Every read
-    /// the engine asks for already missed its block cache, so this only pays off when the
-    /// operating system's page cache holds the database, or with memory-mapped tables. A read
-    /// from disk then blocks every other request: in the tokio host's `cold_reads` example on
-    /// Linux, 16 readers do 3-4x more reads per second with a warm page cache and 6x fewer with
-    /// a cold one, while a writer's p99 grows from about 2 ms to about 20 ms. Defaults to
-    /// `false`.
+    /// Marks table reads [`IoClass::Inline`](crate::engine::IoClass::Inline), so a host runs them
+    /// on the thread that drives the engine instead of on a pool. Defaults to `false`.
+    ///
+    /// This only helps when the operating system's page cache holds the database, or with
+    /// memory-mapped tables. A read that goes to disk blocks every other request.
     #[must_use]
     pub fn inline_reads(mut self, inline_reads: bool) -> Options {
         self.inline_reads = inline_reads;
@@ -334,7 +323,7 @@ impl Options {
         self
     }
 
-    /// Sets how long opening retries while the database lock is held before failing with
+    /// Sets how long opening retries while the database lock is held. After that it fails with
     /// [`ErrorKind::Locked`](crate::ErrorKind::Locked).
     #[must_use]
     pub fn lock_retry(mut self, lock_retry: Duration) -> Options {
@@ -342,23 +331,22 @@ impl Options {
         self
     }
 
-    /// Sets the number of level-0 files at which a compaction of level 0 becomes due. Lower values
-    /// favor reads and cost write amplification. Defaults to 4.
+    /// Sets the number of level-0 files at which level 0 is compacted. Defaults to 4.
     #[must_use]
     pub fn l0_compaction_trigger(mut self, files: usize) -> Options {
         self.l0_compaction_trigger = files;
         self
     }
 
-    /// Sets the number of level-0 files at which each write is delayed by a millisecond. Must be at
-    /// least the compaction trigger. Defaults to 8.
+    /// Sets the number of level-0 files at which each write is delayed by 1 ms. Must be at least
+    /// the compaction trigger. Defaults to 8.
     #[must_use]
     pub fn l0_slowdown_writes_trigger(mut self, files: usize) -> Options {
         self.l0_slowdown_writes_trigger = files;
         self
     }
 
-    /// Sets the number of level-0 files at which writes stop until a compaction reduces them. Must
+    /// Sets the number of level-0 files at which writes stop until compaction reduces them. Must
     /// be at least the slowdown trigger. Defaults to 12.
     #[must_use]
     pub fn l0_stop_writes_trigger(mut self, files: usize) -> Options {
@@ -366,58 +354,53 @@ impl Options {
         self
     }
 
-    /// Sets the target size in bytes of level 1. Larger values lower write amplification and make
-    /// compactions larger. Must be above 0. Defaults to 10 MiB.
+    /// Sets the target size in bytes of level 1. Must be above 0. Defaults to 10 MiB.
     #[must_use]
     pub fn level_base_bytes(mut self, bytes: usize) -> Options {
         self.level_base_bytes = bytes;
         self
     }
 
-    /// Sets the factor by which each level's target size exceeds the previous one's. Must be at
-    /// least 2. Defaults to 10.
+    /// Sets how many times larger each level's target size is than the previous level's. Must be
+    /// at least 2. Defaults to 10.
     #[must_use]
     pub fn level_size_multiplier(mut self, multiplier: usize) -> Options {
         self.level_size_multiplier = multiplier;
         self
     }
 
-    /// Sets the filter policy that builds a filter block for each table, so reads can skip data
-    /// blocks that cannot hold a key. There is none by default, as in LevelDB.
+    /// Sets the filter policy used to build a filter block for each table. Reads use it to skip
+    /// blocks that cannot hold a key. There is none by default.
     #[must_use]
     pub fn filter_policy(mut self, policy: impl FilterPolicy + 'static) -> Options {
         self.filter_policy = Some(Arc::new(policy));
         self
     }
 
-    /// Uses a [`BloomPolicy`] with `bits_per_key` bits per key as the filter policy.
-    ///
-    /// Ten bits per key, the usual choice, lets a lookup skip about 99% of the tables that lack its
-    /// key, which saves a block read per level in a database with several levels, at the cost of
-    /// 10 bits per key on disk and in the cache.
+    /// Uses a [`BloomPolicy`] with `bits_per_key` bits per key as the filter policy. 10 is a
+    /// common choice.
     #[must_use]
     pub fn bloom_filter(self, bits_per_key: u32) -> Options {
         self.filter_policy(BloomPolicy::new(bits_per_key))
     }
 
-    /// Writes tables without a filter block and ignores the filter blocks of existing tables, as a
-    /// null `filter_policy` does in LevelDB.
+    /// Writes tables without a filter block and ignores the filter blocks of existing tables.
     #[must_use]
     pub fn no_filter(mut self) -> Options {
         self.filter_policy = None;
         self
     }
 
-    /// Makes `compressor` available for reading table blocks stored under its id, without
-    /// selecting it for writing. A compressor already registered under that id is replaced.
+    /// Registers `compressor` for reading blocks stored under its id, without using it for
+    /// writing. Replaces any compressor already registered under that id.
     #[must_use]
     pub fn register_compressor(mut self, compressor: impl Compressor + 'static) -> Options {
         Arc::make_mut(&mut self.compressor_list).set(compressor);
         self
     }
 
-    /// Registers `compressor` and writes new table blocks with it. Blocks are read with whichever
-    /// compressor their stored id names, regardless of this setting.
+    /// Registers `compressor` and writes new table blocks with it. Reads still use the compressor
+    /// named by each block's stored id.
     ///
     /// ```
     /// # use leveldb::{compressor::SnappyCompressor, Options};
@@ -431,36 +414,32 @@ impl Options {
         self
     }
 
-    /// Sets the largest size, in bytes, a compressed table block may decompress to. Reads refuse
-    /// a compressed block that would decompress to more, which bounds the memory a damaged block
-    /// can claim, and tables store any longer block uncompressed so they can always be read back.
-    /// Defaults to [`DEFAULT_MAX_BLOCK_SIZE`](compressor::DEFAULT_MAX_BLOCK_SIZE). Raise it to
-    /// read tables that another implementation wrote with larger compressed blocks.
+    /// Sets the largest size in bytes a compressed block may decompress to. Reads reject larger
+    /// blocks, and writes store them uncompressed. Defaults to
+    /// [`DEFAULT_MAX_BLOCK_SIZE`](compressor::DEFAULT_MAX_BLOCK_SIZE). Raise it to read tables
+    /// written with larger compressed blocks.
     #[must_use]
     pub fn max_block_size(mut self, bytes: usize) -> Options {
         Arc::make_mut(&mut self.compressor_list).max_block_size = bytes;
         self
     }
 
-    /// Stores new table blocks uncompressed. Registered compressors still
-    /// read existing blocks.
+    /// Stores new table blocks uncompressed. Existing compressed blocks can still be read.
     #[must_use]
     pub fn no_compression(mut self) -> Options {
         self.compressor = None;
         self
     }
 
-    /// Names the database in the `db` field of the `leveldb` tracing span, so several databases
-    /// in one process stay distinguishable. The hosts that open a path use the path unless a
-    /// label is set.
+    /// Sets the `db` field of the `leveldb` tracing span. Hosts that open a path use the path
+    /// unless a label is set.
     #[must_use]
     pub fn label(mut self, label: impl AsRef<str>) -> Options {
         self.label = Some(Arc::from(label.as_ref()));
         self
     }
 
-    /// Sets the label unless one is already set. The hosts that open a path call it with the
-    /// path.
+    /// Sets the label unless one is already set.
     #[must_use]
     pub fn default_label(self, label: impl AsRef<str>) -> Options {
         if self.label.is_some() {
@@ -469,18 +448,16 @@ impl Options {
         self.label(label)
     }
 
-    /// Tags the database instance, so a snapshot taken from one database is refused by another
-    /// with `InvalidArgument` instead of reading at a sequence number the other never pinned.
-    /// Give each database open in the process its own nonzero tag; the hosts do. Defaults to
-    /// 0, which tells databases apart only by the snapshots each has live.
+    /// Tags the database so that a snapshot from another database is refused with
+    /// `InvalidArgument`. Give each database open in the process its own nonzero tag. Defaults
+    /// to 0, which does not reliably tell databases apart.
     #[must_use]
     pub fn instance_tag(mut self, tag: u64) -> Options {
         self.instance_tag = tag;
         self
     }
 
-    /// Sets the instance tag unless one is already set. The hosts call it with a tag of their
-    /// own for each database they open.
+    /// Sets the instance tag unless one is already set.
     #[must_use]
     pub fn default_instance_tag(self, tag: u64) -> Options {
         if self.instance_tag != 0 {
@@ -575,18 +552,16 @@ impl fmt::Debug for Options {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReadOptions {
-    /// Makes the read see every write submitted before it. A write is applied only once it is
-    /// logged, so by default a read submitted right after a write may still miss it. With this
-    /// set, a read submitted while writes are queued or in flight waits, in submission order,
-    /// until those writes are applied. Defaults to `false`.
+    /// Makes the read see every write submitted before it. Otherwise a read submitted right
+    /// after a write may miss it. The read waits until queued and in-flight writes are applied.
+    /// Defaults to `false`.
     pub wait_for_pending_writes: bool,
     /// Verifies the CRC of every table block this read loads, even when
-    /// [`Options::verify_checksums`] is off. A block already in the block cache is served
-    /// without being verified again, as in LevelDB, so a block cached by an earlier unverified
-    /// read is not checked. Defaults to `false`, as in LevelDB.
+    /// [`Options::verify_checksums`] is off. Blocks already in the block cache are not
+    /// verified again. Defaults to `false`.
     pub verify_checksums: bool,
-    /// Keeps the table blocks this read loads in the block cache. Defaults to `true`, as in
-    /// LevelDB; turn it off for bulk scans so they do not push out the blocks other reads use.
+    /// Keeps the table blocks this read loads in the block cache. Defaults to `true`. Turn it
+    /// off for bulk scans.
     pub fill_cache: bool,
 }
 
@@ -627,14 +602,14 @@ impl ReadOptions {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WriteOptions {
-    /// Makes the write reach stable storage before it is answered. Defaults to `false`, as in
-    /// LevelDB: the write survives a crash of the process but not of the machine. It has no
-    /// effect with [`Durability::None`].
+    /// Syncs the write to stable storage before it is answered. Defaults to `false`, so the
+    /// write survives a process crash but not a machine crash. Has no effect with
+    /// [`Durability::None`].
     pub sync: bool,
 }
 
 impl WriteOptions {
-    /// Options for a write that is on stable storage when it is answered.
+    /// Options for a write that is synced before it is answered.
     #[must_use]
     pub fn synced() -> WriteOptions {
         WriteOptions { sync: true }

@@ -13,8 +13,8 @@ use key_buf::KeyBuf;
 
 use bytes::Bytes;
 
-/// The bytes of a decoded block, shared by cheap clones. A block may borrow a range of a larger
-/// buffer, such as a compaction's read window, in which case it keeps the whole buffer alive.
+/// The bytes of a decoded block, shared by cheap clones. Contents that borrow a range of a larger
+/// buffer keep the whole buffer alive.
 #[derive(Clone, Debug)]
 pub struct BlockContents {
     bytes: Bytes,
@@ -113,26 +113,12 @@ fn parse_entry_at(
     Some((shared, non_shared, valsize, head_len))
 }
 
-/// A Block is an immutable ordered set of key/value entries.
+/// An immutable ordered set of key/value entries.
 ///
-/// The structure internally looks like follows:
-///
-/// A block is a list of ENTRIES followed by a list of RESTARTS, terminated by a fixed u32
-/// `N_RESTARTS`.
-///
-/// An ENTRY consists of three varints, SHARED, `NON_SHARED`, VALSIZE, a KEY and a VALUE.
-///
-/// SHARED denotes how many bytes the entry's key shares with the previous one.
-///
-/// `NON_SHARED` is the size of the key minus SHARED.
-///
-/// VALSIZE is the size of the value.
-///
-/// KEY and VALUE are byte strings; the length of KEY is `NON_SHARED`.
-///
-/// A RESTART is a fixed u32 pointing to the beginning of an ENTRY.
-///
-/// `N_RESTARTS` contains the number of restarts.
+/// A block is a list of entries, then a list of restarts, then a fixed u32 restart count. An
+/// entry is three varints (shared, non-shared, value size) followed by the key suffix and the
+/// value. `shared` is how many bytes the key shares with the previous entry's key. A restart is
+/// a fixed u32 offset of an entry.
 #[derive(Clone)]
 pub struct Block {
     contents: BlockContents,
@@ -142,9 +128,8 @@ pub struct Block {
 }
 
 impl Block {
-    /// Returns a block over `contents`, ordered by `cmp`, or Corruption if its restart array is
-    /// corrupt: too short, an impossible restart count, or a first restart point that isn't at
-    /// offset 0 (every builder writes one there, even for an empty block).
+    /// Returns a block over `contents`, ordered by `cmp`. Fails with `Corruption` if the restart
+    /// array is too short, has an impossible count, or does not start at offset 0.
     pub fn new(cmp: Comparator, contents: BlockContents) -> Result<Block> {
         let Some((restarts_off, num_restarts)) = valid_restarts(&contents) else {
             return err(ErrorKind::Corruption, "bad block contents");
@@ -157,11 +142,10 @@ impl Block {
         })
     }
 
-    /// Returns an iterator over this block. It is not bound to the block's lifetime: it shares
-    /// the block's refcounted contents, so the memory stays allocated until the iterator is
-    /// dropped.
+    /// Returns an iterator over this block. It shares the block's contents, so it can outlive
+    /// the block.
     ///
-    /// Reading a corrupt entry stops the iterator with a Corruption status.
+    /// Reading a corrupt entry stops the iterator with a `Corruption` status.
     #[allow(clippy::iter_not_returning_iterator)]
     pub fn iter(&self) -> BlockIter {
         BlockIter {
@@ -192,7 +176,7 @@ impl Block {
         self.contents.clone()
     }
 
-    /// Returns the size of the block's contents in bytes. Used as the cache charge for this block.
+    /// The size of the block's contents in bytes.
     pub fn len(&self) -> usize {
         self.contents.len()
     }
@@ -217,8 +201,7 @@ fn valid_restarts(block: &[u8]) -> Option<(usize, usize)> {
     Some((restarts_off, restarts))
 }
 
-/// A position in a block's entries. The block bytes are passed to each call, so a cursor can
-/// live apart from them.
+/// A position in a block's entries. The block bytes are passed to each call.
 struct Cursor {
     restarts_off: usize,
     num_restarts: usize,
@@ -454,8 +437,7 @@ impl Cursor {
     }
 }
 
-/// `BlockIter` is an iterator over the entries in a block. It doesn't depend on the Block's
-/// lifetime, as it uses a refcounted block underneath.
+/// An iterator over the entries in a block. It does not borrow the [`Block`].
 pub struct BlockIter {
     block: BlockContents,
     cmp: Comparator,
@@ -473,8 +455,8 @@ impl BlockIter {
         self.cursor.valid() && self.cursor.current_entry_offset == 0
     }
 
-    /// The last key and the number of entries of the whole block, independent of the iterator's
-    /// position, or `None` if the block is empty or corrupt.
+    /// The last key and the entry count of the whole block, or `None` if the block is empty or
+    /// corrupt.
     pub fn last_key_and_entries(&self) -> Option<(Vec<u8>, usize)> {
         let mut scan = Cursor::new(self.cursor.restarts_off, self.cursor.num_restarts);
         let mut entries = 0;

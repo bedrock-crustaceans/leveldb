@@ -37,14 +37,12 @@ pub struct WorkId(pub u64);
 /// What a [`Job`] does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobKind {
-    /// Builds a table from a frozen memtable. Writers wait for it once the next memtable is full,
-    /// so it is the more urgent kind.
+    /// Builds a table from a frozen memtable. Writers wait for it once the next memtable is full.
     Flush,
     /// Merges tables into new ones. Nothing waits for it unless level 0 is crowded.
     Compaction,
-    /// Verifies and decompresses one table block that gets, iterators or sizes wait for. It
-    /// finishes in a single step and is the most urgent kind: requests are parked until it is
-    /// done.
+    /// Verifies and decompresses one table block that requests wait for. It finishes in one step
+    /// and is the most urgent kind.
     Decode,
 }
 
@@ -53,22 +51,18 @@ pub enum JobKind {
 pub enum JobStep {
     /// The job has more to do; call [`Job::step`] again.
     More,
-    /// A compaction finished one of its output tables and keeps merging. Forward the table with
-    /// [`Input::Work`](crate::engine::Input::Work) as [`JobReport::Output`] under the id the job
-    /// came with, in the order the job produced it, before the job's [`JobStep::Done`].
+    /// A compaction finished an output table and keeps merging. Forward it as
+    /// [`JobReport::Output`] under the job's id, in production order and before [`JobStep::Done`].
     Output(TableOutput),
-    /// A compaction needs part of an input table. Hand the job back with
-    /// [`Input::Work`](crate::engine::Input::Work) as [`JobReport::Wait`]; the engine
-    /// reads the data and hands the job out again with
-    /// [`Output::Work`](crate::engine::Output::Work) under the same id.
+    /// A compaction needs part of an input table. Forward the job as [`JobReport::Wait`]. The
+    /// engine reads the data and hands the job out again under the same id with
+    /// [`Output::Work`](crate::engine::Output::Work).
     Wait,
-    /// A compaction would like some input ranges soon but does not need them yet, and keeps
-    /// merging. Forward them with [`Input::Work`](crate::engine::Input::Work) as
-    /// [`JobReport::ReadAhead`] under the id the job came with and keep stepping the job. The
-    /// engine reads the ranges and gives them to the job the next time it waits.
+    /// A compaction wants some input ranges soon and keeps merging. Forward them as
+    /// [`JobReport::ReadAhead`] and keep stepping. The engine reads the ranges and gives them to
+    /// the job the next time it waits.
     ReadAhead(ReadAhead),
-    /// The job finished. Report the output with [`Input::Work`](crate::engine::Input::Work) as
-    /// [`JobReport::Done`].
+    /// The job finished. Forward the output as [`JobReport::Done`].
     Done(JobOutput),
 }
 
@@ -86,10 +80,9 @@ impl JobStep {
     }
 }
 
-/// What a [`Job`] hands to the engine: a streamed table, the job waiting for data, or the final
-/// output. It is the only way a job's result reaches the engine, as
-/// [`Input::Work`](crate::engine::Input::Work). Runners that move results across threads or
-/// queues carry this together with the job's [`WorkId`].
+/// What a [`Job`] hands to the engine, passed as [`Input::Work`](crate::engine::Input::Work). It is
+/// a streamed table, a request for data or the final output. Runners that move results across
+/// threads carry it together with the job's [`WorkId`].
 #[derive(Debug)]
 pub enum JobReport {
     /// A finished compaction table, see [`JobStep::Output`].
@@ -102,8 +95,7 @@ pub enum JobReport {
     Done(JobOutput),
 }
 
-/// Input ranges a compaction [`Job`] would like to have by the time it next needs them, to be
-/// passed to the engine with [`Input::Work`](crate::engine::Input::Work) as
+/// Input ranges a compaction [`Job`] wants before it next needs them, passed to the engine as
 /// [`JobReport::ReadAhead`].
 pub struct ReadAhead {
     reads: Vec<JobRead>,
@@ -135,9 +127,8 @@ impl fmt::Debug for ReadAhead {
     }
 }
 
-/// A table a compaction [`Job`] finished while it keeps merging, to be passed to the engine with
-/// [`Input::Work`](crate::engine::Input::Work). The engine starts writing it at once,
-/// so a compaction holds at most one table of output in memory.
+/// A table a compaction [`Job`] finished while it keeps merging, passed to the engine as
+/// [`JobReport::Output`]. The engine starts writing it at once.
 pub struct TableOutput {
     file: TableFile,
 }
@@ -168,23 +159,20 @@ impl fmt::Debug for TableOutput {
     }
 }
 
-/// A piece of CPU-heavy work the engine hands out with [`Output::Work`](crate::engine::Output::Work).
+/// CPU-heavy work the engine hands out with [`Output::Work`](crate::engine::Output::Work).
 ///
-/// A job owns everything it needs and touches no engine state, so it may run anywhere: on the
-/// calling thread in slices with [`step`](Job::step), or on another thread with
-/// [`run`](Job::run). Flushing a memtable and merging tables for a compaction are jobs; building
-/// and compressing tables is where the engine spends its processor time. Feed the output back as
-/// [`Input::Work`](crate::engine::Input::Work) under the id the job came with.
+/// A job owns everything it needs and touches no engine state, so it can run anywhere: in slices
+/// on the calling thread with [`step`](Job::step), or on another thread with [`run`](Job::run).
+/// Feed the result back as [`Input::Work`](crate::engine::Input::Work) under the job's id.
 ///
-/// A compaction job streams its output tables out as [`JobStep::Output`] and reads its input
-/// tables a range at a time: when it needs more it returns [`JobStep::Wait`] and goes back to the
-/// engine until the data is in. Once it has used about half of a range it asks for the next one
-/// with [`JobStep::ReadAhead`] without stopping, so the data is usually in when it waits. A job
-/// holds or has requested at most 8 MiB of input ranges at a time.
+/// A compaction job streams its output tables as [`JobStep::Output`] and reads its input a range
+/// at a time. When it needs more it returns [`JobStep::Wait`] and goes back to the engine until
+/// the data is in. After using about half of a range it asks for the next with
+/// [`JobStep::ReadAhead`] without stopping. A job holds or has requested at most 8 MiB of input
+/// ranges at a time.
 ///
-/// A decode job verifies and decompresses a table block that requests wait for. It is a single
-/// step, so [`run`](Job::run) and one [`step`](Job::step) both finish it, and the engine
-/// answers the waiting requests when its output arrives.
+/// A decode job verifies and decompresses a table block that requests wait for. It finishes in one
+/// step.
 pub struct Job {
     kind: Kind,
     held: Vec<TableFile>,
@@ -254,9 +242,8 @@ impl Job {
         }
     }
 
-    /// The jobs that build one flush's table in `parts` stretches of about equal size, to be run
-    /// at the same time, each answering with a [`Run`] for [`Job::assemble`]. Fewer jobs come
-    /// back when the memtable holds fewer entries than `parts`.
+    /// Jobs that build one flush's table in up to `parts` stretches of about equal size, to run
+    /// concurrently. Each answers with a [`Run`] for [`Job::assemble`].
     pub(crate) fn flush_parts(opt: &Options, mem: &Arc<MemTable>, parts: usize) -> Vec<Job> {
         let total = mem.payload_bytes().max(1);
         let parts = parts.max(1);
@@ -411,14 +398,13 @@ impl Job {
         }
     }
 
-    /// Does one bounded unit of work, at most 64 entries or 64 KiB of keys and values, and
-    /// returns [`JobStep::More`] if the job is not done, or [`JobStep::Wait`] if it needs data
-    /// first. It never reads the clock; a host that wants a time budget loops over it with its
-    /// own.
+    /// Does one bounded unit of work, at most 64 entries or 64 KiB of keys and values.
     ///
-    /// Do not step a job again after it returned [`JobStep::Done`]. A spent job answers with
-    /// [`JobStep::Done`] again, carrying an `InvalidArgument` failure of its own kind, and
-    /// [`kind`](Job::kind) keeps reporting what it was.
+    /// Returns [`JobStep::More`] if the job is not done, or [`JobStep::Wait`] if it needs data. A
+    /// host that wants a time budget loops over it with its own clock.
+    ///
+    /// Do not step a job after it returned [`JobStep::Done`]. A spent job answers [`JobStep::Done`]
+    /// again with an `InvalidArgument` failure.
     pub fn step(&mut self) -> JobStep {
         self.step_paced(Pace::bounded())
     }
@@ -467,11 +453,11 @@ impl Job {
         }
     }
 
-    /// Runs the job until it is done, waits for data or has written a compaction output table.
-    /// The table stays with the job, which comes back as [`JobReport::Wait`] so the engine can
-    /// write it out and hand the job back at once. Handing the report to the engine with
-    /// [`Input::Work`](crate::engine::Input::Work) is all a caller using `run` has to do, and it
-    /// may switch between `run` and [`step`](Job::step) on one job.
+    /// Runs the job until it is done, needs data or has produced a compaction output table.
+    ///
+    /// After a table the job comes back as [`JobReport::Wait`] so the engine can write the table
+    /// and hand the job back. Passing the report to [`Input::Work`](crate::engine::Input::Work) is
+    /// all a caller needs to do. It may switch between `run` and [`step`](Job::step) on one job.
     #[must_use]
     pub fn run(mut self) -> JobReport {
         loop {
@@ -490,9 +476,8 @@ impl Job {
     }
 }
 
-/// The result of a finished [`Job`], to be passed to the engine with
-/// [`Input::Work`](crate::engine::Input::Work). Failures travel inside it: the engine
-/// reports them like any storage error.
+/// The result of a finished [`Job`], passed to the engine with
+/// [`Input::Work`](crate::engine::Input::Work). Failures travel inside it.
 pub struct JobOutput {
     product: Box<Product>,
 }
@@ -1214,8 +1199,7 @@ struct Passing {
     left: usize,
 }
 
-/// The user keys from `start` up to but not including `end`; a missing bound leaves that side
-/// open.
+/// The user keys from `start` up to but not including `end`. A missing bound is open.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UserKeyRange {
     pub(crate) start: Option<Vec<u8>>,

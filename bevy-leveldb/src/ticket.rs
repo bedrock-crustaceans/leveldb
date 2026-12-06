@@ -48,8 +48,8 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// A type a request resolves to. It is implemented for the results of [`LevelDb`](crate::LevelDb)
-/// requests only.
+/// A type a request resolves to. Implemented for the results of [`LevelDb`](crate::LevelDb) requests
+/// only.
 pub trait TicketValue: sealed::Sealed + Sized {
     #[doc(hidden)]
     fn from_response(response: Response, releases: &Releases) -> Result<Self>;
@@ -82,9 +82,8 @@ impl Drop for Lease {
     }
 }
 
-/// A snapshot of the database. It gives itself back to the [`LevelDb`](crate::LevelDb) when the
-/// last clone is dropped, which submits [`Request::ReleaseSnapshot`](leveldb::engine::Request)
-/// the next time the database is driven.
+/// A snapshot of the database. When the last clone is dropped, it submits
+/// [`Request::ReleaseSnapshot`](leveldb::engine::Request) the next time the database is driven.
 #[derive(Clone)]
 pub struct Snapshot {
     lease: Arc<Lease>,
@@ -135,13 +134,12 @@ impl Snapshot {
     }
 }
 
-/// The identity of an iterator opened with [`LevelDb::cursor`](crate::LevelDb::cursor). Move it
-/// with its own methods, which take the database like [`PagedScan::poll`](crate::PagedScan::poll)
-/// does, and release it with [`LevelDb::close_iter`](crate::LevelDb::close_iter).
+/// The identity of an iterator opened with [`LevelDb::cursor`](crate::LevelDb::cursor). Its methods
+/// take the database, like [`PagedScan::poll`](crate::PagedScan::poll), and
+/// [`LevelDb::close_iter`](crate::LevelDb::close_iter) releases it. Dropping it releases the iterator
+/// the next time the database is driven.
 ///
-/// An iterator takes one step at a time: take the ticket of a step before making the next.
-///
-/// Dropping it releases the iterator the next time the database is driven.
+/// An iterator takes one step at a time. Take the ticket of a step before making the next.
 #[must_use = "dropping the identity of an iterator closes it"]
 pub struct DbIterId {
     id: IterId,
@@ -155,8 +153,8 @@ impl DbIterId {
         self.id
     }
 
-    /// Moves the iterator by `step` and returns what the engine answers: an entry for a seek, a
-    /// page for [`IterStep::Next`] and [`IterStep::Prev`].
+    /// Moves the iterator by `step` and returns the engine's answer: an entry for a seek, a page for
+    /// [`IterStep::Next`] and [`IterStep::Prev`].
     pub fn step(&self, db: &mut LevelDb, step: IterStep) -> Ticket<IterReply> {
         db.request(Request::step(self.id, step))
     }
@@ -176,8 +174,8 @@ impl DbIterId {
         db.request(Request::seek(self.id, key))
     }
 
-    /// Moves to the next entry and returns it; `None` once past the last. This steps the engine
-    /// one entry at a time: a [`PagedScan`](crate::PagedScan) fetches pages.
+    /// Moves to the next entry and returns it, or `None` past the last. Steps one entry at a time,
+    /// where a [`PagedScan`](crate::PagedScan) fetches pages.
     pub fn advance(&self, db: &mut LevelDb) -> Ticket<Option<Entry>> {
         db.request(Request::step(self.id, IterStep::Next1))
     }
@@ -281,10 +279,9 @@ pub(crate) enum Kind {
 
 /// The claim on the result of a request made on a [`LevelDb`](crate::LevelDb).
 ///
-/// A write runs even if its ticket is dropped, but dropping the ticket gives up its result: the
-/// result is released the next time the database is driven, and a read that is still waiting is
-/// cancelled with [`Request::Cancel`](leveldb::engine::Request). An iterator or snapshot that a
-/// dropped ticket would have opened is released.
+/// A write runs even if its ticket is dropped, but the result is released the next time the database
+/// is driven. A read still waiting is cancelled with [`Request::Cancel`](leveldb::engine::Request).
+/// An iterator or snapshot that the dropped ticket would have opened is released.
 #[must_use = "dropping a ticket gives up the result of a request and cancels a read that is still waiting"]
 pub struct Ticket<T> {
     pub(crate) kind: Kind,

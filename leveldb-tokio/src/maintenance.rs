@@ -10,8 +10,8 @@ async fn run_blocking(files: impl Files, machine: impl Maintenance + Send + 'sta
         .unwrap_or_else(|_| Err(Error::new(ErrorKind::Internal, "the maintenance panicked")))
 }
 
-/// Repairs the database in the directory `path`, recovering as much data as possible. The whole
-/// repair runs on tokio's blocking pool.
+/// Repairs the database in the directory `path`, recovering as much data as possible. Runs on
+/// tokio's blocking pool.
 ///
 /// # Errors
 ///
@@ -20,21 +20,19 @@ pub async fn repair(path: impl AsRef<Path>, options: Options) -> Result<()> {
     repair_with(StdFiles::new(path.as_ref()), options).await
 }
 
-/// Like [`repair`], on `files`: it drives a [`Repair`] machine, carrying out its requests with
-/// `files`.
+/// Like [`repair`], on `files`.
 ///
 /// # Errors
 ///
 /// Fails with `InvalidArgument` if `options` names a compressor missing from its
-/// `compressor_list`, with the error of listing, reading or archiving the files or of writing
-/// and installing the new MANIFEST. Logs and tables that fail with `Corruption` are skipped or
-/// archived rather than failing the repair.
+/// `compressor_list`, or with the I/O error of listing, reading or archiving files or of writing
+/// the new MANIFEST. Corrupt logs and tables are skipped or archived.
 pub async fn repair_with(files: impl Files, options: Options) -> Result<()> {
     run_blocking(files, Repair::new(options)?).await
 }
 
-/// Deletes the database in the directory `path`, and the directory too if nothing else is in it.
-/// The whole deletion runs on tokio's blocking pool.
+/// Deletes the database in the directory `path`, and the directory if it is then empty. Runs on
+/// tokio's blocking pool.
 ///
 /// # Errors
 ///
@@ -49,13 +47,11 @@ pub async fn destroy(path: impl AsRef<Path>) -> Result<()> {
     Ok(())
 }
 
-/// Like [`destroy`], on `files`: it drives a [`Destroy`] machine, carrying out its requests with
-/// `files`.
+/// Like [`destroy`], on `files`.
 ///
 /// # Errors
 ///
-/// Fails with the lock error if the database is open, and otherwise with the first error of
-/// deleting a file.
+/// Fails with the lock error if the database is open, or with the first error deleting a file.
 pub async fn destroy_with(files: impl Files) -> Result<()> {
     run_blocking(files, Destroy::new()).await
 }
