@@ -21,7 +21,7 @@ fn options() -> Options {
     Options::default().create_if_missing(true).no_compression()
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn evict(dir: &Path) -> bool {
     use std::os::fd::AsRawFd;
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -31,7 +31,7 @@ fn evict(dir: &Path) -> bool {
     true
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn evict(_dir: &Path) -> bool {
     false
 }
