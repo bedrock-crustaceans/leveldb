@@ -1,4 +1,4 @@
-use crate::cursor::{Bounds, Page};
+use crate::cursor::{Bounds, Entry, Page};
 #[cfg(doc)]
 use crate::engine::Engine;
 use crate::engine::io::{IoClass, IoId, IoRequest, IoResult};
@@ -201,7 +201,7 @@ pub enum Response {
     Iterator(IterId),
     /// The answer to [`Request::Iter`]: the key and value the iterator points at, or `None` if
     /// it points at no entry.
-    Entry(Option<(Vec<u8>, Vec<u8>)>),
+    Entry(Option<Entry>),
     /// The answer to [`IterStep::Next`] and [`IterStep::Prev`]: the entries moved over, in the
     /// order of the movement, at least one unless the page is `exhausted`, which says the
     /// iterator ran out of entries (it then points at none).

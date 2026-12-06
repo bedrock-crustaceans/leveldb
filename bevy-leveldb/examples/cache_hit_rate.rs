@@ -23,13 +23,13 @@ fn key(i: usize) -> Vec<u8> {
     format!("{i:010}").into_bytes()
 }
 
-fn finish<T: TicketValue>(db: &mut LevelDb, ticket: &Ticket<T>) -> T {
+fn finish<T: TicketValue>(db: &mut LevelDb, mut ticket: Ticket<T>) -> T {
     loop {
-        if let Some(result) = db.take(ticket) {
+        if let Some(result) = db.take(&mut ticket) {
             return result.unwrap();
         }
         match db.drive(Instant::now() + Duration::from_millis(2)) {
-            Drive::Idle => assert!(db.is_done(ticket)),
+            Drive::Idle => assert!(db.is_done(&ticket)),
             Drive::At(due) => std::thread::sleep(due.saturating_duration_since(Instant::now())),
             Drive::Busy => {}
         }
@@ -67,18 +67,18 @@ fn counter(text: &str, name: &str) -> u64 {
 
 fn lookups(db: &mut LevelDb) -> (u64, u64) {
     let ticket = db.property(Property::BlockCache);
-    let text = finish(db, &ticket).unwrap();
+    let text = finish(db, ticket).unwrap();
     (counter(&text, "hits"), counter(&text, "misses"))
 }
 
 fn scan_step(db: &mut LevelDb, iter: &DbIterId, valid: &mut bool, entries: usize) {
     for _ in 0..entries {
         let ticket = if *valid {
-            db.iter_advance(iter)
+            iter.advance(db)
         } else {
-            db.iter_seek_to_first(iter)
+            iter.seek_to_first(db)
         };
-        *valid = finish(db, &ticket).is_some();
+        *valid = finish(db, ticket).is_some();
     }
 }
 
@@ -100,12 +100,12 @@ fn main() {
             batch.put(&key(i), &value);
         }
         let ticket = db.write(batch);
-        finish(&mut db, &ticket);
+        finish(&mut db, ticket);
     }
     let ticket = db.flush();
-    finish(&mut db, &ticket);
+    finish(&mut db, ticket);
     let ticket = db.wait_idle();
-    finish(&mut db, &ticket);
+    finish(&mut db, ticket);
 
     let stride = KEYS / CLUSTERS;
     let hot: Vec<usize> = (0..CLUSTERS)
@@ -113,7 +113,7 @@ fn main() {
         .collect();
 
     let ticket = db.cursor();
-    let iter = finish(&mut db, &ticket);
+    let iter = finish(&mut db, ticket);
     let mut valid = false;
 
     let (mut hot_hits, mut hot_misses) = (0, 0);
@@ -126,7 +126,7 @@ fn main() {
             let skew = rng.unit().powi(2);
             let i = hot[(skew * hot.len() as f64) as usize];
             let ticket = db.get(key(i));
-            assert!(finish(&mut db, &ticket).is_some());
+            assert!(finish(&mut db, ticket).is_some());
         }
         hot_time += t.elapsed();
         let (h1, m1) = lookups(&mut db);
@@ -138,19 +138,19 @@ fn main() {
         if (burst + 1) % COMPACT_EVERY == 0 {
             for _ in 0..OVERWRITES_PER_COMPACT {
                 let ticket = db.put(key(rng.below(KEYS)), &value);
-                finish(&mut db, &ticket);
+                finish(&mut db, ticket);
             }
             let ticket = db.compact_range(None, None);
-            finish(&mut db, &ticket);
+            finish(&mut db, ticket);
         }
     }
     let total = started.elapsed();
 
     let ticket = db.close_iter(iter);
-    finish(&mut db, &ticket);
+    finish(&mut db, ticket);
 
     let ticket = db.property(Property::BlockCache);
-    let overall = finish(&mut db, &ticket).unwrap();
+    let overall = finish(&mut db, ticket).unwrap();
     println!("cache capacity {capacity} bytes, {KEYS} keys");
     println!(
         "hot reads: {} lookups, hit rate {:.1}%, {:.2} us/read",

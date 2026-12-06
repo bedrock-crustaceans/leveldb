@@ -95,7 +95,7 @@ The `leveldb::engine` module documentation has the complete protocol, and the `l
 | `get(key)`, `get_with(key, ReadOptions)` | One value, `None` if there is none. |
 | `get_many(keys)`, `get_many_with(keys, ReadOptions)` | Values in the order of the keys, one pipelined lookup each. |
 | `put(key, value)`, `delete(key)`, `write(batch)` | Writes; `put_with`, `delete_with` and `write_with` take a `WriteOptions`, such as `WriteOptions::synced()`. |
-| `iter()`, `range(lo..hi)`, `prefix(p)`, then `.rev()` | Entries in key order, a page at a time; any `RangeBounds` of keys. A page (`Page`) keeps its entries in one byte buffer: `iter()` borrows them, `into_entries()` copies them out. |
+| `iter()`, `range(lo..hi)`, `prefix(p)`, then `.rev()` | Entries in key order, a page at a time; any `RangeBounds` of keys. A page (`Page`) keeps its entries in one byte buffer: `iter()` borrows them, `into_entries()` hands them out as `Bytes` slices of the page without copying (keeping one keeps the page alive). |
 | `snapshot()` | A view with the read methods, as of that moment, released when dropped. |
 | `cursor()` | A seekable cursor for callers that move both ways. |
 | `property(Property)`, `property_raw(name)` | Statistics and debugging text. |

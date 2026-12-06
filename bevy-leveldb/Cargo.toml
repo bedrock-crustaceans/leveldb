@@ -35,7 +35,7 @@ zip = ["leveldb-files/zip"]
 
 [dev-dependencies]
 bevy_tasks = { version = "0.20.0", features = ["multi_threaded"] }
-zip = { version = "=9.7.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.7", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 proptest = "1.11"
 rand = "0.10"
 

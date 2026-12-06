@@ -8,5 +8,6 @@ mod page;
 mod pager;
 
 pub use bounds::Bounds;
-pub use page::{Entry, Page};
+pub(crate) use page::copy_entry;
+pub use page::{Entry, Page, PageBuilder};
 pub use pager::{IterReply, Move, PAGE_BYTES, PAGE_ENTRIES, Pager, Plan, Scan, ScanInput, Scanned};

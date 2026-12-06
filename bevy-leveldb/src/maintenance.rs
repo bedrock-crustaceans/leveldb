@@ -1,29 +1,8 @@
 use crate::files::{Files, StdFiles};
-use leveldb::{
-    Destroy, Error, ErrorKind, Maintenance, MaintenanceInput, MaintenanceOutput, Options, Repair,
-    Result,
-};
-use leveldb_files::Handles;
+use leveldb::{Destroy, Options, Repair, Result};
+use leveldb_files::{remove_db_dir, run_maintenance};
 
 use std::path::Path;
-
-#[allow(clippy::needless_pass_by_value)]
-fn run(files: impl Files, mut machine: impl Maintenance) -> Result<()> {
-    let mut handles = Handles::new();
-    loop {
-        match machine.poll() {
-            Some(MaintenanceOutput::Io(id, request)) => {
-                machine.handle(MaintenanceInput::Completed(
-                    id,
-                    handles.execute(&files, request),
-                ));
-            }
-            Some(MaintenanceOutput::Working) => {}
-            Some(MaintenanceOutput::Finished(result)) => return result,
-            None => return Err(Error::new(ErrorKind::Corruption, "the maintenance stalled")),
-        }
-    }
-}
 
 /// Repairs the database in the directory `path`, recovering as much data as possible. It blocks
 /// the calling thread until the repair is done.
@@ -44,8 +23,9 @@ pub fn repair(path: impl AsRef<Path>, options: Options) -> Result<()> {
 /// `compressor_list`, with the error of listing, reading or archiving the files or of writing
 /// and installing the new MANIFEST. Logs and tables that fail with `Corruption` are skipped or
 /// archived rather than failing the repair.
+#[allow(clippy::needless_pass_by_value)]
 pub fn repair_with(files: impl Files, options: Options) -> Result<()> {
-    run(files, Repair::new(options)?)
+    run_maintenance(&files, Repair::new(options)?)
 }
 
 /// Deletes the database in the directory `path`, and the directory too if nothing else is in it.
@@ -60,8 +40,7 @@ pub fn destroy(path: impl AsRef<Path>) -> Result<()> {
         return Ok(());
     }
     destroy_with(StdFiles::new(path))?;
-    let _ = std::fs::remove_file(path.join("LOG.old"));
-    let _ = std::fs::remove_dir(path);
+    remove_db_dir(path);
     Ok(())
 }
 
@@ -72,6 +51,69 @@ pub fn destroy(path: impl AsRef<Path>) -> Result<()> {
 ///
 /// Fails with the lock error if the database is open, and otherwise with the first error of
 /// deleting a file.
+#[allow(clippy::needless_pass_by_value)]
 pub fn destroy_with(files: impl Files) -> Result<()> {
-    run(files, Destroy::new())
+    run_maintenance(&files, Destroy::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::FileId;
+    use leveldb::ErrorKind;
+    use leveldb::engine::Bytes;
+
+    struct Panicking;
+
+    impl Files for Panicking {
+        type Handle = u8;
+
+        fn lock(&self) -> Result<u8> {
+            panic!("lock")
+        }
+        fn list(&self) -> Result<Vec<FileId>> {
+            panic!("list")
+        }
+        fn open(&self, _: FileId) -> Result<u8> {
+            panic!("open")
+        }
+        fn read_all(&self, _: FileId) -> Result<Bytes> {
+            panic!("read_all")
+        }
+        fn open_append(&self, _: FileId) -> Result<u8> {
+            panic!("open_append")
+        }
+        fn read(&self, _: &u8, _: u64, _: usize) -> Result<Bytes> {
+            panic!("read")
+        }
+        fn create(&self, _: FileId) -> Result<u8> {
+            panic!("create")
+        }
+        fn append(&self, _: &u8, _: Vec<u8>) -> Result<Option<Vec<u8>>> {
+            panic!("append")
+        }
+        fn sync(&self, _: &u8) -> Result<()> {
+            panic!("sync")
+        }
+        fn rename(&self, _: FileId, _: FileId) -> Result<()> {
+            panic!("rename")
+        }
+        fn remove(&self, _: FileId) -> Result<()> {
+            panic!("remove")
+        }
+        fn archive(&self, _: FileId) -> Result<()> {
+            panic!("archive")
+        }
+        fn sync_dir(&self) -> Result<()> {
+            panic!("sync_dir")
+        }
+    }
+
+    #[test]
+    fn test_a_panicking_files_fails_destroy_and_repair_with_internal() {
+        let error = destroy_with(Panicking).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Internal);
+        let error = repair_with(Panicking, Options::default()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Internal);
+    }
 }

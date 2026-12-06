@@ -146,10 +146,10 @@ fn test_file_operations_run_on_the_driving_thread() {
     let mut db = open_ready(LevelDb::open_with(files, small_options()).unwrap());
     for i in 0..40 {
         let ticket = db.put_with(key(i), value(i), sync_options());
-        wait(&mut db, &ticket).unwrap();
+        wait(&mut db, ticket).unwrap();
     }
     let flush = db.flush();
-    wait(&mut db, &flush).unwrap();
+    wait(&mut db, flush).unwrap();
     drop(db);
     let events = log.events();
     assert!(
@@ -199,7 +199,7 @@ impl Lending {
     fn settle<T: TicketValue>(
         &mut self,
         db: &mut LevelDb,
-        ticket: &Ticket<T>,
+        mut ticket: Ticket<T>,
         policy: Policy,
     ) -> T {
         if matches!(self, Lending::Held(_) | Lending::Racing(_)) {
@@ -222,12 +222,15 @@ impl Lending {
         let started = Instant::now();
         loop {
             self.lend(db);
-            if let Some(result) = db.take(ticket) {
+            if let Some(result) = db.take(&mut ticket) {
                 return result.unwrap();
             }
             match db.drive(Instant::now() + Duration::from_millis(5)) {
                 Drive::Idle if !db.wants_drive() => {
-                    return db.take(ticket).expect("idle without an answer").unwrap();
+                    return db
+                        .take(&mut ticket)
+                        .expect("idle without an answer")
+                        .unwrap();
                 }
                 Drive::Idle | Drive::Busy => {}
                 Drive::At(_) => sleep(Duration::from_micros(100)),
@@ -262,16 +265,16 @@ fn lent_workload_with(lending: &mut Lending, policy: Policy) -> Vec<(Vec<u8>, Op
             }
         }
         let ticket = db.write(batch);
-        lending.settle(&mut db, &ticket, policy);
+        lending.settle(&mut db, ticket, policy);
     }
     let compact = db.compact_range(None, None);
-    lending.settle(&mut db, &compact, policy);
+    lending.settle(&mut db, compact, policy);
     let idle = db.wait_idle();
-    lending.settle(&mut db, &idle, policy);
+    lending.settle(&mut db, idle, policy);
     (0..700)
         .map(|i| {
             let ticket = db.get(key(i));
-            (key(i), lending.settle(&mut db, &ticket, policy))
+            (key(i), lending.settle(&mut db, ticket, policy))
         })
         .collect()
 }
@@ -361,11 +364,11 @@ fn test_wait_takes_back_a_held_flush() {
     }
     let mut runner = runner.expect("a flush to lend");
     let idle = db.wait_idle();
-    db.wait(&idle).unwrap();
+    db.wait(idle).unwrap();
     assert!(!runner.step());
     for i in 0..written {
         let ticket = db.get(key(i));
-        assert_eq!(db.wait(&ticket).unwrap(), Some(value(i)));
+        assert_eq!(db.wait(ticket).unwrap(), Some(value(i)));
     }
 }
 
@@ -455,18 +458,18 @@ fn flushed_cold_db(name: &str, count: usize) -> (TempDir, LevelDb) {
         put(&mut db, &key(i), &value(i));
     }
     let idle = db.wait_idle();
-    wait(&mut db, &idle).unwrap();
+    wait(&mut db, idle).unwrap();
     let close = db.close();
-    wait(&mut db, &close).unwrap();
+    wait(&mut db, close).unwrap();
     drop(db);
     let db = open_ready(LevelDb::open(dir.path(), options()).unwrap());
     (dir, db)
 }
 
-fn drive_until_done<T: TicketValue>(db: &mut LevelDb, ticket: &Ticket<T>) -> T {
+fn drive_until_done<T: TicketValue>(db: &mut LevelDb, mut ticket: Ticket<T>) -> T {
     let started = Instant::now();
     loop {
-        if let Some(result) = db.take(ticket) {
+        if let Some(result) = db.take(&mut ticket) {
             return result.unwrap();
         }
         db.drive(Instant::now() + Duration::from_millis(5));
@@ -481,7 +484,7 @@ fn test_jobs_lending_never_stalls_reads() {
     assert_eq!(db.lending(), Policy::Jobs);
     for i in (0..300).step_by(7) {
         let ticket = db.get(key(i));
-        assert_eq!(drive_until_done(&mut db, &ticket), Some(value(i)));
+        assert_eq!(drive_until_done(&mut db, ticket), Some(value(i)));
     }
     assert!(db.lend_io().is_none());
 }
@@ -513,7 +516,7 @@ fn test_drive_jobs_steps_flushes_but_not_decodes() {
         db.drive_jobs(Instant::now() + Duration::from_millis(5));
     }
     assert!(!db.is_done(&ticket));
-    assert_eq!(drive_until_done(&mut db, &ticket), Some(value(150)));
+    assert_eq!(drive_until_done(&mut db, ticket), Some(value(150)));
 }
 
 #[test]
@@ -531,7 +534,7 @@ fn test_drive_jobs_runs_the_background_jobs() {
     let mut files = 0;
     for level in 0..7 {
         let count = db.property(bevy_leveldb::Property::NumFilesAtLevel(level));
-        files += drive_until_done(&mut db, &count)
+        files += drive_until_done(&mut db, count)
             .and_then(|count| count.parse::<usize>().ok())
             .unwrap_or(0);
     }

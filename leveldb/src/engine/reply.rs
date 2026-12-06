@@ -110,6 +110,8 @@ impl FromResponse for Vec<Option<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::PageBuilder;
+    use bytes::Bytes;
 
     #[test]
     fn test_from_response_takes_matching_answers_and_rejects_others() {
@@ -117,11 +119,12 @@ mod tests {
             <Option<Vec<u8>>>::from_response(Response::Value(Some(b"v".to_vec()))).unwrap(),
             Some(b"v".to_vec())
         );
-        let mut page = Page::new();
+        let mut page = PageBuilder::new();
         page.push(b"k", b"v");
+        let page = page.finish(false);
         assert_eq!(
             <Option<Entry>>::from_response(Response::Entries(page)).unwrap(),
-            Some((b"k".to_vec(), b"v".to_vec()))
+            Some((Bytes::from_static(b"k"), Bytes::from_static(b"v")))
         );
         assert_eq!(
             IterReply::from_response(Response::Entry(None)).unwrap(),

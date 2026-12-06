@@ -21,13 +21,13 @@ fn lap(name: &str, started: &mut Instant, ops: usize) {
     *started = Instant::now();
 }
 
-fn finish<T: TicketValue>(db: &mut LevelDb, ticket: &Ticket<T>) -> T {
+fn finish<T: TicketValue>(db: &mut LevelDb, mut ticket: Ticket<T>) -> T {
     loop {
-        if let Some(result) = db.take(ticket) {
+        if let Some(result) = db.take(&mut ticket) {
             return result.unwrap();
         }
         match db.drive(Instant::now() + Duration::from_millis(2)) {
-            Drive::Idle => assert!(db.is_done(ticket)),
+            Drive::Idle => assert!(db.is_done(&ticket)),
             Drive::At(due) => std::thread::sleep(due.saturating_duration_since(Instant::now())),
             Drive::Busy => {}
         }
@@ -45,14 +45,14 @@ fn main() {
             batch.put(&key(i), &value);
         }
         let ticket = db.write(batch);
-        finish(&mut db, &ticket);
+        finish(&mut db, ticket);
     }
     lap("write batch", &mut t, KEYS);
 
     let ticket = db.flush();
-    finish(&mut db, &ticket);
+    finish(&mut db, ticket);
     let ticket = db.wait_idle();
-    finish(&mut db, &ticket);
+    finish(&mut db, ticket);
     lap("flush+idle", &mut t, 1);
 
     let mut state = 0x9E37_79B9_7F4A_7C15_u64;
@@ -66,51 +66,51 @@ fn main() {
     for _ in 0..KEYS {
         let i = (next() % KEYS as u64) as usize;
         let ticket = db.get(key(i));
-        hits += usize::from(finish(&mut db, &ticket).is_some());
+        hits += usize::from(finish(&mut db, ticket).is_some());
     }
     assert_eq!(hits, KEYS);
     lap("get random", &mut t, KEYS);
 
     let ticket = db.cursor();
-    let iter = finish(&mut db, &ticket);
+    let iter = finish(&mut db, ticket);
     let mut seen = 0;
-    let ticket = db.iter_seek_to_first(&iter);
-    let mut entry = finish(&mut db, &ticket);
+    let ticket = iter.seek_to_first(&mut db);
+    let mut entry = finish(&mut db, ticket);
     while entry.is_some() {
         seen += 1;
-        let ticket = db.iter_advance(&iter);
-        entry = finish(&mut db, &ticket);
+        let ticket = iter.advance(&mut db);
+        entry = finish(&mut db, ticket);
     }
     assert_eq!(seen, KEYS);
     let ticket = db.close_iter(iter);
-    finish(&mut db, &ticket);
+    finish(&mut db, ticket);
     lap("scan", &mut t, KEYS);
 
     for _ in 0..KEYS / 16 {
         let i = (next() % (KEYS / 16) as u64) as usize * 16;
         let ticket = db.cursor();
-        let iter = finish(&mut db, &ticket);
-        let ticket = db.iter_seek(&iter, &key(i));
-        let mut entry = finish(&mut db, &ticket);
+        let iter = finish(&mut db, ticket);
+        let ticket = iter.seek(&mut db, &key(i));
+        let mut entry = finish(&mut db, ticket);
         for _ in 0..16 {
             if entry.is_none() {
                 break;
             }
-            let ticket = db.iter_advance(&iter);
-            entry = finish(&mut db, &ticket);
+            let ticket = iter.advance(&mut db);
+            entry = finish(&mut db, ticket);
         }
         let ticket = db.close_iter(iter);
-        finish(&mut db, &ticket);
+        finish(&mut db, ticket);
     }
     lap("prefix scans", &mut t, KEYS / 16);
 
     for i in 0..KEYS {
         let ticket = db.put(key(i), &value);
-        finish(&mut db, &ticket);
+        finish(&mut db, ticket);
     }
     lap("put single", &mut t, KEYS);
 
     let ticket = db.compact_range(None, None);
-    finish(&mut db, &ticket);
+    finish(&mut db, ticket);
     lap("compact", &mut t, 1);
 }

@@ -751,7 +751,7 @@ impl Snapshot {
 /// created, or of its snapshot.
 ///
 /// The movements act on the engine iterator one entry at a time, which costs a round trip each.
-/// [`advance_page`](Cursor::advance_page) and [`retreat_page`](Cursor::retreat_page) move over
+/// [`advance_page`](Cursor::advance_page) and [`prev_page`](Cursor::prev_page) move over
 /// many entries in one. To stream, use [`Db::range`], [`Db::prefix`] or [`Db::iter`].
 ///
 /// Once a movement fails, every later movement fails with the same error. Open a new cursor to
@@ -780,7 +780,8 @@ enum Phase {
 }
 
 /// A stream of entries of a [`Db`], from [`Db::iter`], [`Db::range`] or [`Db::prefix`]. It
-/// yields `Result<(Vec<u8>, Vec<u8>)>`, and a read error is its last item.
+/// yields `Result<Entry>`, a key and a value as slices of the page they came from, and a read error
+/// is its last item. Keeping an entry keeps its page alive.
 ///
 /// It implements [`Stream`]; [`next`](Entries::next) awaits the next item without a stream
 /// extension trait. It opens when first polled and fetches a page of entries at a time. Dropping
@@ -943,7 +944,7 @@ impl Cursor {
     /// # Errors
     ///
     /// Fails if a block the step needs cannot be read or is corrupt.
-    pub fn retreat(&self) -> Pending<Option<Entry>> {
+    pub fn prev(&self) -> Pending<Option<Entry>> {
         self.step(IterStep::Prev1)
     }
 
@@ -953,7 +954,7 @@ impl Cursor {
     /// # Errors
     ///
     /// Fails if a block the step needs cannot be read or is corrupt.
-    pub fn retreat_page(&self, max_entries: usize, max_bytes: usize) -> Pending<Page> {
+    pub fn prev_page(&self, max_entries: usize, max_bytes: usize) -> Pending<Page> {
         self.step(IterStep::Prev {
             max_entries,
             max_bytes,

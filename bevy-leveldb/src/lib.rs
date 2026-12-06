@@ -14,10 +14,10 @@
 //! let mut db = LevelDb::open_in_memory(Options::default()).unwrap();
 //!
 //! let put = db.put("Hello", "World");
-//! db.wait(&put).unwrap();
+//! db.wait(put).unwrap();
 //!
 //! let get = db.get("Hello");
-//! let value = db.wait(&get).unwrap();
+//! let value = db.wait(get).unwrap();
 //! assert_eq!(value.as_deref(), Some(&b"World"[..]));
 //! ```
 //!
@@ -36,7 +36,7 @@
 //! let mut db = LevelDb::open_in_memory(Options::default()).unwrap();
 //! for key in ["a1", "a2", "b1"] {
 //!     let put = db.put(key, "value");
-//!     db.wait(&put).unwrap();
+//!     db.wait(put).unwrap();
 //! }
 //!
 //! let mut scan = db.prefix("a");
@@ -103,12 +103,12 @@
 //! let mut db = LevelDb::open_in_memory(Options::default()).unwrap();
 //! let worker = std::thread::spawn(move || {
 //!     let put = db.put("key", "value");
-//!     db.wait(&put).unwrap();
+//!     db.wait(put).unwrap();
 //!     let get = db.get("key");
 //!     (db, get)
 //! });
 //! let (mut db, get) = worker.join().unwrap();
-//! assert_eq!(db.wait(&get).unwrap().as_deref(), Some(&b"value"[..]));
+//! assert_eq!(db.wait(get).unwrap().as_deref(), Some(&b"value"[..]));
 //! ```
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::disallowed_methods))]

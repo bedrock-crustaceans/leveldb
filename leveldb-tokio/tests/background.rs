@@ -34,7 +34,7 @@ async fn contents(db: &Db) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut out = Vec::new();
     let mut entry = iter.seek_to_first().await.unwrap();
     while let Some(e) = entry {
-        out.push(e);
+        out.push((e.0.to_vec(), e.1.to_vec()));
         entry = iter.advance().await.unwrap();
     }
     out

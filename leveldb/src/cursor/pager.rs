@@ -1,4 +1,4 @@
-use crate::cursor::{Bounds, Entry, Page};
+use crate::cursor::{Bounds, Entry, Page, PageBuilder};
 use crate::engine::{IterStep, Request, Snapshot};
 use crate::options::ReadOptions;
 use crate::util::error::{Error, ErrorKind, Result};
@@ -105,6 +105,13 @@ impl Pager {
         self.page.get(self.at?)
     }
 
+    /// The entry the cursor points at as slices of the page it came from, if any. Keeping it keeps
+    /// that page's buffer alive.
+    #[must_use]
+    pub fn current_entry(&self) -> Option<Entry> {
+        self.page.get_entry(self.at?)
+    }
+
     /// Begins a movement.
     pub fn start(&mut self, movement: Move) -> Plan {
         self.then = None;
@@ -168,10 +175,11 @@ impl Pager {
             Ok(IterReply::Entry(entry)) => {
                 self.started = true;
                 self.ran_out = entry.is_none();
-                self.page = Page::new();
+                let mut page = PageBuilder::new();
                 if let Some((key, value)) = &entry {
-                    self.page.push(key, value);
+                    page.push(key, value);
                 }
+                self.page = page.finish(false);
                 self.at = entry.is_some().then_some(0);
                 match self.then.take() {
                     Some(direction) if entry.is_some() => Ok(Plan::Send(self.fetch(direction))),
@@ -339,8 +347,8 @@ impl Scan {
         };
         match plan {
             Ok(Plan::Send(step)) => Scanned::Send(step),
-            Ok(Plan::Ready(true)) => match self.pager.current() {
-                Some((key, value)) => Scanned::Item((key.to_vec(), value.to_vec())),
+            Ok(Plan::Ready(true)) => match self.pager.current_entry() {
+                Some(entry) => Scanned::Item(entry),
                 None => self.finish(),
             },
             Ok(Plan::Ready(false)) => self.finish(),
@@ -372,6 +380,7 @@ mod tests {
     use super::*;
     use crate::engine::snapshot::SnapshotList;
     use crate::util::types::SequenceNumber;
+    use bytes::Bytes;
 
     #[test]
     fn test_scan_opens_its_iterator_with_its_bounds_first() {
@@ -419,12 +428,11 @@ mod tests {
     }
 
     fn page_of(entries: &[(&[u8], &[u8])], exhausted: bool) -> IterReply {
-        let mut page = Page::new();
+        let mut page = PageBuilder::new();
         for (key, value) in entries {
             page.push(key, value);
         }
-        page.exhausted = exhausted;
-        IterReply::Page(page)
+        IterReply::Page(page.finish(exhausted))
     }
 
     #[test]
@@ -443,7 +451,7 @@ mod tests {
             panic!("a direction change seeks back to the cursor");
         };
         assert_eq!(key, b"b".to_vec());
-        let sought = IterReply::Entry(Some((b"b".to_vec(), b"2".to_vec())));
+        let sought = IterReply::Entry(Some((Bytes::from_static(b"b"), Bytes::from_static(b"2"))));
         assert!(matches!(
             pager.accept(Ok(sought)),
             Ok(Plan::Send(IterStep::Prev { .. }))

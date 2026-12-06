@@ -160,7 +160,7 @@ fn main() {
             }
         }
 
-        pending.retain(|ticket| match db.take(ticket) {
+        pending.retain_mut(|ticket| match db.take(ticket) {
             Some(result) => {
                 result.unwrap();
                 false
@@ -180,11 +180,11 @@ fn main() {
     println!("level 0 files: {:?}", level_zero(&mut db));
 
     let close = db.close();
-    db.wait(&close).unwrap();
+    db.wait(close).unwrap();
     std::fs::remove_dir_all(dir).ok();
 }
 
 fn level_zero(db: &mut LevelDb) -> Option<String> {
     let ticket = db.property(bevy_leveldb::Property::NumFilesAtLevel(0));
-    db.wait(&ticket).unwrap()
+    db.wait(ticket).unwrap()
 }

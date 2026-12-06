@@ -52,8 +52,8 @@ fn measure_p99_overrun() -> Duration {
             "the database never went idle"
         );
     }
-    for ticket in &tickets {
-        assert!(db.take(ticket).expect("answered").is_ok());
+    for mut ticket in tickets {
+        assert!(db.take(&mut ticket).expect("answered").is_ok());
     }
 
     overruns.sort();

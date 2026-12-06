@@ -216,7 +216,7 @@ fn iterate_backward(c: &mut Criterion) {
             while let Some(kv) = entry {
                 black_box(&kv);
                 count += 1;
-                entry = iter.retreat().await.expect("prev");
+                entry = iter.prev().await.expect("prev");
             }
             assert_eq!(count, READ_N);
         });

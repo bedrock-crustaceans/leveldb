@@ -109,7 +109,7 @@ impl Bench {
             batch.put(&key(k), values.take(len));
             let db = self.db();
             let ticket = db.write_with(batch, options);
-            db.wait(&ticket).unwrap();
+            db.wait(ticket).unwrap();
         }
         self.report(name, started, ops, ops * (KEY + len));
     }
@@ -121,7 +121,7 @@ impl Bench {
         for _ in 0..NUM {
             let db = self.db();
             let ticket = db.get(key(rng.below(NUM)));
-            found += usize::from(db.wait(&ticket).unwrap().is_some());
+            found += usize::from(db.wait(ticket).unwrap().is_some());
         }
         self.report(name, started, NUM, 0);
         eprintln!("  ({found} of {NUM} found)");
@@ -133,13 +133,13 @@ impl Bench {
         let mut seen = 0;
         let db = self.db();
         let ticket = db.cursor();
-        let iter = db.wait(&ticket).unwrap();
+        let iter = db.wait(ticket).unwrap();
         let ticket = if reverse {
-            db.iter_seek_to_last(&iter)
+            iter.seek_to_last(db)
         } else {
-            db.iter_seek_to_first(&iter)
+            iter.seek_to_first(db)
         };
-        if let Some((k, v)) = db.wait(&ticket).unwrap() {
+        if let Some((k, v)) = db.wait(ticket).unwrap() {
             bytes += k.len() + v.len();
             seen += 1;
         }
@@ -147,21 +147,21 @@ impl Bench {
             let mut moved = 0;
             if page == 1 {
                 let ticket = if reverse {
-                    db.iter_retreat(&iter)
+                    iter.prev(db)
                 } else {
-                    db.iter_advance(&iter)
+                    iter.advance(db)
                 };
-                if let Some((k, v)) = db.wait(&ticket).unwrap() {
+                if let Some((k, v)) = db.wait(ticket).unwrap() {
                     bytes += k.len() + v.len();
                     moved += 1;
                 }
             } else {
                 let ticket = if reverse {
-                    db.iter_prev_page(&iter, page, usize::MAX)
+                    iter.prev_page(db, page, usize::MAX)
                 } else {
-                    db.iter_next_page(&iter, page, usize::MAX)
+                    iter.next_page(db, page, usize::MAX)
                 };
-                for (k, v) in db.wait(&ticket).unwrap().iter() {
+                for (k, v) in db.wait(ticket).unwrap().iter() {
                     bytes += k.len() + v.len();
                     moved += 1;
                 }
@@ -172,7 +172,7 @@ impl Bench {
             seen += moved;
         }
         let ticket = db.close_iter(iter);
-        db.wait(&ticket).unwrap();
+        db.wait(ticket).unwrap();
         self.report(name, started, seen, bytes);
     }
 
@@ -180,7 +180,7 @@ impl Bench {
         let started = Instant::now();
         let db = self.db();
         let ticket = db.compact_range(None, None);
-        db.wait(&ticket).unwrap();
+        db.wait(ticket).unwrap();
         self.report("compact", started, 1, 0);
     }
 }

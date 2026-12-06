@@ -48,10 +48,10 @@ fn scan(db: &mut LevelDb, snapshot: Option<&bevy_leveldb::Snapshot>) -> BTreeMap
         Some(snapshot) => db.at(snapshot).cursor(),
         None => db.cursor(),
     };
-    let iter = wait(db, &iter).unwrap();
+    let iter = wait(db, iter).unwrap();
     let out = forward(db, &iter).into_iter().collect();
     let closed = db.close_iter(iter);
-    wait(db, &closed).unwrap();
+    wait(db, closed).unwrap();
     out
 }
 
@@ -68,7 +68,7 @@ fn run_model(ops: &[Op]) -> Result<(), TestCaseError> {
             }
             Op::Delete(k) => {
                 let ticket = db.delete(KEY_POOL[*k]);
-                wait(&mut db, &ticket).unwrap();
+                wait(&mut db, ticket).unwrap();
                 model.remove(KEY_POOL[*k]);
             }
             Op::Get(k) => {
@@ -77,26 +77,26 @@ fn run_model(ops: &[Op]) -> Result<(), TestCaseError> {
             Op::GetMany(ks) => {
                 let keys: Vec<&[u8]> = ks.iter().map(|k| KEY_POOL[*k]).collect();
                 let ticket = db.get_many(&keys);
-                let got = wait(&mut db, &ticket).unwrap();
+                let got = wait(&mut db, ticket).unwrap();
                 let expected: Vec<_> = keys.iter().map(|k| model.get(*k).cloned()).collect();
                 prop_assert_eq!(got, expected);
             }
             Op::Flush => {
                 let ticket = db.flush();
-                wait(&mut db, &ticket).unwrap();
+                wait(&mut db, ticket).unwrap();
             }
             Op::CompactRange => {
                 let ticket = db.compact_range(None, None);
-                wait(&mut db, &ticket).unwrap();
+                wait(&mut db, ticket).unwrap();
             }
             Op::Snapshot => {
                 let ticket = db.snapshot();
-                snapshot = Some((wait(&mut db, &ticket).unwrap(), model.clone()));
+                snapshot = Some((wait(&mut db, ticket).unwrap(), model.clone()));
             }
             Op::Reopen => {
                 snapshot = None;
                 let close = db.close();
-                wait(&mut db, &close).unwrap();
+                wait(&mut db, close).unwrap();
                 db = open_ready(LevelDb::open(dir.path(), options()).unwrap());
             }
         }

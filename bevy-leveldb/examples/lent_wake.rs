@@ -33,7 +33,7 @@ fn run(with_waker: bool, gets: usize) -> Duration {
         }
     }
     let idle = db.wait_idle();
-    db.wait(&idle).unwrap();
+    db.wait(idle).unwrap();
     db.set_lending(Lending::JobsAndIo);
     if with_waker {
         db.set_waker(std::sync::Arc::new(Unpark(std::thread::current())).into());
@@ -50,7 +50,7 @@ fn run(with_waker: bool, gets: usize) -> Duration {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        let ticket = db.get(key(usize::try_from(state % 20_000).unwrap()));
+        let mut ticket = db.get(key(usize::try_from(state % 20_000).unwrap()));
         loop {
             let status = db.drive(Instant::now() + Duration::from_millis(1));
             while let Some(runner) = db.lend_io() {
@@ -68,7 +68,7 @@ fn run(with_waker: bool, gets: usize) -> Duration {
                 Drive::Idle => std::thread::park_timeout(Duration::from_millis(50)),
             }
         }
-        db.take(&ticket).unwrap().unwrap();
+        db.take(&mut ticket).unwrap().unwrap();
     }
     let elapsed = started.elapsed();
     drop(sink);

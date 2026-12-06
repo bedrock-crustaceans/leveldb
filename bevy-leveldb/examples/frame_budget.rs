@@ -54,8 +54,8 @@ fn run(offload: Offload) {
         app.update();
         frames.push(started.elapsed());
         let mut db = app.world_mut().resource_mut::<LevelDb>();
-        writes.retain(|ticket| db.take(ticket).is_none());
-        reads.retain(|ticket| db.take(ticket).is_none());
+        writes.retain_mut(|ticket| db.take(ticket).is_none());
+        reads.retain_mut(|ticket| db.take(ticket).is_none());
         std::thread::sleep(Duration::from_millis(4));
     }
     frames.sort();

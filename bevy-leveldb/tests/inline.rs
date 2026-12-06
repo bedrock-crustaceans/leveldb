@@ -15,11 +15,11 @@ fn test_a_read_of_applied_data_needs_no_drive() {
     assert!(db.is_ready());
     let put = db.put(b"a", b"1");
     assert!(!db.is_done(&put));
-    db.wait(&put).unwrap();
-    let get = db.get(b"a");
+    db.wait(put).unwrap();
+    let mut get = db.get(b"a");
     assert!(db.is_done(&get));
-    assert_eq!(db.take(&get).unwrap().unwrap(), Some(b"1".to_vec()));
-    assert!(db.take(&get).is_none());
+    assert_eq!(db.take(&mut get).unwrap().unwrap(), Some(b"1".to_vec()));
+    assert!(db.take(&mut get).is_none());
 }
 
 #[test]
@@ -31,7 +31,7 @@ fn test_crud_through_tickets() {
     put(&mut db, b"k", b"v2");
     assert_eq!(get(&mut db, b"k"), Some(b"v2".to_vec()));
     let delete = db.delete(b"k");
-    wait(&mut db, &delete).unwrap();
+    wait(&mut db, delete).unwrap();
     assert_eq!(get(&mut db, b"k"), None);
 
     let mut batch = WriteBatch::new();
@@ -39,7 +39,7 @@ fn test_crud_through_tickets() {
     batch.put(b"y", b"2");
     batch.delete(b"x");
     let write = db.write_with(batch, WriteOptions::synced());
-    wait(&mut db, &write).unwrap();
+    wait(&mut db, write).unwrap();
     assert_eq!(get(&mut db, b"x"), None);
     assert_eq!(get(&mut db, b"y"), Some(b"2".to_vec()));
 }
@@ -53,7 +53,7 @@ fn test_get_many_keeps_the_order_of_the_keys() {
     let wanted: Vec<Vec<u8>> = vec![key(40), key(999), key(3), key(0), key(49)];
     let refs: Vec<&[u8]> = wanted.iter().map(Vec::as_slice).collect();
     let ticket = db.get_many(&refs);
-    let values = wait(&mut db, &ticket).unwrap();
+    let values = wait(&mut db, ticket).unwrap();
     assert_eq!(
         values,
         vec![
@@ -65,10 +65,7 @@ fn test_get_many_keeps_the_order_of_the_keys() {
         ]
     );
     let empty = db.get_many(Vec::<&[u8]>::new());
-    assert_eq!(
-        wait(&mut db, &empty).unwrap(),
-        Vec::<Option<Vec<u8>>>::new()
-    );
+    assert_eq!(wait(&mut db, empty).unwrap(), Vec::<Option<Vec<u8>>>::new());
 }
 
 #[test]
@@ -76,24 +73,24 @@ fn test_snapshots_see_the_past() {
     let mut db = mem(small_options());
     put(&mut db, b"k", b"old");
     let snapshot = db.snapshot();
-    let snapshot = wait(&mut db, &snapshot).unwrap();
+    let snapshot = wait(&mut db, snapshot).unwrap();
     put(&mut db, b"k", b"new");
     put(&mut db, b"other", b"x");
 
     let at = db.at(&snapshot).get(b"k");
-    assert_eq!(wait(&mut db, &at).unwrap(), Some(b"old".to_vec()));
+    assert_eq!(wait(&mut db, at).unwrap(), Some(b"old".to_vec()));
     let at = db.at(&snapshot).get(b"other");
-    assert_eq!(wait(&mut db, &at).unwrap(), None);
+    assert_eq!(wait(&mut db, at).unwrap(), None);
     assert_eq!(get(&mut db, b"k"), Some(b"new".to_vec()));
 
     let iter = db.at(&snapshot).cursor();
-    let iter = wait(&mut db, &iter).unwrap();
+    let iter = wait(&mut db, iter).unwrap();
     assert_eq!(
         forward(&mut db, &iter),
         vec![(b"k".to_vec(), b"old".to_vec())]
     );
     let closed = db.close_iter(iter);
-    wait(&mut db, &closed).unwrap();
+    wait(&mut db, closed).unwrap();
 }
 
 #[test]
@@ -103,13 +100,13 @@ fn test_iterators_walk_both_ways_and_seek() {
         put(&mut db, &key(i), &value(i));
     }
     let deleted = db.delete(key(100));
-    wait(&mut db, &deleted).unwrap();
+    wait(&mut db, deleted).unwrap();
     let flush = db.flush();
-    wait(&mut db, &flush).unwrap();
+    wait(&mut db, flush).unwrap();
     put(&mut db, &key(500), b"late");
 
     let iter = db.cursor();
-    let iter = wait(&mut db, &iter).unwrap();
+    let iter = wait(&mut db, iter).unwrap();
     let up = forward(&mut db, &iter);
     let mut down = backward(&mut db, &iter);
     down.reverse();
@@ -118,14 +115,14 @@ fn test_iterators_walk_both_ways_and_seek() {
     assert!(up.windows(2).all(|pair| pair[0].0 < pair[1].0));
     assert!(!up.iter().any(|(k, _)| *k == key(100)));
 
-    let seek = db.iter_seek(&iter, &key(100));
-    assert_eq!(wait(&mut db, &seek).unwrap().unwrap().0, key(101));
-    let back = db.iter_retreat(&iter);
-    assert_eq!(wait(&mut db, &back).unwrap().unwrap().0, key(99));
-    let seek = db.iter_seek(&iter, b"zzz");
-    assert_eq!(wait(&mut db, &seek).unwrap(), None);
+    let seek = iter.seek(&mut db, &key(100));
+    assert_eq!(wait(&mut db, seek).unwrap().unwrap().0, key(101));
+    let back = iter.prev(&mut db);
+    assert_eq!(wait(&mut db, back).unwrap().unwrap().0, key(99));
+    let seek = iter.seek(&mut db, b"zzz");
+    assert_eq!(wait(&mut db, seek).unwrap(), None);
     let closed = db.close_iter(iter);
-    wait(&mut db, &closed).unwrap();
+    wait(&mut db, closed).unwrap();
 }
 
 #[test]
@@ -137,16 +134,16 @@ fn test_flush_and_compact_range_are_driven_to_completion() {
         }
     }
     let flush = db.flush();
-    wait(&mut db, &flush).unwrap();
+    wait(&mut db, flush).unwrap();
     let compact = db.compact_range(None, None);
-    wait(&mut db, &compact).unwrap();
+    wait(&mut db, compact).unwrap();
     let idle = db.wait_idle();
-    wait(&mut db, &idle).unwrap();
+    wait(&mut db, idle).unwrap();
 
     let level0 = db.property(Property::NumFilesAtLevel(0));
-    assert_eq!(wait(&mut db, &level0).unwrap().as_deref(), Some("0"));
+    assert_eq!(wait(&mut db, level0).unwrap().as_deref(), Some("0"));
     let sizes = db.approximate_sizes(&[(&key(0), &key(300))]);
-    assert!(wait(&mut db, &sizes).unwrap()[0] > 0);
+    assert!(wait(&mut db, sizes).unwrap()[0] > 0);
     for i in 0..300 {
         assert_eq!(get(&mut db, &key(i)), Some(value(i + 3)));
     }
@@ -162,7 +159,7 @@ fn test_slowdown_delay_does_not_hang() {
     let mut db = mem(options);
     let tickets: Vec<_> = (0..1500).map(|i| db.put(key(i % 100), value(i))).collect();
     let started = Instant::now();
-    for ticket in &tickets {
+    for ticket in tickets {
         wait(&mut db, ticket).unwrap();
     }
     assert!(started.elapsed() < Duration::from_secs(60));
@@ -180,7 +177,7 @@ fn test_discarded_tickets_free_their_results() {
     }
     let options = ReadOptions::default().wait_for_pending_writes(true);
     let get = db.get_with(key(1), options);
-    assert_eq!(wait(&mut db, &get).unwrap(), Some(b"v".to_vec()));
+    assert_eq!(wait(&mut db, get).unwrap(), Some(b"v".to_vec()));
     let debug = format!("{db:?}");
     assert!(debug.contains("pending_results: 0"), "{debug}");
 }
@@ -190,9 +187,9 @@ fn test_requests_before_ready_wait_for_the_open() {
     let dir = TempDir::new("early");
     let mut db = LevelDb::open(dir.path(), small_options()).unwrap();
     let put = db.put(b"a", b"1");
-    wait(&mut db, &put).unwrap();
+    wait(&mut db, put).unwrap();
     let get = db.get(b"a");
-    assert_eq!(wait(&mut db, &get).unwrap(), Some(b"1".to_vec()));
+    assert_eq!(wait(&mut db, get).unwrap(), Some(b"1".to_vec()));
     assert!(db.is_ready());
 }
 
@@ -202,7 +199,7 @@ fn test_open_error_resolves_every_request_to_it() {
     let options = Options::default().create_if_missing(false);
     let mut db = LevelDb::open(dir.path(), options).unwrap();
     let get = db.get(b"a");
-    assert!(wait(&mut db, &get).is_err());
+    assert!(wait(&mut db, get).is_err());
     assert!(!db.is_ready());
     assert!(db.open_error().is_some());
 }
@@ -215,9 +212,9 @@ fn test_close_releases_the_lock_and_data_survives_reopen() {
         put(&mut db, &key(i), &value(i));
     }
     let close = db.close();
-    wait(&mut db, &close).unwrap();
+    wait(&mut db, close).unwrap();
     let after = db.get(b"a");
-    assert!(wait(&mut db, &after).is_err());
+    assert!(wait(&mut db, after).is_err());
 
     let mut reopened = open_ready(LevelDb::open(dir.path(), small_options()).unwrap());
     for i in 0..400 {
@@ -248,7 +245,7 @@ fn test_two_databases_on_one_directory_conflict_on_the_lock() {
     let mut second = LevelDb::open(dir.path(), small_options()).unwrap();
     let get = second.get(b"a");
     assert_eq!(
-        second.wait(&get).unwrap_err().kind(),
+        second.wait(get).unwrap_err().kind(),
         bevy_leveldb::ErrorKind::Locked
     );
     assert!(second.open_error().is_some());
@@ -267,7 +264,7 @@ fn drain(db: &mut LevelDb, mut scan: bevy_leveldb::PagedScan) -> Vec<Vec<u8>> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match scan.poll(db) {
-            std::task::Poll::Ready(Some(entry)) => keys.push(entry.unwrap().0),
+            std::task::Poll::Ready(Some(entry)) => keys.push(entry.unwrap().0.to_vec()),
             std::task::Poll::Ready(None) => return keys,
             std::task::Poll::Pending => {
                 assert!(Instant::now() < deadline, "the scan never finished");
@@ -284,7 +281,7 @@ fn test_paged_scans_walk_ranges_and_prefixes_across_flushed_tables() {
         put(&mut db, &key(i), &value(i));
     }
     let flush = db.flush();
-    wait(&mut db, &flush).unwrap();
+    wait(&mut db, flush).unwrap();
     for i in 400..450 {
         put(&mut db, &key(i), &value(i));
     }
@@ -309,14 +306,14 @@ fn test_gets_on_blocks_handed_out_for_decoding_resolve_under_the_request_drive()
         put(&mut db, &key(i), &value(i));
     }
     let flush = db.flush();
-    wait(&mut db, &flush).unwrap();
+    wait(&mut db, flush).unwrap();
     for i in [0, 77, 199] {
-        let ticket = db.get(key(i));
+        let mut ticket = db.get(key(i));
         let started = Instant::now();
         while !db.is_done(&ticket) {
             db.drive_requests(Instant::now() + Duration::from_millis(5));
             assert!(started.elapsed() < Duration::from_secs(30));
         }
-        assert_eq!(db.take(&ticket).unwrap().unwrap(), Some(value(i)));
+        assert_eq!(db.take(&mut ticket).unwrap().unwrap(), Some(value(i)));
     }
 }

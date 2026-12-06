@@ -13,7 +13,7 @@ fn key(i: usize) -> String {
 async fn raw(mut entries: Entries) -> Vec<Vec<u8>> {
     let mut found = Vec::new();
     while let Some(entry) = entries.next().await {
-        found.push(entry.unwrap().0);
+        found.push(entry.unwrap().0.to_vec());
     }
     found
 }

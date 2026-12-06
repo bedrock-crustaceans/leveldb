@@ -7,7 +7,7 @@ fn options() -> Options {
 async fn keys(mut entries: Entries) -> Vec<String> {
     let mut found = Vec::new();
     while let Some(entry) = entries.next().await {
-        found.push(String::from_utf8(entry.unwrap().0).unwrap());
+        found.push(String::from_utf8(entry.unwrap().0.to_vec()).unwrap());
     }
     found
 }
@@ -36,7 +36,7 @@ async fn db_snapshot_reads_the_past_through_every_method() {
     assert_eq!(keys(snapshot.range(.."b").rev()).await, ["a2", "a1"]);
     assert_eq!(keys(db.iter()).await, ["a1", "a2", "a3"]);
     let cursor = snapshot.cursor().await.unwrap();
-    assert_eq!(cursor.seek_to_last().await.unwrap().unwrap().0, b"b1");
+    assert_eq!(cursor.seek_to_last().await.unwrap().unwrap().0, &b"b1"[..]);
 }
 
 #[tokio::test]

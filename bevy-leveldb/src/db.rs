@@ -3,12 +3,13 @@ use crate::files::{Files, MemFiles, StdFiles};
 use crate::runner::{JobRunner, Lent};
 use crate::ticket::{DbIterId, Kind, Release, Releases, Snapshot, Ticket, TicketValue};
 use bevy_ecs::resource::Resource;
-use leveldb::cursor::{Bounds, Entry, IterReply, Page};
+use leveldb::cursor::Bounds;
 use leveldb::engine::{
-    Engine, Input, IoClass, IoId, IoRequest, IterStep, Job, JobLane, JobQueue, JobReport, JobStep,
-    OpId, Ops, Output, Request, Response, Routed, Time, Urgency, WorkId,
+    Engine, Input, IoClass, IoId, IoRequest, Job, JobLane, JobQueue, JobReport, OpId, Ops, Output,
+    Request, Response, Routed, Time, Urgency, WorkId,
 };
 use leveldb::{Error, ErrorKind, Options, Property, ReadOptions, Result, WriteBatch, WriteOptions};
+use leveldb_files::{Stepped, step_job};
 
 use crossbeam_channel::Select;
 use rustc_hash::FxHashMap;
@@ -476,17 +477,15 @@ impl LevelDb {
     }
 
     fn step_taken(&mut self, id: WorkId, mut job: Job, now: Instant) {
-        let step = job.step();
-        match step {
-            JobStep::Wait => {
-                self.handle(now, Input::Work(id, JobReport::Wait(job)));
-                return;
+        match step_job(&mut job) {
+            Stepped::Wait => self.handle(now, Input::Work(id, JobReport::Wait(job))),
+            Stepped::More => self.jobs.resume(id, job),
+            Stepped::Report(report) => {
+                if !matches!(report, JobReport::Done(_)) {
+                    self.jobs.resume(id, job);
+                }
+                self.handle(now, Input::Work(id, report));
             }
-            JobStep::Done(_) => {}
-            JobStep::More | JobStep::Output(_) | JobStep::ReadAhead(_) => self.jobs.resume(id, job),
-        }
-        if let Some(report) = step.into_report() {
-            self.handle(now, Input::Work(id, report));
         }
     }
 
@@ -589,7 +588,7 @@ impl LevelDb {
         self.run(deadline, JobLane::Background, self.lending)
     }
 
-    /// Drives the database until `ticket` has its answer and takes it, sleeping while only a
+    /// Drives the database until `ticket` has its answer, consuming the ticket and taking the answer, sleeping while only a
     /// writer delay is pending. For tools and tests that have nothing else to do. Rather than
     /// wait for lent jobs it takes them back and steps them itself, so it never depends on another
     /// thread or task making progress.
@@ -597,10 +596,10 @@ impl LevelDb {
     /// # Errors
     ///
     /// Fails with the error of the request, and with [`ErrorKind::Internal`] if the database goes
-    /// idle without answering, which happens when the ticket was taken already.
-    pub fn wait<T: TicketValue>(&mut self, ticket: &Ticket<T>) -> Result<T> {
+    /// idle without answering, which no request does.
+    pub fn wait<T: TicketValue>(&mut self, mut ticket: Ticket<T>) -> Result<T> {
         loop {
-            if let Some(result) = self.take(ticket) {
+            if let Some(result) = self.take(&mut ticket) {
                 return result;
             }
             match self.run(
@@ -624,10 +623,10 @@ impl LevelDb {
                     );
                 }
                 Drive::Idle => {
-                    return self.take(ticket).unwrap_or_else(|| {
+                    return self.take(&mut ticket).unwrap_or_else(|| {
                         Err(Error::new(
                             ErrorKind::Internal,
-                            "the database is idle but the ticket has no answer",
+                            "the database is idle but the request has no answer",
                         ))
                     });
                 }
@@ -651,7 +650,7 @@ impl LevelDb {
     /// Takes the result of `ticket`, or `None` while it is pending or after it was taken. A
     /// ticket of another database fails with [`ErrorKind::InvalidArgument`] and keeps its own
     /// result for its database.
-    pub fn take<T: TicketValue>(&mut self, ticket: &Ticket<T>) -> Option<Result<T>> {
+    pub fn take<T: TicketValue>(&mut self, ticket: &mut Ticket<T>) -> Option<Result<T>> {
         if !ticket.is_from(&self.releases) {
             return Some(Err(Error::new(
                 ErrorKind::InvalidArgument,
@@ -826,8 +825,8 @@ impl LevelDb {
         At { db: self, snapshot }
     }
 
-    /// Opens a cursor over the current state, for stepping the engine iterator yourself. It
-    /// points at no entry until it is moved.
+    /// Opens a cursor over the current state, for stepping the engine iterator yourself with the
+    /// methods of its [`DbIterId`]. It points at no entry until it is moved.
     pub fn cursor(&mut self) -> Ticket<DbIterId> {
         self.cursor_with(&Bounds::all(), ReadOptions::default())
     }
@@ -836,74 +835,6 @@ impl LevelDb {
     /// with `options`.
     pub fn cursor_with(&mut self, bounds: &Bounds, options: ReadOptions) -> Ticket<DbIterId> {
         self.request(Request::new_bounded_iterator(None, bounds, options))
-    }
-
-    /// Moves `iter` by `step` and returns what the engine answers: an entry for a seek, a page for
-    /// [`IterStep::Next`] and [`IterStep::Prev`].
-    ///
-    /// An iterator takes one step at a time: take the ticket before making the next step.
-    pub fn iter_step(&mut self, iter: &DbIterId, step: IterStep) -> Ticket<IterReply> {
-        self.request(Request::step(iter.id(), step))
-    }
-
-    /// Moves `iter` to the first entry and returns it.
-    pub fn iter_seek_to_first(&mut self, iter: &DbIterId) -> Ticket<Option<Entry>> {
-        self.request(Request::step(iter.id(), IterStep::SeekFirst))
-    }
-
-    /// Moves `iter` to the last entry and returns it.
-    pub fn iter_seek_to_last(&mut self, iter: &DbIterId) -> Ticket<Option<Entry>> {
-        self.request(Request::step(iter.id(), IterStep::SeekLast))
-    }
-
-    /// Moves `iter` to the first entry at or after `key` and returns it.
-    pub fn iter_seek(&mut self, iter: &DbIterId, key: &[u8]) -> Ticket<Option<Entry>> {
-        self.request(Request::seek(iter.id(), key))
-    }
-
-    /// Moves `iter` forward over up to `max_entries` entries, or until their keys and values
-    /// total `max_bytes`, and returns them. See [`IterStep::Next`].
-    pub fn iter_next_page(
-        &mut self,
-        iter: &DbIterId,
-        max_entries: usize,
-        max_bytes: usize,
-    ) -> Ticket<Page> {
-        self.request(Request::step(
-            iter.id(),
-            IterStep::Next {
-                max_entries,
-                max_bytes,
-            },
-        ))
-    }
-
-    /// Moves `iter` backward over up to `max_entries` entries, or until their keys and values
-    /// total `max_bytes`, and returns them. See [`IterStep::Prev`].
-    pub fn iter_prev_page(
-        &mut self,
-        iter: &DbIterId,
-        max_entries: usize,
-        max_bytes: usize,
-    ) -> Ticket<Page> {
-        self.request(Request::step(
-            iter.id(),
-            IterStep::Prev {
-                max_entries,
-                max_bytes,
-            },
-        ))
-    }
-
-    /// Moves `iter` to the next entry and returns it; `None` once past the last. This steps the
-    /// engine one entry at a time: a [`PagedScan`](crate::PagedScan) fetches pages.
-    pub fn iter_advance(&mut self, iter: &DbIterId) -> Ticket<Option<Entry>> {
-        self.request(Request::step(iter.id(), IterStep::Next1))
-    }
-
-    /// Moves `iter` to the previous entry and returns it; `None` once before the first.
-    pub fn iter_retreat(&mut self, iter: &DbIterId) -> Ticket<Option<Entry>> {
-        self.request(Request::step(iter.id(), IterStep::Prev1))
     }
 
     /// Releases `iter`. Its ticket resolves when the engine has closed it, and can be discarded.

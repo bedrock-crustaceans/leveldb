@@ -1,4 +1,5 @@
-use leveldb::engine::{Job, JobKind, JobReport, JobStep, WorkId};
+use leveldb::engine::{Job, JobKind, JobReport, WorkId};
+use leveldb_files::{Stepped, step_job};
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use rustc_hash::FxHashMap;
@@ -44,21 +45,19 @@ impl JobRunner {
         let Ok(mut job) = self.take.try_recv() else {
             return false;
         };
-        let report = match job.step() {
-            JobStep::More => None,
-            JobStep::Output(table) => Some(JobReport::Output(table)),
-            JobStep::ReadAhead(ahead) => Some(JobReport::ReadAhead(ahead)),
-            JobStep::Wait => {
+        match step_job(&mut job) {
+            Stepped::More => {}
+            Stepped::Wait => {
                 self.report(JobReport::Wait(job));
                 return false;
             }
-            JobStep::Done(output) => {
-                self.report(JobReport::Done(output));
-                return false;
+            Stepped::Report(report) => {
+                let done = matches!(report, JobReport::Done(_));
+                self.report(report);
+                if done {
+                    return false;
+                }
             }
-        };
-        if let Some(report) = report {
-            self.report(report);
         }
         self.put.send(job).is_ok()
     }

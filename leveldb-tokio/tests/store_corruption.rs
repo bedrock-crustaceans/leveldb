@@ -131,7 +131,7 @@ impl Corrupter {
         let mut entry = iter.seek_to_first().await.unwrap_or(None);
         while let Some((k, v)) = entry {
             entry = iter.advance().await.unwrap_or(None);
-            if k.is_empty() || k == b"~" {
+            if k.is_empty() || k == b"~"[..] {
                 continue;
             }
             let parsed = std::str::from_utf8(&k)
@@ -365,11 +365,7 @@ async fn count_entries(iter: &Cursor, forward: bool) -> (u64, Option<Error>) {
             Ok(None) => return (n, None),
             Err(e) => return (n, Some(e)),
         }
-        entry = if forward {
-            iter.advance()
-        } else {
-            iter.retreat()
-        };
+        entry = if forward { iter.advance() } else { iter.prev() };
     }
 }
 
@@ -393,11 +389,7 @@ async fn table_file_iteration_reports_corruption() {
         let err = err.expect("the corrupt block must be reported");
         assert_eq!(err.kind(), ErrorKind::Corruption, "{err}");
 
-        let step = if forward {
-            iter.advance()
-        } else {
-            iter.retreat()
-        };
+        let step = if forward { iter.advance() } else { iter.prev() };
         assert!(
             !matches!(step.await, Ok(Some(_))),
             "the iterator yielded an entry after the error"
@@ -436,11 +428,7 @@ async fn iteration_never_yields_stale_versions() {
                 Ok(None) => panic!("the corrupt block must be reported"),
                 Err(e) => break e,
             }
-            entry = if forward {
-                iter.advance()
-            } else {
-                iter.retreat()
-            };
+            entry = if forward { iter.advance() } else { iter.prev() };
         };
         assert_eq!(err.kind(), ErrorKind::Corruption);
     }

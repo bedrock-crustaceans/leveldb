@@ -96,8 +96,8 @@ fn scan_keys(
             panic!()
         };
         n += 1;
-        match p.get(0) {
-            Some((k, v)) => r = Response::Entry(Some((k.to_vec(), v.to_vec()))),
+        match p.get_entry(0) {
+            Some(entry) => r = Response::Entry(Some(entry)),
             None => break,
         }
     }
@@ -173,7 +173,7 @@ fn scan_keys_back(
             panic!()
         };
         n += 1;
-        entry = p.get(0).map(|(k, v)| (k.to_vec(), v.to_vec()));
+        entry = p.get_entry(0);
     }
     keys
 }

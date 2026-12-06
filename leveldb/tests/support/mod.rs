@@ -413,6 +413,6 @@ pub fn scan(
 pub fn keys(entries: &[Entry]) -> Vec<String> {
     entries
         .iter()
-        .map(|(key, _)| String::from_utf8(key.clone()).unwrap())
+        .map(|(key, _)| String::from_utf8(key.to_vec()).unwrap())
         .collect()
 }

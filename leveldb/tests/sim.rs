@@ -1187,12 +1187,20 @@ impl Sim {
                 (None, v, p.exhausted, true)
             }
             (StepDesc::Next(1, _) | StepDesc::Prev(1, _), Response::Entry(e)) => {
-                let v: Vec<Kv> = e.into_iter().collect();
+                let v: Vec<Kv> = e
+                    .into_iter()
+                    .map(|(k, v)| (k.to_vec(), v.to_vec()))
+                    .collect();
                 let exhausted = v.is_empty();
                 (None, v, exhausted, true)
             }
             (_, Response::Entry(e)) if !matches!(step, StepDesc::Next(..) | StepDesc::Prev(..)) => {
-                (e, Vec::new(), false, false)
+                (
+                    e.map(|(k, v)| (k.to_vec(), v.to_vec())),
+                    Vec::new(),
+                    false,
+                    false,
+                )
             }
             (_, other) => {
                 self.wrong(id, "Entry/Entries", &other);
@@ -4284,9 +4292,10 @@ mod r2 {
                 Ok(Response::Entry(a))
                     if matches!(step, StepDesc::Next(..) | StepDesc::Prev(..)) =>
                 {
+                    let a = a.map(|(k, v)| (k.to_vec(), v.to_vec()));
                     a.as_ref() == v.first() && v.len() <= 1 && (a.is_some() || ex)
                 }
-                Ok(Response::Entry(a)) => a == e,
+                Ok(Response::Entry(a)) => a.map(|(k, v)| (k.to_vec(), v.to_vec())) == e,
                 Ok(Response::Entries(p)) => {
                     let got: Vec<Kv> = p.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
                     got == v && p.exhausted == ex

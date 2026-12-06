@@ -18,7 +18,7 @@ The database can take lent work back until it starts: `wait` and dropping the da
 
 The caller always calls `drive`, and chooses where the work runs by where it calls it. `drive(deadline)` runs everything inline on the calling thread, one bounded item at a time (one file operation or one job step), checks the clock between items, and returns a `Drive`: `Idle` when nothing is pending, `Busy` to run again now, `At(t)` to run again at `t` (a writer delay or a lock retry is pending). Nothing runs after the deadline. `drive_requests` runs file operations and answers, steps block decodes and steps the flush job while writers are about to stall; `drive_jobs` steps flushes and compactions, never decodes.
 
-Requests return a `Ticket`, answered with `take` after the database has been driven, or with the blocking `wait(&ticket)` for tools and tests. `iter()`, `range(lo..hi)` and `prefix(p)`, with `.rev()`, return a `PagedScan` that you poll with the resource. `iter_next_page` and `iter_prev_page` return a `Page`: the entries in one byte buffer, borrowed with `page.iter()` as `(&[u8], &[u8])` or taken as owned pairs with `page.into_entries()`. Snapshots and cursors give themselves back when dropped. `open`, `open_in_memory` and `open_with(files)` open a database, and `repair` and `destroy` drive the maintenance machines over the same executor, blocking.
+Requests return a `Ticket`, answered with `take` after the database has been driven, or with the blocking `wait(ticket)` for tools and tests, which consumes the ticket. `iter()`, `range(lo..hi)` and `prefix(p)`, with `.rev()`, return a `PagedScan` that you poll with the resource. `cursor()` opens an iterator handle (`DbIterId`) that you move with its own methods, taking the database as `PagedScan::poll` does: `seek`, `seek_to_first`, `seek_to_last`, `advance`, `prev`, and `next_page` and `prev_page`, which return a `Page`: the entries in one byte buffer, borrowed with `page.iter()` as `(&[u8], &[u8])` or taken as `(Bytes, Bytes)` slices of the page, without copying, with `page.into_entries()`. Scan entries are `(Bytes, Bytes)` too, and keeping one keeps its page alive. Snapshots and cursors give themselves back when dropped. `open`, `open_in_memory` and `open_with(files)` open a database, and `repair` and `destroy` drive the maintenance machines over the same executor, blocking.
 
 ## Driving from a system or a scheduler task
 
@@ -48,12 +48,12 @@ use leveldb::Options;
 let mut db = LevelDb::open_in_memory(Options::default()).unwrap();
 let worker = std::thread::spawn(move || {
     let put = db.put("key", "value");
-    db.wait(&put).unwrap();
+    db.wait(put).unwrap();
     let get = db.get("key");
     (db, get)
 });
 let (mut db, get) = worker.join().unwrap();
-assert_eq!(db.wait(&get).unwrap().as_deref(), Some(&b"value"[..]));
+assert_eq!(db.wait(get).unwrap().as_deref(), Some(&b"value"[..]));
 ```
 
 As in LevelDB, opening a missing database fails unless `create_if_missing` is set, and the `open_in_memory` constructor sets it. A write is applied when its ticket resolves, so take the ticket of a write before reading what it wrote. `Durability::Full` is the default and `Durability::None` skips every fsync. Dropping `LevelDb` closes the database without flushing and returns once the lock is released; `close()` flushes first.

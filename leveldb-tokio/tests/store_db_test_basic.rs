@@ -400,7 +400,7 @@ async fn read_after_flush_with_tiny_block_sizes() {
         assert_eq!(scanned, N, "block_size {block_size}");
         iter.seek_to_last().await;
         assert_eq!(
-            iter.current().map(|(k, _)| k.clone()),
+            iter.current().map(|(k, _)| k.to_vec()),
             Some(dkey(N - 1)),
             "block_size {block_size}"
         );
@@ -504,8 +504,8 @@ async fn iterator_pins_ref() {
     iter.seek_to_first().await;
     assert!(iter.valid());
     let (k, v) = iter.current().unwrap();
-    assert_eq!(k, b"foo");
-    assert_eq!(v, b"hello");
+    assert_eq!(k, &b"foo"[..]);
+    assert_eq!(v, &b"hello"[..]);
     iter.next().await;
     assert!(!iter.valid());
 }

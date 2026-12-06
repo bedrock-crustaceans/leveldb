@@ -31,7 +31,7 @@ async fn forward(it: &Cursor) -> Entries {
     let mut out = vec![];
     let mut entry = it.seek_to_first().await.unwrap();
     while let Some(e) = entry {
-        out.push(e);
+        out.push((e.0.to_vec(), e.1.to_vec()));
         entry = it.advance().await.unwrap();
     }
     out
@@ -41,8 +41,8 @@ async fn backward(it: &Cursor) -> Entries {
     let mut out = vec![];
     let mut entry = it.seek_to_last().await.unwrap();
     while let Some(e) = entry {
-        out.push(e);
-        entry = it.retreat().await.unwrap();
+        out.push((e.0.to_vec(), e.1.to_vec()));
+        entry = it.prev().await.unwrap();
     }
     out.reverse();
     out
@@ -120,19 +120,25 @@ async fn iterators_walk_both_directions() {
     assert!(ascending.windows(2).all(|w| w[0].0 < w[1].0));
     assert_eq!(backward(&it).await, ascending);
     assert_eq!(
-        it.seek(key(50)).await.unwrap().map(|(k, _)| k),
+        it.seek(key(50)).await.unwrap().map(|(k, _)| k.to_vec()),
         Some(key(50))
     );
     assert_eq!(
-        it.seek(b"key000050x").await.unwrap().map(|(k, _)| k),
+        it.seek(b"key000050x")
+            .await
+            .unwrap()
+            .map(|(k, _)| k.to_vec()),
         Some(key(51))
     );
     assert_eq!(it.seek(b"zzz").await.unwrap(), None);
     assert_eq!(
-        it.seek(key(10)).await.unwrap().map(|(k, _)| k),
+        it.seek(key(10)).await.unwrap().map(|(k, _)| k.to_vec()),
         Some(key(10))
     );
-    assert_eq!(it.retreat().await.unwrap().map(|(k, _)| k), Some(key(9)));
+    assert_eq!(
+        it.prev().await.unwrap().map(|(k, _)| k.to_vec()),
+        Some(key(9))
+    );
 }
 
 #[tokio::test]
@@ -405,7 +411,7 @@ async fn repair_recovers_a_database_without_its_manifest() {
 async fn collect_keys(mut entries: leveldb_tokio::Entries) -> Vec<Vec<u8>> {
     let mut found = Vec::new();
     while let Some(entry) = entries.next().await {
-        found.push(entry.unwrap().0);
+        found.push(entry.unwrap().0.to_vec());
     }
     found
 }
@@ -442,7 +448,8 @@ async fn entries_implement_stream_and_a_closed_database_is_an_error() {
     db.put(b"a", b"1").await.unwrap();
     let mut stream = db.iter();
     let first = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await;
-    assert_eq!(first.unwrap().unwrap(), (b"a".to_vec(), b"1".to_vec()));
+    let (key, value) = first.unwrap().unwrap();
+    assert_eq!((&key[..], &value[..]), (&b"a"[..], &b"1"[..]));
     let end = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await;
     assert!(end.is_none());
 
@@ -491,5 +498,5 @@ async fn snapshot_views_read_the_past_through_every_method() {
     assert_eq!(backwards, [b"b1".to_vec(), b"a2".to_vec()]);
     assert_eq!(collect_keys(db.iter()).await.len(), 2);
     let cursor = snapshot.cursor().await.unwrap();
-    assert_eq!(cursor.seek_to_last().await.unwrap().unwrap().0, b"b1");
+    assert_eq!(cursor.seek_to_last().await.unwrap().unwrap().0, &b"b1"[..]);
 }

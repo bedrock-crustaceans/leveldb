@@ -19,14 +19,14 @@ fn test_a_database_on_mapped_tables_compacts_removes_and_reopens() {
             put(&mut db, &key, &[round; 64]);
         }
         let ticket = db.compact_range(None, None);
-        wait(&mut db, &ticket).unwrap();
+        wait(&mut db, ticket).unwrap();
         let ticket = db.wait_idle();
-        wait(&mut db, &ticket).unwrap();
+        wait(&mut db, ticket).unwrap();
         assert_eq!(get(&mut db, b"key000007"), Some(vec![round; 64]));
         let mut live = 0;
         for level in 0..7 {
             let ticket = db.property(Property::NumFilesAtLevel(level));
-            live += wait(&mut db, &ticket)
+            live += wait(&mut db, ticket)
                 .unwrap()
                 .unwrap()
                 .parse::<usize>()
@@ -45,6 +45,6 @@ fn test_a_database_on_mapped_tables_compacts_removes_and_reopens() {
             .count();
         assert_eq!(on_disk, live, "obsolete tables were removed");
         let ticket = db.close();
-        wait(&mut db, &ticket).unwrap();
+        wait(&mut db, ticket).unwrap();
     }
 }

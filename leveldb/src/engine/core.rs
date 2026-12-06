@@ -727,7 +727,7 @@ impl Engine {
     /// The memtable pins held by iterators, and the retired memtables they keep readable.
     #[cfg(test)]
     #[must_use]
-    pub fn memtable_pins(&self) -> (usize, usize) {
+    pub(crate) fn memtable_pins(&self) -> (usize, usize) {
         match &self.state {
             State::Ready(core) => core.memtables.retained(),
             _ => (0, 0),
@@ -736,7 +736,7 @@ impl Engine {
 
     /// Whether any snapshot is still held.
     #[cfg(test)]
-    pub fn has_snapshots(&mut self) -> bool {
+    pub(crate) fn has_snapshots(&mut self) -> bool {
         match &mut self.state {
             State::Ready(core) => !core.snapshots.is_empty(),
             _ => false,
@@ -746,7 +746,7 @@ impl Engine {
     /// The write buffers reused so far and the number waiting in the pool.
     #[cfg(test)]
     #[must_use]
-    pub fn pooled_buffers(&self) -> (u64, usize) {
+    pub(crate) fn pooled_buffers(&self) -> (u64, usize) {
         match &self.state {
             State::Ready(core) => (core.write.buffers.reused(), core.write.buffers.pooled()),
             _ => (0, 0),
@@ -755,7 +755,7 @@ impl Engine {
 
     /// The number of table files in the current version.
     #[cfg(test)]
-    pub fn level_file_count(&self) -> usize {
+    pub(crate) fn level_file_count(&self) -> usize {
         match &self.state {
             State::Ready(core) => core.versions.current().files.iter().map(Vec::len).sum(),
             _ => 0,
@@ -764,7 +764,7 @@ impl Engine {
 
     /// The number of table files at each level of the current version.
     #[cfg(test)]
-    pub fn level_file_counts(&self) -> Vec<usize> {
+    pub(crate) fn level_file_counts(&self) -> Vec<usize> {
         match &self.state {
             State::Ready(core) => core.versions.current().files.iter().map(Vec::len).collect(),
             _ => Vec::new(),
@@ -774,7 +774,7 @@ impl Engine {
     /// The bytes compactions have read and written, summed over all levels.
     #[cfg(test)]
     #[must_use]
-    pub fn compaction_totals(&self) -> (usize, usize) {
+    pub(crate) fn compaction_totals(&self) -> (usize, usize) {
         match &self.state {
             State::Ready(core) => core.stats.iter().fold((0, 0), |(read, written), s| {
                 (read + s.read, written + s.written)
@@ -786,7 +786,7 @@ impl Engine {
     /// The numbers of the table files in the current version.
     #[cfg(test)]
     #[must_use]
-    pub fn version_files(&self) -> BTreeSet<FileNum> {
+    pub(crate) fn version_files(&self) -> BTreeSet<FileNum> {
         match &self.state {
             State::Ready(core) => core
                 .versions
@@ -814,8 +814,9 @@ impl Engine {
 
     /// The error that failed the running database, if one did. Every later write and background
     /// task fails with it until the database is reopened; reads still work.
+    #[cfg(test)]
     #[must_use]
-    pub fn failure(&self) -> Option<&Error> {
+    pub(crate) fn failure(&self) -> Option<&Error> {
         match &self.state {
             State::Ready(core) => core.failed.as_ref(),
             _ => None,

@@ -8,6 +8,10 @@ use std::collections::BTreeMap;
 
 type Entry = (Vec<u8>, Vec<u8>);
 
+fn owned((key, value): crate::cursor::Entry) -> Entry {
+    (key.to_vec(), value.to_vec())
+}
+
 fn small_buffer() -> Options {
     let mut opt = opts();
     opt.write_buffer_size = 4096;
@@ -25,8 +29,8 @@ fn step(
     step: IterStep,
 ) -> Result<Option<Entry>> {
     match call(driver, engine, 90_000, Request::Iter { id, step })? {
-        Response::Entry(entry) => Ok(entry),
-        Response::Entries(page) => Ok(page.into_entries().next()),
+        Response::Entry(entry) => Ok(entry.map(owned)),
+        Response::Entries(page) => Ok(page.into_entries().next().map(owned)),
         other => panic!("unexpected {other:?}"),
     }
 }
@@ -145,7 +149,7 @@ fn test_iterator_matches_a_model_across_memtables_and_tables() {
 
 fn single(driver: &mut MemHost, engine: &mut Engine, id: IterId, step: IterStep) -> Option<Entry> {
     match call(driver, engine, 90_000, Request::Iter { id, step }) {
-        Ok(Response::Entry(entry)) => entry,
+        Ok(Response::Entry(entry)) => entry.map(owned),
         other => panic!("unexpected {other:?}"),
     }
 }
@@ -282,7 +286,7 @@ fn page(
     match call(driver, engine, 92_000, Request::Iter { id, step }).unwrap() {
         Response::Entries(page) => {
             let exhausted = page.exhausted;
-            (page.into_entries().collect(), exhausted)
+            (page.into_entries().map(owned).collect(), exhausted)
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -1004,6 +1008,6 @@ fn test_a_write_between_slices_does_not_change_the_step() {
     }
     assert!(matches!(
         answer,
-        Some(Response::Entry(Some((k, v)))) if k == key(3000) && v == b"live"
+        Some(Response::Entry(Some((k, v)))) if k == key(3000) && v == b"live"[..]
     ));
 }

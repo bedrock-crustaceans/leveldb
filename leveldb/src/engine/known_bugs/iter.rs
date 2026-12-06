@@ -211,7 +211,7 @@ fn regression_fuzz_iterator_bounds_directions_tombstones() {
                 hist.push(format!("{step:?}"));
                 let r = call(&mut driver, &mut engine, op, Request::step(it, step)).unwrap();
                 let got = match r {
-                    Response::Entry(e) => e.map(|(k, _)| k),
+                    Response::Entry(e) => e.map(|(k, _)| k.to_vec()),
                     Response::Entries(p) => p.get(0).map(|(k, _)| k.to_vec()),
                     o => panic!("{o:?}"),
                 };

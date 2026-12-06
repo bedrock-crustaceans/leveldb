@@ -1,4 +1,4 @@
-use crate::cursor::Page;
+use crate::cursor::{PageBuilder, copy_entry};
 use crate::engine::core::{IterStep, MAX_STEP_ENTRIES, OpId, Response};
 use crate::engine::memtables::Memtables;
 use crate::engine::merging_iter::MergingIter;
@@ -71,7 +71,7 @@ enum Move {
 }
 
 struct Batch {
-    page: Page,
+    page: PageBuilder,
     max_entries: usize,
     max_bytes: usize,
     forward: bool,
@@ -233,7 +233,7 @@ impl EngineIter {
         mem: &Memtables,
     ) -> Poll {
         self.batch = Some(Batch {
-            page: Page::new(),
+            page: PageBuilder::new(),
             max_entries: max_entries.clamp(1, MAX_STEP_ENTRIES),
             max_bytes,
             forward,
@@ -265,16 +265,15 @@ impl EngineIter {
             return Stepped::Done(Err(e));
         }
         let Some(mut batch) = self.batch.take() else {
-            let entry = self.current_entry().map(|(k, v)| (k.to_vec(), v.to_vec()));
+            let entry = self.current_entry().map(|(k, v)| copy_entry(k, v));
             return Stepped::Done(Ok(Response::Entry(entry)));
         };
         let Some((key, value)) = self.current_entry() else {
-            batch.page.exhausted = true;
-            return Stepped::Done(Ok(Response::Entries(batch.page)));
+            return Stepped::Done(Ok(Response::Entries(batch.page.finish(true))));
         };
         batch.page.push(key, value);
         if batch.page.len() >= batch.max_entries || batch.page.byte_len() >= batch.max_bytes {
-            return Stepped::Done(Ok(Response::Entries(batch.page)));
+            return Stepped::Done(Ok(Response::Entries(batch.page.finish(false))));
         }
         let forward = batch.forward;
         self.batch = Some(batch);

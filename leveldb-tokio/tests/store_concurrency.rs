@@ -293,8 +293,11 @@ async fn stress_writers_readers_and_maintenance() {
                         let mut prev: Option<Vec<u8>> = None;
                         let mut entry = it.seek_to_first().await.unwrap();
                         while let Some((k, _)) = entry {
-                            assert!(prev.as_ref().is_none_or(|p| *p < k), "unsorted at {k:?}");
-                            prev = Some(k);
+                            assert!(
+                                prev.as_ref().is_none_or(|p| p[..] < k[..]),
+                                "unsorted at {k:?}"
+                            );
+                            prev = Some(k.to_vec());
                             entry = it.advance().await.unwrap();
                         }
                     }

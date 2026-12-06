@@ -33,7 +33,8 @@ async fn populate(db: &Db) -> BTreeMap<Vec<u8>, Vec<u8>> {
 async fn collect(mut entries: leveldb_tokio::Entries) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut found = Vec::new();
     while let Some(entry) = entries.next().await {
-        found.push(entry.unwrap());
+        let (key, value) = entry.unwrap();
+        found.push((key.to_vec(), value.to_vec()));
     }
     found
 }
@@ -64,7 +65,7 @@ async fn db_cursor_matches_a_model_through_random_moves() {
                 let found = keys.iter().position(|k| *k >= target);
                 let got = iter.seek(&target).await.unwrap();
                 assert_eq!(
-                    got.map(|(k, _)| k),
+                    got.map(|(k, _)| k.to_vec()),
                     found.map(|i| keys[i].clone()),
                     "step {step}"
                 );
@@ -98,9 +99,10 @@ async fn db_cursor_matches_a_model_through_random_moves() {
             0 => iter.seek_to_first().await.unwrap(),
             1 => iter.seek_to_last().await.unwrap(),
             3..=11 => iter.advance().await.unwrap(),
-            _ => iter.retreat().await.unwrap(),
+            _ => iter.prev().await.unwrap(),
         };
         let expected = expected.map(|i| (keys[i].clone(), model[&keys[i]].clone()));
+        let got = got.map(|(k, v)| (k.to_vec(), v.to_vec()));
         assert_eq!(got, expected, "step {step} choice {choice}");
         if position.is_none() {
             iter.seek_to_first().await.unwrap();
@@ -134,10 +136,13 @@ async fn db_iterator_and_pages_match_the_model() {
     iter.seek_to_last().await.unwrap();
     let mut backward = vec![expected.last().unwrap().clone()];
     loop {
-        let page = iter.retreat_page(50, usize::MAX).await.unwrap();
+        let page = iter.prev_page(50, usize::MAX).await.unwrap();
         assert!(page.len() <= 50);
         let exhausted = page.exhausted;
-        backward.extend(page.into_entries());
+        backward.extend(
+            page.into_entries()
+                .map(|(key, value)| (key.to_vec(), value.to_vec())),
+        );
         if exhausted {
             break;
         }

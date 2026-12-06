@@ -1,11 +1,12 @@
+use crate::db::LevelDb;
 use crossbeam_queue::SegQueue;
-use leveldb::engine::{FromResponse, IterId, OpId, Request, Response};
+use leveldb::cursor::{Entry, IterReply, Page};
+use leveldb::engine::{FromResponse, IterId, IterStep, OpId, Request, Response};
 use leveldb::{Result, SequenceNumber};
 
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 #[doc(hidden)]
 pub enum Release {
@@ -135,7 +136,10 @@ impl Snapshot {
 }
 
 /// The identity of an iterator opened with [`LevelDb::cursor`](crate::LevelDb::cursor). Move it
-/// with the `iter_*` methods and release it with [`LevelDb::close_iter`](crate::LevelDb::close_iter).
+/// with its own methods, which take the database like [`PagedScan::poll`](crate::PagedScan::poll)
+/// does, and release it with [`LevelDb::close_iter`](crate::LevelDb::close_iter).
+///
+/// An iterator takes one step at a time: take the ticket of a step before making the next.
 ///
 /// Dropping it releases the iterator the next time the database is driven.
 #[must_use = "dropping the identity of an iterator closes it"]
@@ -149,6 +153,72 @@ impl DbIterId {
     #[must_use]
     pub fn id(&self) -> IterId {
         self.id
+    }
+
+    /// Moves the iterator by `step` and returns what the engine answers: an entry for a seek, a
+    /// page for [`IterStep::Next`] and [`IterStep::Prev`].
+    pub fn step(&self, db: &mut LevelDb, step: IterStep) -> Ticket<IterReply> {
+        db.request(Request::step(self.id, step))
+    }
+
+    /// Moves to the first entry and returns it.
+    pub fn seek_to_first(&self, db: &mut LevelDb) -> Ticket<Option<Entry>> {
+        db.request(Request::step(self.id, IterStep::SeekFirst))
+    }
+
+    /// Moves to the last entry and returns it.
+    pub fn seek_to_last(&self, db: &mut LevelDb) -> Ticket<Option<Entry>> {
+        db.request(Request::step(self.id, IterStep::SeekLast))
+    }
+
+    /// Moves to the first entry at or after `key` and returns it.
+    pub fn seek(&self, db: &mut LevelDb, key: &[u8]) -> Ticket<Option<Entry>> {
+        db.request(Request::seek(self.id, key))
+    }
+
+    /// Moves to the next entry and returns it; `None` once past the last. This steps the engine
+    /// one entry at a time: a [`PagedScan`](crate::PagedScan) fetches pages.
+    pub fn advance(&self, db: &mut LevelDb) -> Ticket<Option<Entry>> {
+        db.request(Request::step(self.id, IterStep::Next1))
+    }
+
+    /// Moves to the previous entry and returns it; `None` once before the first.
+    pub fn prev(&self, db: &mut LevelDb) -> Ticket<Option<Entry>> {
+        db.request(Request::step(self.id, IterStep::Prev1))
+    }
+
+    /// Moves forward over up to `max_entries` entries, or until their keys and values total
+    /// `max_bytes`, and returns them. See [`IterStep::Next`].
+    pub fn next_page(
+        &self,
+        db: &mut LevelDb,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Ticket<Page> {
+        db.request(Request::step(
+            self.id,
+            IterStep::Next {
+                max_entries,
+                max_bytes,
+            },
+        ))
+    }
+
+    /// Moves backward over up to `max_entries` entries, or until their keys and values total
+    /// `max_bytes`, and returns them. See [`IterStep::Prev`].
+    pub fn prev_page(
+        &self,
+        db: &mut LevelDb,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Ticket<Page> {
+        db.request(Request::step(
+            self.id,
+            IterStep::Prev {
+                max_entries,
+                max_bytes,
+            },
+        ))
     }
 
     fn leased(id: IterId, releases: &Releases) -> DbIterId {
@@ -219,7 +289,7 @@ pub(crate) enum Kind {
 pub struct Ticket<T> {
     pub(crate) kind: Kind,
     releases: Releases,
-    pub(crate) taken: AtomicBool,
+    taken: bool,
     marker: PhantomData<fn() -> T>,
 }
 
@@ -228,7 +298,7 @@ impl<T> Ticket<T> {
         Ticket {
             kind,
             releases: releases.clone(),
-            taken: AtomicBool::new(false),
+            taken: false,
             marker: PhantomData,
         }
     }
@@ -237,14 +307,14 @@ impl<T> Ticket<T> {
         self.releases.same(releases)
     }
 
-    pub(crate) fn mark_taken(&self) {
-        self.taken.store(true, Ordering::Relaxed);
+    pub(crate) fn mark_taken(&mut self) {
+        self.taken = true;
     }
 }
 
 impl<T> Drop for Ticket<T> {
     fn drop(&mut self) {
-        if self.taken.load(Ordering::Relaxed) {
+        if self.taken {
             return;
         }
         match &self.kind {

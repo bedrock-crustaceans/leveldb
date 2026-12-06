@@ -74,7 +74,7 @@ impl PagedScan {
         loop {
             let (id, input) = match std::mem::replace(&mut self.state, State::Idle) {
                 State::Idle => (None, ScanInput::Next),
-                State::Opening(ticket) => match db.take(&ticket) {
+                State::Opening(mut ticket) => match db.take(&mut ticket) {
                     None => {
                         self.state = State::Opening(ticket);
                         return Poll::Pending;
@@ -83,7 +83,7 @@ impl PagedScan {
                     Some(Err(e)) => (None, ScanInput::Reply(Err(e))),
                 },
                 State::Open(id) => (Some(id), ScanInput::Next),
-                State::Stepping(id, ticket) => match db.take(&ticket) {
+                State::Stepping(id, mut ticket) => match db.take(&mut ticket) {
                     None => {
                         self.state = State::Stepping(id, ticket);
                         return Poll::Pending;
@@ -94,7 +94,7 @@ impl PagedScan {
             match (self.scan.poll(input), id) {
                 (Scanned::Open(request), _) => self.state = State::Opening(db.request(request)),
                 (Scanned::Send(step), Some(id)) => {
-                    let ticket = db.iter_step(&id, step);
+                    let ticket = id.step(db, step);
                     self.state = State::Stepping(id, ticket);
                 }
                 (Scanned::Send(_), None) => {

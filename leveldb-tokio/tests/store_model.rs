@@ -61,7 +61,7 @@ async fn scan(iter: &Cursor) -> BTreeMap<Vec<u8>, Vec<u8>> {
     let mut out = BTreeMap::new();
     let mut entry = iter.seek_to_first().await.unwrap();
     while let Some((k, v)) = entry {
-        out.insert(k, v);
+        out.insert(k.to_vec(), v.to_vec());
         entry = iter.advance().await.unwrap();
     }
     out

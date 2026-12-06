@@ -69,7 +69,7 @@ fn summarize(entries: Result<Vec<leveldb::cursor::Entry>>) -> Model {
     entries
         .unwrap()
         .into_iter()
-        .map(|(key, value)| (key, (value.len(), fnv(&value))))
+        .map(|(key, value)| (key.to_vec(), (value.len(), fnv(&value))))
         .collect()
 }
 

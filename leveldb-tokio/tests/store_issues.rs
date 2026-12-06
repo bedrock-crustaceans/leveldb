@@ -73,11 +73,11 @@ async fn issue200_iterator_direction_switch() {
 
     store.put(b"25", b"cd").await.unwrap();
 
-    let key = |entry: Option<(Vec<u8>, Vec<u8>)>| entry.unwrap().0;
+    let key = |entry: Option<leveldb_tokio::Entry>| entry.unwrap().0.to_vec();
 
     assert_eq!(key(iter.seek(b"5").await.unwrap()), b"5");
-    assert_eq!(key(iter.retreat().await.unwrap()), b"4");
-    assert_eq!(key(iter.retreat().await.unwrap()), b"3");
+    assert_eq!(key(iter.prev().await.unwrap()), b"4");
+    assert_eq!(key(iter.prev().await.unwrap()), b"3");
     assert_eq!(key(iter.advance().await.unwrap()), b"4");
     assert_eq!(key(iter.advance().await.unwrap()), b"5");
 }

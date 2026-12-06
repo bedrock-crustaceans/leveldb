@@ -142,7 +142,7 @@ async fn memtable_flush_below_older_l0_version() {
     let mut found = false;
     let mut entry = iter.seek_to_first().await.unwrap();
     while let Some((k, v)) = entry {
-        if k == b"j" {
+        if k == b"j"[..] {
             assert_eq!(v, &[2u8; 30][..], "iterator sees a stale version of j");
             found = true;
         }
@@ -182,7 +182,7 @@ async fn iterator_pinned_version_survives_compaction() {
     let mut entry = iter.seek_to_first().await.unwrap();
     for _ in 0..(num / 4) {
         let Some((k, v)) = entry else { break };
-        collected.insert(k, v);
+        collected.insert(k.to_vec(), v.to_vec());
         entry = iter.advance().await.unwrap();
     }
     assert!(
@@ -202,7 +202,7 @@ async fn iterator_pinned_version_survives_compaction() {
     }
 
     while let Some((k, v)) = entry {
-        collected.insert(k, v);
+        collected.insert(k.to_vec(), v.to_vec());
         entry = iter
             .advance()
             .await

@@ -16,7 +16,7 @@ fn write_db(dir: &std::path::Path) {
         );
     }
     let ticket = db.close();
-    wait(&mut db, &ticket).unwrap();
+    wait(&mut db, ticket).unwrap();
 }
 
 fn assert_db(files: impl Files) {

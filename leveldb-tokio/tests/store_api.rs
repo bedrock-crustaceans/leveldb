@@ -65,7 +65,7 @@ async fn scan(store: &Db) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut seen = Vec::new();
     let mut next = iter.seek_to_first().await.unwrap();
     while let Some(entry) = next {
-        seen.push(entry);
+        seen.push((entry.0.to_vec(), entry.1.to_vec()));
         next = iter.advance().await.unwrap();
     }
     seen
@@ -151,7 +151,10 @@ async fn test_store_snapshots_and_batches() {
     assert_eq!(store.get(b"x").await.unwrap(), Some(b"2".to_vec()));
     let iter = snapshot.cursor().await.unwrap();
     assert_eq!(
-        iter.seek(b"x").await.unwrap(),
+        iter.seek(b"x")
+            .await
+            .unwrap()
+            .map(|(k, v)| (k.to_vec(), v.to_vec())),
         Some((b"x".to_vec(), b"1".to_vec()))
     );
 }

@@ -82,7 +82,7 @@ impl Iter {
     }
 
     pub async fn prev(&mut self) {
-        self.current = self.iter.retreat().await.unwrap();
+        self.current = self.iter.prev().await.unwrap();
     }
 
     pub fn valid(&self) -> bool {

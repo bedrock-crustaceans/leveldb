@@ -13,9 +13,13 @@ struct Outcome(Vec<Option<Vec<u8>>>);
 #[derive(Resource)]
 struct Pending(Ticket<Option<Vec<u8>>>);
 
-fn collect(mut db: ResMut<LevelDb>, pending: Option<Res<Pending>>, mut outcome: ResMut<Outcome>) {
-    if let Some(pending) = pending
-        && let Some(result) = db.take(&pending.0)
+fn collect(
+    mut db: ResMut<LevelDb>,
+    pending: Option<ResMut<Pending>>,
+    mut outcome: ResMut<Outcome>,
+) {
+    if let Some(mut pending) = pending
+        && let Some(result) = db.take(&mut pending.0)
     {
         outcome.0.push(result.unwrap());
     }
@@ -74,7 +78,7 @@ fn test_jobs_run_on_the_async_compute_pool() {
         let ticket = db.put(key(i), value(i));
         db.discard(ticket);
     }
-    let compact = db.compact_range(None, None);
+    let mut compact = db.compact_range(None, None);
     app.insert_resource(db);
 
     let mut lent = false;
@@ -84,7 +88,7 @@ fn test_jobs_run_on_the_async_compute_pool() {
         app.update();
         let mut db = app.world_mut().resource_mut::<LevelDb>();
         lent |= db.lent_jobs() > 0;
-        done = db.take(&compact);
+        done = db.take(&mut compact);
         assert!(started.elapsed() < Duration::from_secs(60), "stalled");
         std::thread::sleep(Duration::from_micros(200));
     }

@@ -38,7 +38,7 @@ fn test_drive_returns_at_while_a_writer_delay_is_pending() {
         Drive::At(due)
     );
 
-    for ticket in &tickets {
+    for ticket in tickets {
         wait(&mut db, ticket).unwrap();
     }
     assert_eq!(get(&mut db, &key(19)), Some(value((round - 1) * 20 + 19)));

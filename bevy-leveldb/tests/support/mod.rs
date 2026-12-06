@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use bevy_leveldb::{DbIterId, Drive, Entry, LevelDb, Options, Result, Ticket, TicketValue};
+use bevy_leveldb::{DbIterId, Drive, LevelDb, Options, Result, Ticket, TicketValue};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -40,7 +40,7 @@ pub fn pump(db: &mut LevelDb) -> Drive {
     db.drive(Instant::now() + Duration::from_millis(5))
 }
 
-pub fn wait<T: TicketValue>(db: &mut LevelDb, ticket: &Ticket<T>) -> Result<T> {
+pub fn wait<T: TicketValue>(db: &mut LevelDb, ticket: Ticket<T>) -> Result<T> {
     db.wait(ticket)
 }
 
@@ -56,34 +56,34 @@ pub fn open_ready(mut db: LevelDb) -> LevelDb {
 
 pub fn put(db: &mut LevelDb, key: &[u8], value: &[u8]) {
     let ticket = db.put(key, value);
-    wait(db, &ticket).unwrap();
+    wait(db, ticket).unwrap();
 }
 
 pub fn get(db: &mut LevelDb, key: &[u8]) -> Option<Vec<u8>> {
     let ticket = db.get(key);
-    wait(db, &ticket).unwrap()
+    wait(db, ticket).unwrap()
 }
 
-pub fn forward(db: &mut LevelDb, iter: &DbIterId) -> Vec<Entry> {
+pub fn forward(db: &mut LevelDb, iter: &DbIterId) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut out = Vec::new();
-    let ticket = db.iter_seek_to_first(iter);
-    let mut entry = wait(db, &ticket).unwrap();
+    let ticket = iter.seek_to_first(db);
+    let mut entry = wait(db, ticket).unwrap();
     while let Some(e) = entry {
-        out.push(e);
-        let ticket = db.iter_advance(iter);
-        entry = wait(db, &ticket).unwrap();
+        out.push((e.0.to_vec(), e.1.to_vec()));
+        let ticket = iter.advance(db);
+        entry = wait(db, ticket).unwrap();
     }
     out
 }
 
-pub fn backward(db: &mut LevelDb, iter: &DbIterId) -> Vec<Entry> {
+pub fn backward(db: &mut LevelDb, iter: &DbIterId) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut out = Vec::new();
-    let ticket = db.iter_seek_to_last(iter);
-    let mut entry = wait(db, &ticket).unwrap();
+    let ticket = iter.seek_to_last(db);
+    let mut entry = wait(db, ticket).unwrap();
     while let Some(e) = entry {
-        out.push(e);
-        let ticket = db.iter_retreat(iter);
-        entry = wait(db, &ticket).unwrap();
+        out.push((e.0.to_vec(), e.1.to_vec()));
+        let ticket = iter.prev(db);
+        entry = wait(db, ticket).unwrap();
     }
     out
 }
@@ -112,12 +112,12 @@ pub fn run_model_workload(db: &mut LevelDb, rounds: usize) {
         let k = key(usize::try_from(random % 3000).unwrap());
         if (random >> 40).is_multiple_of(5) {
             let ticket = db.delete(&k);
-            wait(db, &ticket).unwrap();
+            wait(db, ticket).unwrap();
             model.remove(&k);
         } else {
             let v = format!("v{round}-{}", "y".repeat(80)).into_bytes();
             let ticket = db.put(&k, &v);
-            wait(db, &ticket).unwrap();
+            wait(db, ticket).unwrap();
             model.insert(k, v);
         }
         if round % 97 == 0 {
@@ -126,10 +126,10 @@ pub fn run_model_workload(db: &mut LevelDb, rounds: usize) {
         }
     }
     let idle = db.wait_idle();
-    wait(db, &idle).unwrap();
+    wait(db, idle).unwrap();
     let ticket = db.cursor();
-    let iter = wait(db, &ticket).unwrap();
+    let iter = wait(db, ticket).unwrap();
     let entries = forward(db, &iter);
-    let expected: Vec<Entry> = model.into_iter().collect();
+    let expected: Vec<(Vec<u8>, Vec<u8>)> = model.into_iter().collect();
     assert_eq!(entries, expected);
 }

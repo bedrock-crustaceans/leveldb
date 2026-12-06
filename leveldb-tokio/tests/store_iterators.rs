@@ -18,15 +18,15 @@ async fn open() -> Db {
         .unwrap()
 }
 
-fn key_of(entry: Option<(Vec<u8>, Vec<u8>)>) -> Option<Vec<u8>> {
-    entry.map(|(k, _)| k)
+fn key_of(entry: Option<leveldb_tokio::Entry>) -> Option<Vec<u8>> {
+    entry.map(|(k, _)| k.to_vec())
 }
 
 async fn entries_forward(it: &Cursor) -> Entries {
     let mut out = vec![];
     let mut entry = it.seek_to_first().await.unwrap();
     while let Some(e) = entry {
-        out.push(e);
+        out.push((e.0.to_vec(), e.1.to_vec()));
         entry = it.advance().await.unwrap();
     }
     out
@@ -36,8 +36,8 @@ async fn entries_backward(it: &Cursor) -> Entries {
     let mut out = vec![];
     let mut entry = it.seek_to_last().await.unwrap();
     while let Some(e) = entry {
-        out.push(e);
-        entry = it.retreat().await.unwrap();
+        out.push((e.0.to_vec(), e.1.to_vec()));
+        entry = it.prev().await.unwrap();
     }
     out.reverse();
     out
@@ -104,7 +104,7 @@ async fn prev_after_seek_following_seek_to_last() {
         Some(b"c".to_vec())
     );
     assert_eq!(key_of(it.seek(b"c").await.unwrap()), Some(b"c".to_vec()));
-    assert_eq!(key_of(it.retreat().await.unwrap()), Some(b"b".to_vec()));
+    assert_eq!(key_of(it.prev().await.unwrap()), Some(b"b".to_vec()));
 }
 
 #[tokio::test]
@@ -112,9 +112,9 @@ async fn prev_after_seek_following_prev() {
     let store = split_a_c_table_b_memtable().await;
     let it = store.cursor().await.unwrap();
     it.seek(b"c").await.unwrap();
-    assert_eq!(key_of(it.retreat().await.unwrap()), Some(b"b".to_vec()));
+    assert_eq!(key_of(it.prev().await.unwrap()), Some(b"b".to_vec()));
     assert_eq!(key_of(it.seek(b"c").await.unwrap()), Some(b"c".to_vec()));
-    assert_eq!(key_of(it.retreat().await.unwrap()), Some(b"b".to_vec()));
+    assert_eq!(key_of(it.prev().await.unwrap()), Some(b"b".to_vec()));
 }
 
 #[tokio::test]
@@ -325,7 +325,7 @@ async fn check_iterator_against_model(iter: &Cursor, model: &Model, rng: &mut Rn
                 got
             }
             1 => {
-                let got = iter.retreat().await.unwrap();
+                let got = iter.prev().await.unwrap();
                 pos = pos.map(|p| p.and_then(|p| p.checked_sub(1)));
                 ops.push("prev".to_string());
                 got
@@ -353,6 +353,7 @@ async fn check_iterator_against_model(iter: &Cursor, model: &Model, rng: &mut Rn
         let expected = pos
             .flatten()
             .map(|p| (keys[p].clone(), model[keys[p]].clone()));
+        let got = got.map(|(k, v)| (k.to_vec(), v.to_vec()));
         assert_eq!(got, expected, "after {ops:?}");
     }
 }

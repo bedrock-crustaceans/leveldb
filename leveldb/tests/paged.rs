@@ -1,5 +1,6 @@
 mod support;
 
+use bytes::Bytes;
 use leveldb::cursor::Bounds;
 use leveldb::engine::{Request, Response};
 use leveldb::{ErrorKind, Options, ReadOptions};
@@ -33,7 +34,13 @@ fn test_a_scan_yields_every_entry_in_order_across_pages() {
     fill(&mut host, 300);
     let entries = scan(&mut host, &Bounds::all(), None, false).unwrap();
     assert_eq!(entries.len(), 300);
-    assert_eq!(entries[0], (b"key0000".to_vec(), b"value0".to_vec()));
+    assert_eq!(
+        entries[0],
+        (
+            Bytes::from_static(b"key0000"),
+            Bytes::from_static(b"value0")
+        )
+    );
     assert!(entries.windows(2).all(|pair| pair[0].0 < pair[1].0));
 }
 

@@ -40,10 +40,10 @@ fn test_close_releases_the_lock_for_an_immediate_reopen() {
             put(&mut db, &key(i), &value(i));
         }
         let close = db.close();
-        wait(&mut db, &close).unwrap();
+        wait(&mut db, close).unwrap();
         let rejected = db.put(b"late", b"1");
         assert_eq!(
-            wait(&mut db, &rejected).unwrap_err().kind(),
+            wait(&mut db, rejected).unwrap_err().kind(),
             ErrorKind::Closed
         );
         drop(db);
@@ -76,20 +76,20 @@ fn test_close_with_work_pending_answers_everything_and_keeps_acknowledged_writes
         let compact = db.compact_range(None, None);
         let idle = db.wait_idle();
         let close = db.close();
-        wait(&mut db, &close).unwrap();
+        wait(&mut db, close).unwrap();
         let mut acknowledged = Vec::new();
-        for (i, write) in writes.iter().enumerate() {
+        for (i, write) in writes.into_iter().enumerate() {
             match wait(&mut db, write) {
                 Ok(()) => acknowledged.push(i),
                 Err(e) => assert_eq!(e.kind(), ErrorKind::Closed, "write {i}"),
             }
         }
-        for result in [wait(&mut db, &flush), wait(&mut db, &compact)] {
+        for result in [wait(&mut db, flush), wait(&mut db, compact)] {
             if let Err(e) = result {
                 assert_eq!(e.kind(), ErrorKind::Closed);
             }
         }
-        if let Err(e) = wait(&mut db, &idle) {
+        if let Err(e) = wait(&mut db, idle) {
             assert_eq!(e.kind(), ErrorKind::Closed);
         }
         drop(db);

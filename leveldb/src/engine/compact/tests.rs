@@ -84,7 +84,7 @@ fn scan(driver: &mut MemHost, engine: &mut Engine) -> Entries {
             other => panic!("unexpected {other:?}"),
         };
         let Some(entry) = entry else { break };
-        out.push(entry);
+        out.push((entry.0.to_vec(), entry.1.to_vec()));
         step = IterStep::Next {
             max_entries: 1,
             max_bytes: 1,
