@@ -77,6 +77,7 @@ fn contended(error: &std::io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::EACCES | libc::EAGAIN))
 }
 
+#[cfg(any(not(unix), target_os = "linux", target_os = "android"))]
 fn flock(file: &File) -> Result<()> {
     file.try_lock().map_err(|e| match e {
         fs::TryLockError::WouldBlock => locked(),
@@ -86,6 +87,7 @@ fn flock(file: &File) -> Result<()> {
 
 #[cfg(unix)]
 fn lock_file(file: &File) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     flock(file)?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let command = libc::F_OFD_SETLK;
