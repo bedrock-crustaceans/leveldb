@@ -9,7 +9,7 @@ use crate::options::{self, Options};
 use crate::util::key_types::{InternalKeyBuf, UserKey, ValueType};
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::Versions;
-use crate::versions::compaction::{Compaction, OutputCursor};
+use crate::versions::compaction::{Compaction, OutputSplitter};
 use crate::versions::edit::VersionEdit;
 use crate::versions::files::NewFile;
 use crate::versions::level::{Level, NUM_LEVELS};
@@ -127,8 +127,8 @@ fn describe(c: &Compaction, log: &mut String) {
 }
 
 fn drive_output(c: &Compaction, rng: &mut Rng, log: &mut String) {
-    let mut stop = OutputCursor::default();
-    let mut base = OutputCursor::default();
+    let mut stop = OutputSplitter::default();
+    let mut base = OutputSplitter::default();
     let mut at = rng.below(100);
     let mut stops = String::new();
     for _ in 0..60 {
@@ -151,7 +151,7 @@ fn run_scenario(seed: u64, log: &mut String) {
     } else {
         options::for_test()
     };
-    let mut versions = Versions::new(&opt);
+    let mut versions = Versions::new(opt.level_options());
     let mut next_num = 10;
     let mut edit = VersionEdit::new();
     for (level, file) in scenario_files(&mut rng, &mut next_num) {

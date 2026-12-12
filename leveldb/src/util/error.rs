@@ -79,25 +79,37 @@ impl error::Error for Error {
 impl Error {
     /// Creates an error with the given kind and message.
     #[must_use]
-    pub fn new(kind: ErrorKind, msg: &str) -> Error {
+    pub fn new(kind: ErrorKind, msg: impl Into<String>) -> Error {
         Error {
             kind,
-            message: msg.to_owned(),
+            message: msg.into(),
             source: None,
         }
     }
 
     /// Returns an error with the given kind and message, caused by `source`.
     #[must_use]
-    pub fn with_source<E>(kind: ErrorKind, msg: &str, source: E) -> Error
+    pub fn with_source<E>(kind: ErrorKind, msg: impl Into<String>, source: E) -> Error
     where
         E: error::Error + Send + Sync + 'static,
     {
         Error {
             kind,
-            message: msg.to_owned(),
+            message: msg.into(),
             source: Some(Arc::new(source)),
         }
+    }
+
+    /// Creates a [`ErrorKind::Corruption`] error.
+    #[must_use]
+    pub fn corruption(msg: impl Into<String>) -> Error {
+        Error::new(ErrorKind::Corruption, msg)
+    }
+
+    /// Creates an [`ErrorKind::InvalidArgument`] error.
+    #[must_use]
+    pub fn invalid_argument(msg: impl Into<String>) -> Error {
+        Error::new(ErrorKind::InvalidArgument, msg)
     }
 
     /// The kind of the error.
@@ -142,7 +154,7 @@ impl Error {
 pub type Result<T, E = Error> = result::Result<T, E>;
 
 /// Returns `Err` with a new [`Error`] of the given kind and message.
-pub fn err<T>(kind: ErrorKind, msg: &str) -> Result<T> {
+pub fn err<T>(kind: ErrorKind, msg: impl Into<String>) -> Result<T> {
     Err(Error::new(kind, msg))
 }
 

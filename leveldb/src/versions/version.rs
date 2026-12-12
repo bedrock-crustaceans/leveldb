@@ -1,4 +1,3 @@
-use crate::options::Options;
 use crate::util::cmp::{InternalKeyComparator, KeyOrder};
 use crate::util::key_types::{InternalKey, LookupKey, UserKey, ValueType, debug_internal_key};
 use crate::util::types::{FileNum, SequenceNumber};
@@ -6,6 +5,7 @@ use crate::versions::files::{
     FileMetaHandle, UserRange, find_file, max_grandparent_overlap_bytes, total_size,
 };
 use crate::versions::level::{Level, PerLevel};
+use crate::versions::level_options::LevelOptions;
 
 use std::fmt::Write as _;
 
@@ -16,7 +16,7 @@ pub struct GetStats {
 }
 
 #[derive(Default)]
-pub(crate) struct LookupCursor {
+pub(crate) struct LookupProgress {
     l0_below: Option<FileNum>,
     l0_done: bool,
     level: usize,
@@ -33,7 +33,7 @@ pub struct Version {
 }
 
 impl Version {
-    pub fn new(opt: &Options) -> Version {
+    pub fn new(opt: &LevelOptions) -> Version {
         Version {
             user_cmp: opt.cmp.clone(),
             icmp: InternalKeyComparator(opt.cmp.clone()),
@@ -64,7 +64,7 @@ impl Version {
     pub(crate) fn next_overlapping(
         &self,
         key: InternalKey<'_>,
-        cursor: &mut LookupCursor,
+        cursor: &mut LookupProgress,
     ) -> Option<(Level, &FileMetaHandle)> {
         let ukey = key.user_key();
         if !cursor.l0_done {
@@ -91,7 +91,7 @@ impl Version {
 
     #[cfg(test)]
     fn overlapping_files(&self, key: InternalKey<'_>) -> Vec<(Level, FileMetaHandle)> {
-        let mut cursor = LookupCursor::default();
+        let mut cursor = LookupProgress::default();
         let mut found = Vec::new();
         while let Some((level, f)) = self.next_overlapping(key, &mut cursor) {
             found.push((level, f.clone()));

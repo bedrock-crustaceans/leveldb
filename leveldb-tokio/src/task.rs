@@ -1,8 +1,8 @@
 use crate::exec::Executor;
 use crate::files::Files;
 use leveldb::engine::{
-    Engine, Input, Job, JobReport, JobStep, OpId, Ops, Output, Request, Response, Routed, Time,
-    WorkId,
+    Engine, Input, Job, JobReport, JobStep, OpId, Ops, Output, Request, Response, Routed, Status,
+    Time, WorkId,
 };
 use leveldb::{Error, ErrorKind, Options, Result};
 
@@ -170,7 +170,7 @@ impl<F: Files> Task<F> {
     }
 
     fn finished(&self) -> bool {
-        !self.engine.is_opening() && !self.engine.is_ready() && self.exec.is_idle()
+        matches!(self.engine.status(), Status::Failed(_) | Status::Closed) && self.exec.is_idle()
     }
 
     fn handle(&mut self, input: Input) {

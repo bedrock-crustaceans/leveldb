@@ -389,7 +389,7 @@ pub fn get(
         Response::Value(v) => Ok(v),
         other => Err(Error::new(
             ErrorKind::Internal,
-            &format!("Get answered {other:?}"),
+            format!("Get answered {other:?}"),
         )),
     }))
 }
@@ -408,7 +408,7 @@ pub fn scan(
         Ok(other) => {
             return Some(Err(Error::new(
                 ErrorKind::Internal,
-                &format!("NewIterator answered {other:?}"),
+                format!("NewIterator answered {other:?}"),
             )));
         }
         Err(e) => return Some(Err(e)),
@@ -435,7 +435,7 @@ pub fn scan(
             Some(Ok(other)) => {
                 break Err(Error::new(
                     ErrorKind::Internal,
-                    &format!("Iter answered {other:?}"),
+                    format!("Iter answered {other:?}"),
                 ));
             }
         }

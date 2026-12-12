@@ -258,7 +258,7 @@ pub fn close_race(
                 },
                 "getsnap",
             ),
-            _ => (Request::Property("leveldb.stats".into()), "prop"),
+            _ => (Request::property(Property::Stats), "prop"),
         };
         reqs.push(r);
     }
@@ -301,7 +301,7 @@ pub fn close_race(
                 bad!(
                     "UNANSWERED",
                     "{label} op {id} (close at index {close_at}, closed={}) never answered; submitted {summary:?}",
-                    h.engine.is_closed()
+                    matches!(h.engine.status(), Status::Closed)
                 )
             }
             Some(Ok(Response::Closed)) if *label == "close" => close_answered = true,

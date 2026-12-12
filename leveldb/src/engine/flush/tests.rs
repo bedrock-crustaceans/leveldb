@@ -20,7 +20,13 @@ fn small_buffer() -> Options {
 
 fn table_entries(bytes: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let file = Bytes::copy_from_slice(bytes);
-    let table = Table::new(FileNum::of(1), options::for_test(), file, bytes.len()).unwrap();
+    let table = Table::new(
+        FileNum::of(1),
+        options::for_test().internal_table_options(),
+        file,
+        bytes.len(),
+    )
+    .unwrap();
     let mut iter = table.iter();
     let mut out = Vec::new();
     while iter.step_forward() {

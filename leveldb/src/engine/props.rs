@@ -1,14 +1,8 @@
 use crate::engine::core::Core;
+use crate::property::Property;
 use crate::versions::level::Level;
 
 use std::fmt::Write as _;
-
-fn parse_level(digits: &str) -> Option<Level> {
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok().and_then(Level::new)
-}
 
 #[allow(clippy::cast_precision_loss)]
 fn megabytes(bytes: usize) -> f64 {
@@ -21,15 +15,14 @@ fn seconds(micros: u64) -> f64 {
 }
 
 impl Core {
-    pub(super) fn property(&self, name: &str) -> Option<String> {
-        let name = name.strip_prefix("leveldb.")?;
-        if let Some(level) = name.strip_prefix("num-files-at-level") {
-            let level = parse_level(level)?;
-            return Some(self.versions.current().num_level_files(level).to_string());
-        }
-        match name {
-            "sstables" => Some(self.versions.current().debug_string()),
-            "stats" => {
+    pub(super) fn property(&self, property: Property) -> Option<String> {
+        match property {
+            Property::NumFilesAtLevel(level) => {
+                let level = Level::new(level)?;
+                Some(self.versions.current().num_level_files(level).to_string())
+            }
+            Property::SsTables => Some(self.versions.current().debug_string()),
+            Property::Stats => {
                 let version = self.versions.current();
                 let mut out = String::from(
                     "                               Compactions\n\
@@ -53,7 +46,7 @@ impl Core {
                 }
                 Some(out)
             }
-            "approximate-memory-usage" => {
+            Property::ApproximateMemoryUsage => {
                 let memtables = self.memtables.active.approx_mem_usage()
                     + self
                         .memtables
@@ -61,7 +54,7 @@ impl Core {
                         .map_or(0, |imm| imm.approx_mem_usage());
                 Some((memtables + self.reads.block_usage()).to_string())
             }
-            "block-cache" => {
+            Property::BlockCache => {
                 let stats = self.reads.block_stats;
                 let lookups = stats.hits + stats.misses;
                 #[allow(clippy::cast_precision_loss)]
@@ -81,10 +74,9 @@ impl Core {
                     self.reads.block_capacity(),
                 ))
             }
-            "num-iterators" => Some(self.reads.iters.len().to_string()),
-            "num-snapshots" => Some(self.snapshots.len().to_string()),
-            "memtable-pins" => Some(self.memtables.pin_count().to_string()),
-            _ => None,
+            Property::NumIterators => Some(self.reads.iters.len().to_string()),
+            Property::NumSnapshots => Some(self.snapshots.len().to_string()),
+            Property::MemtablePins => Some(self.memtables.pin_count().to_string()),
         }
     }
 }
@@ -96,7 +88,7 @@ mod tests {
     use crate::engine::test_host::{MemHost, call, open, opts, put};
 
     fn property(host: &mut MemHost, engine: &mut Engine, name: &str) -> Option<String> {
-        match call(host, engine, 1 << 20, Request::Property(name.into())).unwrap() {
+        match call(host, engine, 1 << 20, Request::property_raw(name)).unwrap() {
             Response::Property(value) => value,
             other => panic!("unexpected {other:?}"),
         }

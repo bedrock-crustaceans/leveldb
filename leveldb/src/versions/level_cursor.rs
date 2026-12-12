@@ -1,5 +1,6 @@
-use crate::table::table_reader::{Table, TableIterator};
+use crate::table::table_reader::{Table, TableCursor};
 use crate::util::cmp::{InternalKeyComparator, KeyOrder};
+use crate::util::direction::{Direction, Landing};
 use crate::util::entry_cursor::EntryCursor;
 use crate::util::error::mismatch;
 use crate::util::error::{Error, ErrorKind, Result};
@@ -11,28 +12,6 @@ use crate::versions::version::Version;
 
 use std::ops::Range;
 use std::sync::Arc;
-
-/// Returns an iterator over the entries of the ordered list of table `files`.
-pub fn new_level_iter(files: Vec<FileMetaHandle>, ucmp: KeyOrder) -> LevelIter {
-    LevelIter::with_files(LevelFiles::Owned(files), ucmp)
-}
-
-/// Returns an iterator over the files `range` of `level` of `version`, sharing the version's list.
-pub fn new_version_level_iter(
-    version: Arc<Version>,
-    level: Level,
-    range: Range<usize>,
-    ucmp: KeyOrder,
-) -> LevelIter {
-    LevelIter::with_files(
-        LevelFiles::Shared {
-            version,
-            level,
-            range,
-        },
-        ucmp,
-    )
-}
 
 enum LevelFiles {
     Owned(Vec<FileMetaHandle>),
@@ -56,9 +35,9 @@ impl LevelFiles {
     }
 }
 
-enum LevelIterPos {
+enum LevelCursorPos {
     BeforeFirst,
-    At(usize, Box<TableIterator>),
+    At(usize, Box<TableCursor>),
     Exhausted,
     Failed(Error),
     Busy(Box<Busy>),
@@ -67,59 +46,72 @@ enum LevelIterPos {
 enum Busy {
     AwaitingTable {
         ix: usize,
-        how: How,
-        toward: Toward,
+        landing: Landing,
+        direction: Direction,
     },
     Positioning {
         ix: usize,
-        iter: Box<TableIterator>,
-        toward: Toward,
+        iter: Box<TableCursor>,
+        direction: Direction,
     },
-}
-
-enum How {
-    Advance,
-    Seek(Vec<u8>),
-    Last,
 }
 
 /// Iterates over the entries of an ordered, non-overlapping list of table files, such as the
 /// tables of a level. Deletion entries are returned like any other.
-pub struct LevelIter {
+pub struct LevelCursor {
     files: LevelFiles,
     cmp: InternalKeyComparator,
 
-    pos: LevelIterPos,
+    pos: LevelCursorPos,
+    seek_key: Vec<u8>,
     verify_checksums: bool,
 }
 
-#[derive(Clone, Copy)]
-enum Toward {
-    Next,
-    Prev,
-}
+impl LevelCursor {
+    /// Returns a cursor over the entries of the ordered list of table `files`.
+    pub fn over_files(files: Vec<FileMetaHandle>, ucmp: KeyOrder) -> LevelCursor {
+        LevelCursor::with_files(LevelFiles::Owned(files), ucmp)
+    }
 
-impl LevelIter {
-    fn with_files(files: LevelFiles, ucmp: KeyOrder) -> LevelIter {
-        LevelIter {
+    /// Returns a cursor over the files `range` of `level` of `version`, sharing the version's
+    /// list.
+    pub fn over_version(
+        version: Arc<Version>,
+        level: Level,
+        range: Range<usize>,
+        ucmp: KeyOrder,
+    ) -> LevelCursor {
+        LevelCursor::with_files(
+            LevelFiles::Shared {
+                version,
+                level,
+                range,
+            },
+            ucmp,
+        )
+    }
+
+    fn with_files(files: LevelFiles, ucmp: KeyOrder) -> LevelCursor {
+        LevelCursor {
             files,
             cmp: InternalKeyComparator(ucmp),
-            pos: LevelIterPos::BeforeFirst,
+            pos: LevelCursorPos::BeforeFirst,
+            seek_key: Vec::new(),
             verify_checksums: false,
         }
     }
 
     /// Makes the iterator verify block checksums whatever the tables' options say.
-    pub fn verifying_checksums(mut self) -> LevelIter {
+    pub fn verifying_checksums(mut self) -> LevelCursor {
         self.verify_checksums = true;
         self
     }
 
     fn failed(&self) -> bool {
-        matches!(self.pos, LevelIterPos::Failed(_))
+        matches!(self.pos, LevelCursorPos::Failed(_))
     }
 
-    fn table_iter(&self, table: &Arc<Table>) -> TableIterator {
+    fn table_iter(&self, table: &Arc<Table>) -> TableCursor {
         if self.verify_checksums {
             table.verifying_iter()
         } else {
@@ -127,47 +119,44 @@ impl LevelIter {
         }
     }
 
-    fn how_after_switch(toward: Toward) -> How {
-        match toward {
-            Toward::Next => How::Advance,
-            Toward::Prev => How::Last,
-        }
-    }
-
     fn position(
         &mut self,
         ix: usize,
-        mut iter: Box<TableIterator>,
-        how: &How,
-        toward: Toward,
+        mut iter: Box<TableCursor>,
+        landing: Landing,
+        direction: Direction,
     ) -> Polled {
-        let poll = match how {
-            How::Advance => iter.poll_step_forward(),
-            How::Seek(key) => iter.poll_seek_ge(key),
-            How::Last => iter.poll_seek_last(),
+        let poll = match landing {
+            Landing::First => iter.poll_step_forward(),
+            Landing::Seek => iter.poll_seek_ge(&self.seek_key),
+            Landing::Last => iter.poll_seek_last(),
         };
-        self.after_iter(ix, iter, toward, poll)
+        self.after_iter(ix, iter, direction, poll)
     }
 
     fn after_iter(
         &mut self,
         ix: usize,
-        iter: Box<TableIterator>,
-        toward: Toward,
+        iter: Box<TableCursor>,
+        direction: Direction,
         poll: Polled,
     ) -> Polled {
         match poll {
-            Ok(()) => self.settle(ix, iter, toward),
+            Ok(()) => self.settle(ix, iter, direction),
             Err(need) => {
-                self.pos = LevelIterPos::Busy(Box::new(Busy::Positioning { ix, iter, toward }));
+                self.pos = LevelCursorPos::Busy(Box::new(Busy::Positioning {
+                    ix,
+                    iter,
+                    direction,
+                }));
                 Err(need)
             }
         }
     }
 
-    fn poll_to(&mut self, ix: usize, how: How, toward: Toward) -> Polled {
+    fn poll_to(&mut self, ix: usize, landing: Landing, direction: Direction) -> Polled {
         let Some(file) = self.files.as_slice().get(ix) else {
-            self.pos = LevelIterPos::Failed(Error::new(
+            self.pos = LevelCursorPos::Failed(Error::new(
                 ErrorKind::Internal,
                 "a level iterator moved to a file that does not exist",
             ));
@@ -177,70 +166,74 @@ impl LevelIter {
             file: file.num,
             size: file.size,
         };
-        self.pos = LevelIterPos::Busy(Box::new(Busy::AwaitingTable { ix, how, toward }));
+        self.pos = LevelCursorPos::Busy(Box::new(Busy::AwaitingTable {
+            ix,
+            landing,
+            direction,
+        }));
         Err(need)
     }
 
-    fn settle(&mut self, ix: usize, iter: Box<TableIterator>, toward: Toward) -> Polled {
+    fn settle(&mut self, ix: usize, iter: Box<TableCursor>, direction: Direction) -> Polled {
         if iter.is_valid() {
-            self.pos = LevelIterPos::At(ix, iter);
+            self.pos = LevelCursorPos::At(ix, iter);
             return Ok(());
         }
         if let Err(e) = iter.failure() {
-            self.pos = LevelIterPos::Failed(e);
+            self.pos = LevelCursorPos::Failed(e);
             return Ok(());
         }
-        let next = match toward {
-            Toward::Next => Some(ix + 1).filter(|&next| next < self.files.as_slice().len()),
-            Toward::Prev => ix.checked_sub(1),
+        let next = match direction {
+            Direction::Forward => Some(ix + 1).filter(|&next| next < self.files.as_slice().len()),
+            Direction::Backward => ix.checked_sub(1),
         };
         let Some(next) = next else {
-            self.pos = LevelIterPos::Exhausted;
+            self.pos = LevelCursorPos::Exhausted;
             return Ok(());
         };
-        self.poll_to(next, Self::how_after_switch(toward), toward)
+        self.poll_to(next, direction.landing(), direction)
     }
 }
 
-impl EntryCursor for LevelIter {
+impl EntryCursor for LevelCursor {
     fn is_valid(&self) -> bool {
-        matches!(self.pos, LevelIterPos::At(..))
+        matches!(self.pos, LevelCursorPos::At(..))
     }
 
     fn entry(&self) -> Option<(&[u8], &[u8])> {
         match &self.pos {
-            LevelIterPos::At(_, iter) => iter.entry(),
+            LevelCursorPos::At(_, iter) => iter.entry(),
             _ => None,
         }
     }
 
     fn rewind(&mut self) {
         if !self.failed() {
-            self.pos = LevelIterPos::BeforeFirst;
+            self.pos = LevelCursorPos::BeforeFirst;
         }
     }
 
     fn failure(&self) -> Result<()> {
         match &self.pos {
-            LevelIterPos::Failed(e) => Err(e.clone()),
-            LevelIterPos::At(_, iter) => iter.failure(),
+            LevelCursorPos::Failed(e) => Err(e.clone()),
+            LevelCursorPos::At(_, iter) => iter.failure(),
             _ => Ok(()),
         }
     }
 }
 
-impl PollCursor for LevelIter {
+impl PollCursor for LevelCursor {
     fn poll_step_forward(&mut self) -> Polled {
-        match std::mem::replace(&mut self.pos, LevelIterPos::Exhausted) {
-            LevelIterPos::BeforeFirst if self.files.as_slice().is_empty() => Ok(()),
-            LevelIterPos::BeforeFirst => self.poll_to(0, How::Advance, Toward::Next),
-            LevelIterPos::At(ix, mut iter) => {
+        match std::mem::replace(&mut self.pos, LevelCursorPos::Exhausted) {
+            LevelCursorPos::BeforeFirst if self.files.as_slice().is_empty() => Ok(()),
+            LevelCursorPos::BeforeFirst => self.poll_to(0, Landing::First, Direction::Forward),
+            LevelCursorPos::At(ix, mut iter) => {
                 let poll = iter.poll_step_forward();
-                self.after_iter(ix, iter, Toward::Next, poll)
+                self.after_iter(ix, iter, Direction::Forward, poll)
             }
             pos => {
                 self.pos = match pos {
-                    LevelIterPos::Busy(_) => LevelIterPos::Exhausted,
+                    LevelCursorPos::Busy(_) => LevelCursorPos::Exhausted,
                     other => other,
                 };
                 Ok(())
@@ -257,22 +250,24 @@ impl PollCursor for LevelIter {
             self.files.as_slice(),
             InternalKey::from_bytes(key),
         ) {
-            self.poll_to(ix, How::Seek(key.to_vec()), Toward::Next)
+            self.seek_key.clear();
+            self.seek_key.extend_from_slice(key);
+            self.poll_to(ix, Landing::Seek, Direction::Forward)
         } else {
-            self.pos = LevelIterPos::Exhausted;
+            self.pos = LevelCursorPos::Exhausted;
             Ok(())
         }
     }
 
     fn poll_step_back(&mut self) -> Polled {
-        match std::mem::replace(&mut self.pos, LevelIterPos::Exhausted) {
-            LevelIterPos::At(ix, mut iter) => {
+        match std::mem::replace(&mut self.pos, LevelCursorPos::Exhausted) {
+            LevelCursorPos::At(ix, mut iter) => {
                 let poll = iter.poll_step_back();
-                self.after_iter(ix, iter, Toward::Prev, poll)
+                self.after_iter(ix, iter, Direction::Backward, poll)
             }
             pos => {
                 self.pos = match pos {
-                    LevelIterPos::Busy(_) => LevelIterPos::Exhausted,
+                    LevelCursorPos::Busy(_) => LevelCursorPos::Exhausted,
                     other => other,
                 };
                 Ok(())
@@ -285,15 +280,16 @@ impl PollCursor for LevelIter {
             return Ok(());
         }
         if let Some(last) = self.files.as_slice().len().checked_sub(1) {
-            self.poll_to(last, How::Last, Toward::Prev)
+            self.poll_to(last, Landing::Last, Direction::Backward)
         } else {
-            self.pos = LevelIterPos::Exhausted;
+            self.pos = LevelCursorPos::Exhausted;
             Ok(())
         }
     }
 
     fn supply(&mut self, supplied: Result<Supplied>) -> Polled {
-        let LevelIterPos::Busy(busy) = std::mem::replace(&mut self.pos, LevelIterPos::Exhausted)
+        let LevelCursorPos::Busy(busy) =
+            std::mem::replace(&mut self.pos, LevelCursorPos::Exhausted)
         else {
             return Ok(());
         };
@@ -301,22 +297,26 @@ impl PollCursor for LevelIter {
             Busy::Positioning {
                 ix,
                 mut iter,
-                toward,
+                direction,
             } => {
                 let poll = iter.supply(supplied);
-                self.after_iter(ix, iter, toward, poll)
+                self.after_iter(ix, iter, direction, poll)
             }
-            Busy::AwaitingTable { ix, how, toward } => match supplied {
+            Busy::AwaitingTable {
+                ix,
+                landing,
+                direction,
+            } => match supplied {
                 Ok(Supplied::Table(table)) => {
                     let iter = Box::new(self.table_iter(&table));
-                    self.position(ix, iter, &how, toward)
+                    self.position(ix, iter, landing, direction)
                 }
                 Ok(Supplied::Block(_)) => {
-                    self.pos = LevelIterPos::Failed(mismatch());
+                    self.pos = LevelCursorPos::Failed(mismatch());
                     Ok(())
                 }
                 Err(e) => {
-                    self.pos = LevelIterPos::Failed(e);
+                    self.pos = LevelCursorPos::Failed(e);
                     Ok(())
                 }
             },
@@ -326,7 +326,7 @@ impl PollCursor for LevelIter {
     #[cfg(test)]
     fn resolve(&self, need: &Need) -> Result<Supplied> {
         match (need, &self.pos) {
-            (Need::Block { .. }, LevelIterPos::Busy(busy)) => match &**busy {
+            (Need::Block { .. }, LevelCursorPos::Busy(busy)) => match &**busy {
                 Busy::Positioning { iter, .. } => iter.resolve(need),
                 Busy::AwaitingTable { .. } => Err(mismatch()),
             },
@@ -336,7 +336,7 @@ impl PollCursor for LevelIter {
 
     fn block_start(&self) -> Option<BlockStart> {
         match &self.pos {
-            LevelIterPos::At(_, iter) => iter.block_start(),
+            LevelCursorPos::At(_, iter) => iter.block_start(),
             _ => None,
         }
     }

@@ -1,7 +1,7 @@
 use crate::engine::Time;
 use crate::engine::core::{Input, IterId, IterStep, OpId, Output, Request, Response};
 use crate::engine::io::FileId;
-use crate::engine::machine::Engine;
+use crate::engine::machine::{Engine, Status};
 use crate::engine::test_host::{MemHost, call, get, open, opts, put};
 use crate::engine::work::JobKind;
 use crate::engine::write_batch::WriteBatch;
@@ -417,9 +417,13 @@ fn a_failed_open_needs_no_close_and_keeps_its_error() {
     let mut host = MemHost::new();
     let mut engine = Engine::open(Options::default(), Time::ZERO).unwrap();
     host.run(&mut engine);
-    assert!(!engine.is_opening() && !engine.is_ready() && !engine.is_closed());
+    assert!(
+        !matches!(engine.status(), Status::Opening)
+            && !matches!(engine.status(), Status::Ready)
+            && !matches!(engine.status(), Status::Closed)
+    );
     assert!(!engine.needs_close());
-    let error = engine.open_error().cloned().unwrap();
+    let error = engine.status().error().cloned().unwrap();
     submit(&mut engine, 1, Request::Flush);
     assert!(matches!(answer(&host.run(&mut engine), 1), Some(Err(e)) if *e == error));
 }
@@ -438,15 +442,19 @@ fn a_close_made_while_opening_aborts_the_open_and_fails_what_was_queued() {
     let mut host = MemHost::new();
     let mut engine = Engine::open(opts(), Time::ZERO).unwrap();
     submit(&mut engine, 1, put(b"a", b"1"));
-    assert!(engine.is_opening() && engine.needs_close());
+    assert!(matches!(engine.status(), Status::Opening) && engine.needs_close());
     submit(&mut engine, 2, Request::Close { flush: false });
-    assert!(engine.is_opening() && !engine.needs_close());
+    assert!(matches!(engine.status(), Status::Opening) && !engine.needs_close());
     submit(&mut engine, 3, Request::Flush);
     let outputs = host.run(&mut engine);
     assert_open_aborted(&outputs, 2);
     assert!(is_closed_error(answer(&outputs, 1)));
     assert!(is_closed_error(answer(&outputs, 3)));
-    assert!(engine.is_closed() && !engine.is_ready() && engine.open_error().is_none());
+    assert!(
+        matches!(engine.status(), Status::Closed)
+            && !matches!(engine.status(), Status::Ready)
+            && engine.status().error().is_none()
+    );
     assert!(host.files.is_empty());
     submit(&mut engine, 4, Request::Flush);
     assert!(is_closed_error(answer(&host.run(&mut engine), 4)));
@@ -468,12 +476,12 @@ fn a_close_made_mid_recovery_stops_at_the_next_completion_and_unlocks() {
     host.complete_deferred(&mut engine, 0);
     submit(&mut engine, 2, put(b"b", b"2"));
     submit(&mut engine, 3, Request::Close { flush: true });
-    assert!(engine.is_opening());
+    assert!(matches!(engine.status(), Status::Opening));
     let mut outputs = host.complete_deferred(&mut engine, 0);
     outputs.extend(host.complete_all_deferred(&mut engine));
     assert_open_aborted(&outputs, 3);
     assert!(is_closed_error(answer(&outputs, 2)));
-    assert!(engine.is_closed());
+    assert!(matches!(engine.status(), Status::Closed));
     assert_eq!(host.files, before);
     assert_released(&host);
 }
@@ -505,7 +513,7 @@ fn a_close_made_while_recovery_builds_a_table_abandons_the_job() {
     assert_open_aborted(&outputs, 500);
     assert!(host.held.is_empty());
     assert_eq!(host.abandoned.len(), 1);
-    assert!(engine.is_closed());
+    assert!(matches!(engine.status(), Status::Closed));
     assert_eq!(host.files, before);
     assert_released(&host);
 }
@@ -527,6 +535,6 @@ fn a_close_made_while_waiting_to_retry_the_lock_ends_without_unlocking() {
     submit(&mut engine, 1, Request::Close { flush: false });
     let outputs: Vec<Output> = std::iter::from_fn(|| engine.poll()).collect();
     assert_open_aborted(&outputs, 1);
-    assert!(engine.is_closed() && engine.deadline().is_none());
+    assert!(matches!(engine.status(), Status::Closed) && engine.deadline().is_none());
     assert!(host.locked);
 }

@@ -14,7 +14,7 @@ use crate::util::test_util::{CursorIter, test_iterator_properties};
 use crate::util::types::FileNum;
 use crate::versions::files::*;
 use crate::versions::get::{GetOp, GetStep};
-use crate::versions::level_iter::new_level_iter;
+use crate::versions::level_cursor::LevelCursor;
 use crate::versions::test_util::*;
 use std::sync::Arc;
 
@@ -175,7 +175,7 @@ fn level_iterator_stays_exhausted_until_reset() {
 #[test]
 fn level_iterator_over_no_files_is_inert() {
     let (v, store) = make_version();
-    let mut iter = Driven::over(new_level_iter(vec![], v.user_cmp.clone()), &store);
+    let mut iter = Driven::over(LevelCursor::over_files(vec![], v.user_cmp.clone()), &store);
     assert!(!iter.step_forward());
     iter.seek_last();
     assert!(!iter.is_valid());
@@ -241,14 +241,14 @@ fn get_rejects_unparseable_stored_key_but_reads_older_entry() {
     let mut bad_key = b"k".to_vec();
     bad_key.extend_from_slice(&((5u64 << 8) | 0x42).encode_fixed_vec());
     let old = LookupKey::new(b"k", SequenceNumber::of(3));
-    let mut builder = TableBuilder::new(opt.clone(), Vec::new());
+    let mut builder = TableBuilder::new(opt.internal_table_options(), Vec::new());
     builder.add(&bad_key, b"bad").unwrap();
     builder.add(old.internal_key().as_bytes(), b"old").unwrap();
     let (size, bytes) = builder.finish_with_dst().unwrap();
 
     let mut store = TableStore::new(opt.clone());
     store.add(FileNum::of(1), bytes);
-    let mut v = Version::new(&opt);
+    let mut v = Version::new(&opt.level_options());
     v.files[Level::of(1)] = vec![Arc::new(FileMetaData {
         size,
         smallest: InternalKeyBuf::from_vec(bad_key),
@@ -378,7 +378,7 @@ fn memtable_output_level_stops_before_heavy_grandparent_overlap() {
     let level_for = |max_file_size: usize| {
         let mut opt = opt.clone();
         opt.max_file_size = max_file_size;
-        let mut v = Version::new(&opt);
+        let mut v = Version::new(&opt.level_options());
         v.files[Level::of(2)] = vec![heavy.clone()];
         v.pick_memtable_output_level(b"c", b"d", None).as_usize()
     };

@@ -7,7 +7,7 @@ use bevy_ecs::resource::Resource;
 use leveldb::cursor::Bounds;
 use leveldb::engine::{
     Engine, Input, IoClass, IoId, IoRequest, Job, JobLane, JobQueue, JobReport, JobStep, OpId, Ops,
-    Output, Request, Response, Routed, Time, Urgency, WorkId,
+    Output, Request, Response, Routed, Status, Time, Urgency, WorkId,
 };
 use leveldb::{Error, ErrorKind, Options, Property, ReadOptions, Result, WriteBatch, WriteOptions};
 
@@ -193,13 +193,13 @@ impl LevelDb {
     /// Whether the database has finished opening and serves requests.
     #[must_use]
     pub fn is_ready(&self) -> bool {
-        self.engine.is_ready()
+        matches!(self.engine.status(), Status::Ready)
     }
 
     /// The error that stopped the open, if it failed.
     #[must_use]
     pub fn open_error(&self) -> Option<&Error> {
-        self.engine.open_error()
+        self.engine.status().error()
     }
 
     /// Whether a write submitted now would be accepted instead of failing with [`ErrorKind::Busy`].

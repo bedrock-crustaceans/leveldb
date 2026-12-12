@@ -113,7 +113,7 @@ impl Fs {
                     return Err(io_err("injected open failure"));
                 }
                 if !self.files.contains_key(&n) {
-                    return Err(Error::new(ErrorKind::NotFound, &format!("{n} missing")));
+                    return Err(Error::new(ErrorKind::NotFound, format!("{n} missing")));
                 }
                 if self.handles.contains_key(&n) {
                     self.note("DOUBLE-OPEN", n.clone());
@@ -141,7 +141,7 @@ impl Fs {
                 }
                 match self.files.get(&n) {
                     Some(f) => Ok(IoDone::Data(Bytes::copy_from_slice(&f.data))),
-                    None => Err(Error::new(ErrorKind::NotFound, &format!("{n} missing"))),
+                    None => Err(Error::new(ErrorKind::NotFound, format!("{n} missing"))),
                 }
             }
             IoRequest::Read { file, offset, len } => {

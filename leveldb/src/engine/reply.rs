@@ -5,7 +5,7 @@ use crate::util::error::{Error, ErrorKind, Result};
 fn unexpected<T>(what: &str) -> Result<T> {
     Err(Error::new(
         ErrorKind::Internal,
-        &format!("unexpected response to {what}"),
+        format!("unexpected response to {what}"),
     ))
 }
 

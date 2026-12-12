@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::options::{self};
-use crate::table::block_builder::BlockBuilder as Builder;
 use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::ErrorKind;
 use crate::util::test_util::{
@@ -25,7 +24,7 @@ fn comparator() -> KeyOrder {
 fn build_contents(entries: &[(&[u8], &[u8])], restart_interval: usize) -> BlockContents {
     let mut opts = options::for_test();
     opts.block_restart_interval = restart_interval;
-    let mut builder = Builder::new(opts);
+    let mut builder = opts.table_options().data_block_builder();
     for (k, v) in entries {
         builder.add(k, v);
     }
@@ -48,17 +47,17 @@ fn with_trailer(mut body: Vec<u8>, restarts: &[u32]) -> Vec<u8> {
     body
 }
 
-fn expect_corruption(cur: &BlockIter, needle: &str) {
+fn expect_corruption(cur: &BlockCursor, needle: &str) {
     let err = cur.failure().expect_err("status should carry an error");
     assert_eq!(err.kind(), ErrorKind::Corruption);
     assert!(err.message().contains(needle), "unexpected message: {err}");
 }
 
-fn expect_bad_entry(cur: &BlockIter) {
+fn expect_bad_entry(cur: &BlockCursor) {
     expect_corruption(cur, "bad entry in block");
 }
 
-fn drain(cur: &mut BlockIter) -> Vec<Pair> {
+fn drain(cur: &mut BlockCursor) -> Vec<Pair> {
     let mut out = Vec::new();
     while let Some(p) = cur.next_entry() {
         out.push(p);
@@ -380,7 +379,7 @@ fn randomized_blocks_agree_with_a_btreemap() {
 
             let mut opts = options::for_test();
             opts.block_restart_interval = interval;
-            let mut builder = Builder::new(opts.clone());
+            let mut builder = opts.table_options().data_block_builder();
             for (k, v) in &model {
                 builder.add(k.as_slice(), v.as_slice());
             }

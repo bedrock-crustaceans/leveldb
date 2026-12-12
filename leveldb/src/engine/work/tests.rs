@@ -44,7 +44,13 @@ fn finished(job: Job) -> JobOutput {
 fn table_of(opt: &Options, file: &TableFile) -> Arc<Table> {
     let bytes = file.bytes.concat();
     let size = bytes.len();
-    Table::new(FileNum::of(1), opt.clone(), Bytes::from(bytes), size).unwrap()
+    Table::new(
+        FileNum::of(1),
+        opt.internal_table_options(),
+        Bytes::from(bytes),
+        size,
+    )
+    .unwrap()
 }
 
 fn contents(table: &Arc<Table>) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -64,18 +70,18 @@ fn a_flush_built_in_parts_reads_back_as_one_built_whole() {
         .block_size(4096)
         .flush_parts(4);
     let mem = mixed_memtable(&opt, 3000);
-    let whole = finished(Job::flush(opt.clone(), mem.clone()))
+    let whole = finished(Job::flush(opt.internal_table_options(), mem.clone()))
         .into_flush()
         .unwrap()
         .unwrap();
-    let parts = Job::flush_parts(&opt, &mem, 4);
+    let parts = Job::flush_parts(&opt.internal_table_options(), &mem, 4);
     assert_eq!(parts.len(), 4);
     let runs: Vec<Run> = parts
         .into_iter()
         .map(|job| finished(job).into_flush_part().unwrap())
         .collect();
     assert!(runs.iter().all(|run| run.entries() > 0));
-    let built = finished(Job::assemble(opt.clone(), runs))
+    let built = finished(Job::assemble(opt.internal_table_options(), runs))
         .into_flush()
         .unwrap()
         .unwrap();
@@ -101,24 +107,24 @@ fn a_flush_built_in_parts_reads_back_as_one_built_whole() {
 fn flush_parts_cover_an_empty_or_tiny_memtable() {
     let opt = Options::default();
     let empty = Arc::new(MemTable::new(opt.cmp.clone()));
-    let runs: Vec<Run> = Job::flush_parts(&opt, &empty, 4)
+    let runs: Vec<Run> = Job::flush_parts(&opt.internal_table_options(), &empty, 4)
         .into_iter()
         .map(|job| finished(job).into_flush_part().unwrap())
         .collect();
     assert!(
-        finished(Job::assemble(opt.clone(), runs))
+        finished(Job::assemble(opt.internal_table_options(), runs))
             .into_flush()
             .unwrap()
             .is_none()
     );
     let tiny = mixed_memtable(&opt, 2);
-    let jobs = Job::flush_parts(&opt, &tiny, 8);
+    let jobs = Job::flush_parts(&opt.internal_table_options(), &tiny, 8);
     assert!(jobs.len() <= 2);
     let runs: Vec<Run> = jobs
         .into_iter()
         .map(|job| finished(job).into_flush_part().unwrap())
         .collect();
-    let table = finished(Job::assemble(opt.clone(), runs))
+    let table = finished(Job::assemble(opt.internal_table_options(), runs))
         .into_flush()
         .unwrap()
         .unwrap();
@@ -137,7 +143,7 @@ fn flush_of_large_values(count: usize) -> Job {
         ));
     }
     let mem = Arc::new(mem);
-    Job::flush(opt, mem)
+    Job::flush(opt.internal_table_options(), mem)
 }
 
 #[test]
@@ -162,7 +168,7 @@ fn jobs_and_their_outputs_can_cross_threads() {
 fn stepping_a_spent_job_fails_with_its_own_kind() {
     let opt = Options::default();
     let mem = Arc::new(MemTable::new(opt.cmp.clone()));
-    let mut job = Job::flush(opt, mem);
+    let mut job = Job::flush(opt.internal_table_options(), mem);
     assert!(matches!(
         job.step_entries(1),
         JobStep::Report(JobReport::Done(_))

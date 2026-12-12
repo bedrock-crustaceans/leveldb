@@ -1,9 +1,7 @@
 use crate::engine::core::{Core, OpId, Request, Response};
-use crate::engine::flush::Flush;
 use crate::engine::io::IoRequest;
 use crate::engine::outbox::{Outbox, Waiting};
 use crate::util::error::{Error, ErrorKind};
-use crate::versions::level::Level;
 
 #[derive(Clone, Copy)]
 pub(super) struct Closing {
@@ -21,12 +19,7 @@ impl Core {
         let Some(closing) = self.closing else {
             return false;
         };
-        let l0_full =
-            self.versions.current().files[Level::ZERO].len() >= self.opt.l0_stop_writes_trigger;
-        let switching = self.flush.active.as_ref().is_some_and(Flush::is_switching);
-        let memtable_full = self.memtables.immutable().is_some()
-            && self.memtables.active.approx_mem_usage() >= self.buffer_size;
-        l0_full || (!closing.flush && (switching || memtable_full))
+        self.l0_stopped() || (!closing.flush && (self.switching_log() || self.memtable_full()))
     }
 
     pub(super) fn ignores_background(&self) -> bool {

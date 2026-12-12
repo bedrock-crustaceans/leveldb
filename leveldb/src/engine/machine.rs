@@ -8,6 +8,7 @@ use crate::engine::outbox::{Cont, Outbox, Waiting};
 use crate::engine::protocol::{Input, OpId, Output, Request, Response};
 use crate::engine::work::JobReport;
 use crate::options::Options;
+use crate::table::table_options::TableOptions;
 use crate::util::error::{Error, Result};
 
 #[cfg(test)]
@@ -15,6 +16,7 @@ use crate::util::types::FileNum;
 #[cfg(test)]
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 pub(super) enum State {
     Opening(Box<Open>),
@@ -23,12 +25,39 @@ pub(super) enum State {
     Closed,
 }
 
+/// Where an [`Engine`] is in its life, from [`Engine::status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Status<'a> {
+    /// Recovery is still running. Requests wait until it ends.
+    Opening,
+    /// The database is open, from a successful open until a close or failure ends it. A close
+    /// still under way counts as open but refuses requests.
+    Ready,
+    /// The open failed with this error, or a close ended it early. Every request fails with it.
+    Failed(&'a Error),
+    /// A [`Request::Close`] finished and the database lock is released.
+    Closed,
+}
+
+impl<'a> Status<'a> {
+    /// The error of a [`Status::Failed`] engine.
+    #[must_use]
+    pub fn error(self) -> Option<&'a Error> {
+        match self {
+            Status::Failed(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
 /// The database as a state machine. [`handle`](Engine::handle) takes an [`Input`] and
 /// [`poll`](Engine::poll) yields the resulting [`Output`]s.
 ///
 /// See the [module documentation](crate::engine) for how to drive it.
 pub struct Engine {
-    pub(super) opt: Options,
+    pub(super) opt: Arc<Options>,
+    pub(super) table_opt: Arc<TableOptions>,
     pub(super) state: State,
     pub(super) ox: Outbox,
     pub(super) backlog: VecDeque<(OpId, Request)>,
@@ -64,11 +93,12 @@ impl Engine {
     /// Fails with `InvalidArgument` if `opt` is invalid, for example if its compressor is not in
     /// its compressor list.
     pub fn open(opt: Options, now: Time) -> Result<Engine> {
-        let opt = opt.sanitized()?;
+        let opt = Arc::new(opt.sanitized()?);
         let span = crate::options::database_span(&opt);
         let mem = MemTable::new(opt.cmp.clone());
         let gate = IoGate::new(crate::engine::needs::table_slots(&opt), opt.inline_reads);
         let mut engine = Engine {
+            table_opt: opt.internal_table_options(),
             opt,
             state: State::Opening(Box::new(Open::new(mem, now))),
             ox: Outbox::new(now, gate),
@@ -194,7 +224,7 @@ impl Engine {
     #[must_use]
     pub fn deadline(&self) -> Option<Time> {
         match &self.state {
-            State::Opening(open) => open.lock_retry_at,
+            State::Opening(open) => open.lock_retry_at(),
             State::Ready(core) => core.write.delay_until,
             State::Failed(_) | State::Closed => None,
         }
@@ -275,17 +305,15 @@ impl Engine {
         }
     }
 
-    /// Whether the database is open, from a successful open until a close or failure ends it.
-    /// A close still under way counts as open but refuses requests.
+    /// Where the engine is in its life. See [`Status`].
     #[must_use]
-    pub fn is_ready(&self) -> bool {
-        matches!(self.state, State::Ready(_))
-    }
-
-    /// Whether the engine is still opening.
-    #[must_use]
-    pub fn is_opening(&self) -> bool {
-        matches!(self.state, State::Opening(_))
+    pub fn status(&self) -> Status<'_> {
+        match &self.state {
+            State::Opening(_) => Status::Opening,
+            State::Ready(_) => Status::Ready,
+            State::Failed(e) => Status::Failed(e),
+            State::Closed => Status::Closed,
+        }
     }
 
     /// The error that failed the running database, if any. Later writes and background tasks fail
@@ -297,21 +325,6 @@ impl Engine {
             State::Ready(core) => core.failed.as_ref(),
             _ => None,
         }
-    }
-
-    /// The error that stopped the open, if it failed.
-    #[must_use]
-    pub fn open_error(&self) -> Option<&Error> {
-        match &self.state {
-            State::Failed(e) => Some(e),
-            _ => None,
-        }
-    }
-
-    /// Whether a [`Request::Close`] finished and the database lock is released.
-    #[must_use]
-    pub fn is_closed(&self) -> bool {
-        matches!(self.state, State::Closed)
     }
 
     /// Whether the engine holds or is taking the database lock and no [`Request::Close`] was

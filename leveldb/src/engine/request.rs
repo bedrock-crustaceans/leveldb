@@ -123,13 +123,13 @@ impl Request {
     /// Reads `property`.
     #[must_use]
     pub fn property(property: Property) -> Request {
-        Request::property_raw(&property.name())
+        Request::Property(Some(property))
     }
 
     /// Reads the property called `name`, which is `None` in the answer if there is no such
     /// property.
     #[must_use]
     pub fn property_raw(name: &str) -> Request {
-        Request::Property(name.to_owned())
+        Request::Property(Property::parse(name))
     }
 }

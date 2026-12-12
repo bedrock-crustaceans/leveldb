@@ -44,7 +44,7 @@ fn estimate_and_final_size_with_snappy() {
     let mut cfg = options::for_test();
     cfg.block_restart_interval = 3;
     cfg.write_compressor = Some(std::sync::Arc::new(compressor::SnappyCompressor));
-    let mut builder = TableBuilder::new_raw(cfg, &mut sink);
+    let mut builder = TableBuilder::new(Arc::new(cfg.table_options()), &mut sink);
 
     let low = [
         ("mno", "uvw"),
@@ -81,7 +81,7 @@ fn block_boundaries_follow_block_size() {
             cfg.write_compressor = None;
         }
         let mut sink = Vec::new();
-        let mut builder = TableBuilder::new_raw(cfg, &mut sink);
+        let mut builder = TableBuilder::new(Arc::new(cfg.table_options()), &mut sink);
         for key in [b"p", b"q", b"r"] {
             builder.add(key, b"").unwrap();
         }
@@ -108,7 +108,7 @@ impl Write for Dribble {
 #[test]
 fn partial_writes_still_produce_a_complete_footer() {
     let mut sink = Dribble(Vec::new());
-    let mut builder = TableBuilder::new_raw(options::for_test(), &mut sink);
+    let mut builder = TableBuilder::new(Arc::new(options::for_test().table_options()), &mut sink);
     builder.add(b"key", b"value").unwrap();
     let total = builder.finish().unwrap();
 
@@ -143,7 +143,7 @@ fn first_io_error_is_sticky() {
         tripped: false,
         accepted: Vec::new(),
     };
-    let mut builder = TableBuilder::new_raw(cfg, &mut sink);
+    let mut builder = TableBuilder::new(Arc::new(cfg.table_options()), &mut sink);
     builder.add(b"x", b"").unwrap();
     let original = builder.add(b"y", b"").unwrap_err();
     assert_eq!(original.kind(), Kind::Io);
@@ -179,7 +179,7 @@ fn golden_bytes_are_stable() {
     cfg.block_restart_interval = 2;
     cfg.write_compressor = Some(std::sync::Arc::new(compressor::SnappyCompressor));
     let mut out = Vec::new();
-    let mut builder = TableBuilder::new_raw(cfg, &mut out);
+    let mut builder = TableBuilder::new(Arc::new(cfg.table_options()), &mut out);
     for (k, v) in golden_entries() {
         builder.add(k.as_bytes(), &v).unwrap();
     }
@@ -218,7 +218,7 @@ fn duplicate_key_is_an_invalid_argument() {
     let mut sink = Vec::new();
     let mut cfg = options::for_test();
     cfg.block_restart_interval = 3;
-    let mut builder = TableBuilder::new_raw(cfg, &mut sink);
+    let mut builder = TableBuilder::new(Arc::new(cfg.table_options()), &mut sink);
 
     builder.add(b"dup", b"one").unwrap();
     let err = builder.add(b"dup", b"two").unwrap_err();

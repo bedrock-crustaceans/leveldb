@@ -193,7 +193,7 @@ impl std::fmt::Debug for MemFiles {
 }
 
 fn missing(file: FileId) -> Error {
-    Error::new(ErrorKind::NotFound, &format!("{file:?} does not exist"))
+    Error::new(ErrorKind::NotFound, format!("{file:?} does not exist"))
 }
 
 impl MemFiles {
@@ -236,7 +236,7 @@ impl MemFiles {
             if files.insert(file, contents).is_some() {
                 return Err(Error::new(
                     ErrorKind::InvalidArgument,
-                    &format!("two entries are the file {file:?}"),
+                    format!("two entries are the file {file:?}"),
                 ));
             }
         }
@@ -329,7 +329,7 @@ impl MemFiles {
     pub fn from_zip_with(bytes: &[u8], prefix: &str, limits: ZipLimits) -> Result<MemFiles> {
         use std::io::Read;
         let corrupt =
-            |e: rawzip::Error| Error::new(ErrorKind::Corruption, &format!("bad zip archive: {e}"));
+            |e: rawzip::Error| Error::new(ErrorKind::Corruption, format!("bad zip archive: {e}"));
         let archive = rawzip::ZipArchive::from_slice(bytes).map_err(corrupt)?;
         let mut listing = archive.entries();
         let mut entries = Vec::new();
@@ -369,14 +369,14 @@ impl MemFiles {
                 other => {
                     return Err(Error::new(
                         ErrorKind::Corruption,
-                        &format!("{full} uses unsupported zip compression {other:?}"),
+                        format!("{full} uses unsupported zip compression {other:?}"),
                     ));
                 }
             };
             if contents.len() > budget {
                 return Err(Error::new(
                     ErrorKind::InvalidArgument,
-                    &format!("{full} inflates past the zip limits"),
+                    format!("{full} inflates past the zip limits"),
                 ));
             }
             total += contents.len();

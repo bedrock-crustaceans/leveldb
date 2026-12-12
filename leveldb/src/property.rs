@@ -27,10 +27,26 @@ pub enum Property {
 }
 
 impl Property {
-    /// The property name, such as `leveldb.stats`.
+    /// Parses a property name such as `leveldb.stats`, or `None` if there is no such property.
     #[must_use]
-    pub fn name(&self) -> String {
-        self.to_string()
+    pub fn parse(name: &str) -> Option<Property> {
+        let name = name.strip_prefix("leveldb.")?;
+        if let Some(level) = name.strip_prefix("num-files-at-level") {
+            if level.is_empty() || !level.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            return level.parse().ok().map(Property::NumFilesAtLevel);
+        }
+        match name {
+            "stats" => Some(Property::Stats),
+            "sstables" => Some(Property::SsTables),
+            "block-cache" => Some(Property::BlockCache),
+            "approximate-memory-usage" => Some(Property::ApproximateMemoryUsage),
+            "num-iterators" => Some(Property::NumIterators),
+            "num-snapshots" => Some(Property::NumSnapshots),
+            "memtable-pins" => Some(Property::MemtablePins),
+            _ => None,
+        }
     }
 }
 
@@ -53,18 +69,52 @@ impl fmt::Display for Property {
 mod tests {
     use super::*;
 
+    const ALL: [Property; 8] = [
+        Property::NumFilesAtLevel(3),
+        Property::Stats,
+        Property::SsTables,
+        Property::BlockCache,
+        Property::ApproximateMemoryUsage,
+        Property::NumIterators,
+        Property::NumSnapshots,
+        Property::MemtablePins,
+    ];
+
     #[test]
     fn names_are_the_leveldb_property_names() {
         assert_eq!(
-            Property::NumFilesAtLevel(3).name(),
+            Property::NumFilesAtLevel(3).to_string(),
             "leveldb.num-files-at-level3"
         );
-        assert_eq!(Property::Stats.name(), "leveldb.stats");
-        assert_eq!(Property::SsTables.name(), "leveldb.sstables");
-        assert_eq!(Property::BlockCache.name(), "leveldb.block-cache");
+        assert_eq!(Property::Stats.to_string(), "leveldb.stats");
+        assert_eq!(Property::SsTables.to_string(), "leveldb.sstables");
+        assert_eq!(Property::BlockCache.to_string(), "leveldb.block-cache");
         assert_eq!(
-            Property::ApproximateMemoryUsage.name(),
+            Property::ApproximateMemoryUsage.to_string(),
             "leveldb.approximate-memory-usage"
         );
+    }
+
+    #[test]
+    fn parse_inverts_display() {
+        for property in ALL {
+            assert_eq!(Property::parse(&property.to_string()), Some(property));
+        }
+    }
+
+    #[test]
+    fn parse_rejects_unknown_and_malformed_names() {
+        for name in [
+            "",
+            "stats",
+            "leveldb.",
+            "leveldb.unknown",
+            "leveldb.num-files-at-level",
+            "leveldb.num-files-at-level+1",
+            "leveldb.num-files-at-level1x",
+            "leveldb.stats ",
+        ] {
+            assert_eq!(Property::parse(name), None, "{name:?}");
+        }
     }
 }

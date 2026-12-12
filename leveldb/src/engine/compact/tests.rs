@@ -648,7 +648,7 @@ fn with_a_short_key_in_a_table(paranoid: bool) -> Result<Response> {
     let bytes = (0..size)
         .map(|padding| {
             let mut bytes = Vec::new();
-            let mut builder = TableBuilder::new(opt.clone(), &mut bytes);
+            let mut builder = TableBuilder::new(opt.internal_table_options(), &mut bytes);
             builder.add(b"abc", b"junk").unwrap();
             let mut valid = b"key".to_vec();
             valid.extend_from_slice(&((1_u64 << 8) | 1).to_le_bytes());
@@ -775,7 +775,7 @@ fn stored_blocks(host: &MemHost, opt: &Options, files: &BTreeSet<FileNum>) -> Ve
         let size = bytes.len();
         let table = crate::table::table_reader::Table::new(
             file,
-            opt.clone(),
+            opt.internal_table_options(),
             bytes::Bytes::from(bytes.clone()),
             size,
         )

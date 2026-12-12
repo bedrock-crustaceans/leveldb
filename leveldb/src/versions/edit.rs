@@ -1,7 +1,7 @@
 #![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
 
 use crate::util::coding::put_varint;
-use crate::util::error::{Error, ErrorKind, Result};
+use crate::util::error::{Error, Result};
 use crate::util::key_types::{InternalKey, InternalKeyBuf};
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::files::NewFile;
@@ -48,7 +48,7 @@ impl Tag {
 }
 
 fn corrupt(detail: impl std::fmt::Display) -> Error {
-    Error::new(ErrorKind::Corruption, &format!("VersionEdit: {detail}"))
+    Error::corruption(format!("VersionEdit: {detail}"))
 }
 
 fn put_tag(out: &mut Vec<u8>, tag: Tag) {

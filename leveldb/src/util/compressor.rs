@@ -158,7 +158,7 @@ impl Compressor for SnappyCompressor {
         let corrupt = |detail: &str| {
             crate::Error::new(
                 crate::ErrorKind::Corruption,
-                &format!("corrupted compressed block contents: {detail}"),
+                format!("corrupted compressed block contents: {detail}"),
             )
         };
         let declared = snap::raw::decompress_len(block).map_err(|e| corrupt(&e.to_string()))?;
@@ -220,7 +220,7 @@ impl Compressor for ZstdCompressor {
         scratch: &mut Scratch,
     ) -> crate::Result<Vec<u8>> {
         let fail =
-            |e: std::io::Error| crate::Error::new(crate::ErrorKind::Corruption, &e.to_string());
+            |e: std::io::Error| crate::Error::new(crate::ErrorKind::Corruption, e.to_string());
         if zstd::bulk::Decompressor::upper_bound(block).is_none() {
             return zstd_stream_decode(block, limit).map_err(fail);
         }
@@ -490,7 +490,7 @@ fn inflate_into(
         if out.len() < out.capacity() {
             return Err(crate::Error::new(
                 crate::ErrorKind::Corruption,
-                &format!("corrupted {codec} block contents: truncated stream"),
+                format!("corrupted {codec} block contents: truncated stream"),
             ));
         }
         if out.len() >= limit {
@@ -504,7 +504,7 @@ fn inflate_into(
 fn too_large(codec: &str) -> crate::Error {
     crate::Error::new(
         crate::ErrorKind::Corruption,
-        &format!("corrupted {codec} block contents: larger than the block size limit"),
+        format!("corrupted {codec} block contents: larger than the block size limit"),
     )
 }
 
@@ -512,7 +512,7 @@ fn too_large(codec: &str) -> crate::Error {
 fn codec_error(codec: &str, what: &str, error: &dyn std::fmt::Display) -> crate::Error {
     crate::Error::new(
         crate::ErrorKind::Corruption,
-        &format!("{what} {codec} block contents: {error}"),
+        format!("{what} {codec} block contents: {error}"),
     )
 }
 

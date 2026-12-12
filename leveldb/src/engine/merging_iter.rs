@@ -1,6 +1,7 @@
 use crate::engine::memtable::MemCursor;
 use crate::engine::memtables::Memtables;
 use crate::util::cmp::KeyOrder;
+use crate::util::direction::Direction;
 use crate::util::entry_cursor::EntryCursor;
 use crate::util::error::{Error, ErrorKind, Result};
 use crate::util::poll_cursor::{BlockStart, PollCursor, Polled, Supplied};
@@ -9,8 +10,7 @@ use std::cmp::Ordering;
 
 enum Position {
     BeforeFirst,
-    Fwd(usize),
-    Rev(usize),
+    At(usize, Direction),
     Exhausted,
     Failed(Error),
 }
@@ -189,8 +189,8 @@ impl MergingIter {
         }
         self.pos = match (failed, self.heap.first()) {
             (Some(e), _) => Position::Failed(e),
-            (None, Some(&ix)) if forward => Position::Fwd(ix),
-            (None, Some(&ix)) => Position::Rev(ix),
+            (None, Some(&ix)) if forward => Position::At(ix, Direction::Forward),
+            (None, Some(&ix)) => Position::At(ix, Direction::Backward),
             (None, None) => Position::Exhausted,
         };
         self.is_valid()
@@ -363,7 +363,7 @@ impl MergingIter {
     /// The data block the merge just entered, if all its entries come before any other child's next
     /// entry.
     pub(super) fn clear_block_start(&self) -> Option<BlockStart> {
-        let Position::Fwd(ix) = self.pos else {
+        let Position::At(ix, Direction::Forward) = self.pos else {
             return None;
         };
         let Some(Child::Polled(child)) = self.iters.get(ix) else {
@@ -408,8 +408,10 @@ impl MergingIter {
         self.waiting = None;
         let motion = match self.pos {
             Position::BeforeFirst => Motion::new(Kind::Reset, Vec::new(), true),
-            Position::Fwd(ix) => Motion::new(Kind::Step { ix, forward: true }, Vec::new(), true),
-            Position::Rev(ix) => match self.turn(ix, true) {
+            Position::At(ix, Direction::Forward) => {
+                Motion::new(Kind::Step { ix, forward: true }, Vec::new(), true)
+            }
+            Position::At(ix, Direction::Backward) => match self.turn(ix, true) {
                 Some(motion) => motion,
                 None => return Ok(()),
             },
@@ -431,11 +433,13 @@ impl MergingIter {
         self.motion = None;
         self.waiting = None;
         let motion = match self.pos {
-            Position::Fwd(ix) => match self.turn(ix, false) {
+            Position::At(ix, Direction::Forward) => match self.turn(ix, false) {
                 Some(motion) => motion,
                 None => return Ok(()),
             },
-            Position::Rev(ix) => Motion::new(Kind::Step { ix, forward: false }, Vec::new(), false),
+            Position::At(ix, Direction::Backward) => {
+                Motion::new(Kind::Step { ix, forward: false }, Vec::new(), false)
+            }
             _ => return Ok(()),
         };
         self.start(motion, mem)
@@ -471,12 +475,12 @@ impl MergingIter {
 
 impl EntryCursor for MergingIter {
     fn is_valid(&self) -> bool {
-        matches!(self.pos, Position::Fwd(_) | Position::Rev(_))
+        matches!(self.pos, Position::At(..))
     }
 
     fn entry(&self) -> Option<(&[u8], &[u8])> {
         match self.pos {
-            Position::Fwd(ix) | Position::Rev(ix) => self.iters.get(ix)?.entry(),
+            Position::At(ix, _) => self.iters.get(ix)?.entry(),
             _ => None,
         }
     }

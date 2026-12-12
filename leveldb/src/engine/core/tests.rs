@@ -2,8 +2,8 @@ use super::*;
 use crate::engine::Time;
 use crate::engine::io::FileId;
 use crate::engine::io::{IO_CHUNK, IoDone, IoId, IoRequest};
-use crate::engine::machine::Engine;
 use crate::engine::machine::State;
+use crate::engine::machine::{Engine, Status};
 use crate::engine::open::LOCK_RETRY_INTERVAL;
 use crate::engine::test_host::{MemHost, call, get, open, opts, put};
 use crate::engine::work::JobKind;
@@ -42,7 +42,7 @@ fn a_held_lock_is_retried_through_the_deadline_and_taken_once_it_frees() {
         engine.deadline(),
         Some(start.saturating_add(LOCK_RETRY_INTERVAL))
     );
-    assert!(!engine.is_ready() && engine.open_error().is_none());
+    assert!(!matches!(engine.status(), Status::Ready) && engine.status().error().is_none());
     host.locked = false;
     engine.handle(start, Input::Tick);
     assert_eq!(
@@ -54,8 +54,8 @@ fn a_held_lock_is_retried_through_the_deadline_and_taken_once_it_frees() {
     assert_eq!(engine.deadline(), None);
     let finished = refuse_lock(&mut host, &mut engine, at);
     assert!(finished.iter().any(|o| matches!(o, Output::Ready(Ok(())))));
-    assert!(engine.is_ready());
-    assert!(engine.open_error().is_none());
+    assert!(matches!(engine.status(), Status::Ready));
+    assert!(engine.status().error().is_none());
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn a_lock_that_stays_held_fails_after_the_retry_window() {
     }
     let failed_at = failed_at.expect("the open failed");
     assert!(failed_at.saturating_since(start) >= window);
-    assert!(engine.open_error().is_some());
+    assert!(engine.status().error().is_some());
     assert_eq!(engine.deadline(), None);
 }
 
@@ -83,7 +83,7 @@ fn a_zero_lock_retry_fails_at_the_first_refusal() {
     let (_driver, engine, _start) = locked_open(Duration::ZERO);
     assert_eq!(engine.deadline(), None);
     assert_eq!(
-        engine.open_error().map(Error::kind),
+        engine.status().error().map(Error::kind),
         Some(ErrorKind::Locked)
     );
 }
@@ -701,7 +701,7 @@ fn a_failed_open_of_a_file_is_not_followed_by_a_close_of_it() {
     host.closes = 0;
     let mut engine = Engine::open(opts(), Time::ZERO).unwrap();
     host.run(&mut engine);
-    assert!(engine.open_error().is_some());
+    assert!(engine.status().error().is_some());
     assert!(
         !host.trace.iter().any(|line| line.contains("Close(")),
         "{:?}",
@@ -805,7 +805,7 @@ fn requests_still_backlogged_when_the_database_closes_are_answered() {
         continues -= 1;
         engine.handle(Time::ZERO, Input::Continue);
     }
-    assert!(engine.is_closed());
+    assert!(matches!(engine.status(), Status::Closed));
     let expected = (0..100).chain([1000]).chain(2000..2200);
     let missing: Vec<u64> = expected.filter(|op| !done.contains_key(op)).collect();
     assert!(missing.is_empty(), "unanswered: {missing:?}");
@@ -893,7 +893,7 @@ fn a_current_file_that_vanishes_after_the_listing_fails_the_open_clearly() {
     host.vanish_on_read_all = Some(FileId::Current);
     let mut engine = Engine::open(opts(), Time::ZERO).unwrap();
     host.run(&mut engine);
-    let error = engine.open_error().cloned().unwrap();
+    let error = engine.status().error().cloned().unwrap();
     assert_eq!(error.kind(), ErrorKind::Corruption);
     assert!(error.to_string().contains("CURRENT was listed"), "{error}");
 }

@@ -4,7 +4,8 @@ use crate::engine::write_batch::WriteBatch;
 use crate::log::{LogDecoder, Next};
 use crate::options::Options;
 use crate::table::table_builder::TableBuilder;
-use crate::table::table_reader::{Table, TableIterator};
+use crate::table::table_options::TableOptions;
+use crate::table::table_reader::{Table, TableCursor};
 use crate::util::cmp::KeyOrder;
 use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::{Error, ErrorKind, Result, err};
@@ -54,7 +55,7 @@ impl LogJob {
         }
     }
 
-    pub(super) fn step(&mut self, opt: &Options) -> Option<Result<Option<Chunks>>> {
+    pub(super) fn step(&mut self, tables: &Arc<TableOptions>) -> Option<Result<Option<Chunks>>> {
         if self.builder.is_some() {
             return self.build();
         }
@@ -68,7 +69,7 @@ impl LogJob {
                         dropped.reason
                     );
                 }
-                self.builder = Some(TableBuilder::new(opt.clone(), ChunkSink::new(IO_CHUNK)));
+                self.builder = Some(TableBuilder::new(tables.clone(), ChunkSink::new(IO_CHUNK)));
                 return None;
             };
             if let Err(e) = self.batch.set_contents(record) {
@@ -122,7 +123,7 @@ pub(super) struct ScanJob {
     pub(super) number: FileNum,
     pub(super) size: usize,
     pub(super) table: Arc<Table>,
-    pub(super) iter: TableIterator,
+    pub(super) iter: TableCursor,
     pub(super) entries: usize,
     pub(super) smallest: Option<InternalKeyBuf>,
     pub(super) largest: Option<InternalKeyBuf>,
@@ -209,7 +210,7 @@ pub(super) struct RebuildJob {
     pub(super) number: FileNum,
     pub(super) copy: FileNum,
     pub(super) builder: Option<TableBuilder<ChunkSink>>,
-    pub(super) iter: TableIterator,
+    pub(super) iter: TableCursor,
     pub(super) cmp: KeyOrder,
     pub(super) smallest: Option<InternalKeyBuf>,
     pub(super) largest: Option<InternalKeyBuf>,

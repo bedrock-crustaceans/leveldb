@@ -152,7 +152,7 @@ impl WriteBatch {
             Some(seq) => Ok(seq),
             None => err(
                 ErrorKind::Corruption,
-                &format!("WriteBatch sequence number {seq} out of range"),
+                format!("WriteBatch sequence number {seq} out of range"),
             ),
         }
     }

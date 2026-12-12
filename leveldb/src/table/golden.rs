@@ -1,6 +1,5 @@
 use crate::options;
 use crate::table::block::{Block, BlockContents};
-use crate::table::block_builder::BlockBuilder;
 use crate::table::filter::{BloomPolicy, FilterPolicy};
 use crate::table::filter_block::FilterBlockBuilder;
 use crate::table::table_builder::TableBuilder;
@@ -28,7 +27,7 @@ fn block_entries() -> Vec<(Vec<u8>, Vec<u8>)> {
 fn built_block() -> Vec<u8> {
     let mut opt = options::for_test();
     opt.block_restart_interval = 3;
-    let mut builder = BlockBuilder::new(opt);
+    let mut builder = opt.table_options().data_block_builder();
     for (k, v) in block_entries() {
         builder.add(&k, &v);
     }
@@ -55,11 +54,12 @@ fn built_table(internal: bool) -> Vec<u8> {
     opt.block_size = 100;
     opt.block_restart_interval = 4;
     let mut dst = Vec::new();
-    let mut builder = if internal {
-        TableBuilder::new(opt, &mut dst)
+    let tables = if internal {
+        opt.internal_table_options()
     } else {
-        TableBuilder::new_raw(opt, &mut dst)
+        Arc::new(opt.table_options())
     };
+    let mut builder = TableBuilder::new(tables, &mut dst);
     for i in 0..40_u32 {
         let mut key = format!("user-key-{i:04}").into_bytes();
         if internal {

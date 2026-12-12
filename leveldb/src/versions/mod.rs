@@ -6,12 +6,12 @@ pub(crate) mod get;
 #[cfg(test)]
 mod golden;
 pub(crate) mod level;
-pub(crate) mod level_iter;
+pub(crate) mod level_cursor;
+pub(crate) mod level_options;
 #[cfg(test)]
 pub(crate) mod test_util;
 pub(crate) mod version;
 
-use crate::options::Options;
 use crate::util::cmp::InternalKeyComparator;
 use crate::util::error::{Error, ErrorKind, Result, err};
 use crate::util::key_types::{InternalKey, InternalKeyBuf};
@@ -21,6 +21,7 @@ use crate::versions::compaction::{Compaction, compact_range_in, pick_compaction_
 use crate::versions::edit::VersionEdit;
 use crate::versions::files::FileMetaHandle;
 use crate::versions::level::{Level, PerLevel};
+use crate::versions::level_options::LevelOptions;
 use crate::versions::version::Version;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -30,7 +31,7 @@ use std::sync::{Arc, Weak};
 /// sequence number, file number and log bookkeeping the MANIFEST records. An edit is staged into a
 /// MANIFEST record and installed once the host has written that record.
 pub struct Versions {
-    opt: Options,
+    opt: LevelOptions,
     cmp: InternalKeyComparator,
     current: Arc<Version>,
     compaction_ptrs: PerLevel<Option<InternalKeyBuf>>,
@@ -62,11 +63,11 @@ impl Staged {
 const SECOND_FILE: FileNum = FileNum::new(2).unwrap();
 
 impl Versions {
-    pub fn new(opt: &Options) -> Versions {
-        let current = Arc::new(Version::new(opt));
+    pub fn new(opt: LevelOptions) -> Versions {
+        let current = Arc::new(Version::new(&opt));
         Versions {
-            opt: opt.clone(),
             cmp: InternalKeyComparator(opt.cmp.clone()),
+            opt,
             live: vec![Arc::downgrade(&current)],
             seek_candidate: None,
             seeks_charged: FxHashMap::default(),
@@ -285,7 +286,7 @@ enum Recorded {
 
 /// Rebuilds [`Versions`] by replaying the records of a MANIFEST.
 pub struct Recovery {
-    opt: Options,
+    opt: LevelOptions,
     builder: Builder,
     compaction_ptrs: PerLevel<Option<InternalKeyBuf>>,
     log_number: Recorded,
@@ -295,9 +296,9 @@ pub struct Recovery {
 }
 
 impl Recovery {
-    pub fn new(opt: &Options) -> Recovery {
+    pub fn new(opt: LevelOptions) -> Recovery {
         Recovery {
-            opt: opt.clone(),
+            opt,
             builder: Builder::new(),
             compaction_ptrs: PerLevel::default(),
             log_number: Recorded::Missing,
@@ -314,7 +315,7 @@ impl Recovery {
         {
             return err(
                 ErrorKind::InvalidArgument,
-                &format!(
+                format!(
                     "comparator '{}' from MANIFEST does not match existing comparator '{}'",
                     name,
                     self.opt.cmp.name()
@@ -356,7 +357,7 @@ impl Recovery {
                 "no last-sequence entry in descriptor",
             );
         };
-        let mut versions = Versions::new(&self.opt);
+        let mut versions = Versions::new(self.opt.clone());
         versions.compaction_ptrs = self.compaction_ptrs;
         versions.log_number = log_number;
         versions.next_file = next_file.next()?;

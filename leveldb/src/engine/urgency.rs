@@ -1,6 +1,5 @@
 use crate::engine::core::Core;
 use crate::engine::machine::{Engine, State};
-use crate::versions::level::Level;
 
 /// Why the database needs background work soon, from [`Engine::needs_progress`].
 ///
@@ -27,14 +26,13 @@ impl Core {
     }
 
     pub(super) fn urgency(&self) -> Option<Urgency> {
-        let l0_files = self.versions.current().files[Level::ZERO].len();
-        if l0_files >= self.opt.l0_stop_writes_trigger {
+        if self.l0_stopped() {
             Some(Urgency::LevelZeroStop)
         } else if self.memtables.immutable().is_some() {
             Some(Urgency::MemtableWaiting)
         } else if self.write.delay_until.is_some() {
             Some(Urgency::WritersDelayed)
-        } else if l0_files >= self.opt.l0_slowdown_writes_trigger {
+        } else if self.l0_slowed() {
             Some(Urgency::LevelZeroSlowdown)
         } else if self.write_queue_full() {
             Some(Urgency::WriteQueueFull)
@@ -73,10 +71,7 @@ impl Engine {
     pub fn flush_urgent(&self) -> bool {
         match &self.state {
             State::Ready(core) => {
-                core.failed.is_none()
-                    && core.memtables.immutable().is_some()
-                    && core.memtables.active.approx_mem_usage() >= core.buffer_size
-                    && !core.write.queue.is_empty()
+                core.failed.is_none() && core.memtable_full() && !core.write.queue.is_empty()
             }
             _ => false,
         }

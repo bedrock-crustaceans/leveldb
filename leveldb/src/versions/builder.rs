@@ -1,11 +1,11 @@
-use crate::options::Options;
 use crate::util::cmp::InternalKeyComparator;
-use crate::util::error::{Error, ErrorKind, Result};
+use crate::util::error::{Error, Result};
 use crate::util::key_types::InternalKeyBuf;
 use crate::util::types::FileNum;
 use crate::versions::edit::VersionEdit;
 use crate::versions::files::{FileMetaData, FileMetaHandle, total_size};
 use crate::versions::level::{Level, PerLevel};
+use crate::versions::level_options::LevelOptions;
 use crate::versions::version::Version;
 
 use rustc_hash::FxHashSet;
@@ -14,22 +14,10 @@ use std::sync::Arc;
 /// The number of a new database's first MANIFEST.
 pub const FIRST_MANIFEST: FileNum = FileNum::new(1).unwrap();
 
-fn corrupt(message: &str) -> Error {
-    Error::new(ErrorKind::Corruption, message)
-}
-
-/// How many bytes level `level` may hold before it is due for a size compaction.
-#[allow(clippy::cast_precision_loss)]
-fn target_bytes(opt: &Options, level: Level) -> f64 {
-    (1..level.as_usize()).fold(opt.level_base_bytes as f64, |bytes, _| {
-        bytes * opt.level_size_multiplier as f64
-    })
-}
-
 /// Scores the levels of `v` and records the one most in need of a size compaction. Level 0 is
 /// scored by file count and the others by bytes against their target size.
 #[allow(clippy::cast_precision_loss)]
-pub(crate) fn finalize(v: &mut Version, opt: &Options) {
+pub(crate) fn finalize(v: &mut Version, opt: &LevelOptions) {
     let scored = Level::all()
         .filter(|level| level.next().is_some())
         .map(|level| {
@@ -37,7 +25,7 @@ pub(crate) fn finalize(v: &mut Version, opt: &Options) {
             let score = if level == Level::ZERO {
                 files.len() as f64 / opt.l0_compaction_trigger as f64
             } else {
-                total_size(files) as f64 / target_bytes(opt, level)
+                total_size(files) as f64 / opt.target_bytes(level)
             };
             (level, score)
         });
@@ -82,7 +70,7 @@ impl Builder {
     /// Builds the version that is `base` plus everything applied so far, scored for compaction.
     pub(crate) fn build(
         mut self,
-        opt: &Options,
+        opt: &LevelOptions,
         cmp: &InternalKeyComparator,
         base: &Version,
     ) -> Result<Version> {
@@ -113,7 +101,9 @@ fn push_checked(
         .compare_keys(file.smallest.as_key(), file.largest.as_key())
         .is_gt()
     {
-        return Err(corrupt("a file has a smallest key above its largest key"));
+        return Err(Error::corruption(
+            "a file has a smallest key above its largest key",
+        ));
     }
     if level > Level::ZERO
         && let Some(previous) = files.last()
@@ -121,7 +111,7 @@ fn push_checked(
             .compare_keys(previous.largest.as_key(), file.smallest.as_key())
             .is_ge()
     {
-        return Err(corrupt(
+        return Err(Error::corruption(
             "files at the same level are not in order or overlap",
         ));
     }

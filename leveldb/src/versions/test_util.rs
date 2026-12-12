@@ -20,8 +20,7 @@ use crate::versions::files::FileMetaHandle;
 use crate::versions::files::{FileMetaData, NewFile};
 use crate::versions::get::{GetOp, GetStep};
 use crate::versions::level::Level;
-use crate::versions::level_iter::LevelIter;
-use crate::versions::level_iter::new_level_iter;
+use crate::versions::level_cursor::LevelCursor;
 use crate::versions::version::{GetStats, Version};
 use std::sync::Arc;
 
@@ -83,7 +82,7 @@ impl TableStore {
 
     pub fn add(&mut self, num: FileNum, bytes: Vec<u8>) {
         let file = bytes::Bytes::copy_from_slice(&bytes);
-        let table = Table::new(num, self.opt.clone(), file, bytes.len()).unwrap();
+        let table = Table::new(num, self.opt.internal_table_options(), file, bytes.len()).unwrap();
         self.bytes.insert(num, bytes);
         self.tables.insert(num, table);
     }
@@ -141,15 +140,15 @@ impl TableStore {
 
 pub type Resolver<'a> = Box<dyn Fn(&Need) -> Result<Supplied> + 'a>;
 
-pub type Driven<'a> = generic::Driven<LevelIter, Resolver<'a>>;
+pub type Driven<'a> = generic::Driven<LevelCursor, Resolver<'a>>;
 
 impl<'a> Driven<'a> {
-    pub fn over(iter: LevelIter, store: &'a TableStore) -> Driven<'a> {
+    pub fn over(iter: LevelCursor, store: &'a TableStore) -> Driven<'a> {
         generic::Driven::new(iter, Box::new(|need| store.resolve(need)))
     }
 
     pub fn level(version: &Version, store: &'a TableStore, level: Level) -> Driven<'a> {
-        let iter = new_level_iter(version.files[level].clone(), version.user_cmp.clone());
+        let iter = LevelCursor::over_files(version.files[level].clone(), version.user_cmp.clone());
         Driven::over(iter, store)
     }
 }
@@ -164,7 +163,7 @@ pub fn write_table(
     startseq: u64,
     num: u64,
 ) -> FileMetaHandle {
-    let mut builder = TableBuilder::new(options::for_test(), Vec::new());
+    let mut builder = TableBuilder::new(options::for_test().internal_table_options(), Vec::new());
     let mut last_seq = startseq;
     for (offset, &(user, value, kind)) in (startseq..).zip(contents) {
         let key = LookupKey::with_type(user, SequenceNumber::of(offset), kind);
@@ -291,7 +290,7 @@ const DEEPER_TABLES: [(usize, &[(u64, u64, &[Row<'static>])]); 3] = [
 pub fn make_version() -> (Version, TableStore) {
     let opts = options::for_test();
     let mut store = TableStore::new(opts.clone());
-    let mut version = Version::new(&opts);
+    let mut version = Version::new(&opts.level_options());
 
     for (num, startseq, rows) in L0_TABLES {
         let file = write_table(&mut store, rows, startseq, num);

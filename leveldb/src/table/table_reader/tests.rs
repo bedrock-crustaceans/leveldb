@@ -1,6 +1,7 @@
+use crate::options::Options;
 use crate::table::format::{FULL_FOOTER_LENGTH, TABLE_BLOCK_CKSUM_LEN, TABLE_BLOCK_COMPRESS_LEN};
 use crate::table::table_builder::TableBuilder;
-use crate::table::{block, block_builder::BlockBuilder, filter::BloomPolicy};
+use crate::table::{block, filter, filter::BloomPolicy};
 use crate::util::key_types::LookupKey;
 use crate::util::poll_cursor::ReadRequest;
 use crate::util::test_util::{
@@ -43,12 +44,13 @@ fn small_blocks() -> Options {
     cfg
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn encode<K: AsRef<[u8]>, V: AsRef<[u8]>>(
     cfg: Options,
     entries: impl IntoIterator<Item = (K, V)>,
 ) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut builder = TableBuilder::new_raw(cfg, &mut out);
+    let mut builder = TableBuilder::new(Arc::new(cfg.table_options()), &mut out);
     for (k, v) in entries {
         builder.add(k.as_ref(), v.as_ref()).unwrap();
     }
@@ -60,9 +62,16 @@ fn encode_zoo() -> Vec<u8> {
     encode(small_blocks(), ZOO)
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn open_with(bytes: Vec<u8>, cfg: Options) -> Arc<Table> {
     let len = bytes.len();
-    Table::new_raw(FileNum::of(7), cfg, Bytes::from(bytes), len).unwrap()
+    Table::new(
+        FileNum::of(7),
+        Arc::new(cfg.table_options()),
+        Bytes::from(bytes),
+        len,
+    )
+    .unwrap()
 }
 
 fn open(bytes: Vec<u8>) -> Arc<Table> {
@@ -111,24 +120,24 @@ fn zoo_with_flipped_block(n: usize) -> Vec<u8> {
 fn replace_index_with_bogus(table: &mut Arc<Table>) {
     let mut cfg = options::for_test();
     cfg.block_size = 32;
-    let mut bb = BlockBuilder::new(cfg.clone());
+    let mut bb = cfg.table_options().data_block_builder();
     bb.add(b"zzz", &[0xff]);
     let bogus = block::Block::new(cfg.cmp, bb.finish().unwrap()).unwrap();
     Arc::get_mut(table).unwrap().indexblock = bogus;
 }
 
-fn halted_error(cur: &TableIterator) -> Error {
+fn halted_error(cur: &TableCursor) -> Error {
     assert!(!cur.is_valid());
     cur.failure()
         .expect_err("a broken block must surface an error")
 }
 
-fn assert_halted_on_corruption(cur: &TableIterator) {
+fn assert_halted_on_corruption(cur: &TableCursor) {
     let e = halted_error(cur);
     assert_eq!(e.kind(), ErrorKind::Corruption, "{e}");
 }
 
-fn keys_of(cur: &mut TableIterator) -> Vec<Vec<u8>> {
+fn keys_of(cur: &mut TableCursor) -> Vec<Vec<u8>> {
     CursorIter::wrap(cur).map(|(k, _)| k).collect()
 }
 
@@ -208,9 +217,9 @@ fn approx_offset_and_get_cope_with_a_damaged_index() {
 #[test]
 fn open_rejects_buffers_shorter_than_a_footer() {
     for len in [0, 1, 10, FULL_FOOTER_LENGTH - 1] {
-        let kind = Table::new_raw(
+        let kind = Table::new(
             FileNum::of(1),
-            options::for_test(),
+            Arc::new(options::for_test().table_options()),
             Bytes::from(vec![0u8; len]),
             len,
         )
@@ -252,9 +261,8 @@ fn table_without_filter_block_and_filterless_reader() {
     no_filter.filter_policy = None;
     let bytes = encode(no_filter.clone(), ZOO);
     let footer = read_footer(&bytes, bytes.len()).unwrap();
-    let meta = table_block::read_table_block(
-        KeyOrder::Bytewise,
-        &no_filter.compressor_list,
+    let meta = block_io::read_table_block(
+        &no_filter.table_options(),
         true,
         &bytes,
         &footer.meta_index,
@@ -570,14 +578,20 @@ fn internal_key_tables_lookup_and_filter_on_user_keys() {
         .collect();
     let mut bytes = Vec::new();
     {
-        let mut builder = TableBuilder::new(cfg, &mut bytes);
+        let mut builder = TableBuilder::new(cfg.internal_table_options(), &mut bytes);
         for (k, v) in &keyed {
             builder.add(k, v.as_bytes()).unwrap();
         }
         builder.finish().unwrap();
     }
     let len = bytes.len();
-    let table = Table::new(FileNum::of(1), options::for_test(), Bytes::from(bytes), len).unwrap();
+    let table = Table::new(
+        FileNum::of(1),
+        options::for_test().internal_table_options(),
+        Bytes::from(bytes),
+        len,
+    )
+    .unwrap();
     let filter = table.filters.clone().unwrap();
 
     let mut cur = table.iter();
@@ -627,14 +641,8 @@ fn read_table_block_honours_the_verify_flag() {
         let mut cfg = options::for_test();
         cfg.verify_checksums = verify;
         cfg.write_compressor = Some(std::sync::Arc::new(compressor::SnappyCompressor));
-        let outcome = table_block::read_table_block(
-            cfg.cmp,
-            &cfg.compressor_list,
-            verify,
-            &bytes,
-            &index,
-            bytes.len(),
-        );
+        let outcome =
+            block_io::read_table_block(&cfg.table_options(), verify, &bytes, &index, bytes.len());
         match (verify, outcome) {
             (true, Err(e)) => assert_eq!(e.kind(), ErrorKind::Corruption),
             (true, Ok(_)) => panic!("checksum mismatch went unnoticed"),
@@ -684,9 +692,8 @@ fn index_block_keeps_every_entry_as_a_restart_point() {
 fn leading_block_compression(bytes: &[u8]) -> u8 {
     let footer = read_footer(bytes, bytes.len()).unwrap();
     let cfg = options::for_test();
-    let index = table_block::read_table_block(
-        cfg.cmp,
-        &cfg.compressor_list,
+    let index = block_io::read_table_block(
+        &cfg.table_options(),
         true,
         bytes,
         &footer.index,
@@ -820,14 +827,16 @@ fn staged_open(
     tail: usize,
     fail_at: Option<usize>,
 ) -> (Vec<ReadRequest>, Result<TableMeta>) {
-    let state = TableOpen::start_with_tail(bloom_options().into(), file.len(), tail).unwrap();
+    let state =
+        TableOpen::start_with_tail(Arc::new(bloom_options().table_options()), file.len(), tail)
+            .unwrap();
     run_open(file, state, fail_at)
 }
 
 #[test]
 fn open_with_whole_file_as_tail_needs_one_read() {
     let bytes = encode_zoo();
-    let state = TableOpen::start(bloom_options(), bytes.len()).unwrap();
+    let state = TableOpen::start(Arc::new(bloom_options().table_options()), bytes.len()).unwrap();
     let (asked, meta) = run_open(&bytes, state, None);
     assert_eq!(asked.len(), 1);
     assert_eq!((asked[0].offset, asked[0].len), (0, bytes.len()));
@@ -857,7 +866,7 @@ fn open_with_mid_sized_tail_skips_blocks_already_covered() {
 fn open_reports_corruption_for_a_mangled_footer() {
     let mut bytes = encode_zoo();
     *bytes.last_mut().unwrap() ^= 0xff;
-    let state = TableOpen::start(bloom_options(), bytes.len()).unwrap();
+    let state = TableOpen::start(Arc::new(bloom_options().table_options()), bytes.len()).unwrap();
     let (_, outcome) = run_open(&bytes, state, None);
     assert_eq!(outcome.err().map(|e| e.kind()), Some(ErrorKind::Corruption));
 }
@@ -902,8 +911,8 @@ fn planned_block_reads_match_get_with() {
     }
 }
 
-fn drain(it: &mut TableIterator, reverse: bool) -> (Vec<Pair>, usize) {
-    let step = |it: &mut TableIterator| {
+fn drain(it: &mut TableCursor, reverse: bool) -> (Vec<Pair>, usize) {
+    let step = |it: &mut TableCursor| {
         if reverse {
             it.poll_step_back()
         } else {

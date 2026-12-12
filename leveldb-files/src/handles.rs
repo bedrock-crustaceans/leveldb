@@ -62,7 +62,7 @@ pub enum Prepared<H> {
 }
 
 fn unheld(file: FileId) -> Error {
-    Error::new(ErrorKind::Internal, &format!("{file:?} has no handle"))
+    Error::new(ErrorKind::Internal, format!("{file:?} has no handle"))
 }
 
 fn opened<H>(result: Result<H>, gain: impl FnOnce(H) -> Gained<H>) -> (IoResult, Gained<H>) {

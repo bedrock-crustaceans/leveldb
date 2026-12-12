@@ -7,7 +7,7 @@ use crate::util::key_types::{InternalKey, LookupKey, ValueType};
 use crate::util::poll_cursor::{Need, Supplied};
 use crate::versions::files::FileMetaHandle;
 use crate::versions::level::Level;
-use crate::versions::version::{GetStats, LookupCursor, Version};
+use crate::versions::version::{GetStats, LookupProgress, Version};
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -28,7 +28,7 @@ enum GetStage {
 /// resumed with `supply`.
 pub struct GetOp {
     key: LookupKey,
-    cursor: LookupCursor,
+    cursor: LookupProgress,
     stats: GetStats,
     first_file: Option<(FileMetaHandle, Level)>,
     stage: GetStage,
@@ -42,7 +42,7 @@ impl GetOp {
     pub fn start(key: LookupKey) -> GetOp {
         GetOp {
             key,
-            cursor: LookupCursor::default(),
+            cursor: LookupProgress::default(),
             stats: GetStats::default(),
             first_file: None,
             stage: GetStage::Next,

@@ -116,7 +116,7 @@ fn decode(key: &[u8], value: &[u8]) -> Result<u64> {
     let corrupt = || {
         leveldb_tokio::Error::new(
             leveldb_tokio::ErrorKind::Corruption,
-            &format!("bad value for {}", String::from_utf8_lossy(key)),
+            format!("bad value for {}", String::from_utf8_lossy(key)),
         )
     };
     let version = value

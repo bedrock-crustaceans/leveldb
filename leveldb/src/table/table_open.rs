@@ -1,13 +1,12 @@
 #![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
 
-use crate::options::Options;
 use crate::table::block::{Block, BlockContents};
+use crate::table::block_io::plan_block_read;
 use crate::table::blockhandle::BlockHandle;
 use crate::table::filter::SharedFilterPolicy;
 use crate::table::filter_block::FilterBlockReader;
 use crate::table::format::{FULL_FOOTER_LENGTH, Footer};
-use crate::table::table_block::{decode_block_contents, decode_table_block, plan_block_read};
-use crate::util::cmp::KeyOrder;
+use crate::table::table_options::TableOptions;
 use crate::util::compressor::Scratch;
 use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::{Error, ErrorKind, Result, err};
@@ -52,7 +51,7 @@ enum Stage {
 /// and [`supply`](TableOpen::supply) takes its bytes. Reads that the first tail read covers are
 /// answered without asking.
 pub struct TableOpen {
-    opt: Arc<Options>,
+    opt: Arc<TableOptions>,
     file_size: usize,
     stage: Stage,
     request: ReadRequest,
@@ -73,12 +72,12 @@ impl Tail {
 }
 
 impl TableOpen {
-    pub fn start(opt: impl Into<Arc<Options>>, file_size: usize) -> Result<TableOpen> {
-        Self::start_with_tail(opt.into(), file_size, TAIL_READ_LEN)
+    pub fn start(opt: Arc<TableOptions>, file_size: usize) -> Result<TableOpen> {
+        Self::start_with_tail(opt, file_size, TAIL_READ_LEN)
     }
 
     pub(crate) fn start_with_tail(
-        opt: Arc<Options>,
+        opt: Arc<TableOptions>,
         file_size: usize,
         tail_len: usize,
     ) -> Result<TableOpen> {
@@ -148,12 +147,10 @@ impl TableOpen {
     }
 
     fn index(self, footer: Footer, data: Bytes) -> Result<Opening> {
-        let index = decode_table_block(
-            self.opt.cmp.clone(),
-            &self.opt.compressor_list,
-            self.opt.verify_checksums,
+        let index = self.opt.decode(
             self.request,
             data,
+            self.opt.verify_checksums,
             &mut Scratch::default(),
         )?;
         if self.opt.filter_policy.is_none() {
@@ -174,12 +171,10 @@ impl TableOpen {
             return Ok(Self::done(footer, index, None));
         };
         let decoded = data.and_then(|data| {
-            decode_table_block(
-                KeyOrder::Bytewise,
-                &self.opt.compressor_list,
-                self.opt.verify_checksums,
+            self.opt.decode_meta(
                 self.request,
                 data,
+                self.opt.verify_checksums,
                 &mut Scratch::default(),
             )
         });
@@ -239,11 +234,10 @@ impl TableOpen {
         data: Result<Bytes>,
     ) -> Opening {
         let contents = data.and_then(|data| {
-            decode_block_contents(
-                &self.opt.compressor_list,
-                self.opt.verify_checksums,
+            self.opt.decode_contents(
                 self.request,
                 data,
+                self.opt.verify_checksums,
                 &mut Scratch::default(),
             )
         });
@@ -290,7 +284,7 @@ pub fn parse_footer(data: &[u8]) -> Result<Footer> {
         Some(footer) => Ok(footer),
         None => err(
             ErrorKind::Corruption,
-            &format!("Couldn't decode damaged footer {data:?}"),
+            format!("Couldn't decode damaged footer {data:?}"),
         ),
     }
 }

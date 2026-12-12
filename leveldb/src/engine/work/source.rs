@@ -1,7 +1,7 @@
 use crate::engine::merging_iter::MergingIter;
 use crate::options::Options;
+use crate::table::block_io;
 use crate::table::format::BLOCK_TRAILER_LEN;
-use crate::table::table_block;
 use crate::table::table_builder::StoredBlock;
 use crate::table::table_reader::Table;
 use crate::util::compressor::{NO_COMPRESSION, Scratch};
@@ -56,7 +56,7 @@ pub(super) fn starts_at(read: &JobRead, file: FileNum, offset: u64) -> bool {
 }
 
 pub(super) struct Source {
-    pub(super) opt: Options,
+    pub(super) opt: Arc<Options>,
     pub(super) tables: FxHashMap<FileNum, Arc<Table>>,
     pub(super) windows: VecDeque<Window>,
     pub(super) demand: Option<JobRead>,
@@ -170,7 +170,7 @@ impl Source {
             .as_ref()
             .map_or(NO_COMPRESSION, |c| c.id().get());
         let reusable = kind == configured
-            && (self.opt.paranoid_checks || table_block::stored_checksum_matches(&stored));
+            && (self.opt.paranoid_checks || block_io::stored_checksum_matches(&stored));
         reusable.then_some(StoredBlock {
             contents: start.contents,
             stored,

@@ -3,15 +3,16 @@ use crate::engine::io::{ChunkSink, IO_CHUNK};
 use crate::engine::merging_iter::MergingIter;
 use crate::options::Options;
 use crate::table::table_builder::{StoredBlock, TableBuilder};
+use crate::table::table_options::TableOptions;
 use crate::util::cmp::KeyOrder;
 use crate::util::entry_cursor::EntryCursor;
 use crate::util::error::{ErrorKind, Result, err};
 use crate::util::key_types::{InternalKey, InternalKeyBuf, LookupKey};
 use crate::util::poll_cursor::PollCursor;
 use crate::util::types::SequenceNumber;
-use crate::versions::compaction::{Compaction, OutputCursor};
+use crate::versions::compaction::{Compaction, OutputSplitter};
 use crate::versions::level::Level;
-use crate::versions::level_iter::new_level_iter;
+use crate::versions::level_cursor::LevelCursor;
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
@@ -30,7 +31,7 @@ pub(super) fn input_iterator(opt: &Options, compaction: &Compaction) -> MergingI
             continue;
         }
         let make = |files| {
-            let iter = new_level_iter(files, opt.cmp.clone());
+            let iter = LevelCursor::over_files(files, opt.cmp.clone());
             if opt.paranoid_checks {
                 iter.verifying_checksums()
             } else {
@@ -56,7 +57,8 @@ pub(super) struct OpenOut {
 }
 
 pub(super) struct Outputs {
-    pub(super) opt: Options,
+    pub(super) table_opt: Arc<TableOptions>,
+    pub(super) max_file_size: usize,
     pub(super) open: Option<OpenOut>,
     pub(super) done: VecDeque<TableFile>,
 }
@@ -94,15 +96,15 @@ impl Outputs {
     }
 
     pub(super) fn add(&mut self, key: InternalKey<'_>, value: &[u8]) -> Result<()> {
-        let opt = &self.opt;
+        let table_opt = &self.table_opt;
         let out = self.open.get_or_insert_with(|| OpenOut {
             smallest: key.to_owned(),
             largest: key.to_owned(),
-            builder: TableBuilder::new(opt.clone(), ChunkSink::new(IO_CHUNK)),
+            builder: TableBuilder::new(table_opt.clone(), ChunkSink::new(IO_CHUNK)),
         });
         out.largest.assign(key);
         out.builder.add(key.as_bytes(), value)?;
-        if out.builder.size_estimate() > self.opt.max_file_size {
+        if out.builder.size_estimate() > self.max_file_size {
             self.finish()?;
         }
         Ok(())
@@ -143,7 +145,7 @@ pub(super) struct CompactJob {
     pub(super) passing: Option<Passing>,
     pub(super) resume: Resume,
     pub(super) produced: usize,
-    pub(super) cursor: OutputCursor,
+    pub(super) cursor: OutputSplitter,
     pub(super) out: Outputs,
 }
 

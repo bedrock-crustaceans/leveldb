@@ -227,7 +227,7 @@ async fn properties(path: &str, args: &[String]) -> Result<()> {
         let value = db.property(property).await?.unwrap_or_default();
         let value = value.trim_end();
         let separator = if value.contains('\n') { "\n" } else { " " };
-        println!("{} ={separator}{value}", property.name());
+        println!("{property} ={separator}{value}");
     }
     db.close().await
 }

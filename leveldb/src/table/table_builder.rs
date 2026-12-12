@@ -1,12 +1,11 @@
-use crate::options::Options;
 use crate::table::block::BlockContents;
 use crate::table::block_builder::BlockBuilder;
 use crate::table::blockhandle::BlockHandle;
-use crate::table::filter::{InternalFilterPolicy, SharedFilterPolicy};
 use crate::table::filter_block::FilterBlockBuilder;
 use crate::table::format::{
     BLOCK_TRAILER_LEN, FULL_FOOTER_LENGTH, Footer, TABLE_BLOCK_COMPRESS_LEN,
 };
+use crate::table::table_options::TableOptions;
 use crate::util::cmp::KeyOrder;
 use crate::util::compressor::{Compressor, NO_COMPRESSION, Scratch};
 use crate::util::crc::{self, mask_crc};
@@ -23,7 +22,7 @@ use bytes::Bytes;
 /// The footer holds a block handle for the metaindex block, one for the index block, padding up
 /// to 40 bytes, and the 8-byte magic number `0xdb4775248b80fb57`.
 pub struct TableBuilder<Dst: Write> {
-    opt: Options,
+    opt: Arc<TableOptions>,
     sink: Sink<Dst>,
 
     num_entries: usize,
@@ -45,11 +44,11 @@ struct Sink<Dst: Write> {
 }
 
 impl<Dst: Write> Sink<Dst> {
-    fn new(dst: Dst, opt: &Options) -> Sink<Dst> {
+    fn new(dst: Dst, opt: &TableOptions) -> Sink<Dst> {
         Sink {
             dst,
             offset: 0,
-            max_block_size: opt.compressor_list.max_block_size(),
+            max_block_size: opt.compressors.max_block_size(),
             scratch: Scratch::default(),
         }
     }
@@ -125,7 +124,7 @@ fn flush_block<Dst: Write>(
     block: &mut BlockBuilder,
     last_key: &mut Vec<u8>,
     sink: &mut Sink<Dst>,
-    opt: &Options,
+    opt: &TableOptions,
 ) -> Result<BlockHandle> {
     last_key.clear();
     last_key.extend_from_slice(block.last_key());
@@ -135,7 +134,7 @@ fn flush_block<Dst: Write>(
 }
 
 fn check_separator(
-    opt: &Options,
+    opt: &TableOptions,
     last: &[u8],
     sep: &[u8],
     next: &[u8],
@@ -144,39 +143,27 @@ fn check_separator(
     if opt.cmp.compare(sep, next) != Ordering::Less {
         return err(
             ErrorKind::InvalidArgument,
-            &format!("{context}: the index separator does not sort before the next block"),
+            format!("{context}: the index separator does not sort before the next block"),
         );
     }
     if opt.cmp.compare(last, sep) == Ordering::Greater {
         return err(
             ErrorKind::InvalidArgument,
-            &format!("{context}: the index separator sorts before the block's last key"),
+            format!("{context}: the index separator sorts before the block's last key"),
         );
     }
     Ok(())
 }
 
 impl<Dst: Write> TableBuilder<Dst> {
-    /// Creates a table builder for internal keys. The comparator and filter policy of `opt` are
-    /// wrapped for internal keys.
-    pub fn new(mut opt: Options, dst: Dst) -> TableBuilder<Dst> {
-        opt.cmp = KeyOrder::internal(opt.cmp.clone());
-        opt.filter_policy = opt
-            .filter_policy
-            .map(|policy| -> SharedFilterPolicy { Arc::new(InternalFilterPolicy::new(policy)) });
-        TableBuilder::new_raw(opt, dst)
-    }
-
-    /// Like `new`, without wrapping the comparator for internal keys.
-    pub fn new_raw(opt: Options, dst: Dst) -> TableBuilder<Dst> {
-        let index_opt = Options {
-            block_restart_interval: 1,
-            ..opt.clone()
-        };
+    /// Creates a table builder that writes with `opt`, which decides the key order and the
+    /// filter policy, so a table of internal keys needs the [`internal`](TableOptions::internal)
+    /// form.
+    pub fn new(opt: Arc<TableOptions>, dst: Dst) -> TableBuilder<Dst> {
         TableBuilder {
             sink: Sink::new(dst, &opt),
-            data_block: BlockBuilder::new(&opt),
-            index_block: BlockBuilder::new(&index_opt),
+            data_block: opt.data_block_builder(),
+            index_block: opt.index_block_builder(),
             filter_block: opt.filter_policy.clone().map(FilterBlockBuilder::new),
             opt,
             prev_block_last_key: Vec::new(),
@@ -423,7 +410,7 @@ impl<Dst: Write> TableBuilder<Dst> {
         } = self;
         let compressor = opt.write_compressor.as_deref();
 
-        let mut meta_index = BlockBuilder::new(&opt);
+        let mut meta_index = opt.data_block_builder();
         if let Some(filter_block) = filter_block {
             let name = format!("filter.{}", filter_block.filter_name());
             let handle = sink.put(&filter_block.finish()?, None)?;
@@ -488,7 +475,7 @@ struct RunBlock {
 /// Builds a [`Run`]: data blocks only, with the keys a filter needs and the index separators
 /// between its blocks.
 pub(crate) struct BlockRun {
-    opt: Options,
+    opt: Arc<TableOptions>,
     sink: Sink<Vec<u8>>,
     data_block: BlockBuilder,
     blocks: Vec<RunBlock>,
@@ -499,14 +486,13 @@ pub(crate) struct BlockRun {
 }
 
 impl BlockRun {
-    pub(crate) fn new(mut opt: Options, hint: usize) -> BlockRun {
-        opt.cmp = KeyOrder::internal(opt.cmp.clone());
+    pub(crate) fn new(opt: Arc<TableOptions>, hint: usize) -> BlockRun {
         BlockRun {
             keys: opt
                 .filter_policy
                 .is_some()
                 .then(|| (Vec::new(), Vec::new())),
-            data_block: BlockBuilder::new(&opt),
+            data_block: opt.data_block_builder(),
             sink: Sink::new(Vec::with_capacity(hint), &opt),
             opt,
             blocks: Vec::new(),

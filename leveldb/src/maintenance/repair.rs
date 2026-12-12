@@ -4,8 +4,8 @@ use crate::engine::io::{
 use crate::log::LogWriter;
 use crate::options::Options;
 use crate::table::table_builder::TableBuilder;
+use crate::table::table_options::TableOptions;
 use crate::table::table_reader::Table;
-use crate::util::cmp::KeyOrder;
 use crate::util::error::{Error, ErrorKind, Result, err};
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::builder::FIRST_MANIFEST;
@@ -86,7 +86,8 @@ struct RepairPlan {
 /// error aborts the repair.
 pub struct Repair {
     opt: Options,
-    scan_opt: Options,
+    tables: Arc<TableOptions>,
+    scan_tables: Arc<TableOptions>,
     span: tracing::Span,
     emit: Emitter,
     stage: RepairStage,
@@ -111,12 +112,16 @@ impl Repair {
     /// `compressor_list`.
     pub fn new(options: Options) -> Result<Repair> {
         let opt = options.sanitized()?;
-        let mut scan_opt = opt.clone();
-        scan_opt.verify_checksums = true;
+        let tables = opt.internal_table_options();
+        let scan_tables = Arc::new(TableOptions {
+            verify_checksums: true,
+            ..(*tables).clone()
+        });
         let span = crate::options::database_span(&opt);
         let mut repair = Repair {
             opt,
-            scan_opt,
+            tables,
+            scan_tables,
             span,
             emit: Emitter::new(),
             stage: RepairStage::Locking,
@@ -243,9 +248,8 @@ impl Repair {
                 }
                 Err(e) => self.finish(Err(e)),
             },
-            RepairStage::Listing => match result {
-                Ok(IoDone::Listing(listing)) => self.plan_listing(&listing),
-                Ok(_) => self.plan_listing(&[]),
+            RepairStage::Listing => match result.and_then(IoDone::into_listing) {
+                Ok(listing) => self.plan_listing(&listing),
                 Err(e) => self.finish_unlocking(Err(e)),
             },
             RepairStage::ReadingLog(number) => self.log_read(number, result),
@@ -316,12 +320,12 @@ impl Repair {
     }
 
     fn log_read(&mut self, number: FileNum, result: IoResult) {
-        match result {
-            Ok(IoDone::Data(data)) => {
+        match result.and_then(IoDone::into_data) {
+            Ok(data) => {
                 self.stage = RepairStage::Decoding(Box::new(LogJob::new(&self.opt, number, &data)));
             }
             Err(e) if e.kind() != ErrorKind::Corruption => self.finish_unlocking(Err(e)),
-            Ok(_) | Err(_) => {
+            Err(_) => {
                 tracing::warn!("Log #{}: ignoring conversion error", number);
                 self.next_log();
             }
@@ -369,18 +373,12 @@ impl Repair {
     }
 
     fn table_read(&mut self, number: FileNum, result: IoResult) {
-        let bytes = match result {
-            Ok(IoDone::Data(bytes)) => bytes,
-            Ok(_) => {
-                return self.table_failed(
-                    number,
-                    Error::new(ErrorKind::Corruption, "the storage did not return data"),
-                );
-            }
+        let bytes = match result.and_then(IoDone::into_data) {
+            Ok(bytes) => bytes,
             Err(e) => return self.table_failed(number, e),
         };
         let size = bytes.len();
-        match Table::new(number, self.scan_opt.clone(), bytes, size) {
+        match Table::new(number, self.scan_tables.clone(), bytes, size) {
             Ok(table) => {
                 self.stage = RepairStage::Scanning(Box::new(ScanJob::new(number, size, table)));
             }
@@ -390,7 +388,7 @@ impl Repair {
 
     fn step(&mut self) {
         match std::mem::replace(&mut self.stage, RepairStage::Done) {
-            RepairStage::Decoding(mut job) => match job.step(&self.opt) {
+            RepairStage::Decoding(mut job) => match job.step(&self.tables) {
                 Some(built) => self.log_decoded(job.number, built),
                 None => self.stage = RepairStage::Decoding(job),
             },
@@ -424,11 +422,11 @@ impl Repair {
                     number,
                     copy,
                     builder: Some(TableBuilder::new(
-                        self.opt.clone(),
+                        self.tables.clone(),
                         ChunkSink::new(IO_CHUNK),
                     )),
                     iter: table.salvage_iter(),
-                    cmp: KeyOrder::internal(self.opt.cmp.clone()),
+                    cmp: self.tables.cmp.clone(),
                     smallest: None,
                     largest: None,
                     max_sequence: SequenceNumber::ZERO,

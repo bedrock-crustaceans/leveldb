@@ -76,7 +76,7 @@ impl Core {
         if self.write.group.is_some() || self.write.queue.is_empty() || self.writes_blocked() {
             return;
         }
-        if self.slowed() && !self.write.head_slowed && self.closing.is_none() {
+        if self.l0_slowed() && !self.write.head_slowed && self.closing.is_none() {
             self.write.head_slowed = true;
             self.write.delay_until = Some(ox.now().saturating_add(WRITE_SLOWDOWN));
             return;

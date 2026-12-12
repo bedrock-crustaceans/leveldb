@@ -111,7 +111,7 @@ impl MemHost {
 
     fn open_handle(&mut self, file: FileId, reading: bool) -> IoResult {
         if !self.files.contains_key(&file) {
-            return err(ErrorKind::NotFound, &format!("{file:?} does not exist"));
+            return err(ErrorKind::NotFound, format!("{file:?} does not exist"));
         }
         assert!(self.open.insert(file), "{file:?} is opened twice");
         if reading {
@@ -124,7 +124,7 @@ impl MemHost {
 
     fn close_handle(&mut self, file: FileId) -> IoResult {
         if !self.open.remove(&file) {
-            return err(ErrorKind::Internal, &format!("{file:?} has no handle"));
+            return err(ErrorKind::Internal, format!("{file:?} has no handle"));
         }
         self.reading.remove(&file);
         self.closes += 1;
@@ -133,7 +133,7 @@ impl MemHost {
 
     fn read_handle(&mut self, file: FileId, offset: u64, len: usize) -> IoResult {
         let Some(data) = self.files.get(&file) else {
-            return err(ErrorKind::NotFound, &format!("{file:?} does not exist"));
+            return err(ErrorKind::NotFound, format!("{file:?} does not exist"));
         };
         assert!(
             self.open.contains(&file),
@@ -175,11 +175,11 @@ impl MemHost {
             IoRequest::ReadAll(file) => {
                 self.read_alls.push(file);
                 if self.vanish_on_read_all == Some(file) {
-                    return err(ErrorKind::NotFound, &format!("{file:?} does not exist"));
+                    return err(ErrorKind::NotFound, format!("{file:?} does not exist"));
                 }
                 match self.files.get(&file) {
                     Some(data) => Ok(IoDone::Data(Bytes::copy_from_slice(data))),
-                    None => err(ErrorKind::NotFound, &format!("{file:?} does not exist")),
+                    None => err(ErrorKind::NotFound, format!("{file:?} does not exist")),
                 }
             }
             IoRequest::Read { file, offset, len } => self.read_handle(file, offset, len),
@@ -198,7 +198,7 @@ impl MemHost {
                     return Err(Error::new(ErrorKind::Io, "injected append failure"));
                 }
                 if !self.open.contains(&file) {
-                    return err(ErrorKind::Internal, &format!("{file:?} has no handle"));
+                    return err(ErrorKind::Internal, format!("{file:?} has no handle"));
                 }
                 match self.files.get_mut(&file) {
                     Some(contents) => {
@@ -207,19 +207,19 @@ impl MemHost {
                         contents.extend_from_slice(&data);
                         Ok(IoDone::Appended(data))
                     }
-                    None => err(ErrorKind::NotFound, &format!("{file:?} does not exist")),
+                    None => err(ErrorKind::NotFound, format!("{file:?} does not exist")),
                 }
             }
             IoRequest::Sync(file) => {
                 if !self.open.contains(&file) {
-                    return err(ErrorKind::Internal, &format!("{file:?} has no handle"));
+                    return err(ErrorKind::Internal, format!("{file:?} has no handle"));
                 }
                 self.syncs.push(file);
                 self.sequence.push((file, true));
                 if self.files.contains_key(&file) {
                     Ok(IoDone::Done)
                 } else {
-                    err(ErrorKind::NotFound, &format!("{file:?} does not exist"))
+                    err(ErrorKind::NotFound, format!("{file:?} does not exist"))
                 }
             }
             IoRequest::Rename { from, to } => {
@@ -232,7 +232,7 @@ impl MemHost {
                         self.files.insert(to, data);
                         Ok(IoDone::Done)
                     }
-                    None => err(ErrorKind::NotFound, &format!("{from:?} does not exist")),
+                    None => err(ErrorKind::NotFound, format!("{from:?} does not exist")),
                 }
             }
             IoRequest::Archive(file) | IoRequest::Remove(file) => {
@@ -252,7 +252,7 @@ impl MemHost {
     fn remove_file(&mut self, file: FileId) -> IoResult {
         match self.files.remove(&file) {
             Some(_) => Ok(IoDone::Done),
-            None => err(ErrorKind::NotFound, &format!("{file:?} does not exist")),
+            None => err(ErrorKind::NotFound, format!("{file:?} does not exist")),
         }
     }
 

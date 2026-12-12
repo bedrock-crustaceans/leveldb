@@ -62,7 +62,7 @@ impl IoPool {
                 .map_err(|e| {
                     Error::new(
                         ErrorKind::Internal,
-                        &format!("cannot start an io thread: {e}"),
+                        format!("cannot start an io thread: {e}"),
                     )
                 })?;
             pool.threads.push(thread);

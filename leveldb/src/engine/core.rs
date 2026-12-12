@@ -18,6 +18,7 @@ use crate::versions::Versions;
 use crate::versions::level::{Level, PerLevel};
 
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
 
 pub use crate::engine::protocol::{
     Input, IterId, IterStep, MAX_STEP_ENTRIES, OpId, Output, Request, Response,
@@ -52,7 +53,7 @@ pub(super) struct Background {
 }
 
 pub(super) struct Core {
-    pub(super) opt: Options,
+    pub(super) opt: Arc<Options>,
     pub(super) stats: PerLevel<LevelStats>,
     pub(super) idle_waiters: Vec<OpId>,
     pub(super) versions: Versions,
@@ -61,7 +62,6 @@ pub(super) struct Core {
     pub(super) write: WriteState,
     pub(super) flush: FlushState,
     pub(super) background: Background,
-    pub(super) buffer_size: usize,
     pub(super) parked: ParkedQueue,
     pub(super) failed: Option<Error>,
     pub(super) closing: Option<Closing>,
@@ -70,17 +70,35 @@ pub(super) struct Core {
 }
 
 impl Core {
-    pub(super) fn writes_blocked(&self) -> bool {
-        let switching = self.flush.active.as_ref().is_some_and(Flush::is_switching);
-        let stalled = self.memtables.immutable().is_some()
-            && self.memtables.active.approx_mem_usage() >= self.buffer_size;
-        let l0_full =
-            self.versions.current().files[Level::ZERO].len() >= self.opt.l0_stop_writes_trigger;
-        switching || stalled || l0_full || self.write.delay_until.is_some()
+    pub(super) fn l0_files(&self) -> usize {
+        self.versions.current().files[Level::ZERO].len()
     }
 
-    pub(super) fn slowed(&self) -> bool {
-        self.versions.current().files[Level::ZERO].len() >= self.opt.l0_slowdown_writes_trigger
+    pub(super) fn l0_stopped(&self) -> bool {
+        self.l0_files() >= self.opt.l0_stop_writes_trigger
+    }
+
+    pub(super) fn l0_slowed(&self) -> bool {
+        self.l0_files() >= self.opt.l0_slowdown_writes_trigger
+    }
+
+    pub(super) fn active_full(&self) -> bool {
+        self.memtables.active.approx_mem_usage() >= self.opt.write_buffer_size
+    }
+
+    pub(super) fn memtable_full(&self) -> bool {
+        self.memtables.immutable().is_some() && self.active_full()
+    }
+
+    pub(super) fn switching_log(&self) -> bool {
+        self.flush.active.as_ref().is_some_and(Flush::is_switching)
+    }
+
+    pub(super) fn writes_blocked(&self) -> bool {
+        self.switching_log()
+            || self.memtable_full()
+            || self.l0_stopped()
+            || self.write.delay_until.is_some()
     }
 
     pub(super) fn completed(&mut self, ox: &mut Outbox, waiting: Waiting, result: IoResult) {
@@ -302,8 +320,8 @@ impl Core {
                 self.maybe_compact(ox);
                 self.release_idle_waiters(ox);
             }
-            Request::Property(name) => {
-                let value = self.property(&name);
+            Request::Property(property) => {
+                let value = property.and_then(|property| self.property(property));
                 ox.respond(op, Ok(Response::Property(value)));
             }
             Request::Close { flush } => self.begin_close(ox, op, flush),

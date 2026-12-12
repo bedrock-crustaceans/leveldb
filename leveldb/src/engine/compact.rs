@@ -416,11 +416,7 @@ impl Core {
         }) else {
             return;
         };
-        let data = match result {
-            Ok(IoDone::Data(bytes)) => Ok(JobData::Bytes(bytes)),
-            Ok(_) => Err(mismatch()),
-            Err(e) => Err(e),
-        };
+        let data = result.and_then(IoDone::into_data).map(JobData::Bytes);
         self.work_arrived(ox, id, read, data);
     }
 
@@ -486,7 +482,13 @@ impl Core {
         for range in part_ranges(&self.opt, &compaction) {
             let id = ox.next_work_id();
             c.parts.push(Part::new(id));
-            let job = Job::compact(self.opt.clone(), compaction.clone(), c.smallest_seq, range);
+            let job = Job::compact(
+                self.opt.clone(),
+                self.reads.table_opt.clone(),
+                compaction.clone(),
+                c.smallest_seq,
+                range,
+            );
             ox.out.push_back(Output::Work(id, job));
         }
     }

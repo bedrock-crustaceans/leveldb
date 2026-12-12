@@ -6,6 +6,7 @@ use crate::engine::machine::Engine;
 use crate::engine::test_host::{MemHost, call, get, open, opts, put};
 use crate::engine::write_batch::WriteBatch;
 use crate::options::Options;
+use crate::property::Property;
 use crate::util::error::{ErrorKind, Result};
 
 fn small_buffer() -> Options {
@@ -303,14 +304,7 @@ fn cancelling_an_unknown_or_finished_operation_only_acknowledges() {
 }
 
 fn block_cache(engine: &mut Engine, host: &mut MemHost) -> String {
-    match call(
-        host,
-        engine,
-        900,
-        Request::Property("leveldb.block-cache".into()),
-    )
-    .unwrap()
-    {
+    match call(host, engine, 900, Request::property(Property::BlockCache)).unwrap() {
         Response::Property(Some(text)) => text,
         other => panic!("unexpected {other:?}"),
     }

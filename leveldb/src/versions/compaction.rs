@@ -1,9 +1,9 @@
-use crate::options::Options;
 use crate::util::cmp::InternalKeyComparator;
 use crate::util::key_types::{InternalKey, InternalKeyBuf, UserKey, UserKeyBuf};
 use crate::versions::edit::VersionEdit;
 use crate::versions::files::{FileMetaHandle, key_span, max_grandparent_overlap_bytes, total_size};
 use crate::versions::level::{Level, PerLevel};
+use crate::versions::level_options::LevelOptions;
 use crate::versions::version::Version;
 
 use std::sync::Arc;
@@ -119,14 +119,14 @@ impl Compaction {
 
 /// How far a compaction's output has advanced through the files of the deeper levels.
 #[derive(Default)]
-pub struct OutputCursor {
+pub struct OutputSplitter {
     level_ixs: PerLevel<usize>,
     grandparent_ix: usize,
     overlapped_bytes: usize,
     seen_key: bool,
 }
 
-impl OutputCursor {
+impl OutputSplitter {
     /// Whether no level below the compaction's output level can hold `k`. Keys must be passed in
     /// increasing order.
     pub fn is_base_level_for(&mut self, c: &Compaction, k: UserKey<'_>) -> bool {
@@ -174,7 +174,7 @@ impl OutputCursor {
 }
 
 pub(crate) fn pick_compaction_in(
-    opt: &Options,
+    opt: &LevelOptions,
     cmp: &InternalKeyComparator,
     current: &Arc<Version>,
     compaction_ptrs: &mut PerLevel<Option<InternalKeyBuf>>,
@@ -209,7 +209,7 @@ pub(crate) fn pick_compaction_in(
 }
 
 pub(crate) fn compact_range_in(
-    opt: &Options,
+    opt: &LevelOptions,
     cmp: &InternalKeyComparator,
     current: &Arc<Version>,
     compaction_ptrs: &mut PerLevel<Option<InternalKeyBuf>>,
@@ -236,7 +236,7 @@ pub(crate) fn compact_range_in(
 }
 
 fn plan_inputs(
-    opt: &Options,
+    opt: &LevelOptions,
     cmp: &InternalKeyComparator,
     current: &Arc<Version>,
     compaction_ptrs: &mut PerLevel<Option<InternalKeyBuf>>,

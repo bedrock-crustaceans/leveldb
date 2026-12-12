@@ -4,15 +4,15 @@ use crate::engine::memtable::MemTable;
 use crate::options::Options;
 use crate::table::block::Block;
 use crate::table::table_builder::Run;
+use crate::table::table_options::TableOptions;
 use crate::table::table_reader::Table;
-use crate::util::cmp::KeyOrder;
 use crate::util::compressor::Scratch;
 use crate::util::error::mismatch;
 use crate::util::error::{Error, ErrorKind, Result};
 use crate::util::key_types::InternalKeyBuf;
 use crate::util::poll_cursor::ReadRequest;
 use crate::util::types::{FileNum, SequenceNumber};
-use crate::versions::compaction::{Compaction, OutputCursor};
+use crate::versions::compaction::{Compaction, OutputSplitter};
 use bytes::Bytes;
 use rustc_hash::FxHashMap;
 
@@ -224,10 +224,10 @@ impl Job {
         }
     }
 
-    pub(crate) fn flush(opt: Options, mem: Arc<MemTable>) -> Job {
+    pub(crate) fn flush(table_opt: Arc<TableOptions>, mem: Arc<MemTable>) -> Job {
         Job {
             kind: Kind::Flush(Box::new(FlushJob {
-                opt,
+                table_opt,
                 mem,
                 builder: None,
                 first: None,
@@ -239,7 +239,11 @@ impl Job {
 
     /// Jobs that build one flush's table in up to `parts` stretches of about equal size, to run
     /// concurrently. Each answers with a [`Run`] for [`Job::assemble`].
-    pub(crate) fn flush_parts(opt: &Options, mem: &Arc<MemTable>, parts: usize) -> Vec<Job> {
+    pub(crate) fn flush_parts(
+        table_opt: &Arc<TableOptions>,
+        mem: &Arc<MemTable>,
+        parts: usize,
+    ) -> Vec<Job> {
         let total = mem.payload_bytes().max(1);
         let parts = parts.max(1);
         let mut bounds: Vec<Vec<u8>> = Vec::with_capacity(parts);
@@ -259,8 +263,7 @@ impl Job {
         for until in bounds.into_iter().map(Some).chain(std::iter::once(None)) {
             jobs.push(Job {
                 kind: Kind::FlushPart(Box::new(FlushPartJob {
-                    cmp: KeyOrder::internal(opt.cmp.clone()),
-                    opt: opt.clone(),
+                    table_opt: table_opt.clone(),
                     mem: mem.clone(),
                     run: None,
                     last: after.clone(),
@@ -274,22 +277,22 @@ impl Job {
         jobs
     }
 
-    pub(crate) fn assemble(opt: Options, runs: Vec<Run>) -> Job {
+    pub(crate) fn assemble(table_opt: Arc<TableOptions>, runs: Vec<Run>) -> Job {
         Job {
-            kind: Kind::Assemble(Box::new(AssembleJob::new(opt, runs))),
+            kind: Kind::Assemble(Box::new(AssembleJob::new(table_opt, runs))),
             held: Vec::new(),
         }
     }
 
     pub(crate) fn decode(
-        opt: Arc<Options>,
+        table_opt: Arc<TableOptions>,
         request: ReadRequest,
         bytes: Bytes,
         verify: bool,
     ) -> Job {
         Job {
             kind: Kind::Decode(Box::new(DecodeJob {
-                opt,
+                table_opt,
                 request,
                 bytes,
                 verify,
@@ -300,18 +303,20 @@ impl Job {
 
     /// A job merging the entries of `compaction` whose user keys lie in `range`.
     pub(crate) fn compact(
-        opt: Options,
+        opt: Arc<Options>,
+        table_opt: Arc<TableOptions>,
         compaction: Arc<Compaction>,
         smallest_seq: SequenceNumber,
         range: UserKeyRange,
     ) -> Job {
         let input = input_iterator(&opt, &compaction);
+        let (paranoid_checks, max_file_size) = (opt.paranoid_checks, opt.max_file_size);
         Job {
             kind: Kind::Compact(Box::new(CompactJob {
                 compaction,
                 range,
                 source: Source {
-                    opt: opt.clone(),
+                    opt,
                     tables: FxHashMap::default(),
                     windows: VecDeque::new(),
                     demand: None,
@@ -323,13 +328,14 @@ impl Job {
                     scratch: Scratch::default(),
                 },
                 input,
-                filter: DropFilter::new(smallest_seq, opt.paranoid_checks),
+                filter: DropFilter::new(smallest_seq, paranoid_checks),
                 passing: None,
                 resume: Resume::Fresh,
                 produced: 0,
-                cursor: OutputCursor::default(),
+                cursor: OutputSplitter::default(),
                 out: Outputs {
-                    opt,
+                    max_file_size,
+                    table_opt,
                     open: None,
                     done: VecDeque::new(),
                 },

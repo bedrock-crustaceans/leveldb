@@ -6,6 +6,7 @@ use crate::engine::snapshot::Snapshot;
 use crate::engine::work::{Job, JobReport, WorkId};
 use crate::engine::write_batch::WriteBatch;
 use crate::options::ReadOptions;
+use crate::property::Property;
 use crate::util::error::Result;
 
 /// Identifies a [`Request`] so its [`Output::Done`] can be matched to it.
@@ -186,8 +187,9 @@ pub enum Request {
         /// The last key of the range, or `None` for the end of the database.
         to: Option<Vec<u8>>,
     },
-    /// Reads a `leveldb.` property by name, answered with [`Response::Property`].
-    Property(String),
+    /// Reads a property, answered with [`Response::Property`]. `None` stands for a name that is
+    /// not a property and is answered with `None`.
+    Property(Option<Property>),
     /// Waits until no compaction is pending, answered with [`Response::Idle`].
     WaitIdle,
     /// Estimates the file space used by each `(start, limit)` key range, answered with

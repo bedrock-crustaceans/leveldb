@@ -1,6 +1,7 @@
 use crate::cursor::{Bounds, Entry, Page, PageBuilder};
 use crate::engine::{IterStep, Request, Snapshot};
 use crate::options::ReadOptions;
+use crate::util::direction::Direction;
 use crate::util::error::{Error, ErrorKind, Result};
 
 /// The answer to an [`IterStep`]: an entry for a seek, a page for a movement.
@@ -40,12 +41,6 @@ pub enum Plan {
     Ready(bool),
     /// Perform this step on the engine iterator and hand the result to [`Pager::accept`].
     Send(IterStep),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Direction {
-    Forward,
-    Backward,
 }
 
 /// A cursor over an engine iterator that fetches a page of entries at a time.

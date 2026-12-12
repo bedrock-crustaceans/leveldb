@@ -48,7 +48,7 @@ pub fn build_table(compressor: u8, entries: usize) -> Vec<u8> {
         _ => o.no_compression(),
     };
     let mut d = Vec::new();
-    let mut b = TableBuilder::new(o, &mut d);
+    let mut b = TableBuilder::new(o.internal_table_options(), &mut d);
     for i in 0..entries as u64 {
         let k = format!("key{i:05}");
         let ik = internal_key(k.as_bytes(), i + 1);
@@ -70,7 +70,7 @@ pub fn table(data: &[u8]) {
     let size = rest.len();
     let Ok(t) = Table::new(
         FileNum::new(1).unwrap(),
-        o,
+        o.internal_table_options(),
         bytes::Bytes::copy_from_slice(rest),
         size,
     ) else {
@@ -217,24 +217,26 @@ pub struct Forge {
 }
 
 pub fn forge_table(f: &Forge) -> Vec<u8> {
-    use crate::table::block_builder::BlockBuilder;
     use crate::table::blockhandle::BlockHandle;
     use crate::table::format::Footer;
     let mut out = Vec::new();
     let (doff, dsize) = raw_block(&mut out, &f.data_payload, f.data_type);
     let (ho, hs) = f.index_handle_override.unwrap_or((doff, dsize));
-    let mut ib = BlockBuilder::new(
-        Options::default()
-            .no_compression()
-            .block_restart_interval(1),
-    );
+    let mut ib = Options::default()
+        .no_compression()
+        .block_restart_interval(1)
+        .table_options()
+        .data_block_builder();
     let key = internal_key(b"zzzzzzzz", 1);
     let mut enc = [0u8; BlockHandle::MAX_ENCODED_LEN];
     let encoded = BlockHandle::new(ho, hs).encode_to(&mut enc);
     ib.add(&key, encoded);
     let index = ib.finish().unwrap();
     let (ioff, isize_) = raw_block(&mut out, &index, 0);
-    let meta = BlockBuilder::new(Options::default().no_compression())
+    let meta = Options::default()
+        .no_compression()
+        .table_options()
+        .data_block_builder()
         .finish()
         .unwrap();
     let (moff, msize) = raw_block(&mut out, &meta, 0);
@@ -250,8 +252,10 @@ pub fn forge_table(f: &Forge) -> Vec<u8> {
 }
 
 pub fn forged_block_contents_one_entry() -> Vec<u8> {
-    use crate::table::block_builder::BlockBuilder;
-    let mut b = BlockBuilder::new(Options::default().no_compression());
+    let mut b = Options::default()
+        .no_compression()
+        .table_options()
+        .data_block_builder();
     let key = internal_key(b"key00001", 1);
     b.add(&key, b"v");
     b.finish().unwrap().to_vec()

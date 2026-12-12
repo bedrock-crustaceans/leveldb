@@ -54,8 +54,7 @@ impl Core {
             || self.write.group.is_some()
             || self.memtables.immutable().is_some()
             || self.memtables.active.len() == 0
-            || (self.memtables.active.approx_mem_usage() < self.buffer_size
-                && !self.flush.force_flush)
+            || (!self.active_full() && !self.flush.force_flush)
         {
             return;
         }
@@ -120,7 +119,9 @@ impl Core {
                 let frozen = self.memtables.freeze(MemTable::new(self.opt.cmp.clone()));
                 flush.step = Step::Building;
                 if self.opt.flush_parts > 1 {
-                    for job in Job::flush_parts(&self.opt, &frozen, self.opt.flush_parts) {
+                    for job in
+                        Job::flush_parts(&self.reads.table_opt, &frozen, self.opt.flush_parts)
+                    {
                         let id = ox.next_work_id();
                         flush.parts.push((id, None));
                         ox.out.push_back(Output::Work(id, job));
@@ -128,8 +129,10 @@ impl Core {
                 } else {
                     let id = ox.next_work_id();
                     flush.work = Some(id);
-                    ox.out
-                        .push_back(Output::Work(id, Job::flush(self.opt.clone(), frozen)));
+                    ox.out.push_back(Output::Work(
+                        id,
+                        Job::flush(self.reads.table_opt.clone(), frozen),
+                    ));
                 }
                 self.pump_writes(ox);
             }
@@ -248,8 +251,10 @@ impl Core {
             .collect();
         let id = ox.next_work_id();
         flush.work = Some(id);
-        ox.out
-            .push_back(Output::Work(id, Job::assemble(self.opt.clone(), runs)));
+        ox.out.push_back(Output::Work(
+            id,
+            Job::assemble(self.reads.table_opt.clone(), runs),
+        ));
         Ok(())
     }
 

@@ -71,12 +71,13 @@ impl Maintenance for Destroy {
                     DestroyStage::Done
                 }
             },
-            DestroyStage::Listing(list) if list == id => match result {
-                Ok(IoDone::Listing(files)) => self.remove_all(files),
-                Ok(_) => self.remove_all(Vec::new()),
-                Err(e) if e.kind() == ErrorKind::NotFound => self.unlock(Ok(())),
-                Err(e) => self.unlock(Err(e)),
-            },
+            DestroyStage::Listing(list) if list == id => {
+                match result.and_then(IoDone::into_listing) {
+                    Ok(files) => self.remove_all(files),
+                    Err(e) if e.kind() == ErrorKind::NotFound => self.unlock(Ok(())),
+                    Err(e) => self.unlock(Err(e)),
+                }
+            }
             DestroyStage::Removing {
                 pending,
                 first_error,

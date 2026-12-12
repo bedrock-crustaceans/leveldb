@@ -1,4 +1,4 @@
-use crate::util::error::{Error, ErrorKind, Result};
+use crate::util::error::{Error, Result};
 use crate::util::types::FileNum;
 
 use std::path::Path;
@@ -75,10 +75,6 @@ fn parse_number(digits: &str) -> Option<FileNum> {
     Some(num)
 }
 
-fn invalid(message: &str) -> Error {
-    Error::new(ErrorKind::InvalidArgument, message)
-}
-
 /// Recognises the name of a database file, such as `000012.log` or `MANIFEST-000002`.
 ///
 /// # Errors
@@ -88,12 +84,12 @@ pub fn parse_file_name<P: AsRef<Path>>(path: P) -> Result<FileId> {
     let name = path
         .as_ref()
         .to_str()
-        .ok_or_else(|| invalid("file name is not valid UTF-8"))?;
+        .ok_or_else(|| Error::invalid_argument("file name is not valid UTF-8"))?;
 
     if let Some(digits) = name.strip_prefix(MANIFEST_PREFIX) {
         return parse_number(digits)
             .map(FileId::Manifest)
-            .ok_or_else(|| invalid("manifest file number is invalid"));
+            .ok_or_else(|| Error::invalid_argument("manifest file number is invalid"));
     }
 
     let (digits, extension) = match name {
@@ -102,21 +98,22 @@ pub fn parse_file_name<P: AsRef<Path>>(path: P) -> Result<FileId> {
         INFO_LOG_NAME | OLD_INFO_LOG_NAME => return Ok(FileId::InfoLog),
         _ => name
             .split_once('.')
-            .ok_or_else(|| invalid("unknown file type"))?,
+            .ok_or_else(|| Error::invalid_argument("unknown file type"))?,
     };
     let num = parse_number(digits)
-        .ok_or_else(|| invalid("invalid file number for table or temp file"))?;
+        .ok_or_else(|| Error::invalid_argument("invalid file number for table or temp file"))?;
     match extension {
         "log" => Ok(FileId::Log(num)),
         "ldb" | "sst" => Ok(FileId::Table(num)),
         "dbtmp" => Ok(FileId::Temp(num)),
-        _ => Err(invalid("unknown numbered file extension")),
+        _ => Err(Error::invalid_argument("unknown numbered file extension")),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::error::ErrorKind;
 
     fn num(n: u64) -> FileNum {
         FileNum::of(n)

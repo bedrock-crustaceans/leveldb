@@ -8,6 +8,7 @@ use crate::engine::work::{Job, JobData, JobOutput, WorkId};
 use crate::options::{NUM_NON_TABLE_CACHE_FILES, Options, ReadOptions};
 use crate::table::block::Block;
 use crate::table::table_open::{Opening, TableOpen};
+use crate::table::table_options::TableOptions;
 use crate::table::table_reader::Table;
 use crate::util::cache::Cache;
 use crate::util::compressor::Scratch;
@@ -82,7 +83,7 @@ impl BlockCacheStats {
 pub(super) struct Reads {
     tables: Cache<FileNum, Option<Arc<Table>>>,
     pub(super) block_stats: BlockCacheStats,
-    decoding: Arc<Options>,
+    pub(super) table_opt: Arc<TableOptions>,
     scratch: Scratch,
     blocks: Cache<(FileNum, u64), Block>,
     opening: FxHashMap<FileNum, TableOpening>,
@@ -102,12 +103,12 @@ pub(super) fn table_slots(opt: &Options) -> usize {
 }
 
 impl Reads {
-    pub(super) fn new(opt: &Options) -> Reads {
+    pub(super) fn new(opt: &Options, table_opt: Arc<TableOptions>) -> Reads {
         let table_slots = table_slots(opt);
         Reads {
             tables: Cache::new(table_slots),
             block_stats: BlockCacheStats::default(),
-            decoding: Arc::new(Table::internal_options(opt.clone())),
+            table_opt,
             scratch: Scratch::default(),
             blocks: Cache::segmented(opt.block_cache_capacity),
             opening: FxHashMap::default(),
@@ -232,7 +233,7 @@ impl Core {
                     opening.waiters.push(waiter);
                     return Ok(());
                 }
-                let open = TableOpen::start(self.reads.decoding.clone(), size)?;
+                let open = TableOpen::start(self.reads.table_opt.clone(), size)?;
                 let request = open.request();
                 self.reads.opening.insert(
                     file,
@@ -368,11 +369,7 @@ impl Core {
             size,
             waiters,
         } = opening;
-        let data = match result {
-            Ok(IoDone::Data(data)) => Ok(data),
-            Ok(_) => Err(mismatch()),
-            Err(e) => Err(e),
-        };
+        let data = result.and_then(IoDone::into_data);
         match open.supply(data) {
             Err(e) => self.fail_waiters(ox, waiters, &e),
             Ok(Opening::Pending(next)) => {
@@ -389,7 +386,7 @@ impl Core {
                     .read_table(ox, Waiting::TableRead(file), file, request, true);
             }
             Ok(Opening::Done(meta)) => {
-                let table = Table::from_open(file, self.reads.decoding.clone(), size, meta, None);
+                let table = Table::from_open(file, self.reads.table_opt.clone(), size, meta, None);
                 self.reads.tables.replace(&file, Some(table.clone()));
                 for waiter in waiters {
                     self.resume(ox, waiter, Ok(Supplied::Table(table.clone())));
@@ -409,24 +406,20 @@ impl Core {
         let Some(mut reading) = self.reads.reading.remove(&key) else {
             return;
         };
-        let bytes = match result {
-            Ok(IoDone::Data(bytes)) => bytes,
-            Ok(_) => return self.block_decoded(ox, key, reading, Err(mismatch())),
+        let bytes = match result.and_then(IoDone::into_data) {
+            Ok(bytes) => bytes,
             Err(e) => return self.block_decoded(ox, key, reading, Err(e)),
         };
         let (request, verify) = (reading.request, reading.verify);
-        if !Table::is_costly_decode(&self.reads.decoding, request, &bytes, verify) {
-            let block = Table::decode_block_with(
-                &self.reads.decoding,
-                request,
-                bytes,
-                verify,
-                &mut self.reads.scratch,
-            );
+        if !self.reads.table_opt.is_costly(request, &bytes, verify) {
+            let block =
+                self.reads
+                    .table_opt
+                    .decode(request, bytes, verify, &mut self.reads.scratch);
             return self.block_decoded(ox, key, reading, block);
         }
         let id = ox.next_work_id();
-        let job = Job::decode(self.reads.decoding.clone(), request, bytes, verify);
+        let job = Job::decode(self.reads.table_opt.clone(), request, bytes, verify);
         ox.out.push_back(Output::Work(id, job));
         reading.work = Some(id);
         self.reads.decode_jobs.insert(id, key);

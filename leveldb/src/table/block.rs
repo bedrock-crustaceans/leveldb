@@ -172,11 +172,11 @@ impl Block {
     ///
     /// Reading a corrupt entry stops the iterator with a `Corruption` status.
     #[allow(clippy::iter_not_returning_iterator)]
-    pub fn iter(&self) -> BlockIter {
-        BlockIter {
+    pub fn iter(&self) -> BlockCursor {
+        BlockCursor {
             block: self.contents.clone(),
             cmp: self.cmp.clone(),
-            cursor: Cursor::new(self.restarts),
+            cursor: Position::new(self.restarts),
         }
     }
 
@@ -187,7 +187,7 @@ impl Block {
         key: &[u8],
         found: impl FnOnce(&[u8], &[u8]) -> R,
     ) -> Result<Option<R>> {
-        let mut cursor = Cursor::new(self.restarts);
+        let mut cursor = Position::new(self.restarts);
         cursor.seek_ge(&self.contents, &self.cmp, key);
         cursor.failure()?;
         Ok(cursor
@@ -221,7 +221,7 @@ enum Place {
 }
 
 /// A position in a block's entries. The block bytes are passed to each call.
-struct Cursor {
+struct Position {
     restarts: Restarts,
     place: Place,
     key: SmallVec<[u8; INLINE_KEY_LEN]>,
@@ -229,9 +229,9 @@ struct Cursor {
 }
 
 #[allow(clippy::arithmetic_side_effects)]
-impl Cursor {
-    fn new(restarts: Restarts) -> Cursor {
-        Cursor {
+impl Position {
+    fn new(restarts: Restarts) -> Position {
+        Position {
             restarts,
             place: Place::Before(0),
             key: SmallVec::new(),
@@ -400,13 +400,13 @@ impl Cursor {
 }
 
 /// An iterator over the entries in a block. It does not borrow the [`Block`].
-pub struct BlockIter {
+pub struct BlockCursor {
     block: BlockContents,
     cmp: KeyOrder,
-    cursor: Cursor,
+    cursor: Position,
 }
 
-impl BlockIter {
+impl BlockCursor {
     /// The contents this iterator reads, shared with the block.
     pub fn contents(&self) -> BlockContents {
         self.block.clone()
@@ -420,11 +420,11 @@ impl BlockIter {
     /// The last key and the entry count of the whole block, or `None` if the block is empty or
     /// corrupt.
     pub fn last_key_and_entries(&self) -> Option<(Vec<u8>, usize)> {
-        Cursor::new(self.cursor.restarts).last_key_and_count(&self.block)
+        Position::new(self.cursor.restarts).last_key_and_count(&self.block)
     }
 }
 
-impl EntryCursor for BlockIter {
+impl EntryCursor for BlockCursor {
     fn is_valid(&self) -> bool {
         self.cursor.is_valid()
     }
@@ -442,7 +442,7 @@ impl EntryCursor for BlockIter {
     }
 }
 
-impl BlockingCursor for BlockIter {
+impl BlockingCursor for BlockCursor {
     fn step_forward(&mut self) -> bool {
         self.cursor.step_forward(&self.block)
     }
@@ -467,7 +467,6 @@ mod tests;
 mod proptests {
     use super::*;
     use crate::options;
-    use crate::table::block_builder::BlockBuilder;
     use proptest::prelude::*;
     use std::collections::BTreeMap;
 
@@ -481,7 +480,7 @@ mod proptests {
     ) -> Block {
         let mut opt = options::for_test();
         opt.block_restart_interval = interval;
-        let mut builder = BlockBuilder::new(opt.clone());
+        let mut builder = opt.table_options().data_block_builder();
         for (k, v) in entries {
             builder.add(k, v);
         }
@@ -510,7 +509,7 @@ mod proptests {
         Block::new(opt.cmp, BlockContents::new(data)).unwrap()
     }
 
-    fn check_invariants(it: &BlockIter) {
+    fn check_invariants(it: &BlockCursor) {
         if let Place::On(entry) = it.cursor.place {
             assert!(entry.start < entry.value || entry.value == entry.end);
             assert!(entry.value <= entry.end && entry.end <= it.cursor.restarts.start);
@@ -520,7 +519,7 @@ mod proptests {
         }
     }
 
-    fn drain(it: &mut BlockIter) {
+    fn drain(it: &mut BlockCursor) {
         let mut steps = 0;
         while it.step_forward() {
             steps += 1;
@@ -599,7 +598,7 @@ mod proptests {
         ) {
             let mut opt = options::for_test();
             opt.block_restart_interval = interval;
-            let mut builder = BlockBuilder::new(opt.clone());
+            let mut builder = opt.table_options().data_block_builder();
             for (k, v) in &pairs {
                 builder.add(k, v);
             }

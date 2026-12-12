@@ -1,5 +1,6 @@
 use super::*;
 use crate::options;
+use crate::options::Options;
 use crate::util::key_types::ValueType;
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::Versions;
@@ -17,7 +18,7 @@ fn sized(num: u64, smallest: &[u8], largest: &[u8], size: usize) -> NewFile {
 }
 
 fn database(opt: &Options, files: &[(usize, NewFile)]) -> Versions {
-    let mut versions = Versions::new(opt);
+    let mut versions = Versions::new(opt.level_options());
     let mut edit = VersionEdit::new();
     for (level, file) in files {
         versions.mark_file_number_used(file.num).unwrap();
@@ -263,7 +264,7 @@ fn the_output_stops_before_a_key_once_the_grandparent_overlap_is_too_large() {
         ],
     );
     let picked = versions.pick_compaction().unwrap();
-    let mut cursor = OutputCursor::default();
+    let mut cursor = OutputSplitter::default();
     let stops: Vec<bool> = [b"a", b"b", b"e", b"h", b"i", b"j"]
         .iter()
         .map(|user| cursor.should_stop_before(&picked, key(*user).as_key()))
@@ -282,7 +283,7 @@ fn a_key_is_in_the_base_level_unless_a_deeper_file_may_hold_it() {
         ],
     );
     let picked = versions.pick_compaction().unwrap();
-    let mut cursor = OutputCursor::default();
+    let mut cursor = OutputSplitter::default();
     let mut base = |user: &[u8]| cursor.is_base_level_for(&picked, UserKey::from_bytes(user));
     assert!(base(b"a"));
     assert!(!base(b"g"));
@@ -299,6 +300,6 @@ fn a_compaction_into_the_last_level_has_no_grandparents_and_every_key_is_base() 
     );
     let picked = versions.pick_compaction().unwrap();
     assert_eq!(picked.output_level(), Level::of(6));
-    let mut cursor = OutputCursor::default();
+    let mut cursor = OutputSplitter::default();
     assert!(cursor.is_base_level_for(&picked, UserKey::from_bytes(b"m")));
 }

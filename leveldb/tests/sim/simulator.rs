@@ -957,7 +957,7 @@ impl Simulator {
             self.bug("LOCK-HELD-AFTER-CLOSE", String::new());
         }
         let (is_closed, has_deadline) = match self.engine.as_ref() {
-            Some(e) => (e.is_closed(), e.deadline().is_some()),
+            Some(e) => (matches!(e.status(), Status::Closed), e.deadline().is_some()),
             None => (true, false),
         };
         if !is_closed && self.close_ok {
@@ -1594,7 +1594,7 @@ impl Simulator {
                     .to_string();
                 self.submit(
                     Kind::Property(name.clone()),
-                    Request::Property(name),
+                    Request::property_raw(&name),
                     "prop",
                 );
             }
@@ -2012,9 +2012,9 @@ impl Simulator {
     pub fn diagnose(&mut self) -> String {
         let mut out = String::new();
         for level in 0..7 {
-            if let Some(Ok(Response::Property(Some(v)))) = self.call_raw(Request::Property(
-                format!("leveldb.num-files-at-level{level}"),
-            )) {
+            if let Some(Ok(Response::Property(Some(v)))) =
+                self.call_raw(Request::property(Property::NumFilesAtLevel(level)))
+            {
                 out.push_str(&format!("L{level}={} ", v.trim()));
             }
         }
@@ -2059,9 +2059,7 @@ impl Simulator {
         }
         let mut live = 0usize;
         for level in 0..7 {
-            match self.call_raw(Request::Property(format!(
-                "leveldb.num-files-at-level{level}"
-            ))) {
+            match self.call_raw(Request::property(Property::NumFilesAtLevel(level))) {
                 Some(Ok(Response::Property(Some(v)))) => {
                     live += v.trim().parse::<usize>().unwrap_or(0)
                 }
@@ -2084,7 +2082,7 @@ impl Simulator {
         }
         if tables != live || logs != 1 || descs != 1 || temps != 0 {
             let names: Vec<_> = self.fs.files.keys().cloned().collect();
-            let sst = match self.call_raw(Request::Property("leveldb.sstables".into())) {
+            let sst = match self.call_raw(Request::property(Property::SsTables)) {
                 Some(Ok(Response::Property(Some(v)))) => v,
                 _ => String::new(),
             };

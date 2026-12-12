@@ -16,10 +16,10 @@ use leveldb::Comparator;
 use leveldb::cursor::Bounds;
 use leveldb::engine::{
     Engine, FileId, Input, IoDone, IoId, IoRequest, IoResult, IterId, IterStep, Job, JobKind,
-    JobReport, JobStep, OpId, Output, Request, Response, Snapshot, Time, WorkId,
+    JobReport, JobStep, OpId, Output, Request, Response, Snapshot, Status, Time, WorkId,
 };
 use leveldb::maintenance::{Maintenance, MaintenanceInput, MaintenanceOutput, Repair};
-use leveldb::{Durability, Error, ErrorKind, Options, ReadOptions, WriteBatch};
+use leveldb::{Durability, Error, ErrorKind, Options, Property, ReadOptions, WriteBatch};
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};

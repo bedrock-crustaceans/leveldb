@@ -1,15 +1,14 @@
-use crate::options::Options;
-use crate::table::block::{Block, BlockIter};
+use crate::table::block::{Block, BlockCursor};
+use crate::table::block_io;
 use crate::table::blockhandle::BlockHandle;
-use crate::table::filter;
 use crate::table::filter_block::FilterBlockReader;
 use crate::table::format::Footer;
-use crate::table::table_block;
 use crate::table::table_open::{Opening, TableMeta, TableOpen};
 #[cfg(test)]
 use crate::table::table_open::{parse_footer, plan_footer_read};
-use crate::util::cmp::KeyOrder;
+use crate::table::table_options::TableOptions;
 use crate::util::compressor::Scratch;
+use crate::util::direction::{Direction, Landing};
 use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::mismatch;
 use crate::util::error::{self, Error, Result, err};
@@ -23,16 +22,16 @@ use std::sync::Arc;
 #[cfg(test)]
 fn read_footer(src: &[u8], size: usize) -> Result<Footer> {
     let request = plan_footer_read(size)?;
-    parse_footer(&table_block::fetch(&Bytes::copy_from_slice(src), request))
+    parse_footer(&block_io::fetch(&Bytes::copy_from_slice(src), request))
 }
 
-/// How a [`TableIterator`] reads the table's data blocks.
+/// How a [`TableCursor`] reads the table's data blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableReadOptions {
     /// Verify the checksum of every data block read from the file.
     pub verify_checksums: bool,
     /// Steps over data blocks that cannot be read instead of stopping at the first one.
-    /// `status()` still reports the first error. Meant for salvaging a damaged table.
+    /// `failure()` still reports the first error. Meant for salvaging a damaged table.
     pub skip_unreadable_blocks: bool,
 }
 
@@ -41,7 +40,7 @@ pub struct Table {
     file_num: FileNum,
     file_size: usize,
 
-    opt: Arc<Options>,
+    opt: Arc<TableOptions>,
     source: Option<Bytes>,
 
     footer: Footer,
@@ -50,16 +49,16 @@ pub struct Table {
 }
 
 impl Table {
-    fn new_raw(
+    /// Opens the table in `file` of `size` bytes, whose keys `opt` orders.
+    pub fn new(
         file_num: FileNum,
-        opt: impl Into<Arc<Options>>,
+        opt: Arc<TableOptions>,
         file: Bytes,
         size: usize,
     ) -> Result<Arc<Table>> {
-        let opt = opt.into();
         let mut open = TableOpen::start(opt.clone(), size)?;
         let meta = loop {
-            let data = Ok(table_block::fetch(&file, open.request()));
+            let data = Ok(block_io::fetch(&file, open.request()));
             match open.supply(data)? {
                 Opening::Pending(next) => open = next,
                 Opening::Done(meta) => break meta,
@@ -72,7 +71,7 @@ impl Table {
     /// supply blocks.
     pub fn from_open(
         file_num: FileNum,
-        opt: Arc<Options>,
+        opt: Arc<TableOptions>,
         size: usize,
         meta: TableMeta,
         source: Option<Bytes>,
@@ -86,23 +85,6 @@ impl Table {
             filters: meta.filters,
             indexblock: meta.index,
         })
-    }
-
-    /// Returns `opt` adapted to read tables of internal keys, with the internal key comparator
-    /// and filter policy.
-    pub fn internal_options(mut opt: Options) -> Options {
-        opt.cmp = KeyOrder::internal(opt.cmp.clone());
-        opt.filter_policy = opt
-            .filter_policy
-            .map(|policy| -> filter::SharedFilterPolicy {
-                Arc::new(filter::InternalFilterPolicy::new(policy))
-            });
-        opt
-    }
-
-    /// Opens the table in `file` of `size` bytes, reading internal keys.
-    pub fn new(file_num: FileNum, opt: Options, file: Bytes, size: usize) -> Result<Arc<Table>> {
-        Table::new_raw(file_num, Table::internal_options(opt), file, size)
     }
 
     pub fn file_num(&self) -> FileNum {
@@ -119,7 +101,7 @@ impl Table {
 
     /// The read that fetches the data block at `location`.
     pub fn plan_block(&self, location: &BlockHandle) -> Result<ReadRequest> {
-        table_block::plan_block_read(location, self.file_size)
+        block_io::plan_block_read(location, self.file_size)
     }
 
     /// Decodes the bytes read for `request` into a block.
@@ -130,23 +112,7 @@ impl Table {
         verify_checksums: bool,
         scratch: &mut Scratch,
     ) -> Result<Block> {
-        Table::decode_block_with(&self.opt, request, bytes, verify_checksums, scratch)
-    }
-
-    /// Whether decoding `bytes` is heavy enough to run as a job instead of inline.
-    pub fn is_costly_decode(
-        opt: &Options,
-        request: ReadRequest,
-        bytes: &[u8],
-        verify_checksums: bool,
-    ) -> bool {
-        table_block::is_costly_decode(
-            &opt.compressor_list,
-            request,
-            bytes,
-            verify_checksums,
-            opt.inline_decode_limit,
-        )
+        self.opt.decode(request, bytes, verify_checksums, scratch)
     }
 
     /// Decodes the block for `request` out of a larger `window` of file bytes, at `start`.
@@ -158,33 +124,8 @@ impl Table {
         verify_checksums: bool,
         scratch: &mut Scratch,
     ) -> Result<Block> {
-        table_block::decode_table_block_from(
-            self.opt.cmp.clone(),
-            &self.opt.compressor_list,
-            verify_checksums,
-            request,
-            window,
-            start,
-            scratch,
-        )
-    }
-
-    /// Decodes a block without a table, under the comparator and compressors of `opt`.
-    pub fn decode_block_with(
-        opt: &Options,
-        request: ReadRequest,
-        bytes: Bytes,
-        verify_checksums: bool,
-        scratch: &mut Scratch,
-    ) -> Result<Block> {
-        table_block::decode_table_block(
-            opt.cmp.clone(),
-            &opt.compressor_list,
-            verify_checksums,
-            request,
-            bytes,
-            scratch,
-        )
+        self.opt
+            .decode_in(request, window, start, verify_checksums, scratch)
     }
 
     /// Reads and decodes the block for `request` from the table's own source.
@@ -195,7 +136,7 @@ impl Table {
                 "this table's blocks are supplied by its owner",
             );
         };
-        let bytes = table_block::fetch(source, request);
+        let bytes = block_io::fetch(source, request);
         self.decode_block(request, bytes, verify_checksums, &mut Scratch::default())
     }
 
@@ -232,8 +173,8 @@ impl Table {
     }
 
     /// Returns an iterator over the table that reads data blocks as `read_opts` says.
-    pub fn iter_with(self: &Arc<Self>, read_opts: TableReadOptions) -> TableIterator {
-        TableIterator {
+    pub fn iter_with(self: &Arc<Self>, read_opts: TableReadOptions) -> TableCursor {
+        TableCursor {
             table: self.clone(),
             read_opts,
             index_block: self.indexblock.iter(),
@@ -249,7 +190,7 @@ impl Table {
         self: &Arc<Self>,
         verify_checksums: bool,
         skip_unreadable_blocks: bool,
-    ) -> TableIterator {
+    ) -> TableCursor {
         self.iter_with(TableReadOptions {
             verify_checksums,
             skip_unreadable_blocks,
@@ -257,18 +198,18 @@ impl Table {
     }
 
     /// An iterator that verifies checksums as `Options::verify_checksums` says.
-    pub fn iter(self: &Arc<Self>) -> TableIterator {
+    pub fn iter(self: &Arc<Self>) -> TableCursor {
         self.iter_checking(self.opt.verify_checksums, false)
     }
 
     /// Like `iter`, but always verifies checksums.
-    pub fn verifying_iter(self: &Arc<Self>) -> TableIterator {
+    pub fn verifying_iter(self: &Arc<Self>) -> TableCursor {
         self.iter_checking(true, false)
     }
 
     /// Like `iter`, but steps over data blocks that cannot be read (see
     /// [`TableReadOptions::skip_unreadable_blocks`]).
-    pub fn salvage_iter(self: &Arc<Self>) -> TableIterator {
+    pub fn salvage_iter(self: &Arc<Self>) -> TableCursor {
         self.iter_checking(self.opt.verify_checksums, true)
     }
 
@@ -284,7 +225,7 @@ impl Table {
                 .ok_or_else(|| {
                     Error::new(
                         error::ErrorKind::Corruption,
-                        &format!("Couldn't decode corrupt blockhandle {encoded:?}"),
+                        format!("Couldn't decode corrupt blockhandle {encoded:?}"),
                     )
                 })
         })?;
@@ -334,47 +275,25 @@ impl Table {
 }
 
 /// A two-level iterator over a table: the index block locates the data blocks.
-pub struct TableIterator {
+pub struct TableCursor {
     table: Arc<Table>,
     read_opts: TableReadOptions,
-    index_block: BlockIter,
-    current_block: Option<BlockIter>,
+    index_block: BlockCursor,
+    current_block: Option<BlockCursor>,
     current_handle: Option<BlockHandle>,
     seek_key: Vec<u8>,
     err: Option<Error>,
     awaiting: Option<Awaiting>,
 }
 
-#[derive(Clone, Copy)]
-enum Landing {
-    Seek,
-    First,
-    Last,
-}
-
-#[derive(Clone, Copy)]
-enum Heading {
-    Forward,
-    Backward,
-}
-
-impl Heading {
-    fn landing(self) -> Landing {
-        match self {
-            Heading::Forward => Landing::First,
-            Heading::Backward => Landing::Last,
-        }
-    }
-}
-
 struct Awaiting {
     handle: BlockHandle,
     landing: Landing,
-    heading: Heading,
+    direction: Direction,
 }
 
-impl TableIterator {
-    fn load(&mut self, landing: Landing, heading: Heading) -> Polled {
+impl TableCursor {
+    fn load(&mut self, landing: Landing, direction: Direction) -> Polled {
         let Some((handle, _)) = self.index_block.value().and_then(BlockHandle::decode) else {
             let corrupt = Error::new(
                 error::ErrorKind::Corruption,
@@ -388,7 +307,7 @@ impl TableIterator {
                 self.awaiting = Some(Awaiting {
                     handle,
                     landing,
-                    heading,
+                    direction,
                 });
                 Err(Need::Block {
                     file: self.table.file_num,
@@ -435,26 +354,26 @@ impl TableIterator {
         }
     }
 
-    fn step_index(&mut self, heading: Heading) -> bool {
-        match heading {
-            Heading::Forward => self.index_block.step_forward(),
-            Heading::Backward => self.index_block.step_back(),
+    fn step_index(&mut self, direction: Direction) -> bool {
+        match direction {
+            Direction::Forward => self.index_block.step_forward(),
+            Direction::Backward => self.index_block.step_back(),
         }
     }
 
-    fn skip_empty(&mut self, heading: Heading) -> Polled {
+    fn skip_empty(&mut self, direction: Direction) -> Polled {
         while !self.is_valid() {
             self.release_block();
-            if self.stopped() || !self.step_index(heading) {
+            if self.stopped() || !self.step_index(direction) {
                 return Ok(());
             }
-            self.load(heading.landing(), heading)?;
+            self.load(direction.landing(), direction)?;
         }
         Ok(())
     }
 }
 
-impl EntryCursor for TableIterator {
+impl EntryCursor for TableCursor {
     fn is_valid(&self) -> bool {
         self.current_block
             .as_ref()
@@ -482,7 +401,7 @@ impl EntryCursor for TableIterator {
     }
 }
 
-impl PollCursor for TableIterator {
+impl PollCursor for TableCursor {
     fn poll_step_forward(&mut self) -> Polled {
         self.awaiting = None;
         if self
@@ -492,7 +411,7 @@ impl PollCursor for TableIterator {
         {
             return Ok(());
         }
-        self.skip_empty(Heading::Forward)
+        self.skip_empty(Direction::Forward)
     }
 
     fn poll_seek_ge(&mut self, to: &[u8]) -> Polled {
@@ -507,8 +426,8 @@ impl PollCursor for TableIterator {
         }
         self.seek_key.clear();
         self.seek_key.extend_from_slice(to);
-        self.load(Landing::Seek, Heading::Forward)?;
-        self.skip_empty(Heading::Forward)
+        self.load(Landing::Seek, Direction::Forward)?;
+        self.skip_empty(Direction::Forward)
     }
 
     fn poll_step_back(&mut self) -> Polled {
@@ -519,7 +438,7 @@ impl PollCursor for TableIterator {
         if block.step_back() {
             return Ok(());
         }
-        self.skip_empty(Heading::Backward)
+        self.skip_empty(Direction::Backward)
     }
 
     fn poll_seek_last(&mut self) -> Polled {
@@ -532,15 +451,15 @@ impl PollCursor for TableIterator {
         if !self.index_block.is_valid() {
             return Ok(());
         }
-        self.load(Landing::Last, Heading::Backward)?;
-        self.skip_empty(Heading::Backward)
+        self.load(Landing::Last, Direction::Backward)?;
+        self.skip_empty(Direction::Backward)
     }
 
     fn supply(&mut self, supplied: Result<Supplied>) -> Polled {
         let Some(Awaiting {
             handle,
             landing,
-            heading,
+            direction,
         }) = self.awaiting.take()
         else {
             return Ok(());
@@ -550,7 +469,7 @@ impl PollCursor for TableIterator {
             Supplied::Table(_) => Err(mismatch()),
         });
         self.apply(Some(handle), block, landing);
-        self.skip_empty(heading)
+        self.skip_empty(direction)
     }
 
     fn resolve(&self, need: &Need) -> Result<Supplied> {

@@ -17,7 +17,7 @@ pub struct Mem {
 }
 
 fn missing(file: FileId) -> Error {
-    Error::new(ErrorKind::NotFound, &format!("{file:?} does not exist"))
+    Error::new(ErrorKind::NotFound, format!("{file:?} does not exist"))
 }
 
 impl Mem {
@@ -57,7 +57,7 @@ impl Mem {
         assert!(!self.strict, "{what} of unopened {file:?}");
         Err(Error::new(
             ErrorKind::Internal,
-            &format!("{file:?} has no handle"),
+            format!("{file:?} has no handle"),
         ))
     }
 

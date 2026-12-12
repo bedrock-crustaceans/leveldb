@@ -79,7 +79,7 @@
 pub use self::core::{Input, IterId, IterStep, MAX_STEP_ENTRIES, OpId, Output, Request, Response};
 pub use self::io::{FileId, IoClass, IoDone, IoId, IoRequest, IoResult, parse_file_name};
 pub use self::job_queue::{JobLane, JobQueue};
-pub use self::machine::Engine;
+pub use self::machine::{Engine, Status};
 pub use self::ops::{Ops, Routed};
 pub use self::reply::FromResponse;
 pub use self::snapshot::Snapshot;
@@ -88,6 +88,7 @@ pub use self::urgency::Urgency;
 pub use self::work::{Job, JobKind, JobOutput, JobReport, JobStep, ReadAhead, TableOutput, WorkId};
 pub use bytes::Bytes;
 
+mod backlog;
 mod close;
 mod compact;
 pub(crate) mod core;

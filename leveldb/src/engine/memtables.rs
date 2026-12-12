@@ -88,7 +88,7 @@ impl Memtables {
         table.ok_or_else(|| {
             Error::new(
                 ErrorKind::Corruption,
-                &format!("memtable {id} is no longer available"),
+                format!("memtable {id} is no longer available"),
             )
         })
     }

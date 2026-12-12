@@ -8,7 +8,7 @@ use crate::versions::test_util::manifest_file as file;
 #[test]
 fn versions_stage_install_and_recover_round_trip() {
     let opt = options::for_test();
-    let mut versions = Versions::new(&opt);
+    let mut versions = Versions::new(opt.level_options());
     let manifest = versions.reserve_manifest_number().unwrap();
     assert_eq!(manifest, FileNum::of(2));
 
@@ -33,7 +33,7 @@ fn versions_stage_install_and_recover_round_trip() {
     assert_eq!(versions.current().files[Level::ZERO].len(), 0);
     assert_eq!(versions.current().files[Level::of(1)].len(), 1);
 
-    let mut recovery = Recovery::new(&opt);
+    let mut recovery = Recovery::new(opt.level_options());
     for record in &records {
         recovery.feed(record).unwrap();
     }
@@ -54,7 +54,7 @@ fn versions_stage_install_and_recover_round_trip() {
 #[test]
 fn recovery_does_not_reuse_the_log_number_when_next_file_is_stale() {
     let opt = options::for_test();
-    let mut recovery = Recovery::new(&opt);
+    let mut recovery = Recovery::new(opt.level_options());
     let mut edit = VersionEdit::new();
     edit.set_comparator_name(opt.cmp.name());
     edit.set_log_num(Some(FileNum::of(10)));
@@ -68,7 +68,7 @@ fn recovery_does_not_reuse_the_log_number_when_next_file_is_stale() {
 #[test]
 fn recovery_rejects_a_file_with_smallest_above_largest() {
     let opt = options::for_test();
-    let mut recovery = Recovery::new(&opt);
+    let mut recovery = Recovery::new(opt.level_options());
     let mut edit = VersionEdit::new();
     edit.set_comparator_name(opt.cmp.name());
     edit.set_log_num(None);
@@ -85,7 +85,7 @@ fn recovery_rejects_a_file_with_smallest_above_largest() {
 #[test]
 fn recovery_drops_only_the_deleted_files() {
     let opt = options::for_test();
-    let mut recovery = Recovery::new(&opt);
+    let mut recovery = Recovery::new(opt.level_options());
     let mut edit = VersionEdit::new();
     edit.set_comparator_name(opt.cmp.name());
     edit.set_log_num(None);
@@ -106,7 +106,7 @@ fn recovery_drops_only_the_deleted_files() {
 #[test]
 fn recovery_requires_the_meta_entries() {
     let opt = options::for_test();
-    let mut recovery = Recovery::new(&opt);
+    let mut recovery = Recovery::new(opt.level_options());
     let mut edit = VersionEdit::new();
     edit.set_comparator_name(opt.cmp.name());
     recovery.feed(&edit.encode()).unwrap();
@@ -119,7 +119,7 @@ fn recovery_requires_the_meta_entries() {
 #[test]
 fn recovery_rejects_a_different_comparator() {
     let opt = options::for_test();
-    let mut recovery = Recovery::new(&opt);
+    let mut recovery = Recovery::new(opt.level_options());
     let mut edit = VersionEdit::new();
     edit.set_comparator_name("some.other.comparator");
     assert_eq!(
@@ -145,7 +145,7 @@ fn sample(versions: &Versions, user_key: &[u8]) -> Option<(FileMetaHandle, Level
 
 #[test]
 fn sample_read_charges_only_keys_spanning_several_files() {
-    let mut versions = Versions::new(&options::for_test());
+    let mut versions = Versions::new(options::for_test().level_options());
     install_files(
         &mut versions,
         &[
@@ -161,7 +161,7 @@ fn sample_read_charges_only_keys_spanning_several_files() {
 
 #[test]
 fn charge_seek_marks_a_candidate_exactly_at_the_budget() {
-    let mut versions = Versions::new(&options::for_test());
+    let mut versions = Versions::new(options::for_test().level_options());
     install_files(&mut versions, &[(Level::of(1), file(9, b"a", b"z"))]);
     let handle = versions.current().files[Level::of(1)][0].clone();
 
@@ -176,7 +176,7 @@ fn charge_seek_marks_a_candidate_exactly_at_the_budget() {
 
 #[test]
 fn install_drops_the_charges_and_candidate_of_a_moved_file() {
-    let mut versions = Versions::new(&options::for_test());
+    let mut versions = Versions::new(options::for_test().level_options());
     install_files(&mut versions, &[(Level::of(1), file(9, b"a", b"z"))]);
     let handle = versions.current().files[Level::of(1)][0].clone();
     for _ in 0..handle.allowed_seeks {

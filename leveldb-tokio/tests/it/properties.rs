@@ -303,7 +303,7 @@ async fn typed_and_raw_property_lookups_agree() {
         ),
     ];
     for (typed, raw_name) in pairs {
-        assert_eq!(typed.name(), raw_name);
+        assert_eq!(typed.to_string(), raw_name);
         assert_eq!(p.db.property(typed).await.unwrap(), p.raw(raw_name).await);
     }
     for present in [Property::Stats, Property::BlockCache] {

@@ -14,7 +14,7 @@ use crate::util::poll_cursor::{PollCursor, Polled, Supplied};
 use crate::util::types::SequenceNumber;
 use crate::versions::files::{FileMetaData, FileMetaHandle};
 use crate::versions::level::Level;
-use crate::versions::level_iter::{new_level_iter, new_version_level_iter};
+use crate::versions::level_cursor::LevelCursor;
 use crate::versions::version::Version;
 
 use std::cmp::Ordering;
@@ -157,7 +157,7 @@ impl EngineIter {
         for (level, files) in version.files.iter_levels() {
             if level == Level::ZERO {
                 for file in files.iter().filter(|file| overlaps(file)) {
-                    children.push(Box::new(new_level_iter(
+                    children.push(Box::new(LevelCursor::over_files(
                         vec![file.clone()],
                         opt.cmp.clone(),
                     )));
@@ -166,7 +166,7 @@ impl EngineIter {
             }
             let range = overlapping_range(&opt.cmp, files, &lower, &upper);
             if !range.is_empty() {
-                children.push(Box::new(new_version_level_iter(
+                children.push(Box::new(LevelCursor::over_version(
                     version.clone(),
                     level,
                     range,

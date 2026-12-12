@@ -1,4 +1,4 @@
-use crate::util::error::Result;
+use crate::util::error::{Result, mismatch};
 
 /// Identifies an [`IoRequest`] so its result can be matched to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -119,6 +119,22 @@ pub enum IoDone {
     /// The engine reuses it for later writes. Answering [`IoDone::Done`] instead is valid and only
     /// loses the reuse.
     Appended(Vec<u8>),
+}
+
+impl IoDone {
+    pub(crate) fn into_data(self) -> Result<bytes::Bytes> {
+        match self {
+            IoDone::Data(data) => Ok(data),
+            _ => Err(mismatch()),
+        }
+    }
+
+    pub(crate) fn into_listing(self) -> Result<Vec<FileId>> {
+        match self {
+            IoDone::Listing(listing) => Ok(listing),
+            _ => Err(mismatch()),
+        }
+    }
 }
 
 /// The outcome of an [`IoRequest`].

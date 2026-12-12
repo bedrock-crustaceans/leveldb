@@ -1,7 +1,5 @@
-use std::borrow::Borrow;
 use std::cmp::Ordering;
 
-use crate::options::Options;
 use crate::util::cmp::KeyOrder;
 use crate::util::coding::put_varint;
 use crate::util::error::{ErrorKind, Result, err};
@@ -20,13 +18,13 @@ pub struct BlockBuilder {
 }
 
 impl BlockBuilder {
-    /// An empty builder that cuts restart points as `opt` says.
-    pub fn new(opt: impl Borrow<Options>) -> BlockBuilder {
-        let opt = opt.borrow();
+    /// An empty builder of a block ordered by `cmp` that cuts a restart point every
+    /// `restart_interval` entries, with room for a block of about `block_size` bytes.
+    pub fn new(cmp: KeyOrder, restart_interval: usize, block_size: usize) -> BlockBuilder {
         BlockBuilder {
-            cmp: opt.cmp.clone(),
-            interval: opt.block_restart_interval,
-            body: Vec::with_capacity(opt.block_size.saturating_add(opt.block_size / 8)),
+            cmp,
+            interval: restart_interval,
+            body: Vec::with_capacity(block_size.saturating_add(block_size / 8)),
             restart_offsets: vec![0],
             prev_key: Vec::new(),
             since_restart: 0,
@@ -147,15 +145,15 @@ mod tests {
         ]
     }
 
-    fn interval(n: usize) -> Options {
+    fn interval(n: usize) -> BlockBuilder {
         let mut opt = options::for_test();
         opt.block_restart_interval = n;
-        opt
+        opt.table_options().data_block_builder()
     }
 
     #[test]
     fn restarts_are_cut_every_interval_and_sizes_add_up() {
-        let mut builder = BlockBuilder::new(interval(3));
+        let mut builder = interval(3);
         for (k, v) in sample() {
             builder.add(k, v);
             assert!(builder.since_restart <= 3);
@@ -177,8 +175,8 @@ mod tests {
 
     #[test]
     fn reset_then_reuse_matches_a_fresh_builder() {
-        let opt = options::for_test();
-        let mut reused = BlockBuilder::new(&opt);
+        let opt = options::for_test().table_options();
+        let mut reused = opt.data_block_builder();
         for (k, v) in sample() {
             reused.add(k, v);
         }
@@ -187,7 +185,7 @@ mod tests {
         assert_eq!((reused.entries(), reused.size_estimate()), (0, 8));
         assert_eq!(reused.last_key(), b"");
 
-        let mut fresh = BlockBuilder::new(&opt);
+        let mut fresh = opt.data_block_builder();
         for builder in [&mut reused, &mut fresh] {
             builder.add(b"x", b"1");
             builder.add(b"y", b"2");
@@ -207,7 +205,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[should_panic(expected = "keys must be added in strictly increasing order")]
     fn repeated_key_is_rejected_in_debug_builds() {
-        let mut builder = BlockBuilder::new(options::for_test());
+        let mut builder = options::for_test().table_options().data_block_builder();
         builder.add(b"prefix_key1", b"a");
         builder.add(b"prefix_key1", b"b");
     }

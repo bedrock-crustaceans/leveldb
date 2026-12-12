@@ -14,11 +14,11 @@ pub fn pair(key: &[u8], value: &[u8]) -> Pair {
 /// An in-memory iterator over entries sorted by key.
 pub struct TestCursor<'a> {
     entries: Vec<(&'a [u8], &'a [u8])>,
-    cursor: Cursor,
+    cursor: Pos,
 }
 
 #[derive(Clone, Copy)]
-enum Cursor {
+enum Pos {
     Fresh,
     At(usize),
     Done,
@@ -28,41 +28,41 @@ impl<'a> TestCursor<'a> {
     pub fn new(entries: Vec<(&'a [u8], &'a [u8])>) -> TestCursor<'a> {
         TestCursor {
             entries,
-            cursor: Cursor::Fresh,
+            cursor: Pos::Fresh,
         }
     }
 
     fn land(&mut self, index: Option<usize>) {
         self.cursor = match index {
-            Some(i) if i < self.entries.len() => Cursor::At(i),
-            _ => Cursor::Done,
+            Some(i) if i < self.entries.len() => Pos::At(i),
+            _ => Pos::Done,
         };
     }
 }
 
 impl EntryCursor for TestCursor<'_> {
     fn is_valid(&self) -> bool {
-        matches!(self.cursor, Cursor::At(_))
+        matches!(self.cursor, Pos::At(_))
     }
 
     fn entry(&self) -> Option<(&[u8], &[u8])> {
         match self.cursor {
-            Cursor::At(i) => self.entries.get(i).copied(),
+            Pos::At(i) => self.entries.get(i).copied(),
             _ => None,
         }
     }
 
     fn rewind(&mut self) {
-        self.cursor = Cursor::Fresh;
+        self.cursor = Pos::Fresh;
     }
 }
 
 impl PollCursor for TestCursor<'_> {
     fn poll_step_forward(&mut self) -> Polled {
         match self.cursor {
-            Cursor::Fresh => self.land(Some(0)),
-            Cursor::At(i) => self.land(i.checked_add(1)),
-            Cursor::Done => {}
+            Pos::Fresh => self.land(Some(0)),
+            Pos::At(i) => self.land(i.checked_add(1)),
+            Pos::Done => {}
         }
         Ok(())
     }
@@ -77,7 +77,7 @@ impl PollCursor for TestCursor<'_> {
     }
 
     fn poll_step_back(&mut self) -> Polled {
-        if let Cursor::At(i) = self.cursor {
+        if let Pos::At(i) = self.cursor {
             self.land(i.checked_sub(1));
         }
         Ok(())

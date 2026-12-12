@@ -1,7 +1,9 @@
 use crate::Result;
 use crate::table::filter::{self, BloomPolicy, FilterPolicy};
+use crate::table::table_options::TableOptions;
 use crate::util::cmp::{Comparator, KeyOrder};
 use crate::util::compressor::{self, Compressor};
+use crate::versions::level_options::LevelOptions;
 use crate::{Error, ErrorKind};
 
 use std::default::Default;
@@ -77,6 +79,35 @@ pub struct Options {
     pub(crate) l0_stop_writes_trigger: usize,
     pub(crate) level_base_bytes: usize,
     pub(crate) level_size_multiplier: usize,
+}
+
+impl Options {
+    pub(crate) fn table_options(&self) -> TableOptions {
+        TableOptions {
+            cmp: self.cmp.clone(),
+            filter_policy: self.filter_policy.clone(),
+            compressors: self.compressor_list.clone(),
+            write_compressor: self.write_compressor.clone(),
+            block_size: self.block_size,
+            restart_interval: self.block_restart_interval,
+            inline_decode_limit: self.inline_decode_limit,
+            verify_checksums: self.verify_checksums,
+        }
+    }
+
+    pub(crate) fn internal_table_options(&self) -> Arc<TableOptions> {
+        Arc::new(self.table_options().internal())
+    }
+
+    pub(crate) fn level_options(&self) -> LevelOptions {
+        LevelOptions {
+            cmp: self.cmp.clone(),
+            max_file_size: self.max_file_size,
+            l0_compaction_trigger: self.l0_compaction_trigger,
+            level_base_bytes: self.level_base_bytes,
+            level_size_multiplier: self.level_size_multiplier,
+        }
+    }
 }
 
 impl Default for Options {
@@ -682,7 +713,7 @@ impl CompressorList {
             .ok_or_else(|| {
                 Error::new(
                     ErrorKind::NotSupported,
-                    &format!("invalid compression id `{id}`"),
+                    format!("invalid compression id `{id}`"),
                 )
             })
     }
