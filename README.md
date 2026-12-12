@@ -149,14 +149,17 @@ Logging goes through `tracing` under the `leveldb` target.
 
 | Example | |
 | --- | --- |
-| [`leveldb-tool`](examples/leveldb-tool) | Command line `get`, `put`, `delete`, `iter` and `compact`. |
-| [`tokio-basic`](examples/tokio-basic) | Puts, a batch, a snapshot and scans on tokio. |
+| [`basic`](examples/basic) | Open, put, get, delete and close. |
+| [`batch`](examples/batch) | Atomic `WriteBatch` writes, synced and unsynced writes. |
+| [`scan`](examples/scan) | Range, prefix and reverse scans, and paging with a cursor. |
+| [`snapshot`](examples/snapshot) | Consistent reads while other tasks write. |
+| [`ldb`](examples/ldb) | Command line `get`, `put`, `delete`, `scan`, `dump`, `compact`, `repair` and `properties`. |
+| [`kv-server`](examples/kv-server) | A small HTTP key/value server on tokio. |
+| [`bulk-load`](examples/bulk-load) | Loads many keys, reports throughput and the level layout after compaction. |
+| [`stress`](examples/stress) | Concurrent writers and readers that verify what they read. |
+| [`sans-io-engine`](examples/sans-io-engine) | Drives the `Engine` by hand against in-memory files. |
 | [`bevy-scheduler`](examples/bevy-scheduler) | Driving `bevy-leveldb` from a cooperative scheduler with a time budget. |
 | [`mcpe`](examples/mcpe) | Custom compressors: zlib and raw deflate registered under ids 2 and 4. |
-| [`kvserver`](examples/kvserver) | A small HTTP key/value server. |
-| [`write-a-lot`](examples/write-a-lot) | Fills a database with random data. |
-| [`stresstest`](examples/stresstest) | Random reads and writes for soak testing. |
-| [`word-analyze`](examples/word-analyze) | Counts the words of text files into a database. |
 
 ### Development
 

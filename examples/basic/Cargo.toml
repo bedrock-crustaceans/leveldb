@@ -1,7 +1,6 @@
 [package]
-name = "leveldb-tool"
+name = "basic"
 version = "0.1.0"
-authors = ["bedrock-crustaceans"]
 edition = "2024"
 license.workspace = true
 publish = false

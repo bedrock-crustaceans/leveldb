@@ -21,7 +21,7 @@ db.close().await?;
 # }
 ```
 
-A full program is in [`examples/tokio-basic`](../examples/tokio-basic).
+A full program is in [`examples/basic`](../examples/basic).
 
 - `Db` is a cheap, cloneable handle.
 - Methods return a `Pending<T>` future. The request is sent when the method is called, not when the future is polled, so calls reach the database in the order they were made.

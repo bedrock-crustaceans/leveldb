@@ -1,0 +1,10 @@
+[package]
+name = "sans-io-engine"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+
+[dependencies]
+leveldb = { path = "../../leveldb" }
+leveldb-files = { path = "../../leveldb-files" }
