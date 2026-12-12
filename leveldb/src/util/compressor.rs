@@ -221,6 +221,9 @@ impl Compressor for ZstdCompressor {
     ) -> crate::Result<Vec<u8>> {
         let fail =
             |e: std::io::Error| crate::Error::new(crate::ErrorKind::Corruption, &e.to_string());
+        if zstd::bulk::Decompressor::upper_bound(block).is_none() {
+            return zstd_stream_decode(block, limit).map_err(fail);
+        }
         scratch.with(
             zstd::bulk::Decompressor::new,
             |decompressor| match decompressor {
@@ -229,6 +232,22 @@ impl Compressor for ZstdCompressor {
             },
         )
     }
+}
+
+#[cfg(feature = "zstd")]
+fn zstd_stream_decode(block: &[u8], limit: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+    let mut out = Vec::with_capacity(block.len().saturating_mul(4).min(limit));
+    zstd::stream::read::Decoder::with_buffer(block)?
+        .take(cap)
+        .read_to_end(&mut out)?;
+    if out.len() > limit {
+        return Err(std::io::Error::other(
+            "zstd block is larger than the block size limit",
+        ));
+    }
+    Ok(out)
 }
 
 /// The default level of [`ZlibCompressor`] and [`RawDeflateCompressor`].
@@ -466,9 +485,6 @@ fn inflate_into(
             if out.len() > limit {
                 return Err(too_large(codec));
             }
-            if out.capacity().saturating_sub(out.len()) > out.len() / 8 {
-                out.shrink_to_fit();
-            }
             return Ok(out);
         }
         if out.len() < out.capacity() {
@@ -536,23 +552,6 @@ mod tests {
                     .decode_with(&encoded, DEFAULT_MAX_BLOCK_SIZE, &mut decode_scratch)
                     .unwrap();
                 assert_eq!(again, data);
-            }
-        }
-    }
-
-    #[cfg(feature = "zlib")]
-    #[test]
-    fn test_inflated_blocks_do_not_keep_spare_capacity() {
-        for len in [0usize, 1, 100, 4096, 70_000, 300_000] {
-            let data: Vec<u8> = (0..len).map(|i| u8::try_from(i % 7).unwrap_or(0)).collect();
-            for compressor in [
-                &ZlibCompressor::default() as &dyn Compressor,
-                &RawDeflateCompressor::default(),
-            ] {
-                let encoded = compressor.encode(&data).unwrap();
-                let decoded = compressor.decode(&encoded, DEFAULT_MAX_BLOCK_SIZE).unwrap();
-                assert_eq!(decoded, data);
-                assert!(decoded.capacity() <= decoded.len() + decoded.len() / 8);
             }
         }
     }
@@ -687,6 +686,25 @@ mod tests {
         assert_ne!(encoded, data);
         let decoded = compressor.decode(&encoded, DEFAULT_MAX_BLOCK_SIZE).unwrap();
         assert_eq!(decoded, data);
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn test_zstd_without_content_size_is_not_sized_to_the_limit() {
+        let data = vec![7u8; 4096];
+        let mut compressor = zstd::bulk::Compressor::new(3).unwrap();
+        compressor.include_contentsize(false).unwrap();
+        let encoded = compressor.compress(&data).unwrap();
+        let decoded = ZstdCompressor
+            .decode(&encoded, DEFAULT_MAX_BLOCK_SIZE)
+            .unwrap();
+        assert_eq!(decoded, data);
+        assert!(decoded.capacity() <= 2 * 4096);
+        let too_big = ZstdCompressor.decode(&encoded, 4095);
+        assert_eq!(
+            too_big.err().map(|e| e.kind()),
+            Some(crate::ErrorKind::Corruption)
+        );
     }
 
     #[cfg(feature = "zstd")]

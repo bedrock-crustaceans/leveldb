@@ -49,3 +49,17 @@ fn test_zip_stored_entries_are_read_and_other_names_are_skipped() {
     assert_eq!(files.len(), 1);
     assert_eq!(files.values().next().unwrap(), b"kept");
 }
+
+#[test]
+fn test_zip_unlimited_limits_keep_the_contents() {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    writer.start_file("db/000007.ldb", stored).unwrap();
+    writer.write_all(b"kept").unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    let unlimited = ZipLimits::new(usize::MAX, usize::MAX);
+    let files = MemFiles::from_zip_with(&bytes, "db/", unlimited)
+        .unwrap()
+        .files();
+    assert_eq!(files.values().next().unwrap(), b"kept");
+}

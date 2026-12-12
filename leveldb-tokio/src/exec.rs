@@ -3,7 +3,7 @@ use leveldb::engine::{IoClass, IoId, IoRequest, IoResult};
 use leveldb_files::{Completed, Handles, IoPool, Prepared};
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::mpsc;
 
 type Finished<H> = (IoId, Completed<H>);
@@ -12,6 +12,7 @@ pub(crate) struct Executor<F: Files> {
     pool: Arc<IoPool>,
     files: Arc<F>,
     handles: Handles<F::Handle>,
+    retained: Arc<OnceLock<Handles<F::Handle>>>,
     completions: mpsc::UnboundedSender<Finished<F::Handle>>,
     finished: mpsc::UnboundedReceiver<Finished<F::Handle>>,
     in_flight: usize,
@@ -25,6 +26,7 @@ impl<F: Files> Executor<F> {
             pool,
             files: Arc::new(files),
             handles: Handles::new(),
+            retained: Arc::new(OnceLock::new()),
             completions,
             finished,
             in_flight: 0,
@@ -47,8 +49,10 @@ impl<F: Files> Executor<F> {
             Prepared::Run(work) => {
                 self.in_flight = self.in_flight.saturating_add(1);
                 let sink = self.completions.clone();
+                let retained = self.retained.clone();
                 self.pool.run(self.files.clone(), work, move |completed| {
                     let _ = sink.send((id, completed));
+                    drop(retained);
                 });
             }
         }
@@ -62,6 +66,12 @@ impl<F: Files> Executor<F> {
         self.in_flight = self.in_flight.saturating_sub(1);
         self.handles.absorb(completed.gained);
         Some((id, completed.result))
+    }
+}
+
+impl<F: Files> Drop for Executor<F> {
+    fn drop(&mut self) {
+        let _ = self.retained.set(std::mem::take(&mut self.handles));
     }
 }
 

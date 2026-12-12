@@ -253,7 +253,11 @@ impl MemFiles {
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(dir.as_ref())? {
             let entry = entry?;
-            if parse_file_name(entry.file_name()).is_ok() && entry.file_type()?.is_file() {
+            let wanted = !matches!(
+                parse_file_name(entry.file_name()),
+                Ok(FileId::Lock | FileId::InfoLog) | Err(_)
+            );
+            if wanted && entry.file_type()?.is_file() {
                 entries.push((entry.file_name(), std::fs::read(entry.path())?));
             }
         }
@@ -352,14 +356,15 @@ impl MemFiles {
             let budget = limits.max_entry.min(limits.max_total.saturating_sub(total));
             let local = archive.get_entry(record.wayfinder()).map_err(corrupt)?;
             let mut contents = Vec::new();
+            let cap = u64::try_from(budget).unwrap_or(u64::MAX).saturating_add(1);
             match record.compression_method() {
                 rawzip::CompressionMethod::STORE => local
                     .verifying_reader(local.data())
-                    .take(budget as u64 + 1)
+                    .take(cap)
                     .read_to_end(&mut contents)?,
                 rawzip::CompressionMethod::DEFLATE => local
                     .verifying_reader(flate2::bufread::DeflateDecoder::new(local.data()))
-                    .take(budget as u64 + 1)
+                    .take(cap)
                     .read_to_end(&mut contents)?,
                 other => {
                     return Err(Error::new(

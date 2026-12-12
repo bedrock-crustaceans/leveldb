@@ -132,6 +132,25 @@ fn test_block_corrupt_entry_is_sticky() {
 }
 
 #[test]
+fn test_block_prev_onto_restart_with_shared_prefix_is_corrupt() {
+    let mut data: Vec<u8> = vec![0, 2, 1, b'a', b'a', b'x'];
+    data.extend_from_slice(&[1, 1, 1, b'b', b'y']);
+    data.extend_from_slice(&[0, 2, 1, b'z', b'z', b'w']);
+    data.extend_from_slice(&0u32.to_le_bytes());
+    data.extend_from_slice(&6u32.to_le_bytes());
+    data.extend_from_slice(&2u32.to_le_bytes());
+    let block = Block::new(test_cmp(), BlockContents::new(data)).unwrap();
+    let mut it = block.iter();
+
+    for _ in 0..3 {
+        assert!(it.advance());
+    }
+    assert_eq!(it.current().unwrap().0, b"zz");
+    assert!(!it.prev());
+    assert_bad_entry(&it);
+}
+
+#[test]
 fn test_block_seek_corrupt_restart_entry() {
     let mut data: Vec<u8> = vec![0, 1, 1, b'a', b'v', 0, 100, 1, b'b', b'v'];
     data.extend_from_slice(&0u32.to_le_bytes());

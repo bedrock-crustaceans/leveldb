@@ -351,6 +351,7 @@ impl Cursor {
             return false;
         };
         self.offset = restart;
+        self.key.clear();
 
         loop {
             if !self.advance(block) {

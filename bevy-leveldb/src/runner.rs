@@ -1,10 +1,10 @@
 use leveldb::engine::{Job, JobKind, JobReport, WorkId};
 use leveldb_files::{Stepped, step_job};
 
+use crate::waker::SharedWaker;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use rustc_hash::FxHashMap;
 use std::fmt;
-use std::task::Waker;
 
 pub(crate) enum Report {
     Job(WorkId, JobReport),
@@ -27,7 +27,7 @@ pub struct JobRunner {
     put: Sender<Job>,
     take: Receiver<Job>,
     sink: Sender<Report>,
-    waker: Option<Waker>,
+    waker: SharedWaker,
 }
 
 impl JobRunner {
@@ -66,9 +66,7 @@ impl JobRunner {
     }
 
     fn notify(&self) {
-        if let Some(waker) = &self.waker {
-            waker.wake_by_ref();
-        }
+        self.waker.wake();
     }
 
     /// Steps the job until the runner no longer holds it.
@@ -99,17 +97,17 @@ pub(crate) struct Lent {
     slots: FxHashMap<WorkId, Receiver<Job>>,
     sink: Sender<Report>,
     reports: Receiver<Report>,
-    waker: Option<Waker>,
+    waker: SharedWaker,
 }
 
 impl Lent {
-    pub(crate) fn new() -> Lent {
+    pub(crate) fn new(waker: SharedWaker) -> Lent {
         let (sink, reports) = unbounded();
         Lent {
             slots: FxHashMap::default(),
             sink,
             reports,
-            waker: None,
+            waker,
         }
     }
 
@@ -126,10 +124,6 @@ impl Lent {
             sink: self.sink.clone(),
             waker: self.waker.clone(),
         }
-    }
-
-    pub(crate) fn set_waker(&mut self, waker: Waker) {
-        self.waker = Some(waker);
     }
 
     pub(crate) fn len(&self) -> usize {

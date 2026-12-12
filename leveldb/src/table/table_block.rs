@@ -124,7 +124,12 @@ fn decode_payload(
     };
     compressor
         .decode_with(payload, compressors.max_block_size(), scratch)
-        .map(Decoded::Inflated)
+        .map(|mut inflated| {
+            if inflated.capacity().saturating_sub(inflated.len()) > inflated.len() / 8 {
+                inflated.shrink_to_fit();
+            }
+            Decoded::Inflated(inflated)
+        })
 }
 
 /// The payload of the stored block `combined`, checked and decompressed.
@@ -284,6 +289,45 @@ mod tests {
         while let (Some(x), Some(y)) = (a.next(), b.next()) {
             assert_eq!(x, y);
         }
+    }
+
+    #[test]
+    fn test_inflated_blocks_do_not_keep_spare_capacity() {
+        struct Padded;
+        impl crate::Compressor for Padded {
+            fn id(&self) -> std::num::NonZeroU8 {
+                std::num::NonZeroU8::new(9).unwrap()
+            }
+            fn encode(&self, block: &[u8]) -> Result<Vec<u8>> {
+                Ok(block.to_vec())
+            }
+            fn decode(&self, block: &[u8], _limit: usize) -> Result<Vec<u8>> {
+                let mut out = Vec::with_capacity(1 << 20);
+                out.extend_from_slice(block);
+                Ok(out)
+            }
+        }
+        let opt = options::for_test().register_compressor(Padded);
+        let mut bytes = vec![1_u8; 4096];
+        bytes.push(9);
+        bytes.extend_from_slice(&[0; 4]);
+        let request = ReadRequest {
+            offset: 0,
+            len: bytes.len(),
+        };
+        let decoded = decode_payload(
+            &opt.compressor_list,
+            false,
+            request,
+            &bytes,
+            &mut Scratch::default(),
+        )
+        .unwrap();
+        let Decoded::Inflated(inflated) = decoded else {
+            panic!("expected an inflated block");
+        };
+        assert_eq!(inflated.len(), 4096);
+        assert!(inflated.capacity() <= 4096 + 4096 / 8);
     }
 
     #[test]

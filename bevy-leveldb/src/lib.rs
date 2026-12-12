@@ -149,6 +149,7 @@ mod plugin;
 mod runner;
 mod scan;
 mod ticket;
+mod waker;
 
 pub use db::{At, Drive, Lending, LevelDb};
 pub use exec::IoRunner;

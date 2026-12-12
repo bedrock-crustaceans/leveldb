@@ -2,6 +2,7 @@ use crate::exec::{Execute, Executor, IoRunner};
 use crate::files::{Files, MemFiles, StdFiles};
 use crate::runner::{JobRunner, Lent};
 use crate::ticket::{DbIterId, Kind, Release, Releases, Snapshot, Ticket, TicketValue};
+use crate::waker::SharedWaker;
 use bevy_ecs::resource::Resource;
 use leveldb::cursor::Bounds;
 use leveldb::engine::{
@@ -105,7 +106,7 @@ pub struct LevelDb {
     jobs: JobQueue,
     lent: Lent,
     lending: Lending,
-    waker: Option<Waker>,
+    waker: SharedWaker,
     ops: Ops<()>,
     results: FxHashMap<OpId, Result<Response>>,
     releases: Releases,
@@ -171,16 +172,17 @@ impl LevelDb {
     pub fn open_with(files: impl Files, options: Options) -> Result<LevelDb> {
         let tag = NEXT_INSTANCE.fetch_add(1, AtomicOrdering::Relaxed);
         let engine = Engine::open(options.default_instance_tag(tag), Time::ZERO)?;
+        let waker = SharedWaker::default();
         let mut db = LevelDb {
             engine,
             epoch: Instant::now(),
-            exec: Box::new(Executor::new(files)),
+            exec: Box::new(Executor::new(files, waker.clone())),
             io: VecDeque::new(),
             continuing: false,
             jobs: JobQueue::new(),
-            lent: Lent::new(),
+            lent: Lent::new(waker.clone()),
             lending: Lending::Off,
-            waker: None,
+            waker,
             ops: Ops::new(),
             results: FxHashMap::default(),
             releases: Releases::default(),
@@ -433,17 +435,15 @@ impl LevelDb {
         self.lending
     }
 
-    /// Gives the database a waker. Every [`JobRunner`] and [`IoRunner`] lent after this call wakes it
-    /// once it has passed a result to the database or given its work back. A host that sleeps between
-    /// drives can then sleep until the waker fires.
+    /// Gives the database a waker, replacing any earlier one. Every [`JobRunner`] and [`IoRunner`],
+    /// including those lent before this call, wakes it once it has passed a result to the database or
+    /// given its work back. A host that sleeps between drives can then sleep until the waker fires.
     ///
     /// While a waker is set, [`drive`](LevelDb::drive) answers [`Drive::At`] only for the engine's
     /// own deadlines, and [`Drive::Idle`] when nothing else is pending. Lend after every drive and
     /// before sleeping.
     pub fn set_waker(&mut self, waker: Waker) {
-        self.exec.set_waker(waker.clone());
-        self.lent.set_waker(waker.clone());
-        self.waker = Some(waker);
+        self.waker.set(waker);
     }
 
     /// Lends the next flush or compaction, flushes first, as a [`JobRunner`], or `None` if none is
@@ -526,7 +526,7 @@ impl LevelDb {
             return Drive::Busy;
         }
         let deadline = self.engine.deadline().and_then(|at| self.instant_of(at));
-        if self.has_outstanding() && self.waker.is_none() {
+        if self.has_outstanding() && !self.waker.is_set() {
             let poll = Instant::now() + OUTSTANDING_HINT;
             return Drive::At(deadline.map_or(poll, |at| at.min(poll)));
         }
