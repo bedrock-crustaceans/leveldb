@@ -4,11 +4,11 @@
 //! [`Files`] implementation, with a [`Handles`] table keeping the open files and producing each
 //! [`IoResult`]. [`StdFiles`] works on a directory and [`MemFiles`] keeps everything in memory.
 //!
-//! [`run_maintenance`] drives a repair or destroy machine, and [`IoPool`] runs [`Work`] on its own threads, to keep file
-//! operations off an event loop.
+//! [`repair_files`], [`destroy_files`] and their `_dir` variants run a repair or destroy to the end on
+//! the calling thread. [`run_maintenance`] drives any such machine.
 //!
-//! Features: `mmap` adds the unsafe [`StdFiles::new_mapped`], and `zip` adds
-//! [`MemFiles::from_zip`].
+//! Features: `mmap` adds the unsafe [`StdFiles::new_mapped`], `zip` adds [`MemFiles::from_zip`]
+//! and `log-file` adds [`log_file`], a `tracing-subscriber` layer that writes a database's `LOG`.
 
 #![deny(unsafe_code)]
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
@@ -36,18 +36,23 @@
     )
 )]
 
+mod clock;
 mod files;
 mod handles;
 mod lock;
+#[cfg(feature = "log-file")]
+mod log_file;
 mod maintenance;
 mod mem;
-mod pool;
 
-pub use files::{Files, StdFiles, StdHandle};
+pub use clock::Clock;
+pub use files::{Files, StdFiles, StdHandle, db_label};
 pub use handles::{Dispatched, Gained, Handles, Prepared, Work};
 pub use leveldb::engine::{Bytes, FileId, IoDone, IoRequest, IoResult};
-pub use maintenance::{remove_db_dir, run_maintenance};
+pub use lock::StdLock;
+#[cfg(feature = "log-file")]
+pub use log_file::{LogFile, log_file};
+pub use maintenance::{destroy_dir, destroy_files, repair_dir, repair_files, run_maintenance};
 #[cfg(feature = "zip")]
 pub use mem::ZipLimits;
-pub use mem::{MemFiles, MemHandle};
-pub use pool::{Completed, IoPool};
+pub use mem::{MemFiles, MemHandle, MemLock};

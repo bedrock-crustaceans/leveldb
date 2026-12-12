@@ -90,7 +90,7 @@ fn main() {
         let i = (next() % (KEYS / 16) as u64) as usize * 16;
         let ticket = db.cursor();
         let iter = finish(&mut db, ticket);
-        let ticket = iter.seek(&mut db, &key(i));
+        let ticket = iter.seek(&mut db, key(i));
         let mut entry = finish(&mut db, ticket);
         for _ in 0..16 {
             if entry.is_none() {

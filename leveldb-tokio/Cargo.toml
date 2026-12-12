@@ -18,9 +18,8 @@ name = "leveldb_tokio"
 [dependencies]
 leveldb.workspace = true
 leveldb-files.workspace = true
+crossbeam-channel.workspace = true
 rustc-hash.workspace = true
-tracing = { workspace = true, optional = true }
-tracing-subscriber = { workspace = true, optional = true }
 futures-core.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 
@@ -29,7 +28,7 @@ zstd = ["leveldb/zstd"]
 zlib = ["leveldb/zlib"]
 mmap = ["leveldb-files/mmap"]
 zip = ["leveldb-files/zip"]
-log-file = ["dep:tracing", "dep:tracing-subscriber"]
+log-file = ["leveldb-files/log-file"]
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true

@@ -33,6 +33,7 @@ zstd = ["leveldb/zstd"]
 zlib = ["leveldb/zlib"]
 mmap = ["leveldb-files/mmap"]
 zip = ["leveldb-files/zip"]
+log-file = ["leveldb-files/log-file"]
 
 [dev-dependencies]
 tempfile.workspace = true

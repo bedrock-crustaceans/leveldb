@@ -9,8 +9,7 @@
 //! is answered, for tools and tests:
 //!
 //! ```
-//! use bevy_leveldb::LevelDb;
-//! use leveldb::Options;
+//! use bevy_leveldb::{LevelDb, Options};
 //!
 //! let mut db = LevelDb::open_in_memory(Options::default()).unwrap();
 //!
@@ -25,12 +24,11 @@
 //! # Iterating
 //!
 //! `iter()`, `range(lo..hi)` and `prefix(p)`, each optionally followed by `.rev()`, return a
-//! [`PagedScan`]. Poll it with the resource whenever the database may have made progress. It yields
+//! [`Entries`]. Poll it with the resource whenever the database may have made progress. It yields
 //! ready entries and `Poll::Pending` while a page is on its way.
 //!
 //! ```
-//! use bevy_leveldb::LevelDb;
-//! use leveldb::Options;
+//! use bevy_leveldb::{LevelDb, Options};
 //! use std::task::Poll;
 //! use std::time::{Duration, Instant};
 //!
@@ -62,8 +60,7 @@
 //!
 //! ```
 //! use bevy_app::App;
-//! use bevy_leveldb::{LevelDb, LevelDbPlugin};
-//! use leveldb::Options;
+//! use bevy_leveldb::{LevelDb, LevelDbPlugin, Options};
 //!
 //! let mut app = App::new();
 //! app.add_plugins(LevelDbPlugin::default());
@@ -98,8 +95,7 @@
 //! A [`LevelDb`] is `Send`, so you can move it into a thread or task of your own and drive it there:
 //!
 //! ```
-//! use bevy_leveldb::LevelDb;
-//! use leveldb::Options;
+//! use bevy_leveldb::{LevelDb, Options};
 //!
 //! let mut db = LevelDb::open_in_memory(Options::default()).unwrap();
 //! let worker = std::thread::spawn(move || {
@@ -141,29 +137,39 @@
 #[doc = include_str!("../README.md")]
 struct CrateReadmeDoctests;
 
+mod cursor;
 mod db;
 mod exec;
 pub mod files;
-mod maintenance;
 mod plugin;
 mod runner;
 mod scan;
+mod snapshot;
 mod ticket;
 mod waker;
 
-pub use db::{At, Drive, Lending, LevelDb};
+pub use cursor::Cursor;
+pub use db::{Drive, Lending, LevelDb};
 pub use exec::IoRunner;
 pub use files::{Files, MemFiles, StdFiles, StdHandle};
+pub use leveldb;
 pub use leveldb::compressor;
 pub use leveldb::cursor::{Bounds, Entry, IterReply, Page};
 pub use leveldb::engine::{IterStep, JobKind, Urgency};
-pub use maintenance::{destroy, destroy_with, repair, repair_with};
+#[cfg(feature = "log-file")]
+pub use leveldb_files::{LogFile, log_file};
+pub use leveldb_files::{
+    destroy_dir as destroy, destroy_files as destroy_with, repair_dir as repair,
+    repair_files as repair_with,
+};
 pub use plugin::{DEFAULT_BUDGET, LevelDbBudget, LevelDbPlugin, LevelDbSet, Offload};
 pub use runner::JobRunner;
-pub use scan::PagedScan;
-pub use ticket::{DbIterId, Snapshot, Ticket, TicketValue};
+pub use scan::Entries;
+pub use snapshot::{Snapshot, SnapshotView};
+pub use ticket::{Ticket, TicketValue};
 
 pub use leveldb::{
-    Compressor, Durability, Error, ErrorKind, Options, Property, ReadOptions, Result, WriteBatch,
-    WriteOptions,
+    BatchOp, BloomPolicy, BytewiseComparator, Comparator, Compressor, Durability, Error, ErrorKind,
+    FileNum, FilterPolicy, Options, Property, ReadOptions, Result, SequenceNumber,
+    SharedComparator, WriteBatch, WriteOptions,
 };

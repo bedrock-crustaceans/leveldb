@@ -1,20 +1,21 @@
 use crate::files::Files;
+use crate::pool::{Completed, IoPool};
 use leveldb::engine::{IoClass, IoId, IoRequest, IoResult};
-use leveldb_files::{Completed, Dispatched, Handles, IoPool};
+use leveldb_files::{Dispatched, Handles};
 
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::mpsc;
 
-type Finished<H> = (IoId, Completed<H>);
+type Finished<F> = (IoId, Completed<<F as Files>::Handle, <F as Files>::Lock>);
 
 pub(crate) struct Executor<F: Files> {
     pool: Arc<IoPool>,
     files: Arc<F>,
-    handles: Handles<F::Handle>,
-    retained: Arc<OnceLock<Handles<F::Handle>>>,
-    completions: mpsc::UnboundedSender<Finished<F::Handle>>,
-    finished: mpsc::UnboundedReceiver<Finished<F::Handle>>,
+    handles: Handles<F::Handle, F::Lock>,
+    retained: Arc<OnceLock<Handles<F::Handle, F::Lock>>>,
+    completions: mpsc::UnboundedSender<Finished<F>>,
+    finished: mpsc::UnboundedReceiver<Finished<F>>,
     in_flight: usize,
     ready: VecDeque<(IoId, IoResult)>,
 }

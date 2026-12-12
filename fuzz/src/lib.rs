@@ -1,4 +1,4 @@
-use leveldb::cursor::{Bounds, IterReply, Scan, ScanInput, Scanned};
+use leveldb::cursor::{Bounds, Scan, ScanInput, Scanned};
 use leveldb::engine::{FromResponse, IterId, IterStep, Request, Snapshot};
 use leveldb::maintenance::{Maintenance, MaintenanceInput, MaintenanceOutput, Repair};
 use leveldb::{
@@ -12,29 +12,14 @@ pub fn scan_all(host: &mut Host, reverse: bool) -> usize {
     if reverse {
         scan = scan.rev();
     }
-    let mut id = None;
     let mut count = 0usize;
     let mut input = ScanInput::Next;
     loop {
         match scan.poll(std::mem::replace(&mut input, ScanInput::Next)) {
-            Scanned::Open(request) => match host
-                .try_call(request)
-                .map(|r| r.and_then(IterId::from_response))
-            {
-                Some(Ok(opened)) => {
-                    id = Some(opened);
-                    input = ScanInput::Opened;
-                }
-                Some(Err(e)) => input = ScanInput::Reply(Err(e)),
+            Scanned::Send(request) => match host.try_call(request) {
+                Some(answer) => input = ScanInput::Answer(answer),
                 None => return count,
             },
-            Scanned::Send(step) => {
-                let reply = match host.try_call(Request::step(id.unwrap(), step)) {
-                    Some(r) => r.and_then(IterReply::from_response),
-                    None => return count,
-                };
-                input = ScanInput::Reply(reply);
-            }
             Scanned::Item(_) => {
                 count += 1;
                 assert!(count < 50_000_000, "scan does not end");
@@ -42,8 +27,8 @@ pub fn scan_all(host: &mut Host, reverse: bool) -> usize {
             Scanned::Failed(_) | Scanned::End => break,
         }
     }
-    if let Some(id) = id {
-        let _ = host.try_call(Request::CloseIterator(id));
+    if let Some(close) = scan.close_request() {
+        let _ = host.try_call(close);
     }
     count
 }

@@ -1,5 +1,7 @@
+#[cfg(feature = "mmap")]
+use leveldb::ErrorKind;
 use leveldb::engine::parse_file_name;
-use leveldb::{Error, ErrorKind, Result};
+use leveldb::{Error, Result};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -12,7 +14,7 @@ use std::os::windows::fs::FileExt;
 
 use leveldb::engine::{Bytes, FileId};
 
-use crate::lock::{LockFile, lock_dir};
+use crate::lock::{StdLock, lock_dir};
 
 /// Carries out the file operations of a database.
 ///
@@ -21,16 +23,19 @@ use crate::lock::{LockFile, lock_dir};
 /// table. The host passes a file's handle to each read, append or sync, and drops it when the
 /// engine closes the file or releases the lock.
 pub trait Files: Send + Sync + 'static {
-    /// An open file, or the lock on the database. Dropping the lock handle releases the lock.
+    /// An open file.
     type Handle: Send + Sync + 'static;
 
+    /// The exclusive lock on the database. Dropping it releases the lock.
+    type Lock: Send + Sync + 'static;
+
     /// Takes the exclusive lock on the database, creating its directory if needed. The lock is
-    /// held until the returned handle is dropped.
+    /// held until the returned value is dropped.
     ///
     /// # Errors
     ///
     /// Fails with [`ErrorKind::Locked`] if another process or handle holds it.
-    fn lock(&self) -> Result<Self::Handle>;
+    fn lock(&self) -> Result<Self::Lock>;
 
     /// Lists the database files present.
     ///
@@ -120,6 +125,14 @@ pub trait Files: Send + Sync + 'static {
     fn sync_dir(&self) -> Result<()>;
 }
 
+/// The tracing label of the database in the directory `path`: the `db` field of its `leveldb`
+/// span unless [`Options::label`](leveldb::Options::label) is set. The hosts' `open` uses it, and
+/// `log_file` selects events by it.
+#[must_use]
+pub fn db_label(path: impl AsRef<Path>) -> String {
+    path.as_ref().display().to_string()
+}
+
 /// Files in a directory of the file system. The directory is created when the lock is taken.
 ///
 /// [`StdFiles::new`] reads table files with a system call per block. With the `mmap` feature,
@@ -160,14 +173,13 @@ impl StdFiles {
     }
 }
 
-/// An open file of [`StdFiles`], or its lock.
+/// An open file of [`StdFiles`].
 #[derive(Debug)]
 pub struct StdHandle(Opened);
 
 #[derive(Debug)]
 enum Opened {
     File(File),
-    Lock(#[allow(dead_code)] LockFile),
     #[cfg(feature = "mmap")]
     Mapped(Bytes),
 }
@@ -177,10 +189,6 @@ impl StdHandle {
     fn file(&self) -> Result<&File> {
         match &self.0 {
             Opened::File(file) => Ok(file),
-            Opened::Lock(_) => Err(Error::new(
-                ErrorKind::InvalidArgument,
-                "the lock is not a file",
-            )),
             #[cfg(feature = "mmap")]
             Opened::Mapped(_) => Err(Error::new(
                 ErrorKind::InvalidArgument,
@@ -268,9 +276,10 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
 
 impl Files for StdFiles {
     type Handle = StdHandle;
+    type Lock = StdLock;
 
-    fn lock(&self) -> Result<StdHandle> {
-        Ok(StdHandle(Opened::Lock(lock_dir(&self.dir)?)))
+    fn lock(&self) -> Result<StdLock> {
+        lock_dir(&self.dir)
     }
 
     fn list(&self) -> Result<Vec<FileId>> {

@@ -3,13 +3,13 @@
 //! [`Db`] is a cloneable handle with async methods. One tokio task owns a sans-io
 //! [`Engine`](leveldb::engine::Engine) and the handles talk to it over a channel.
 //!
-//! File operations run through a [`Files`](files::Files) implementation. Log and MANIFEST appends
+//! File operations run through a [`Files`] implementation. Log and MANIFEST appends
 //! run inline in the task and everything else on io threads. Flush and compaction jobs run on
 //! tokio's blocking pool, so requests are still answered during a compaction.
 //!
 //! Requests are sent when a method is called, not when its future is polled, and run in call order.
-//! Writes are queued instead of failing with `Busy` when too many bytes are waiting
-//! ([`Options::max_queued_write_bytes`]).
+//! Writes are held back instead of failing with `Busy` when too many bytes are waiting
+//! ([`Options::max_queued_write_bytes`]), through a [`WriteGate`](leveldb::engine::WriteGate).
 //!
 //! Dropping the last handle closes the database in the background without flushing.
 //! `close().await` or [`Db::shutdown`] flushes and releases the lock first.
@@ -72,22 +72,36 @@
 #[doc = include_str!("../README.md")]
 struct CrateReadmeDoctests;
 
+mod cursor;
 mod db;
+mod entries;
 mod exec;
 pub mod files;
-#[cfg(feature = "log-file")]
-mod log_file;
+mod inner;
 mod maintenance;
+mod pending;
+mod pool;
+mod reads;
+mod snapshot;
 mod task;
 
-pub use db::{Cursor, Db, Entries, Pending, Snapshot};
-pub use leveldb::cursor::Entry;
+pub use cursor::Cursor;
+pub use db::Db;
+pub use entries::Entries;
+pub use files::{Files, MemFiles, StdFiles, StdHandle};
 #[cfg(feature = "log-file")]
-pub use log_file::{LogFile, log_file};
+pub use leveldb_files::{LogFile, log_file};
 pub use maintenance::{destroy, destroy_with, repair, repair_with};
+pub use pending::Pending;
+pub use pool::{Completed, IoPool};
+pub use snapshot::Snapshot;
 
+pub use leveldb;
+pub use leveldb::compressor;
+pub use leveldb::cursor::{Bounds, Entry, IterReply, Page};
+pub use leveldb::engine::IterStep;
 pub use leveldb::{
     BatchOp, BloomPolicy, BytewiseComparator, Comparator, Compressor, Durability, Error, ErrorKind,
-    FileNum, FilterPolicy, Options, Property, ReadOptions, Result, SequenceNumber, WriteBatch,
-    WriteOptions, compressor, engine,
+    FileNum, FilterPolicy, Options, Property, ReadOptions, Result, SequenceNumber,
+    SharedComparator, WriteBatch, WriteOptions,
 };

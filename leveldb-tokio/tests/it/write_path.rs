@@ -61,7 +61,7 @@ impl Forward for TearFiles {
     fn wrap(&self, handle: <MemFiles as Files>::Handle, role: Role) -> TearHandle {
         TearHandle {
             inner: handle,
-            file: role.file(),
+            file: Some(role.file()),
         }
     }
 

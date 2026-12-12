@@ -10,6 +10,7 @@ use std::default::Default;
 use std::fmt;
 use std::num::NonZeroU8;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const KB: usize = 1 << 10;
@@ -321,8 +322,10 @@ impl Options {
         self
     }
 
-    /// Sets how many bytes of writes may be queued. Past that, a new write fails with
-    /// [`ErrorKind::Busy`](crate::ErrorKind::Busy).
+    /// Sets how many bytes of writes may be queued. Past that, the engine fails a new write with
+    /// [`ErrorKind::Busy`](crate::ErrorKind::Busy). A host can hold writes back instead with a
+    /// [`WriteGate`](crate::engine::WriteGate) of this size; the tokio host does by default and the
+    /// Bevy host with `set_queue_writes(true)`.
     #[must_use]
     pub fn max_queued_write_bytes(mut self, max_queued_write_bytes: usize) -> Options {
         self.max_queued_write_bytes = max_queued_write_bytes;
@@ -480,21 +483,20 @@ impl Options {
     }
 
     /// Tags the database so that a snapshot from another database is refused with
-    /// `InvalidArgument`. Give each database open in the process its own nonzero tag. Defaults
-    /// to 0, which does not reliably tell databases apart.
+    /// `InvalidArgument`. When left at 0, [`Engine::open`](crate::engine::Engine::open) takes the
+    /// next value of a process-wide counter, so databases opened in one process differ.
     #[must_use]
     pub fn instance_tag(mut self, tag: u64) -> Options {
         self.instance_tag = tag;
         self
     }
 
-    /// Sets the instance tag unless one is already set.
-    #[must_use]
-    pub fn default_instance_tag(self, tag: u64) -> Options {
-        if self.instance_tag != 0 {
-            return self;
+    pub(crate) fn tagged(mut self) -> Options {
+        static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+        if self.instance_tag == 0 {
+            self.instance_tag = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
         }
-        self.instance_tag(tag)
+        self
     }
 
     pub(crate) fn sanitized(self) -> Result<Options> {

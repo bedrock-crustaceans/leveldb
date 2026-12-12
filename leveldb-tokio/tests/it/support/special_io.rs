@@ -125,7 +125,7 @@ impl Forward for SpecialIo {
     fn wrap(&self, handle: <MemFiles as Files>::Handle, role: Role) -> SpecialHandle {
         SpecialHandle {
             inner: handle,
-            file: role.file(),
+            file: Some(role.file()),
         }
     }
 

@@ -48,7 +48,6 @@ impl Forward for CountingFiles {
 
     fn wrap(&self, handle: <MemFiles as Files>::Handle, role: Role) -> Handle {
         let writer = match role {
-            Role::Lock => None,
             Role::Reader(_) => Some(false),
             Role::Writer(_) => Some(true),
         };

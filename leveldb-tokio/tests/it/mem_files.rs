@@ -60,7 +60,7 @@ async fn save_then_load_round_trips_and_std_files_opens_it() {
 
 #[tokio::test]
 async fn databases_share_one_io_pool() {
-    use leveldb_tokio::files::IoPool;
+    use leveldb_tokio::IoPool;
     use std::sync::Arc;
 
     let pool = Arc::new(IoPool::new(2).unwrap());

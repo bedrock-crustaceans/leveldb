@@ -3,8 +3,9 @@ name = "leveldb-testkit"
 description = "In-memory host and helpers shared by the leveldb tests and the fuzz targets"
 publish = false
 version = "0.0.0"
-edition = "2024"
-rust-version = "1.95"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 bytes = "1.9"

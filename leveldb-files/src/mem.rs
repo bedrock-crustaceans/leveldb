@@ -98,12 +98,34 @@ struct Shared {
 }
 
 enum Kind {
-    Lock(Arc<Shared>, u64),
     Reader(Arc<MemFile>, Arc<Shared>),
     Writer(Arc<MemFile>),
 }
 
-/// A lock on in-memory files, or one of their open files.
+/// The lock on in-memory files. Dropping it releases the lock.
+pub struct MemLock {
+    shared: Arc<Shared>,
+    generation: u64,
+}
+
+impl std::fmt::Debug for MemLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemLock").finish_non_exhaustive()
+    }
+}
+
+impl Drop for MemLock {
+    fn drop(&mut self) {
+        let _ = self.shared.holder.compare_exchange(
+            self.generation,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
+/// An open file of [`MemFiles`].
 pub struct MemHandle {
     kind: Kind,
 }
@@ -115,13 +137,9 @@ impl std::fmt::Debug for MemHandle {
 }
 
 impl MemHandle {
-    fn file(&self) -> Result<&MemFile> {
+    fn file(&self) -> &MemFile {
         match &self.kind {
-            Kind::Reader(file, _) | Kind::Writer(file) => Ok(file),
-            Kind::Lock(..) => Err(Error::new(
-                ErrorKind::Internal,
-                "the lock handle is not a file",
-            )),
+            Kind::Reader(file, _) | Kind::Writer(file) => file,
         }
     }
 }
@@ -129,14 +147,6 @@ impl MemHandle {
 impl Drop for MemHandle {
     fn drop(&mut self) {
         match &self.kind {
-            Kind::Lock(shared, generation) => {
-                let _ = shared.holder.compare_exchange(
-                    *generation,
-                    0,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-            }
             Kind::Reader(_, shared) => {
                 shared.open.fetch_sub(1, Ordering::AcqRel);
             }
@@ -470,15 +480,17 @@ impl MemFiles {
 
 impl Files for MemFiles {
     type Handle = MemHandle;
+    type Lock = MemLock;
 
-    fn lock(&self) -> Result<MemHandle> {
+    fn lock(&self) -> Result<MemLock> {
         let generation = self.shared.issued.fetch_add(1, Ordering::AcqRel) + 1;
         self.shared
             .holder
             .compare_exchange(0, generation, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| Error::new(ErrorKind::Locked, "the database is locked"))?;
-        Ok(MemHandle {
-            kind: Kind::Lock(self.shared.clone(), generation),
+        Ok(MemLock {
+            shared: self.shared.clone(),
+            generation,
         })
     }
 
@@ -516,16 +528,16 @@ impl Files for MemFiles {
     }
 
     fn read(&self, handle: &MemHandle, offset: u64, len: usize) -> Result<Bytes> {
-        Ok(Bytes::from(handle.file()?.read(offset, len)))
+        Ok(Bytes::from(handle.file().read(offset, len)))
     }
 
     fn append(&self, handle: &MemHandle, data: Vec<u8>) -> Result<Option<Vec<u8>>> {
-        handle.file()?.append(data);
+        handle.file().append(data);
         Ok(None)
     }
 
     fn sync(&self, handle: &MemHandle) -> Result<()> {
-        handle.file()?.sync();
+        handle.file().sync();
         Ok(())
     }
 

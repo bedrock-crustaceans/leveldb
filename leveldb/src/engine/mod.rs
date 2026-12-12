@@ -86,6 +86,7 @@ pub use self::snapshot::Snapshot;
 pub use self::time::Time;
 pub use self::urgency::Urgency;
 pub use self::work::{Job, JobKind, JobOutput, JobReport, JobStep, ReadAhead, TableOutput, WorkId};
+pub use self::write_gate::{Admitted, WriteGate};
 pub use bytes::Bytes;
 
 mod backlog;
@@ -126,3 +127,4 @@ mod urgency;
 mod work;
 mod write;
 pub(crate) mod write_batch;
+mod write_gate;

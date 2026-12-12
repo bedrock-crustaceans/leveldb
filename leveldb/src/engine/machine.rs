@@ -93,7 +93,7 @@ impl Engine {
     /// Fails with `InvalidArgument` if `opt` is invalid, for example if its compressor is not in
     /// its compressor list.
     pub fn open(opt: Options, now: Time) -> Result<Engine> {
-        let opt = Arc::new(opt.sanitized()?);
+        let opt = Arc::new(opt.tagged().sanitized()?);
         let span = crate::options::database_span(&opt);
         let mem = MemTable::new(opt.cmp.clone());
         let gate = IoGate::new(crate::engine::needs::table_slots(&opt), opt.inline_reads);

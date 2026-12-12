@@ -26,7 +26,7 @@ A full program is in [`examples/basic`](../examples/basic).
 - `Db` is a cheap, cloneable handle.
 - Methods return a `Pending<T>` future. The request is sent when the method is called, not when the future is polled, so calls reach the database in the order they were made.
 - `iter()`, `range(..)` and `prefix(..)` return `Entries`, a `Stream` that fetches a page at a time. Entries are `(Bytes, Bytes)` slices of the page, so no copies are made.
-- `snapshot()` gives a read-only view and `cursor()` a seekable cursor.
+- `snapshot()` gives a read-only view with the same read methods. `cursor()` and `cursor_with(bounds, options)` give a seekable `Cursor` with `seek`, `seek_to_first`, `seek_to_last`, `advance`, `prev`, `next_page` and `prev_page`.
 - `close().await` flushes and releases the lock. Dropping the last handle closes in the background without flushing, so reopening right away may briefly find the database locked.
 
 ## How it runs

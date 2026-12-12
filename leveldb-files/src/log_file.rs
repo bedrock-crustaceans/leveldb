@@ -1,9 +1,11 @@
 use std::fmt::{self, Debug, Write as _};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::files::db_label;
+use leveldb::Result;
 use tracing::field::{Field, Visit};
 use tracing::span::Attributes;
 use tracing::{Event, Id, Subscriber};
@@ -60,20 +62,20 @@ impl fmt::Debug for LogFile {
 /// Returns a layer that writes the events of the database in `path` to `<path>/LOG`. A previous
 /// `LOG` is renamed to `LOG.old`.
 ///
-/// Only events inside the `leveldb` span whose `db` field is `path` as [`Path::display`] prints
-/// it are recorded. That is the label [`Db::open`](crate::Db::open) uses unless
-/// [`Options::label`](leveldb::Options::label) is set. Install it with
+/// Only events inside the `leveldb` span whose `db` field is [`db_label`] of `path` are recorded.
+/// That is the label the hosts' `open` uses unless [`Options::label`](leveldb::Options::label) is
+/// set. Install it with
 /// `tracing_subscriber::registry().with(log_file(path)?)`.
 ///
 /// # Errors
 ///
 /// Fails if the `LOG` file cannot be created.
-pub fn log_file(path: impl AsRef<Path>) -> io::Result<LogFile> {
+pub fn log_file(path: impl AsRef<Path>) -> Result<LogFile> {
     let dir = path.as_ref();
     let current = dir.join("LOG");
     let _ = std::fs::rename(&current, dir.join("LOG.old"));
     Ok(LogFile {
-        db: dir.display().to_string(),
+        db: db_label(dir),
         file: File::create(current)?,
     })
 }

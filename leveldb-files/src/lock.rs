@@ -3,8 +3,9 @@ use leveldb::{Error, ErrorKind, Result};
 use std::fs::{self, File, OpenOptions};
 use std::path::Path;
 
+/// The lock on a directory of [`StdFiles`](crate::StdFiles). Dropping it releases the lock.
 #[derive(Debug)]
-pub(crate) struct LockFile {
+pub struct StdLock {
     _file: File,
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     _entry: ProcessEntry,
@@ -101,7 +102,7 @@ fn lock_file(file: &File) -> Result<()> {
     flock(file)
 }
 
-pub(crate) fn lock_dir(dir: &Path) -> Result<LockFile> {
+pub(crate) fn lock_dir(dir: &Path) -> Result<StdLock> {
     fs::create_dir_all(dir)?;
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     let entry = ProcessEntry::claim(dir)?;
@@ -112,7 +113,7 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<LockFile> {
         .truncate(false)
         .open(dir.join("LOCK"))?;
     lock_file(&file)?;
-    Ok(LockFile {
+    Ok(StdLock {
         _file: file,
         #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
         _entry: entry,

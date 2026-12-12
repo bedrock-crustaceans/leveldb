@@ -60,6 +60,12 @@ impl FromResponse for Option<Entry> {
     }
 }
 
+impl FromResponse for Response {
+    fn from_response(response: Response) -> Result<Self> {
+        Ok(response)
+    }
+}
+
 impl FromResponse for IterReply {
     fn from_response(response: Response) -> Result<Self> {
         match response {

@@ -113,7 +113,7 @@ fn iterators_walk_both_ways_and_seek() {
     assert!(up.windows(2).all(|pair| pair[0].0 < pair[1].0));
     assert!(!up.iter().any(|(k, _)| *k == key(100)));
 
-    let seek = iter.seek(&mut db, &key(100));
+    let seek = iter.seek(&mut db, key(100));
     assert_eq!(wait(&mut db, seek).unwrap().unwrap().0, key(101));
     let back = iter.prev(&mut db);
     assert_eq!(wait(&mut db, back).unwrap().unwrap().0, key(99));
@@ -257,7 +257,7 @@ fn a_database_runs_on_files_of_its_own() {
     assert_eq!(get(&mut db, b"k"), Some(b"v".to_vec()));
 }
 
-fn drain(db: &mut LevelDb, mut scan: bevy_leveldb::PagedScan) -> Vec<Vec<u8>> {
+fn drain(db: &mut LevelDb, mut scan: bevy_leveldb::Entries) -> Vec<Vec<u8>> {
     let mut keys = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

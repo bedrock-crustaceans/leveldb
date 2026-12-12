@@ -1,15 +1,12 @@
-use crate::db::LevelDb;
 use crossbeam_queue::SegQueue;
-use leveldb::cursor::{Entry, IterReply, Page};
-use leveldb::engine::{FromResponse, IterId, IterStep, OpId, Request, Response};
-use leveldb::{Result, SequenceNumber};
+use leveldb::Result;
+use leveldb::engine::{FromResponse, OpId, Request, Response};
 
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-#[doc(hidden)]
-pub enum Release {
+pub(crate) enum Release {
     Op(OpId),
     Request(Request),
 }
@@ -44,7 +41,7 @@ impl Releases {
     }
 }
 
-mod sealed {
+pub(crate) mod sealed {
     pub trait Sealed {}
 }
 
@@ -67,208 +64,6 @@ impl<T: FromResponse> TicketValue for T {
 
     fn from_responses(responses: Vec<Result<Response>>, _: &Releases) -> Result<Self> {
         <T as FromResponse>::from_responses(responses)
-    }
-}
-
-struct Lease {
-    snapshot: leveldb::engine::Snapshot,
-    releases: Releases,
-}
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        self.releases
-            .push(Release::Request(Request::ReleaseSnapshot(self.snapshot)));
-    }
-}
-
-/// A snapshot of the database. When the last clone is dropped, it submits
-/// [`Request::ReleaseSnapshot`](leveldb::engine::Request) the next time the database is driven.
-#[derive(Clone)]
-pub struct Snapshot {
-    lease: Arc<Lease>,
-}
-
-impl Snapshot {
-    pub(crate) fn engine(&self) -> leveldb::engine::Snapshot {
-        self.lease.snapshot
-    }
-
-    /// The sequence number of the last write the snapshot sees.
-    #[must_use]
-    pub fn sequence(&self) -> SequenceNumber {
-        self.lease.snapshot.sequence()
-    }
-}
-
-impl fmt::Debug for Snapshot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Snapshot")
-            .field("sequence", &self.sequence())
-            .finish()
-    }
-}
-
-impl sealed::Sealed for Snapshot {}
-
-impl TicketValue for Snapshot {
-    fn from_response(response: Response, releases: &Releases) -> Result<Self> {
-        <leveldb::engine::Snapshot as FromResponse>::from_response(response)
-            .map(|snapshot| Snapshot::leased(snapshot, releases))
-    }
-
-    fn from_responses(responses: Vec<Result<Response>>, releases: &Releases) -> Result<Self> {
-        <leveldb::engine::Snapshot as FromResponse>::from_responses(responses)
-            .map(|snapshot| Snapshot::leased(snapshot, releases))
-    }
-}
-
-impl Snapshot {
-    fn leased(snapshot: leveldb::engine::Snapshot, releases: &Releases) -> Snapshot {
-        Snapshot {
-            lease: Arc::new(Lease {
-                snapshot,
-                releases: releases.clone(),
-            }),
-        }
-    }
-}
-
-/// The identity of an iterator opened with [`LevelDb::cursor`](crate::LevelDb::cursor). Its methods
-/// take the database, like [`PagedScan::poll`](crate::PagedScan::poll), and
-/// [`LevelDb::close_iter`](crate::LevelDb::close_iter) releases it. Dropping it releases the iterator
-/// the next time the database is driven.
-///
-/// An iterator takes one step at a time. Take the ticket of a step before making the next.
-#[must_use = "dropping the identity of an iterator closes it"]
-pub struct DbIterId {
-    id: IterId,
-    releases: Option<Releases>,
-}
-
-impl DbIterId {
-    /// The engine's id of the iterator.
-    #[must_use]
-    pub fn id(&self) -> IterId {
-        self.id
-    }
-
-    /// Moves the iterator by `step` and returns the engine's answer: an entry for a seek, a page for
-    /// [`IterStep::Next`] and [`IterStep::Prev`].
-    pub fn step(&self, db: &mut LevelDb, step: IterStep) -> Ticket<IterReply> {
-        db.request(Request::step(self.id, step))
-    }
-
-    /// Moves to the first entry and returns it.
-    pub fn seek_to_first(&self, db: &mut LevelDb) -> Ticket<Option<Entry>> {
-        db.request(Request::step(self.id, IterStep::SeekFirst))
-    }
-
-    /// Moves to the last entry and returns it.
-    pub fn seek_to_last(&self, db: &mut LevelDb) -> Ticket<Option<Entry>> {
-        db.request(Request::step(self.id, IterStep::SeekLast))
-    }
-
-    /// Moves to the first entry at or after `key` and returns it.
-    pub fn seek(&self, db: &mut LevelDb, key: &[u8]) -> Ticket<Option<Entry>> {
-        db.request(Request::seek(self.id, key))
-    }
-
-    /// Moves to the next entry and returns it, or `None` past the last. Steps one entry at a time,
-    /// where a [`PagedScan`](crate::PagedScan) fetches pages.
-    pub fn advance(&self, db: &mut LevelDb) -> Ticket<Option<Entry>> {
-        db.request(Request::step(self.id, IterStep::Next1))
-    }
-
-    /// Moves to the previous entry and returns it; `None` once before the first.
-    pub fn prev(&self, db: &mut LevelDb) -> Ticket<Option<Entry>> {
-        db.request(Request::step(self.id, IterStep::Prev1))
-    }
-
-    /// Moves forward over up to `max_entries` entries, or until their keys and values total
-    /// `max_bytes`, and returns them. See [`IterStep::Next`].
-    pub fn next_page(
-        &self,
-        db: &mut LevelDb,
-        max_entries: usize,
-        max_bytes: usize,
-    ) -> Ticket<Page> {
-        db.request(Request::step(
-            self.id,
-            IterStep::Next {
-                max_entries,
-                max_bytes,
-            },
-        ))
-    }
-
-    /// Moves backward over up to `max_entries` entries, or until their keys and values total
-    /// `max_bytes`, and returns them. See [`IterStep::Prev`].
-    pub fn prev_page(
-        &self,
-        db: &mut LevelDb,
-        max_entries: usize,
-        max_bytes: usize,
-    ) -> Ticket<Page> {
-        db.request(Request::step(
-            self.id,
-            IterStep::Prev {
-                max_entries,
-                max_bytes,
-            },
-        ))
-    }
-
-    fn leased(id: IterId, releases: &Releases) -> DbIterId {
-        DbIterId {
-            id,
-            releases: Some(releases.clone()),
-        }
-    }
-
-    pub(crate) fn into_id(mut self) -> IterId {
-        self.releases = None;
-        self.id
-    }
-}
-
-impl fmt::Debug for DbIterId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("DbIterId").field(&self.id).finish()
-    }
-}
-
-impl PartialEq for DbIterId {
-    fn eq(&self, other: &DbIterId) -> bool {
-        self.id == other.id
-    }
-}
-
-impl Eq for DbIterId {}
-
-impl std::hash::Hash for DbIterId {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.id.hash(state);
-    }
-}
-
-impl Drop for DbIterId {
-    fn drop(&mut self) {
-        if let Some(releases) = &self.releases {
-            releases.push(Release::Request(Request::CloseIterator(self.id)));
-        }
-    }
-}
-
-impl sealed::Sealed for DbIterId {}
-
-impl TicketValue for DbIterId {
-    fn from_response(response: Response, releases: &Releases) -> Result<Self> {
-        <IterId as FromResponse>::from_response(response).map(|id| DbIterId::leased(id, releases))
-    }
-
-    fn from_responses(responses: Vec<Result<Response>>, releases: &Releases) -> Result<Self> {
-        <IterId as FromResponse>::from_responses(responses).map(|id| DbIterId::leased(id, releases))
     }
 }
 

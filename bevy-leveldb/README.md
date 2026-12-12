@@ -8,8 +8,7 @@ LevelDB as a Bevy resource that you drive yourself.
 
 ```rust
 use bevy_app::App;
-use bevy_leveldb::{LevelDb, LevelDbPlugin};
-use leveldb::Options;
+use bevy_leveldb::{LevelDb, LevelDbPlugin, Options};
 
 let mut app = App::new();
 app.add_plugins(LevelDbPlugin::default());
@@ -18,9 +17,11 @@ app.update();
 ```
 
 - Requests return a `Ticket`. Get the result with `take` once the database has been driven, or block on it with `wait(ticket)`.
-- `iter()`, `range(..)` and `prefix(..)` return a `PagedScan` that you poll with the resource. Entries are `(Bytes, Bytes)` slices of a page, so no copies are made.
-- `cursor()` returns a `DbIterId` with `seek`, `advance`, `prev`, `next_page` and `prev_page`, each taking the database.
+- `iter()`, `range(..)` and `prefix(..)` return an `Entries` that you poll with the resource. Entries are `(Bytes, Bytes)` slices of a page, so no copies are made.
+- `cursor()` and `cursor_with(bounds, options)` return a `Cursor` with `seek`, `seek_to_first`, `seek_to_last`, `advance`, `prev`, `next_page` and `prev_page`, each taking the database.
+- `at(&snapshot)` returns a `SnapshotView` with the read methods as of the snapshot.
 - Snapshots and cursors are released when dropped.
+- Writes past `Options::max_queued_write_bytes` fail with `Busy`; check `can_write()`, or call `set_queue_writes(true)` to hold them back in order as the tokio host does.
 - A write is applied when its ticket resolves, so take a write's ticket before reading what it wrote.
 - `close()` flushes. Dropping `LevelDb` closes without flushing and returns once the lock is released.
 - `repair` and `destroy` run the maintenance machines, blocking.
@@ -38,8 +39,7 @@ app.update();
 `LevelDb` is `Send`, so it can also be moved to a thread of your own:
 
 ```rust
-use bevy_leveldb::LevelDb;
-use leveldb::Options;
+use bevy_leveldb::{LevelDb, Options};
 
 let mut db = LevelDb::open_in_memory(Options::default()).unwrap();
 let worker = std::thread::spawn(move || {

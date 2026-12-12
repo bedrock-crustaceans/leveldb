@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 /// A handle a finished operation produced, to be put into the table with [`Handles::absorb`].
 #[derive(Debug)]
-pub enum Gained<H> {
+pub enum Gained<H, L> {
     /// The operation opened nothing.
     Nothing,
     /// A file opened for reading.
@@ -16,7 +16,7 @@ pub enum Gained<H> {
     /// A file opened for writing.
     Writer(FileId, Arc<H>),
     /// The database lock.
-    Lock(H),
+    Lock(L),
 }
 
 #[derive(Debug)]
@@ -65,20 +65,23 @@ fn unheld(file: FileId) -> Error {
     Error::new(ErrorKind::Internal, format!("{file:?} has no handle"))
 }
 
-fn opened<H>(result: Result<H>, gain: impl FnOnce(H) -> Gained<H>) -> (IoResult, Gained<H>) {
+fn opened<T, H, L>(
+    result: Result<T>,
+    gain: impl FnOnce(T) -> Gained<H, L>,
+) -> (IoResult, Gained<H, L>) {
     match result {
         Ok(handle) => (Ok(IoDone::Done), gain(handle)),
         Err(e) => (Err(e), Gained::Nothing),
     }
 }
 
-fn plain<H, T>(result: Result<T>, done: impl FnOnce(T) -> IoDone) -> (IoResult, Gained<H>) {
+fn plain<H, L, T>(result: Result<T>, done: impl FnOnce(T) -> IoDone) -> (IoResult, Gained<H, L>) {
     (result.map(done), Gained::Nothing)
 }
 
 impl<H> Work<H> {
     /// Carries out the operation on `files`.
-    pub fn run<F: Files<Handle = H>>(self, files: &F) -> (IoResult, Gained<H>) {
+    pub fn run<F: Files<Handle = H>>(self, files: &F) -> (IoResult, Gained<H, F::Lock>) {
         match self.0 {
             Step::Lock => opened(files.lock(), Gained::Lock),
             Step::List => plain(files.list(), IoDone::Listing),
@@ -109,7 +112,7 @@ impl<H> Work<H> {
 
     /// Like [`run`](Work::run), and a panic in the file operation fails it with
     /// [`ErrorKind::Internal`] instead of unwinding into the caller.
-    pub fn run_caught<F: Files<Handle = H>>(self, files: &F) -> (IoResult, Gained<H>) {
+    pub fn run_caught<F: Files<Handle = H>>(self, files: &F) -> (IoResult, Gained<H, F::Lock>) {
         catch_unwind(AssertUnwindSafe(|| self.run(files))).unwrap_or_else(|_| {
             let panicked = Error::new(ErrorKind::Internal, "a file operation panicked");
             (Err(panicked), Gained::Nothing)
@@ -123,14 +126,14 @@ impl<H> Work<H> {
 /// calls [`prepare`](Handles::prepare), runs the [`Work`] elsewhere and passes the handle it
 /// gained to [`absorb`](Handles::absorb). A request for a file that is not open fails.
 #[derive(Debug)]
-pub struct Handles<H> {
+pub struct Handles<H, L> {
     readers: FxHashMap<FileId, Arc<H>>,
     writers: FxHashMap<FileId, Arc<H>>,
-    lock: Option<H>,
+    lock: Option<L>,
 }
 
-impl<H> Default for Handles<H> {
-    fn default() -> Handles<H> {
+impl<H, L> Default for Handles<H, L> {
+    fn default() -> Handles<H, L> {
         Handles {
             readers: FxHashMap::default(),
             writers: FxHashMap::default(),
@@ -139,10 +142,10 @@ impl<H> Default for Handles<H> {
     }
 }
 
-impl<H> Handles<H> {
+impl<H, L> Handles<H, L> {
     /// Creates a table holding nothing.
     #[must_use]
-    pub fn new() -> Handles<H> {
+    pub fn new() -> Handles<H, L> {
         Handles::default()
     }
 
@@ -197,7 +200,7 @@ impl<H> Handles<H> {
     }
 
     /// Keeps the handle a finished operation produced.
-    pub fn absorb(&mut self, gained: Gained<H>) {
+    pub fn absorb(&mut self, gained: Gained<H, L>) {
         match gained {
             Gained::Nothing => {}
             Gained::Reader(file, handle) => {
@@ -213,7 +216,7 @@ impl<H> Handles<H> {
     /// Answers `request` from the table, or runs it on `files` right away when `inline` and
     /// absorbs the handle it gained, or hands back the [`Work`] to run elsewhere. A panic in an
     /// inline file operation fails the request with [`ErrorKind::Internal`].
-    pub fn dispatch<F: Files<Handle = H>>(
+    pub fn dispatch<F: Files<Handle = H, Lock = L>>(
         &mut self,
         files: &F,
         request: IoRequest,
@@ -226,7 +229,7 @@ impl<H> Handles<H> {
         }
     }
 
-    fn finish<F: Files<Handle = H>>(&mut self, files: &F, work: Work<H>) -> IoResult {
+    fn finish<F: Files<Handle = H, Lock = L>>(&mut self, files: &F, work: Work<H>) -> IoResult {
         let (result, gained) = work.run_caught(files);
         self.absorb(gained);
         result
@@ -239,7 +242,11 @@ impl<H> Handles<H> {
     ///
     /// Fails with the error of the file operation, and with `Internal` if the request names a
     /// file without the handle it needs.
-    pub fn execute<F: Files<Handle = H>>(&mut self, files: &F, request: IoRequest) -> IoResult {
+    pub fn execute<F: Files<Handle = H, Lock = L>>(
+        &mut self,
+        files: &F,
+        request: IoRequest,
+    ) -> IoResult {
         match self.dispatch(files, request, true) {
             Dispatched::Done(result) => result,
             Dispatched::Deferred(work) => self.finish(files, work),
@@ -263,6 +270,7 @@ pub(crate) struct Panicking;
 #[cfg(test)]
 impl Files for Panicking {
     type Handle = u8;
+    type Lock = u8;
 
     fn lock(&self) -> Result<u8> {
         panic!("lock")

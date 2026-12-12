@@ -1,62 +1,59 @@
-use crate::db::{At, LevelDb};
-use crate::ticket::{DbIterId, Snapshot, Ticket};
-use leveldb::cursor::{Bounds, Entry, IterReply, Scan, ScanInput, Scanned};
-use leveldb::{Error, ErrorKind, ReadOptions, Result};
+use crate::db::LevelDb;
+use crate::snapshot::{Snapshot, SnapshotView};
+use crate::ticket::{Release, Releases, Ticket};
+use leveldb::cursor::{Bounds, Entry, Scan, ScanInput, Scanned};
+use leveldb::engine::Response;
+use leveldb::{ReadOptions, Result};
 
 use std::ops::RangeBounds;
 use std::task::Poll;
-
-enum State {
-    Idle,
-    Opening(Ticket<DbIterId>),
-    Open(DbIterId),
-    Stepping(DbIterId, Ticket<IterReply>),
-}
 
 /// A scan over a range of keys, advanced by polling it on a [`LevelDb`] without blocking. It fetches
 /// a page of entries at a time.
 ///
 /// Build one with [`LevelDb::range`], [`LevelDb::prefix`] or [`LevelDb::iter`], optionally
-/// [`rev`](PagedScan::rev) it, and call [`poll`](PagedScan::poll) whenever the database may have made
+/// [`rev`](Entries::rev) it, and call [`poll`](Entries::poll) whenever the database may have made
 /// progress. The iterator opens on the first poll and is released when the scan ends or is dropped.
 #[must_use = "a scan does nothing until it is polled"]
-pub struct PagedScan {
+pub struct Entries {
     scan: Scan,
     snapshot: Option<Snapshot>,
-    state: State,
+    releases: Releases,
+    flight: Option<Ticket<Response>>,
 }
 
-impl std::fmt::Debug for PagedScan {
+impl std::fmt::Debug for Entries {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PagedScan")
+        f.debug_struct("Entries")
             .field("scan", &self.scan)
             .field("snapshot", &self.snapshot)
             .finish_non_exhaustive()
     }
 }
 
-impl PagedScan {
-    fn new(bounds: Bounds, snapshot: Option<Snapshot>) -> PagedScan {
+impl Entries {
+    fn new(bounds: Bounds, snapshot: Option<Snapshot>, releases: &Releases) -> Entries {
         let mut scan = Scan::new(bounds);
         if let Some(snapshot) = &snapshot {
             scan = scan.at(snapshot.engine());
         }
-        PagedScan {
+        Entries {
             scan,
             snapshot,
-            state: State::Idle,
+            releases: releases.clone(),
+            flight: None,
         }
     }
 
     /// Goes from the last key to the first. Call it before the first poll.
-    pub fn rev(mut self) -> PagedScan {
-        self.scan = self.scan.rev();
+    pub fn rev(mut self) -> Entries {
+        self.scan = std::mem::take(&mut self.scan).rev();
         self
     }
 
     /// Reads with `options`. Call it before the first poll.
-    pub fn read_options(mut self, options: ReadOptions) -> PagedScan {
-        self.scan = self.scan.read_options(options);
+    pub fn read_options(mut self, options: ReadOptions) -> Entries {
+        self.scan = std::mem::take(&mut self.scan).read_options(options);
         self
     }
 
@@ -71,87 +68,80 @@ impl PagedScan {
     /// there yet. Poll again after driving the database.
     pub fn poll(&mut self, db: &mut LevelDb) -> Poll<Option<Result<Entry>>> {
         loop {
-            let (id, input) = match std::mem::replace(&mut self.state, State::Idle) {
-                State::Idle => (None, ScanInput::Next),
-                State::Opening(mut ticket) => match db.take(&mut ticket) {
-                    None => {
-                        self.state = State::Opening(ticket);
-                        return Poll::Pending;
+            let input = match self.flight.as_mut() {
+                None => ScanInput::Next,
+                Some(ticket) => match db.take(ticket) {
+                    None => return Poll::Pending,
+                    Some(answer) => {
+                        self.flight = None;
+                        ScanInput::Answer(answer)
                     }
-                    Some(Ok(id)) => (Some(id), ScanInput::Opened),
-                    Some(Err(e)) => (None, ScanInput::Reply(Err(e))),
-                },
-                State::Open(id) => (Some(id), ScanInput::Next),
-                State::Stepping(id, mut ticket) => match db.take(&mut ticket) {
-                    None => {
-                        self.state = State::Stepping(id, ticket);
-                        return Poll::Pending;
-                    }
-                    Some(reply) => (Some(id), ScanInput::Reply(reply)),
                 },
             };
-            match (self.scan.poll(input), id) {
-                (Scanned::Open(request), _) => self.state = State::Opening(db.request(request)),
-                (Scanned::Send(step), Some(id)) => {
-                    let ticket = id.step(db, step);
-                    self.state = State::Stepping(id, ticket);
-                }
-                (Scanned::Send(_), None) => {
-                    let e = Error::new(
-                        ErrorKind::InvalidArgument,
-                        "a scan stepped an iterator that is not open",
-                    );
+            match self.scan.poll(input) {
+                Scanned::Send(request) => self.flight = Some(db.request(request)),
+                Scanned::Item(entry) => return Poll::Ready(Some(Ok(entry))),
+                Scanned::Failed(e) => {
+                    self.close();
                     return Poll::Ready(Some(Err(e)));
                 }
-                (Scanned::Item(entry), id) => {
-                    if let Some(id) = id {
-                        self.state = State::Open(id);
-                    }
-                    return Poll::Ready(Some(Ok(entry)));
+                Scanned::End => {
+                    self.close();
+                    return Poll::Ready(None);
                 }
-                (Scanned::Failed(e), _) => return Poll::Ready(Some(Err(e))),
-                (Scanned::End, _) => return Poll::Ready(None),
             }
+        }
+    }
+
+    fn close(&mut self) {
+        if let Some(request) = self.scan.close_request() {
+            self.releases.push(Release::Request(request));
         }
     }
 }
 
-impl LevelDb {
-    /// A scan over every entry; see [`PagedScan`].
-    #[allow(clippy::iter_not_returning_iterator)]
-    pub fn iter(&self) -> PagedScan {
-        PagedScan::new(Bounds::all(), None)
-    }
-
-    /// A scan over the entries whose keys are in `range`; see [`PagedScan`].
-    pub fn range<K: AsRef<[u8]>>(&self, range: impl RangeBounds<K>) -> PagedScan {
-        PagedScan::new(Bounds::range(range), None)
-    }
-
-    /// A scan over the entries whose keys start with `prefix`; see [`PagedScan`].
-    pub fn prefix(&self, prefix: impl AsRef<[u8]>) -> PagedScan {
-        PagedScan::new(Bounds::prefix(prefix), None)
+impl Drop for Entries {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
-impl At<'_> {
-    /// A scan over every entry as of the snapshot; see [`PagedScan`].
+impl LevelDb {
+    /// A scan over every entry; see [`Entries`].
     #[allow(clippy::iter_not_returning_iterator)]
-    pub fn iter(&self) -> PagedScan {
+    pub fn iter(&self) -> Entries {
+        Entries::new(Bounds::all(), None, self.releases())
+    }
+
+    /// A scan over the entries whose keys are in `range`; see [`Entries`].
+    pub fn range<K: AsRef<[u8]>>(&self, range: impl RangeBounds<K>) -> Entries {
+        Entries::new(Bounds::range(range), None, self.releases())
+    }
+
+    /// A scan over the entries whose keys start with `prefix`; see [`Entries`].
+    pub fn prefix(&self, prefix: impl AsRef<[u8]>) -> Entries {
+        Entries::new(Bounds::prefix(prefix), None, self.releases())
+    }
+}
+
+impl SnapshotView<'_> {
+    /// A scan over every entry as of the snapshot; see [`Entries`].
+    #[allow(clippy::iter_not_returning_iterator)]
+    pub fn iter(&self) -> Entries {
         self.scan(Bounds::all())
     }
 
     /// A scan over the entries whose keys are in `range` as of the snapshot.
-    pub fn range<K: AsRef<[u8]>>(&self, range: impl RangeBounds<K>) -> PagedScan {
+    pub fn range<K: AsRef<[u8]>>(&self, range: impl RangeBounds<K>) -> Entries {
         self.scan(Bounds::range(range))
     }
 
     /// A scan over the entries whose keys start with `prefix` as of the snapshot.
-    pub fn prefix(&self, prefix: impl AsRef<[u8]>) -> PagedScan {
+    pub fn prefix(&self, prefix: impl AsRef<[u8]>) -> Entries {
         self.scan(Bounds::prefix(prefix))
     }
 
-    fn scan(&self, bounds: Bounds) -> PagedScan {
-        PagedScan::new(bounds, Some(self.snapshot().clone()))
+    fn scan(&self, bounds: Bounds) -> Entries {
+        Entries::new(bounds, Some(self.snapshot().clone()), self.releases())
     }
 }

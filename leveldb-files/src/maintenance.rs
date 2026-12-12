@@ -1,7 +1,7 @@
-use crate::files::Files;
+use crate::files::{Files, StdFiles};
 use crate::handles::Handles;
-use leveldb::maintenance::{Maintenance, MaintenanceInput, MaintenanceOutput};
-use leveldb::{Error, ErrorKind, Result};
+use leveldb::maintenance::{Destroy, Maintenance, MaintenanceInput, MaintenanceOutput, Repair};
+use leveldb::{Error, ErrorKind, Options, Result};
 
 use std::path::Path;
 
@@ -27,11 +27,53 @@ pub fn run_maintenance<F: Files>(files: &F, mut machine: impl Maintenance) -> Re
     }
 }
 
-/// Removes the leftovers of a destroyed database in the directory `path`: its `LOG.old`, and the
-/// directory itself if nothing else is in it. Failures are ignored.
-pub fn remove_db_dir(path: &Path) {
+/// Repairs the database on `files`, recovering as much data as possible, and blocks until done.
+/// Rebuilds the MANIFEST from the tables and logs that are still readable and archives the rest.
+///
+/// # Errors
+///
+/// Fails with `InvalidArgument` if `options` names a compressor missing from its
+/// `compressor_list`, or with the error of listing, reading or archiving files or of writing and
+/// installing the new MANIFEST. Logs and tables that fail with `Corruption` are skipped or
+/// archived, not fatal.
+pub fn repair_files<F: Files>(files: &F, options: Options) -> Result<()> {
+    run_maintenance(files, Repair::new(options)?)
+}
+
+/// Deletes the database on `files` and blocks until done.
+///
+/// # Errors
+///
+/// Fails with the lock error if the database is open, otherwise with the first error from
+/// deleting a file.
+pub fn destroy_files<F: Files>(files: &F) -> Result<()> {
+    run_maintenance(files, Destroy::new())
+}
+
+/// Like [`repair_files`], on the directory `path`.
+///
+/// # Errors
+///
+/// Fails as [`repair_files`] does.
+pub fn repair_dir(path: impl AsRef<Path>, options: Options) -> Result<()> {
+    repair_files(&StdFiles::new(path.as_ref()), options)
+}
+
+/// Like [`destroy_files`], on the directory `path`, which is removed too if nothing else is in
+/// it. A missing directory is not an error.
+///
+/// # Errors
+///
+/// Fails as [`destroy_files`] does.
+pub fn destroy_dir(path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    if !path.exists() {
+        return Ok(());
+    }
+    destroy_files(&StdFiles::new(path))?;
     let _ = std::fs::remove_file(path.join("LOG.old"));
     let _ = std::fs::remove_dir(path);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -53,6 +95,25 @@ mod tests {
             .unwrap();
         run_maintenance(&files, Destroy::new()).unwrap();
         assert!(files.files().is_empty());
+    }
+
+    #[test]
+    fn destroy_dir_removes_the_directory_and_ignores_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        destroy_dir(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("LOG.old"), b"old").unwrap();
+        destroy_dir(&path).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_panicking_files_fails_repair_and_destroy_with_internal() {
+        let error = repair_files(&Panicking, Options::default()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Internal);
+        let error = destroy_files(&Panicking).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Internal);
     }
 
     #[test]

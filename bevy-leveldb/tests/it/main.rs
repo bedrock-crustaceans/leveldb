@@ -6,6 +6,7 @@ mod inline;
 mod mapped_tables;
 mod mem_files;
 mod model;
+mod queued_writes;
 mod regressions;
 mod support;
 mod thread;

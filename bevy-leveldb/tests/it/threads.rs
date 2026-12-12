@@ -1,7 +1,7 @@
 use leveldb::engine::Bytes;
 
 use crate::support::*;
-use bevy_leveldb::files::{FileId, MemHandle};
+use bevy_leveldb::files::{FileId, MemHandle, MemLock};
 use bevy_leveldb::{
     Drive, Files, IoRunner, JobKind, JobRunner, Lending as Policy, LevelDb, MemFiles, Result,
     Ticket, TicketValue, WriteBatch, WriteOptions,
@@ -32,14 +32,16 @@ impl Log {
 
 struct Tracked {
     inner: MemHandle,
-    locked: Option<Log>,
 }
 
-impl Drop for Tracked {
+struct TrackedLock {
+    _inner: MemLock,
+    log: Log,
+}
+
+impl Drop for TrackedLock {
     fn drop(&mut self) {
-        if let Some(log) = &self.locked {
-            log.push(Event::Unlock);
-        }
+        self.log.push(Event::Unlock);
     }
 }
 
@@ -50,10 +52,7 @@ struct Recording {
 }
 
 fn wrap(inner: MemHandle) -> Tracked {
-    Tracked {
-        inner,
-        locked: None,
-    }
+    Tracked { inner }
 }
 
 impl Recording {
@@ -70,11 +69,12 @@ impl Recording {
 
 impl Files for Recording {
     type Handle = Tracked;
+    type Lock = TrackedLock;
 
-    fn lock(&self) -> Result<Tracked> {
-        Ok(Tracked {
-            inner: self.inner.lock()?,
-            locked: Some(self.log.clone()),
+    fn lock(&self) -> Result<TrackedLock> {
+        Ok(TrackedLock {
+            _inner: self.inner.lock()?,
+            log: self.log.clone(),
         })
     }
 

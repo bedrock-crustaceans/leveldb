@@ -1,7 +1,6 @@
-use crate::files::Files;
-use crate::handles::{Gained, Work};
 use leveldb::engine::IoResult;
 use leveldb::{Error, ErrorKind, Result};
+use leveldb_files::{Files, Gained, Work};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -14,13 +13,13 @@ const MIN_THREADS: usize = 4;
 const MAX_THREADS: usize = 16;
 
 /// What a finished [`Work`] produced: its result and the handle to keep with
-/// [`Handles::absorb`](crate::Handles::absorb).
+/// [`Handles::absorb`](leveldb_files::Handles::absorb).
 #[derive(Debug)]
-pub struct Completed<H> {
+pub struct Completed<H, L> {
     /// The result to hand back to the engine.
     pub result: IoResult,
     /// The handle the operation gained.
-    pub gained: Gained<H>,
+    pub gained: Gained<H, L>,
 }
 
 /// Long-lived threads that run file operations.
@@ -83,7 +82,7 @@ impl IoPool {
         &self,
         files: Arc<F>,
         work: Work<F::Handle>,
-        done: impl FnOnce(Completed<F::Handle>) + Send + 'static,
+        done: impl FnOnce(Completed<F::Handle, F::Lock>) + Send + 'static,
     ) {
         let task: Task = Box::new(move || {
             let (result, gained) = work.run_caught(&*files);
@@ -113,14 +112,13 @@ impl Drop for IoPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handles::{Handles, Prepared};
-    use crate::mem::MemFiles;
     use leveldb::engine::IoRequest;
+    use leveldb_files::{Handles, MemFiles, Prepared};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 
     fn work(request: IoRequest) -> Work<<MemFiles as Files>::Handle> {
-        match Handles::new().prepare(request) {
+        match Handles::<_, ()>::new().prepare(request) {
             Prepared::Run(work) => work,
             Prepared::Answered(_) => unreachable!("the request needs a file operation"),
         }

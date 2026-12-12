@@ -61,7 +61,7 @@ impl Forward for GatedIo {
     fn wrap(&self, handle: <MemFiles as Files>::Handle, role: Role) -> GatedHandle {
         GatedHandle {
             mem: handle,
-            table: matches!(role.file(), Some(FileId::Table(_))),
+            table: matches!(role.file(), FileId::Table(_)),
         }
     }
 

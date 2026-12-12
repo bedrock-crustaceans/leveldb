@@ -1,8 +1,7 @@
 use crate::Mem;
-use leveldb::cursor::{Bounds, Entry, IterReply, Scan, ScanInput, Scanned};
+use leveldb::cursor::{Bounds, Entry, Scan, ScanInput, Scanned};
 use leveldb::engine::{
-    Engine, FromResponse, Input, IoId, IoRequest, IterId, OpId, Output, Request, Response,
-    Snapshot, Time,
+    Engine, Input, IoId, IoRequest, OpId, Output, Request, Response, Snapshot, Time,
 };
 use leveldb::maintenance::{Destroy, Maintenance, MaintenanceInput, MaintenanceOutput, Repair};
 use leveldb::{Options, ReadOptions, Result, WriteBatch};
@@ -240,32 +239,20 @@ pub fn scan(
     if let Some(snapshot) = snapshot {
         scan = scan.at(snapshot);
     }
-    let mut id = None;
     let mut entries = Vec::new();
     let mut input = ScanInput::Next;
-    loop {
+    let outcome = loop {
         match scan.poll(std::mem::replace(&mut input, ScanInput::Next)) {
-            Scanned::Open(request) => match host.call(request).and_then(IterId::from_response) {
-                Ok(opened) => {
-                    id = Some(opened);
-                    input = ScanInput::Opened;
-                }
-                Err(e) => input = ScanInput::Reply(Err(e)),
-            },
-            Scanned::Send(step) => {
-                input = ScanInput::Reply(
-                    host.call(Request::step(id.unwrap(), step))
-                        .and_then(IterReply::from_response),
-                );
-            }
+            Scanned::Send(request) => input = ScanInput::Answer(host.call(request)),
             Scanned::Item(entry) => entries.push(entry),
-            Scanned::Failed(e) => return Err(e),
-            Scanned::End => break,
+            Scanned::Failed(e) => break Err(e),
+            Scanned::End => break Ok(()),
         }
+    };
+    if let Some(close) = scan.close_request() {
+        host.call(close)?;
     }
-    let id = id.unwrap();
-    host.call(Request::CloseIterator(id))?;
-    Ok(entries)
+    outcome.map(|()| entries)
 }
 
 pub fn keys(entries: &[Entry]) -> Vec<String> {

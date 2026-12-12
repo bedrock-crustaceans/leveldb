@@ -10,7 +10,11 @@ use std::fmt;
 use std::sync::Arc;
 
 type Task = Box<dyn FnOnce() + Send>;
-type Finished<H> = (IoId, IoResult, Gained<H>);
+type Finished<F> = (
+    IoId,
+    IoResult,
+    Gained<<F as Files>::Handle, <F as Files>::Lock>,
+);
 
 fn run_slot(slot: &Receiver<Task>) -> bool {
     match slot.try_recv() {
@@ -75,9 +79,9 @@ pub(crate) trait Execute: Send + Sync {
 
 pub(crate) struct Executor<F: Files> {
     files: Arc<F>,
-    handles: Handles<F::Handle>,
-    sink: Sender<Finished<F::Handle>>,
-    finished: Receiver<Finished<F::Handle>>,
+    handles: Handles<F::Handle, F::Lock>,
+    sink: Sender<Finished<F>>,
+    finished: Receiver<Finished<F>>,
     returns: Sender<IoId>,
     returned: Receiver<IoId>,
     slots: FxHashMap<IoId, Receiver<Task>>,

@@ -105,7 +105,7 @@ impl Forward for JournalingFiles {
     fn wrap(&self, handle: <MemFiles as Files>::Handle, role: Role) -> Tracked {
         Tracked {
             inner: handle,
-            id: role.file(),
+            id: Some(role.file()),
         }
     }
 

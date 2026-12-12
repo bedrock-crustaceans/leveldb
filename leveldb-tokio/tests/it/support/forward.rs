@@ -4,21 +4,20 @@ use leveldb_tokio::files::{FileId, Files};
 
 #[derive(Clone, Copy)]
 pub enum Role {
-    Lock,
     Reader(FileId),
     Writer(FileId),
 }
 
 impl Role {
-    pub fn file(self) -> Option<FileId> {
+    pub fn file(self) -> FileId {
         match self {
-            Role::Lock => None,
-            Role::Reader(file) | Role::Writer(file) => Some(file),
+            Role::Reader(file) | Role::Writer(file) => file,
         }
     }
 }
 
 pub type InnerHandle<T> = <<T as Forward>::Inner as Files>::Handle;
+pub type InnerLock<T> = <<T as Forward>::Inner as Files>::Lock;
 
 pub trait Forward: Send + Sync + 'static {
     type Inner: Files;
@@ -30,8 +29,8 @@ pub trait Forward: Send + Sync + 'static {
 
     fn unwrap(handle: &Self::Handle) -> &InnerHandle<Self>;
 
-    fn lock(&self) -> Result<Self::Handle> {
-        Ok(self.wrap(self.inner().lock()?, Role::Lock))
+    fn lock(&self) -> Result<InnerLock<Self>> {
+        self.inner().lock()
     }
 
     fn list(&self) -> Result<Vec<FileId>> {
@@ -87,8 +86,9 @@ macro_rules! forward_files {
     ($wrapper:ty) => {
         impl leveldb_tokio::files::Files for $wrapper {
             type Handle = <$wrapper as $crate::support::forward::Forward>::Handle;
+            type Lock = $crate::support::forward::InnerLock<$wrapper>;
 
-            fn lock(&self) -> leveldb_tokio::Result<Self::Handle> {
+            fn lock(&self) -> leveldb_tokio::Result<Self::Lock> {
                 $crate::support::forward::Forward::lock(self)
             }
 

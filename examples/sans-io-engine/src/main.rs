@@ -15,7 +15,7 @@ use std::time::Instant;
 struct Host {
     engine: Engine,
     files: MemFiles,
-    handles: Handles<leveldb_files::MemHandle>,
+    handles: Handles<leveldb_files::MemHandle, leveldb_files::MemLock>,
     started: Instant,
     next_op: u64,
 }

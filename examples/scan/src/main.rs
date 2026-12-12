@@ -62,7 +62,7 @@ async fn main() -> Result<()> {
     let mut last_key = Vec::new();
     cursor.seek_to_first().await?;
     loop {
-        let page = cursor.advance_page(1000, 1 << 20).await?;
+        let page = cursor.next_page(1000, 1 << 20).await?;
         if let Some((key, _)) = page.iter().last() {
             last_key = key.to_vec();
         }
@@ -81,7 +81,7 @@ async fn main() -> Result<()> {
     if let Some((key, _)) = cursor.seek("item:19998").await? {
         println!("  at {}", text(&key));
     }
-    let page = cursor.advance_page(10, 1 << 20).await?;
+    let page = cursor.next_page(10, 1 << 20).await?;
     for (key, _) in page.iter() {
         println!("  then {}", text(key));
     }

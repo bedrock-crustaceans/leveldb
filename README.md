@@ -63,7 +63,7 @@ db.close().await?;
 In Bevy, requests return tickets and a scan is polled from a system:
 
 ```rust,ignore
-fn read(mut db: ResMut<LevelDb>, mut scan: Local<Option<PagedScan>>) {
+fn read(mut db: ResMut<LevelDb>, mut scan: Local<Option<Entries>>) {
     let scan = scan.get_or_insert_with(|| db.range("a".."b"));
     while let Poll::Ready(Some(entry)) = scan.poll(&mut db) {
         let (key, value) = entry.unwrap();
@@ -71,21 +71,21 @@ fn read(mut db: ResMut<LevelDb>, mut scan: Local<Option<PagedScan>>) {
 }
 ```
 
-Both handles have the same methods. Keys and values are anything `AsRef<[u8]>`.
+Both hosts have the same methods under the same names, with the same argument types. Keys and values are anything `AsRef<[u8]>`. Only the driver differs: Bevy methods also take the database where tokio ones are called on the handle.
 
 | Method | |
 | --- | --- |
 | `get`, `get_many` | Read values. |
 | `put`, `delete`, `write(batch)` | Write. The `_with` variants take `WriteOptions`, e.g. `WriteOptions::synced()`. |
-| `iter`, `range`, `prefix`, then `.rev()` | Scan in key order, a page at a time. |
-| `snapshot` | A read-only view, released on drop. |
-| `cursor` | A seekable cursor that moves both ways. |
+| `iter`, `range`, `prefix`, then `.rev()` | An `Entries` scan in key order, a page at a time. |
+| `snapshot` | A read-only view, released on drop. Tokio reads on the `Snapshot`, Bevy through `db.at(&snapshot)`, which returns a `SnapshotView` with the same read methods. |
+| `cursor`, `cursor_with(bounds, options)` | A `Cursor` that seeks and moves both ways: `seek`, `seek_to_first`, `seek_to_last`, `advance`, `prev`, `next_page`, `prev_page`. |
 | `property`, `property_raw` | Statistics. |
 | `flush`, `compact_range`, `wait_idle`, `close` | Maintenance. |
 
 On tokio a method returns a `Pending<T>` future and scans are `Stream`s. In Bevy a method returns a `Ticket<T>` you `take` after driving the database, or `wait` on.
 
-`repair(path, options)` and `destroy(path)` exist in both hosts. Repair rebuilds the manifest from whatever tables and logs are still readable and moves the rest into `lost/`.
+`repair(path, options)` and `destroy(path)` exist in both hosts, blocking in Bevy and on tokio's blocking pool in tokio. The `repair_with` and `destroy_with` variants run on any `Files`; Bevy borrows it and tokio takes it by value. Repair rebuilds the manifest from whatever tables and logs are still readable and moves the rest into `lost/`.
 
 ### Writing your own host
 
@@ -136,7 +136,7 @@ Use `Options::compressor` to write with a different one, `Options::register_comp
 | `zlib` | `ZlibCompressor` and `RawDeflateCompressor`. |
 | `mmap` | Host crates: `unsafe fn StdFiles::new_mapped` memory-maps table files. |
 | `zip` | Host crates: `MemFiles::from_zip` opens a database stored in a zip archive. |
-| `log-file` | `leveldb-tokio`: a `tracing_subscriber` layer that writes LevelDB's `LOG` file. |
+| `log-file` | Host crates: `log_file`, a `tracing_subscriber` layer that writes LevelDB's `LOG` file. |
 
 Logging goes through `tracing` under the `leveldb` target.
 

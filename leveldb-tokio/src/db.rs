@@ -1,256 +1,22 @@
+use crate::cursor::Cursor;
+use crate::entries::Entries;
 use crate::files::{Files, MemFiles, StdFiles};
-use crate::task::{Command, closed, spawn};
-use leveldb::cursor::{Bounds, Entry, IterReply, Page, Scan, ScanInput, Scanned};
-use leveldb::engine::{FromResponse, IterId, IterStep, OpId, Request, Response};
-use leveldb::{
-    Error, ErrorKind, Options, Property, ReadOptions, Result, SequenceNumber, WriteBatch,
-    WriteOptions,
-};
-use leveldb_files::IoPool;
+use crate::inner::Inner;
+use crate::pending::Pending;
+use crate::pool::IoPool;
+use crate::reads::Reads;
+use crate::snapshot::Snapshot;
+use crate::task::{closed, spawn};
+use leveldb::cursor::Bounds;
+use leveldb::engine::{FromResponse, Request};
+use leveldb::{Options, Property, ReadOptions, Result, WriteBatch, WriteOptions};
+use leveldb_files::db_label;
 
-use futures_core::Stream;
-use std::future::Future;
 use std::ops::RangeBounds;
 use std::path::Path;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll};
-use tokio::sync::mpsc;
-use tokio::sync::oneshot;
-
-struct Inner {
-    commands: mpsc::UnboundedSender<Command>,
-    ids: Arc<AtomicU64>,
-}
-
-impl Inner {
-    fn submit(
-        &self,
-        request: Request,
-    ) -> Result<(oneshot::Receiver<Result<Response>>, Option<OpId>)> {
-        let (reply, answer) = oneshot::channel();
-        let op = self.next_op();
-        let cancellable = request.is_cancellable();
-        self.commands
-            .send(Command::Submit {
-                op,
-                request,
-                reply: Some(reply),
-            })
-            .map_err(|_| closed())?;
-        Ok((answer, cancellable.then_some(op)))
-    }
-
-    fn next_op(&self) -> OpId {
-        OpId(self.ids.fetch_add(1, Ordering::Relaxed))
-    }
-
-    fn fire(&self, request: Request) {
-        let _ = self.commands.send(Command::Fire(request));
-    }
-
-    fn call<T: FromResponse + 'static>(&self, request: Request) -> Pending<T> {
-        match self.answer(request) {
-            Ok(answer) => Pending::single(answer, T::from_response),
-            Err(e) => Pending::failed(e),
-        }
-    }
-
-    fn get_many(
-        &self,
-        keys: impl IntoIterator<Item = impl AsRef<[u8]>>,
-        snapshot: Option<leveldb::engine::Snapshot>,
-        options: ReadOptions,
-    ) -> Pending<Vec<Option<Vec<u8>>>> {
-        let mut keys = keys.into_iter().enumerate().collect::<Vec<_>>();
-        keys.sort_unstable_by(|(_, a), (_, b)| a.as_ref().cmp(b.as_ref()));
-        let answers = keys
-            .into_iter()
-            .map(|(at, key)| Ok((at, self.answer(Request::get(key, snapshot, options))?)))
-            .collect::<Result<Vec<_>>>();
-        match answers {
-            Ok(mut answers) => {
-                answers.sort_unstable_by_key(|&(at, _)| at);
-                let answers = answers.into_iter().map(|(_, answer)| answer).collect();
-                Pending::many(answers, <Vec<Option<Vec<u8>>>>::from_responses)
-            }
-            Err(e) => Pending::failed(e),
-        }
-    }
-
-    fn answer(&self, request: Request) -> Result<Answer> {
-        self.submit(request).map(|(receiver, cancel)| Answer {
-            receiver,
-            commands: self.commands.clone(),
-            cancel,
-            answered: false,
-        })
-    }
-}
-
-struct Answer {
-    receiver: oneshot::Receiver<Result<Response>>,
-    commands: mpsc::UnboundedSender<Command>,
-    cancel: Option<OpId>,
-    answered: bool,
-}
-
-impl Future for Answer {
-    type Output = Result<Response>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let answer = Pin::new(&mut self.receiver).poll(cx);
-        if answer.is_ready() {
-            self.answered = true;
-        }
-        answer.map(|answer| answer.map_err(|_| closed())?)
-    }
-}
-
-impl Drop for Answer {
-    fn drop(&mut self) {
-        if self.answered {
-            return;
-        }
-        self.receiver.close();
-        let request = match self.receiver.try_recv() {
-            Ok(Ok(response)) => response.release(),
-            Ok(Err(_)) => None,
-            Err(_) => {
-                if let Some(op) = self.cancel {
-                    let _ = self.commands.send(Command::Cancel(op));
-                }
-                None
-            }
-        };
-        let Some(request) = request else {
-            return;
-        };
-        let _ = self.commands.send(Command::Fire(request));
-    }
-}
-
-struct Lease {
-    inner: Arc<Inner>,
-    snapshot: leveldb::engine::Snapshot,
-}
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        self.inner.fire(Request::ReleaseSnapshot(self.snapshot));
-    }
-}
-
-impl std::fmt::Debug for Lease {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Lease")
-            .field("sequence", &self.snapshot.sequence())
-            .finish_non_exhaustive()
-    }
-}
-
-type Convert<T> = Box<dyn FnOnce(Vec<Result<Response>>) -> Result<T> + Send>;
-
-struct Slot {
-    answer: Answer,
-    outcome: Option<Result<Response>>,
-}
-
-enum State<T> {
-    Failed(Error),
-    Waiting {
-        slots: Vec<Slot>,
-        convert: Convert<T>,
-    },
-    Done,
-}
-
-/// A future for a request already sent to the database task.
-///
-/// The request is sent when the method is called, so requests run in call order even if the
-/// future is never polled. Dropping it discards the result: a write still runs, a pending read is
-/// cancelled and an iterator it would have opened is closed.
-#[must_use = "dropping a request gives up its result and cancels a read that is still waiting"]
-pub struct Pending<T> {
-    state: State<T>,
-}
-
-impl<T> std::fmt::Debug for Pending<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Pending").finish_non_exhaustive()
-    }
-}
-
-impl<T> Pending<T> {
-    fn single(
-        answer: Answer,
-        convert: impl FnOnce(Response) -> Result<T> + Send + 'static,
-    ) -> Pending<T> {
-        Pending::many(vec![answer], move |mut results| {
-            convert(results.pop().ok_or_else(closed)??)
-        })
-    }
-
-    fn many(
-        answers: Vec<Answer>,
-        convert: impl FnOnce(Vec<Result<Response>>) -> Result<T> + Send + 'static,
-    ) -> Pending<T> {
-        let slots = answers
-            .into_iter()
-            .map(|answer| Slot {
-                answer,
-                outcome: None,
-            })
-            .collect();
-        Pending {
-            state: State::Waiting {
-                slots,
-                convert: Box::new(convert),
-            },
-        }
-    }
-
-    fn failed(error: Error) -> Pending<T> {
-        Pending {
-            state: State::Failed(error),
-        }
-    }
-}
-
-impl<T> Future for Pending<T> {
-    type Output = Result<T>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<T>> {
-        let State::Waiting { slots, .. } = &mut self.state else {
-            return match std::mem::replace(&mut self.state, State::Done) {
-                State::Failed(e) => Poll::Ready(Err(e)),
-                _ => Poll::Ready(Err(closed())),
-            };
-        };
-        let mut waiting = false;
-        for slot in slots {
-            if slot.outcome.is_none() {
-                match Pin::new(&mut slot.answer).poll(cx) {
-                    Poll::Ready(outcome) => slot.outcome = Some(outcome),
-                    Poll::Pending => waiting = true,
-                }
-            }
-        }
-        if waiting {
-            return Poll::Pending;
-        }
-        let State::Waiting { slots, convert } = std::mem::replace(&mut self.state, State::Done)
-        else {
-            return Poll::Ready(Err(closed()));
-        };
-        let outcomes = slots
-            .into_iter()
-            .map(|slot| slot.outcome.unwrap_or_else(|| Err(closed())))
-            .collect();
-        Poll::Ready(convert(outcomes))
-    }
-}
+use std::sync::atomic::AtomicU64;
+use tokio::sync::{mpsc, oneshot};
 
 /// A handle to a database run by a tokio task.
 ///
@@ -290,7 +56,7 @@ impl Db {
     /// `create_if_missing` is not set, already holds one and `error_if_exists` is set, or is
     /// corrupt.
     pub async fn open(path: impl AsRef<Path>, options: Options) -> Result<Db> {
-        let options = options.default_label(path.as_ref().display().to_string());
+        let options = options.default_label(db_label(path.as_ref()));
         Db::open_with(StdFiles::new(path.as_ref()), options).await
     }
 
@@ -342,7 +108,7 @@ impl Db {
         let (opened, open_result) = oneshot::channel();
         let ids = Arc::new(AtomicU64::new(0));
         spawn(files, options, received, opened, pool, ids.clone())?;
-        let inner = Arc::new(Inner { commands, ids });
+        let inner = Arc::new(Inner::new(commands, ids));
         open_result.await.map_err(|_| closed())??;
         Ok(Db { inner })
     }
@@ -446,7 +212,7 @@ impl Db {
         key: impl AsRef<[u8]>,
         options: ReadOptions,
     ) -> Pending<Option<Vec<u8>>> {
-        self.inner.call(Request::get(key, None, options))
+        self.reads().get(key, options)
     }
 
     /// Reads the values of `keys`, returned in the same order.
@@ -471,7 +237,7 @@ impl Db {
         keys: impl IntoIterator<Item = impl AsRef<[u8]>>,
         options: ReadOptions,
     ) -> Pending<Vec<Option<Vec<u8>>>> {
-        self.inner.get_many(keys, None, options)
+        self.reads().get_many(keys, options)
     }
 
     /// Writes the memtable to a table; completes when that is done.
@@ -552,9 +318,8 @@ impl Db {
         let inner = self.inner.clone();
         match self.inner.answer(Request::snapshot(options)) {
             Ok(answer) => Pending::single(answer, move |response| {
-                leveldb::engine::Snapshot::from_response(response).map(|snapshot| Snapshot {
-                    lease: Arc::new(Lease { inner, snapshot }),
-                })
+                leveldb::engine::Snapshot::from_response(response)
+                    .map(|snapshot| Snapshot::new(inner, snapshot))
             }),
             Err(e) => Pending::failed(e),
         }
@@ -581,7 +346,14 @@ impl Db {
     }
 
     fn entries(&self, bounds: Bounds) -> Entries {
-        Entries::new(self.inner.clone(), Scan::new(bounds), None)
+        self.reads().entries(bounds)
+    }
+
+    fn reads(&self) -> Reads<'_> {
+        Reads {
+            inner: &self.inner,
+            lease: None,
+        }
     }
 
     /// Creates a seekable cursor over the current state.
@@ -590,392 +362,16 @@ impl Db {
     ///
     /// Fails if the database is closed.
     pub fn cursor(&self) -> Pending<Cursor> {
-        open_cursor(
-            &self.inner,
-            Request::new_bounded_iterator(None, &Bounds::all(), ReadOptions::default()),
-        )
-    }
-}
-
-fn open_cursor(inner: &Arc<Inner>, request: Request) -> Pending<Cursor> {
-    let owner = inner.clone();
-    match inner.answer(request) {
-        Ok(answer) => Pending::single(answer, move |response| {
-            IterId::from_response(response).map(|id| Cursor { inner: owner, id })
-        }),
-        Err(e) => Pending::failed(e),
-    }
-}
-
-/// A view of the database as of the moment [`Db::snapshot`] took it.
-///
-/// The snapshot is released when it and its clones are dropped. It keeps the database alive.
-#[derive(Clone)]
-pub struct Snapshot {
-    lease: Arc<Lease>,
-}
-
-impl std::fmt::Debug for Snapshot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Snapshot")
-            .field("sequence", &self.lease.snapshot.sequence())
-            .finish_non_exhaustive()
-    }
-}
-
-impl Snapshot {
-    /// The sequence number of the last write the snapshot sees.
-    #[must_use]
-    pub fn sequence(&self) -> SequenceNumber {
-        self.lease.snapshot.sequence()
+        self.cursor_with(&Bounds::all(), ReadOptions::default())
     }
 
-    /// Reads the value of `key` as of the snapshot, which is `None` if it had none.
-    ///
-    /// # Errors
-    ///
-    /// Fails if a table the lookup needs cannot be read or is corrupt.
-    pub fn get(&self, key: impl AsRef<[u8]>) -> Pending<Option<Vec<u8>>> {
-        self.get_with(key, ReadOptions::default())
-    }
-
-    /// Like [`get`](Snapshot::get), with `options`.
-    ///
-    /// # Errors
-    ///
-    /// Fails as [`get`](Snapshot::get) does.
-    pub fn get_with(
-        &self,
-        key: impl AsRef<[u8]>,
-        options: ReadOptions,
-    ) -> Pending<Option<Vec<u8>>> {
-        self.lease
-            .inner
-            .call(Request::get(key, Some(self.lease.snapshot), options))
-    }
-
-    /// Reads the values of `keys` as of the snapshot, as [`Db::get_many`] does.
-    ///
-    /// # Errors
-    ///
-    /// Fails with the first error of any lookup.
-    pub fn get_many(
-        &self,
-        keys: impl IntoIterator<Item = impl AsRef<[u8]>>,
-    ) -> Pending<Vec<Option<Vec<u8>>>> {
-        self.get_many_with(keys, ReadOptions::default())
-    }
-
-    /// Like [`get_many`](Snapshot::get_many), with `options`.
-    ///
-    /// # Errors
-    ///
-    /// Fails as [`get_many`](Snapshot::get_many) does.
-    pub fn get_many_with(
-        &self,
-        keys: impl IntoIterator<Item = impl AsRef<[u8]>>,
-        options: ReadOptions,
-    ) -> Pending<Vec<Option<Vec<u8>>>> {
-        self.lease
-            .inner
-            .get_many(keys, Some(self.lease.snapshot), options)
-    }
-
-    /// Streams every entry of the snapshot in key order.
-    #[allow(clippy::iter_not_returning_iterator)]
-    pub fn iter(&self) -> Entries {
-        self.entries(Bounds::all())
-    }
-
-    /// Streams the entries of the snapshot whose keys are in `range`; see [`Db::range`].
-    pub fn range<K: AsRef<[u8]>>(&self, range: impl RangeBounds<K>) -> Entries {
-        self.entries(Bounds::range(range))
-    }
-
-    /// Streams the entries of the snapshot whose keys start with `prefix`.
-    pub fn prefix(&self, prefix: impl AsRef<[u8]>) -> Entries {
-        self.entries(Bounds::prefix(prefix))
-    }
-
-    fn entries(&self, bounds: Bounds) -> Entries {
-        Entries::new(
-            self.lease.inner.clone(),
-            Scan::new(bounds).at(self.lease.snapshot),
-            Some(self.lease.clone()),
-        )
-    }
-
-    /// Creates a seekable cursor over the snapshot; see [`Db::cursor`].
+    /// Like [`cursor`](Db::cursor), for a cursor that only yields the keys in `bounds`, read with
+    /// `options`.
     ///
     /// # Errors
     ///
     /// Fails if the database is closed.
-    pub fn cursor(&self) -> Pending<Cursor> {
-        open_cursor(
-            &self.lease.inner,
-            Request::new_bounded_iterator(
-                Some(self.lease.snapshot),
-                &Bounds::all(),
-                ReadOptions::default(),
-            ),
-        )
-    }
-}
-
-/// A seekable cursor over the entries of a database, in key order.
-///
-/// Each movement resolves to the entry it lands on, or `None` if there is none. The cursor sees
-/// the data as of its creation, or of its snapshot.
-///
-/// Each single-entry movement is a round trip. Use [`advance_page`](Cursor::advance_page) and
-/// [`prev_page`](Cursor::prev_page) to move over many entries at once, or [`Db::range`],
-/// [`Db::prefix`] and [`Db::iter`] to stream.
-///
-/// After a movement fails, every later movement fails with the same error.
-///
-/// Movements run in the order they were started. A dropped movement still runs.
-pub struct Cursor {
-    inner: Arc<Inner>,
-    id: IterId,
-}
-
-impl std::fmt::Debug for Cursor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Cursor")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
-
-enum Phase {
-    Idle,
-    Opening(Pending<Cursor>),
-    Open(Cursor),
-    Stepping(Cursor, Pending<IterReply>),
-}
-
-/// A stream of `Result<Entry>` from [`Db::iter`], [`Db::range`] or [`Db::prefix`].
-///
-/// It implements [`Stream`], and [`next`](Entries::next) works without a stream extension trait.
-/// A read error is the last item. Keeping an entry keeps its page of data alive.
-#[must_use = "streams do nothing until they are polled"]
-pub struct Entries {
-    inner: Arc<Inner>,
-    scan: Scan,
-    _lease: Option<Arc<Lease>>,
-    phase: Phase,
-}
-
-impl std::fmt::Debug for Entries {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Entries")
-            .field("scan", &self.scan)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Entries {
-    fn new(inner: Arc<Inner>, scan: Scan, lease: Option<Arc<Lease>>) -> Entries {
-        Entries {
-            inner,
-            scan,
-            _lease: lease,
-            phase: Phase::Idle,
-        }
-    }
-
-    /// Goes from the last key to the first. Call it before the first poll.
-    pub fn rev(mut self) -> Entries {
-        self.scan = self.scan.rev();
-        self
-    }
-
-    /// Reads with `options`. Call it before the first poll.
-    pub fn read_options(mut self, options: ReadOptions) -> Entries {
-        self.scan = self.scan.read_options(options);
-        self
-    }
-
-    /// Returns the next entry in key order, or `None` once past the last. A read error is the
-    /// last item.
-    #[allow(clippy::should_implement_trait)]
-    pub async fn next(&mut self) -> Option<Result<Entry>> {
-        std::future::poll_fn(|cx| Pin::new(&mut *self).poll_next(cx)).await
-    }
-}
-
-impl Stream for Entries {
-    type Item = Result<Entry>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Entry>>> {
-        let this = self.get_mut();
-        loop {
-            let (cursor, input) = match std::mem::replace(&mut this.phase, Phase::Idle) {
-                Phase::Idle => (None, ScanInput::Next),
-                Phase::Opening(mut pending) => match Pin::new(&mut pending).poll(cx) {
-                    Poll::Pending => {
-                        this.phase = Phase::Opening(pending);
-                        return Poll::Pending;
-                    }
-                    Poll::Ready(Ok(cursor)) => (Some(cursor), ScanInput::Opened),
-                    Poll::Ready(Err(e)) => (None, ScanInput::Reply(Err(e))),
-                },
-                Phase::Open(cursor) => (Some(cursor), ScanInput::Next),
-                Phase::Stepping(cursor, mut pending) => match Pin::new(&mut pending).poll(cx) {
-                    Poll::Pending => {
-                        this.phase = Phase::Stepping(cursor, pending);
-                        return Poll::Pending;
-                    }
-                    Poll::Ready(reply) => (Some(cursor), ScanInput::Reply(reply)),
-                },
-            };
-            match (this.scan.poll(input), cursor) {
-                (Scanned::Open(request), _) => {
-                    this.phase = Phase::Opening(open_cursor(&this.inner, request));
-                }
-                (Scanned::Send(step), Some(cursor)) => {
-                    let pending = cursor.step(step);
-                    this.phase = Phase::Stepping(cursor, pending);
-                }
-                (Scanned::Send(_), None) => {
-                    let e = Error::new(
-                        ErrorKind::InvalidArgument,
-                        "a scan stepped an iterator that is not open",
-                    );
-                    return Poll::Ready(Some(Err(e)));
-                }
-                (Scanned::Item(entry), cursor) => {
-                    if let Some(cursor) = cursor {
-                        this.phase = Phase::Open(cursor);
-                    }
-                    return Poll::Ready(Some(Ok(entry)));
-                }
-                (Scanned::Failed(e), _) => return Poll::Ready(Some(Err(e))),
-                (Scanned::End, _) => return Poll::Ready(None),
-            }
-        }
-    }
-}
-
-impl Cursor {
-    fn step<T: FromResponse + 'static>(&self, step: IterStep) -> Pending<T> {
-        self.inner.call(Request::step(self.id, step))
-    }
-
-    /// Moves to the first entry and returns it.
-    ///
-    /// # Errors
-    ///
-    /// Fails if a block the step needs cannot be read or is corrupt.
-    pub fn seek_to_first(&self) -> Pending<Option<Entry>> {
-        self.step(IterStep::SeekFirst)
-    }
-
-    /// Moves to the last entry and returns it.
-    ///
-    /// # Errors
-    ///
-    /// Fails if a block the step needs cannot be read or is corrupt.
-    pub fn seek_to_last(&self) -> Pending<Option<Entry>> {
-        self.step(IterStep::SeekLast)
-    }
-
-    /// Moves to the first entry at or after `key` and returns it.
-    ///
-    /// # Errors
-    ///
-    /// Fails if a block the step needs cannot be read or is corrupt.
-    pub fn seek(&self, key: impl AsRef<[u8]>) -> Pending<Option<Entry>> {
-        self.inner.call(Request::seek(self.id, key))
-    }
-
-    /// Moves to the next entry and returns it; `None` once past the last.
-    ///
-    /// # Errors
-    ///
-    /// Fails if a block the step needs cannot be read or is corrupt.
-    pub fn advance(&self) -> Pending<Option<Entry>> {
-        self.step(IterStep::Next1)
-    }
-
-    /// Moves forward over up to `max_entries` entries, or until their keys and values total
-    /// `max_bytes`, and returns them. The cursor then points at the last one.
-    ///
-    /// # Errors
-    ///
-    /// Fails if a block the step needs cannot be read or is corrupt.
-    pub fn advance_page(&self, max_entries: usize, max_bytes: usize) -> Pending<Page> {
-        self.step(IterStep::Next {
-            max_entries,
-            max_bytes,
-        })
-    }
-
-    /// Moves to the previous entry and returns it; `None` once before the first.
-    ///
-    /// # Errors
-    ///
-    /// Fails if a block the step needs cannot be read or is corrupt.
-    pub fn prev(&self) -> Pending<Option<Entry>> {
-        self.step(IterStep::Prev1)
-    }
-
-    /// Moves backward over up to `max_entries` entries, or until their keys and values total
-    /// `max_bytes`, and returns them. The cursor then points at the last one.
-    ///
-    /// # Errors
-    ///
-    /// Fails if a block the step needs cannot be read or is corrupt.
-    pub fn prev_page(&self, max_entries: usize, max_bytes: usize) -> Pending<Page> {
-        self.step(IterStep::Prev {
-            max_entries,
-            max_bytes,
-        })
-    }
-}
-
-impl Drop for Cursor {
-    fn drop(&mut self) {
-        let _ = self.inner.submit(Request::CloseIterator(self.id));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::task::Reply;
-
-    fn unanswered(cancel: Option<OpId>) -> (Answer, Reply, mpsc::UnboundedReceiver<Command>) {
-        let (reply, receiver) = oneshot::channel();
-        let (commands, submitted) = mpsc::unbounded_channel();
-        let answer = Answer {
-            receiver,
-            commands,
-            cancel,
-            answered: false,
-        };
-        (answer, reply, submitted)
-    }
-
-    #[test]
-    fn a_reply_sent_after_the_answer_is_dropped_comes_back_to_the_task() {
-        let (answer, reply, mut submitted) = unanswered(Some(OpId(1)));
-        drop(answer);
-        assert!(matches!(submitted.try_recv(), Ok(Command::Cancel(OpId(1)))));
-        let late = reply.send(Ok(Response::Value(None)));
-        assert!(late.is_err(), "the task would think the caller took it");
-    }
-
-    #[test]
-    fn an_iterator_answered_before_the_drop_is_closed_by_the_answer() {
-        let (answer, reply, mut submitted) = unanswered(Some(OpId(2)));
-        let iterator = leveldb::engine::IterId(7);
-        reply.send(Ok(Response::Iterator(iterator))).unwrap();
-        drop(answer);
-        assert!(matches!(
-            submitted.try_recv(),
-            Ok(Command::Fire(Request::CloseIterator(id))) if id == iterator
-        ));
-        assert!(submitted.try_recv().is_err());
+    pub fn cursor_with(&self, bounds: &Bounds, options: ReadOptions) -> Pending<Cursor> {
+        self.reads().cursor(bounds, options)
     }
 }

@@ -1,5 +1,5 @@
 use crate::cursor::{Bounds, Entry, Page, PageBuilder};
-use crate::engine::{IterStep, Request, Snapshot};
+use crate::engine::{FromResponse, IterId, IterStep, Request, Response, Snapshot};
 use crate::options::ReadOptions;
 use crate::util::direction::Direction;
 use crate::util::error::{Error, ErrorKind, Result};
@@ -212,23 +212,18 @@ impl Pager {
 /// What a host tells a [`Scan`] when it polls it.
 #[derive(Debug)]
 pub enum ScanInput {
-    /// The engine iterator the scan asked to open is open.
-    Opened,
     /// Begin the next item.
     Next,
-    /// The result of the step the last poll asked for, or the error of opening the iterator.
-    Reply(Result<IterReply>),
+    /// The answer to the request the last poll asked for.
+    Answer(Result<Response>),
 }
 
 /// What a [`Scan`] needs to produce its next item.
 #[derive(Debug)]
 pub enum Scanned {
-    /// Open the engine iterator with this request, then poll with [`ScanInput::Opened`] once it
-    /// is open or with [`ScanInput::Reply`] holding the error of opening it.
-    Open(Request),
-    /// Perform this step on the engine iterator and hand the result to [`Scan::poll`] as a
-    /// [`ScanInput::Reply`].
-    Send(IterStep),
+    /// Submit this request to the engine and hand its answer to [`Scan::poll`] as a
+    /// [`ScanInput::Answer`].
+    Send(Request),
     /// The next entry.
     Item(Entry),
     /// A read error, the last item.
@@ -240,13 +235,12 @@ pub enum Scanned {
 /// A scan over all entries in a range, forward or in reverse, fetching a page at a time.
 ///
 /// Build it with [`new`](Scan::new) and the builder methods, then [`poll`](Scan::poll) it with
-/// [`ScanInput::Next`] to begin each item. Perform the step each poll asks for and poll again
-/// with the result, until the poll yields an item or ends.
+/// [`ScanInput::Next`] to begin each item. Submit each request a poll asks for and poll again with
+/// its answer, until the poll yields an item or ends.
 ///
-/// The host owns the iterator the scan opens. It gets the id from the
-/// [`Response::Iterator`](crate::engine::Response::Iterator) answer and must close it with
-/// [`Request::CloseIterator`] when the scan ends or is abandoned. Until then it counts against
-/// [`Options::max_iterators`](crate::Options::max_iterators).
+/// The scan opens an engine iterator and remembers its id. When the scan ends or is abandoned the
+/// host must submit [`close_request`](Scan::close_request), if it returns one. Until then the
+/// iterator counts against [`Options::max_iterators`](crate::Options::max_iterators).
 #[derive(Debug, Default)]
 pub struct Scan {
     pager: Pager,
@@ -264,7 +258,7 @@ enum Opening {
     #[default]
     Closed,
     Asked,
-    Open,
+    Open(IterId),
 }
 
 impl Scan {
@@ -305,8 +299,23 @@ impl Scan {
         self.done
     }
 
-    /// Produces the next item from `input`: what happened since the last call asked for
-    /// something, or [`ScanInput::Next`] to begin an item.
+    /// The request that closes the engine iterator, once, if the scan opened one. Submit it when
+    /// the scan ends, fails or is dropped.
+    pub fn close_request(&mut self) -> Option<Request> {
+        match std::mem::replace(&mut self.opening, Opening::Closed) {
+            Opening::Open(id) => {
+                self.done = true;
+                Some(Request::CloseIterator(id))
+            }
+            opening => {
+                self.opening = opening;
+                None
+            }
+        }
+    }
+
+    /// Produces the next item from `input`: the answer to what the last call asked for, or
+    /// [`ScanInput::Next`] to begin an item.
     pub fn poll(&mut self, input: ScanInput) -> Scanned {
         if self.done {
             return Scanned::End;
@@ -314,40 +323,46 @@ impl Scan {
         let plan = match (&self.opening, input) {
             (Opening::Closed, _) => {
                 self.opening = Opening::Asked;
-                return Scanned::Open(Request::new_bounded_iterator(
+                return Scanned::Send(Request::new_bounded_iterator(
                     self.snapshot,
                     &self.bounds,
                     self.options,
                 ));
             }
-            (Opening::Asked, ScanInput::Opened) => {
-                self.opening = Opening::Open;
+            (Opening::Asked, ScanInput::Answer(Ok(Response::Iterator(id)))) => {
+                self.opening = Opening::Open(id);
                 Ok(self.begin())
             }
-            (Opening::Asked, ScanInput::Reply(Err(e))) => Err(e),
+            (Opening::Asked, ScanInput::Answer(Err(e))) => Err(e),
             (Opening::Asked, _) => Err(Error::new(
                 ErrorKind::InvalidArgument,
                 "a scan was polled before its iterator opened",
             )),
-            (Opening::Open, ScanInput::Next) => Ok(self.begin()),
-            (Opening::Open, ScanInput::Reply(reply)) => self.pager.accept(reply),
-            (Opening::Open, ScanInput::Opened) => Err(Error::new(
-                ErrorKind::InvalidArgument,
-                "a scan was told its iterator opened twice",
-            )),
+            (Opening::Open(_), ScanInput::Next) => Ok(self.begin()),
+            (Opening::Open(_), ScanInput::Answer(answer)) => {
+                self.pager.accept(answer.and_then(IterReply::from_response))
+            }
         };
         match plan {
-            Ok(Plan::Send(step)) => Scanned::Send(step),
+            Ok(Plan::Send(step)) => match self.opening {
+                Opening::Open(id) => Scanned::Send(Request::step(id, step)),
+                _ => self.fail(Error::new(
+                    ErrorKind::Internal,
+                    "a scan stepped without an iterator",
+                )),
+            },
             Ok(Plan::Ready(true)) => match self.pager.current_entry() {
                 Some(entry) => Scanned::Item(entry),
                 None => self.finish(),
             },
             Ok(Plan::Ready(false)) => self.finish(),
-            Err(e) => {
-                self.done = true;
-                Scanned::Failed(e)
-            }
+            Err(e) => self.fail(e),
         }
+    }
+
+    fn fail(&mut self, error: Error) -> Scanned {
+        self.done = true;
+        Scanned::Failed(error)
     }
 
     fn begin(&mut self) -> Plan {
@@ -384,7 +399,7 @@ mod tests {
             .rev()
             .read_options(options)
             .at(snapshot);
-        let Scanned::Open(request) = scan.poll(ScanInput::Next) else {
+        let Scanned::Send(request) = scan.poll(ScanInput::Next) else {
             panic!("a scan opens first");
         };
         let Request::NewIterator {
@@ -397,24 +412,35 @@ mod tests {
         };
         assert_eq!((at, read), (snapshot, options));
         assert_eq!(bounds, Bounds::prefix(b"a"));
+        let Scanned::Send(Request::Iter {
+            id,
+            step: IterStep::SeekLast,
+        }) = scan.poll(ScanInput::Answer(Ok(Response::Iterator(IterId(3)))))
+        else {
+            panic!("a reverse scan seeks to the last entry");
+        };
+        assert_eq!(id, IterId(3));
         assert!(matches!(
-            scan.poll(ScanInput::Opened),
-            Scanned::Send(IterStep::SeekLast)
+            scan.close_request(),
+            Some(Request::CloseIterator(IterId(3)))
         ));
+        assert!(scan.close_request().is_none());
+        assert!(matches!(scan.poll(ScanInput::Next), Scanned::End));
     }
 
     #[test]
     fn scan_fails_with_the_error_of_opening_its_iterator() {
         let mut scan = Scan::default();
-        assert!(matches!(scan.poll(ScanInput::Next), Scanned::Open(_)));
-        let failed = scan.poll(ScanInput::Reply(Err(Error::new(ErrorKind::Io, "open"))));
+        assert!(matches!(scan.poll(ScanInput::Next), Scanned::Send(_)));
+        let failed = scan.poll(ScanInput::Answer(Err(Error::new(ErrorKind::Io, "open"))));
         assert!(matches!(failed, Scanned::Failed(e) if e.kind() == ErrorKind::Io));
         assert!(scan.is_done());
         assert!(matches!(scan.poll(ScanInput::Next), Scanned::End));
 
         let mut scan = Scan::default();
-        assert!(matches!(scan.poll(ScanInput::Next), Scanned::Open(_)));
-        let failed = scan.poll(ScanInput::Reply(Ok(IterReply::Entry(None))));
+        assert!(scan.close_request().is_none());
+        assert!(matches!(scan.poll(ScanInput::Next), Scanned::Send(_)));
+        let failed = scan.poll(ScanInput::Answer(Ok(Response::Entry(None))));
         assert!(matches!(failed, Scanned::Failed(e) if e.kind() == ErrorKind::InvalidArgument));
     }
 

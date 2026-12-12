@@ -1,4 +1,4 @@
-use bevy_leveldb::{DbIterId, Drive, LevelDb, Options, Result, Ticket, TicketValue};
+use bevy_leveldb::{Cursor, Drive, LevelDb, Options, Result, Ticket, TicketValue};
 use std::time::{Duration, Instant};
 
 pub fn small_options() -> Options {
@@ -35,7 +35,7 @@ pub fn get(db: &mut LevelDb, key: &[u8]) -> Option<Vec<u8>> {
     wait(db, ticket).unwrap()
 }
 
-pub fn forward(db: &mut LevelDb, iter: &DbIterId) -> Vec<(Vec<u8>, Vec<u8>)> {
+pub fn forward(db: &mut LevelDb, iter: &Cursor) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut out = Vec::new();
     let ticket = iter.seek_to_first(db);
     let mut entry = wait(db, ticket).unwrap();
@@ -47,7 +47,7 @@ pub fn forward(db: &mut LevelDb, iter: &DbIterId) -> Vec<(Vec<u8>, Vec<u8>)> {
     out
 }
 
-pub fn backward(db: &mut LevelDb, iter: &DbIterId) -> Vec<(Vec<u8>, Vec<u8>)> {
+pub fn backward(db: &mut LevelDb, iter: &Cursor) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut out = Vec::new();
     let ticket = iter.seek_to_last(db);
     let mut entry = wait(db, ticket).unwrap();

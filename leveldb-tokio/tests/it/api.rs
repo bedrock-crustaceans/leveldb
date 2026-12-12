@@ -501,7 +501,7 @@ mod memio {
         fn wrap(&self, handle: <MemFiles as Files>::Handle, role: Role) -> FailHandle {
             FailHandle {
                 inner: handle,
-                log: matches!(role.file(), Some(FileId::Log(_))),
+                log: matches!(role.file(), FileId::Log(_)),
             }
         }
 

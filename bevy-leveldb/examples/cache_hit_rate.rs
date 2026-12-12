@@ -7,7 +7,7 @@
 use bevy_leveldb::Property;
 use std::time::{Duration, Instant};
 
-use bevy_leveldb::{DbIterId, Drive, LevelDb, Options, Ticket, TicketValue, WriteBatch};
+use bevy_leveldb::{Cursor, Drive, LevelDb, Options, Ticket, TicketValue, WriteBatch};
 
 const KEYS: usize = 100_000;
 const VALUE: usize = 100;
@@ -71,7 +71,7 @@ fn lookups(db: &mut LevelDb) -> (u64, u64) {
     (counter(&text, "hits"), counter(&text, "misses"))
 }
 
-fn scan_step(db: &mut LevelDb, iter: &DbIterId, valid: &mut bool, entries: usize) {
+fn scan_step(db: &mut LevelDb, iter: &Cursor, valid: &mut bool, entries: usize) {
     for _ in 0..entries {
         let ticket = if *valid {
             iter.advance(db)
