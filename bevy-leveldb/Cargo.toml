@@ -16,14 +16,14 @@ include = ["src/**/*", "Cargo.toml", "README.md"]
 name = "bevy_leveldb"
 
 [dependencies]
-leveldb = { path = "../leveldb", version = "0.1.0" }
-leveldb-files = { path = "../leveldb-files", version = "0.1.0" }
+leveldb.workspace = true
+leveldb-files.workspace = true
 bevy_app = { version = "0.20.0", default-features = false }
 bevy_ecs = { version = "0.20.0", default-features = false, features = ["std"] }
 bevy_tasks = { version = "0.20.0", default-features = false }
 futures-lite = { version = "2", default-features = false }
-arc-swap = "1"
-crossbeam-channel = "0.5"
+arc-swap.workspace = true
+crossbeam-channel.workspace = true
 crossbeam-queue = "0.3"
 rustc-hash.workspace = true
 tracing.workspace = true
@@ -36,9 +36,8 @@ zip = ["leveldb-files/zip"]
 
 [dev-dependencies]
 bevy_tasks = { version = "0.20.0", features = ["multi_threaded"] }
-zip = { version = "9.7", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-proptest = "1.11"
-rand = "0.10"
+zip.workspace = true
+proptest.workspace = true
 
-[lints.clippy]
-pedantic = { level = "warn", priority = -1 }
+[lints]
+workspace = true

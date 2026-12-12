@@ -2,7 +2,7 @@ use std::borrow::Borrow;
 use std::cmp::Ordering;
 
 use crate::options::Options;
-use crate::util::cmp::Comparator;
+use crate::util::cmp::KeyOrder;
 use crate::util::coding::put_varint;
 use crate::util::error::{ErrorKind, Result, err};
 
@@ -10,7 +10,7 @@ const RESTART_WIDTH: usize = 4;
 
 /// Builds a block of consecutive key/value entries.
 pub struct BlockBuilder {
-    cmp: Comparator,
+    cmp: KeyOrder,
     interval: usize,
     body: Vec<u8>,
     restart_offsets: Vec<usize>,
@@ -62,7 +62,7 @@ impl BlockBuilder {
     /// Appends an entry whose key sorts after every key added before.
     pub fn add(&mut self, key: &[u8], value: &[u8]) {
         debug_assert!(
-            self.added == 0 || self.cmp.cmp(&self.prev_key, key) == Ordering::Less,
+            self.added == 0 || self.cmp.compare(&self.prev_key, key) == Ordering::Less,
             "keys must be added in strictly increasing order"
         );
 
@@ -134,7 +134,7 @@ mod tests {
     use super::*;
     use crate::options;
     use crate::table::block::{Block, BlockContents};
-    use crate::util::iterator::LdbIterator;
+    use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 
     fn sample() -> Vec<(&'static [u8], &'static [u8])> {
         vec![
@@ -197,10 +197,10 @@ mod tests {
 
         let block = Block::new(opt.cmp, BlockContents::new(reused_bytes)).unwrap();
         let mut it = block.iter();
-        it.seek(b"y");
-        assert_eq!(it.current(), Some((b"y".to_vec(), b"2".to_vec())));
-        it.seek_to_last();
-        assert_eq!(it.current(), Some((b"y".to_vec(), b"2".to_vec())));
+        it.seek_ge(b"y");
+        assert_eq!(it.entry_to_vecs(), Some((b"y".to_vec(), b"2".to_vec())));
+        it.seek_last();
+        assert_eq!(it.entry_to_vecs(), Some((b"y".to_vec(), b"2".to_vec())));
     }
 
     #[test]

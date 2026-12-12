@@ -453,7 +453,7 @@ fn test_bounded_iterators_yield_exactly_the_keys_inside_the_bounds() {
 #[test]
 fn test_the_overlapping_range_of_a_level_matches_a_filter_over_every_file() {
     use super::{overlapping_range, within_lower, within_upper};
-    use crate::util::cmp::{Comparator, DefaultCmp};
+    use crate::util::cmp::{BytewiseComparator, KeyOrder};
     use crate::util::key_types::{InternalKeyBuf, ValueType};
     use crate::util::types::{FileNum, SequenceNumber};
     use crate::versions::files::{FileMetaData, NewFile};
@@ -468,17 +468,17 @@ fn test_the_overlapping_range_of_a_level_matches_a_filter_over_every_file() {
                 smallest: InternalKeyBuf::new(
                     &key(i * 10),
                     SequenceNumber::of(5),
-                    ValueType::TypeValue,
+                    ValueType::Value,
                 ),
                 largest: InternalKeyBuf::new(
                     &key(i * 10 + 7),
                     SequenceNumber::of(5),
-                    ValueType::TypeValue,
+                    ValueType::Value,
                 ),
             }))
         })
         .collect();
-    let cmp = Comparator::new(DefaultCmp);
+    let cmp = KeyOrder::new(BytewiseComparator);
     let probes: Vec<Vec<u8>> = (0..2100).step_by(3).map(key).collect();
     let bounds = |probe: &Vec<u8>| {
         [

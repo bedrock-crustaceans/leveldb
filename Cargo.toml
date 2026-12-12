@@ -20,8 +20,23 @@ exclude = ["fuzz"]
 resolver = "3"
 
 [workspace.dependencies]
+leveldb = { path = "leveldb", version = "0.1.0" }
+leveldb-files = { path = "leveldb-files", version = "0.1.0" }
+leveldb-tokio = { path = "leveldb-tokio", version = "0.1.0" }
+bevy-leveldb = { path = "bevy-leveldb", version = "0.1.0" }
+arc-swap = "1"
+crc32c = "0.6.9"
+crossbeam-channel = "0.5"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+futures-core = "0.3"
+libc = "0.2"
+proptest = "1.11"
+rand = "0.10"
 rustc-hash = "2.1"
+tokio = "1.40"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
+zip = { version = "9.7", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [workspace.package]
 version = "0.1.0"
@@ -30,3 +45,9 @@ repository = "https://github.com/bedrock-crustaceans/leveldb"
 license = "Apache-2.0"
 edition = "2024"
 rust-version = "1.95"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }

@@ -1,5 +1,5 @@
 use crate::files::Files;
-use crate::handles::{Handles, Prepared};
+use crate::handles::Handles;
 use leveldb::{Error, ErrorKind, Maintenance, MaintenanceInput, MaintenanceOutput, Result};
 
 use std::path::Path;
@@ -16,14 +16,7 @@ pub fn run_maintenance<F: Files>(files: &F, mut machine: impl Maintenance) -> Re
     loop {
         match machine.poll() {
             Some(MaintenanceOutput::Io(id, request)) => {
-                let result = match handles.prepare(request) {
-                    Prepared::Answered(result) => result,
-                    Prepared::Run(work) => {
-                        let (result, gained) = work.run_caught(files);
-                        handles.absorb(gained);
-                        result
-                    }
-                };
+                let result = handles.execute(files, request);
                 machine.handle(MaintenanceInput::Completed(id, result));
             }
             Some(MaintenanceOutput::Working) => {}
@@ -43,6 +36,7 @@ pub fn remove_db_dir(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handles::Panicking;
     use crate::mem::MemFiles;
     use leveldb::engine::FileId;
     use leveldb::{Destroy, FileNum};
@@ -57,52 +51,6 @@ mod tests {
             .unwrap();
         run_maintenance(&files, Destroy::new()).unwrap();
         assert!(files.files().is_empty());
-    }
-
-    struct Panicking;
-
-    impl Files for Panicking {
-        type Handle = u8;
-
-        fn lock(&self) -> Result<u8> {
-            panic!("lock")
-        }
-        fn list(&self) -> Result<Vec<FileId>> {
-            panic!("list")
-        }
-        fn open(&self, _: FileId) -> Result<u8> {
-            panic!("open")
-        }
-        fn read_all(&self, _: FileId) -> Result<leveldb::engine::Bytes> {
-            panic!("read_all")
-        }
-        fn open_append(&self, _: FileId) -> Result<u8> {
-            panic!("open_append")
-        }
-        fn read(&self, _: &u8, _: u64, _: usize) -> Result<leveldb::engine::Bytes> {
-            panic!("read")
-        }
-        fn create(&self, _: FileId) -> Result<u8> {
-            panic!("create")
-        }
-        fn append(&self, _: &u8, _: Vec<u8>) -> Result<Option<Vec<u8>>> {
-            panic!("append")
-        }
-        fn sync(&self, _: &u8) -> Result<()> {
-            panic!("sync")
-        }
-        fn rename(&self, _: FileId, _: FileId) -> Result<()> {
-            panic!("rename")
-        }
-        fn remove(&self, _: FileId) -> Result<()> {
-            panic!("remove")
-        }
-        fn archive(&self, _: FileId) -> Result<()> {
-            panic!("archive")
-        }
-        fn sync_dir(&self) -> Result<()> {
-            panic!("sync_dir")
-        }
     }
 
     #[test]

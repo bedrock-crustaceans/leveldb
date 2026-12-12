@@ -11,8 +11,8 @@ fn sized(num: u64, smallest: &[u8], largest: &[u8], size: usize) -> NewFile {
     NewFile {
         num: FileNum::of(num),
         size,
-        smallest: InternalKeyBuf::new(smallest, SequenceNumber::of(5), ValueType::TypeValue),
-        largest: InternalKeyBuf::new(largest, SequenceNumber::of(1), ValueType::TypeValue),
+        smallest: InternalKeyBuf::new(smallest, SequenceNumber::of(5), ValueType::Value),
+        largest: InternalKeyBuf::new(largest, SequenceNumber::of(1), ValueType::Value),
     }
 }
 
@@ -37,7 +37,7 @@ fn small_files() -> Options {
 }
 
 fn key(user: &[u8]) -> InternalKeyBuf {
-    InternalKeyBuf::new(user, SequenceNumber::of(7), ValueType::TypeValue)
+    InternalKeyBuf::new(user, SequenceNumber::of(7), ValueType::Value)
 }
 
 #[test]
@@ -243,9 +243,9 @@ fn test_compacting_a_range_below_level_zero_stops_at_one_output_file_of_input() 
 #[test]
 fn test_a_file_sharing_a_user_key_with_the_boundary_joins_the_inputs() {
     let mut newer = sized(3, b"a", b"m", 11 * MIB);
-    newer.largest = InternalKeyBuf::new(b"m", SequenceNumber::of(9), ValueType::TypeValue);
+    newer.largest = InternalKeyBuf::new(b"m", SequenceNumber::of(9), ValueType::Value);
     let mut older = sized(4, b"m", b"z", 100);
-    older.smallest = InternalKeyBuf::new(b"m", SequenceNumber::of(4), ValueType::TypeValue);
+    older.smallest = InternalKeyBuf::new(b"m", SequenceNumber::of(4), ValueType::Value);
     let mut versions = database(&options::for_test(), &[(1, newer), (1, older)]);
     let picked = versions.pick_compaction().unwrap();
     assert_eq!(numbers(&picked.inputs().level), [3, 4]);

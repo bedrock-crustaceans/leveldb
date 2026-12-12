@@ -57,11 +57,10 @@ impl Core {
                         }
                     }
                 }
-                let from = from
-                    .map(|k| InternalKeyBuf::new(&k, SequenceNumber::MAX, ValueType::TypeValue));
-                let to = to.map(|k| {
-                    InternalKeyBuf::new(&k, SequenceNumber::ZERO, ValueType::TypeDeletion)
-                });
+                let from =
+                    from.map(|k| InternalKeyBuf::new(&k, SequenceNumber::MAX, ValueType::Value));
+                let to =
+                    to.map(|k| InternalKeyBuf::new(&k, SequenceNumber::ZERO, ValueType::Deletion));
                 let flush_target = self.flush_target();
                 self.background.manual = Some(Manual {
                     op,

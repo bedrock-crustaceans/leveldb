@@ -20,7 +20,7 @@ pub struct CompactionPointer {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tag {
-    Comparator = 1,
+    KeyOrder = 1,
     LogNumber = 2,
     NextFileNumber = 3,
     LastSequence = 4,
@@ -32,7 +32,7 @@ enum Tag {
 
 impl Tag {
     const ALL: [Tag; 8] = [
-        Tag::Comparator,
+        Tag::KeyOrder,
         Tag::LogNumber,
         Tag::NextFileNumber,
         Tag::LastSequence,
@@ -178,7 +178,7 @@ impl VersionEdit {
         let mut out = Vec::with_capacity(256);
 
         if let Some(name) = &self.comparator {
-            put_tag(&mut out, Tag::Comparator);
+            put_tag(&mut out, Tag::KeyOrder);
             put_blob(&mut out, name.as_bytes());
         }
         let numbers = [
@@ -240,7 +240,7 @@ impl VersionEdit {
 
     fn read_field(&mut self, tag: Tag, fields: &mut Fields<'_>) -> Result<()> {
         match tag {
-            Tag::Comparator => {
+            Tag::KeyOrder => {
                 let name = std::str::from_utf8(fields.blob("comparator")?)
                     .map_err(|_| corrupt("Bad comparator encoding"))?;
                 self.comparator = Some(name.to_owned());

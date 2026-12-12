@@ -2,25 +2,25 @@ use super::write_kv;
 use crate::engine::driver::{MemHost, call, open, opts};
 use crate::engine::write_batch::WriteBatch;
 use crate::engine::{FromResponse, Request, Response};
-use crate::util::cmp::{Cmp, DefaultCmp};
+use crate::util::cmp::{BytewiseComparator, Comparator};
 use crate::util::error::ErrorKind;
-use crate::util::key_types::{InternalKeyBuf, ValueType, cmp_internal_key};
+use crate::util::key_types::{InternalKeyBuf, ValueType, compare_internal_keys};
 use crate::util::types::SequenceNumber;
 use std::cmp::Ordering;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 #[test]
 fn regression_fmt3_default_cmp_separator_matches_upstream() {
-    assert_eq!(DefaultCmp.find_shortest_sep(b"abcz", b"b"), b"abcz");
+    assert_eq!(BytewiseComparator.separator(b"abcz", b"b"), b"abcz");
 }
 
 #[test]
 fn regression_fmt4_internal_key_order_compares_the_type_byte() {
     let seq = SequenceNumber::new(5).unwrap();
-    let put = InternalKeyBuf::new(&b"k"[..], seq, ValueType::TypeValue);
-    let delete = InternalKeyBuf::new(&b"k"[..], seq, ValueType::TypeDeletion);
+    let put = InternalKeyBuf::new(&b"k"[..], seq, ValueType::Value);
+    let delete = InternalKeyBuf::new(&b"k"[..], seq, ValueType::Deletion);
     assert_eq!(
-        cmp_internal_key(&DefaultCmp, put.as_key(), delete.as_key()),
+        compare_internal_keys(&BytewiseComparator, put.as_key(), delete.as_key()),
         Ordering::Less
     );
 }
@@ -50,17 +50,17 @@ fn regression_api22_put_on_a_batch_with_a_full_record_count_does_not_panic() {
 
 struct LenFirst;
 
-impl Cmp for LenFirst {
-    fn cmp(&self, a: &[u8], b: &[u8]) -> Ordering {
+impl Comparator for LenFirst {
+    fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
         a.len().cmp(&b.len()).then_with(|| a.cmp(b))
     }
-    fn find_shortest_sep(&self, from: &[u8], _to: &[u8]) -> Vec<u8> {
+    fn separator(&self, from: &[u8], _to: &[u8]) -> Vec<u8> {
         from.to_vec()
     }
-    fn find_short_succ(&self, key: &[u8]) -> Vec<u8> {
+    fn successor(&self, key: &[u8]) -> Vec<u8> {
         key.to_vec()
     }
-    fn id(&self) -> &'static str {
+    fn name(&self) -> &'static str {
         "known_bugs.LenFirst"
     }
 }

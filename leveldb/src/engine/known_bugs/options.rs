@@ -177,10 +177,8 @@ fn regression_protocol_misuse_does_not_panic() {
     let unknown_work = catch_unwind(|| {
         let mut d = MemHost::new();
         let mut e = open(&mut d, opts());
-        let failing = crate::engine::JobOutput::failing(
-            crate::engine::JobKind::Compaction,
-            crate::util::error::Error::new(ErrorKind::Io, "x"),
-        );
+        let failing =
+            crate::engine::JobOutput::failing(crate::util::error::Error::new(ErrorKind::Io, "x"));
         e.handle(
             Time::ZERO,
             Input::Work(

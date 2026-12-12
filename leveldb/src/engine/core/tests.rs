@@ -120,7 +120,7 @@ fn test_the_engine_is_send_and_sync() {
 #[test]
 fn test_engine_open_rejects_options_that_cannot_work() {
     let mut opt = opts();
-    opt.compressor = std::num::NonZeroU8::new(200);
+    opt.l0_compaction_trigger = 0;
     let rejected = Engine::open(opt, Time::ZERO).unwrap_err();
     assert_eq!(rejected.kind(), ErrorKind::InvalidArgument);
 }
@@ -751,10 +751,7 @@ fn test_a_report_for_an_unknown_job_is_ignored_without_disturbing_the_engine() {
         Time::ZERO,
         Input::Work(
             WorkId(999),
-            JobReport::Done(JobOutput::failing(
-                crate::engine::work::JobKind::Flush,
-                closed_status(),
-            )),
+            JobReport::Done(JobOutput::failing(closed_status())),
         ),
     );
     engine.handle(
@@ -836,6 +833,35 @@ fn test_a_cancel_reaches_a_request_waiting_in_the_backlog() {
     drive_holding_continues(&mut driver, &mut engine, &mut done);
     assert!(matches!(done.get(&500), Some(Ok(Response::Cancelled))));
     assert!(matches!(done.get(&150), Some(Err(e)) if e.kind() == ErrorKind::Cancelled));
+    for _ in 0..continues {
+        engine.handle(Time::ZERO, Input::Continue);
+    }
+    driver.run(&mut engine);
+}
+
+#[test]
+fn test_a_cancel_reaches_a_flush_waiting_in_the_backlog() {
+    let mut driver = MemHost::new();
+    let mut engine = Engine::open(opts(), Time::ZERO).unwrap();
+    for i in 0..200 {
+        engine.handle(Time::ZERO, Input::Request(OpId(i), get(b"k")));
+    }
+    engine.handle(Time::ZERO, Input::Request(OpId(300), Request::Flush));
+    engine.handle(Time::ZERO, Input::Request(OpId(301), Request::WaitIdle));
+    let mut done = rustc_hash::FxHashMap::default();
+    let continues = drive_holding_continues(&mut driver, &mut engine, &mut done);
+    assert!(continues > 0);
+    assert!(!done.contains_key(&300) && !done.contains_key(&301));
+    for (cancel, target) in [(500, 300), (501, 301)] {
+        engine.handle(
+            Time::ZERO,
+            Input::Request(OpId(cancel), Request::Cancel(OpId(target))),
+        );
+    }
+    drive_holding_continues(&mut driver, &mut engine, &mut done);
+    for target in [300, 301] {
+        assert!(matches!(done.get(&target), Some(Err(e)) if e.kind() == ErrorKind::Cancelled));
+    }
     for _ in 0..continues {
         engine.handle(Time::ZERO, Input::Continue);
     }
@@ -964,7 +990,7 @@ fn regression_reusing_the_previous_log_never_moves_the_log_number_back() {
         .expect("a manifest");
     let later = |by: u64| FileNum::new(log.get() + by).expect("file number");
     let mut edit = crate::versions::edit::VersionEdit::new();
-    edit.set_comparator_name(opts().cmp.id());
+    edit.set_comparator_name(opts().cmp.name());
     edit.set_log_num(Some(later(5)));
     edit.set_prev_log_num(Some(log));
     edit.set_next_file(later(10));

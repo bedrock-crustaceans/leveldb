@@ -44,7 +44,7 @@ fn estimate_and_final_size_with_snappy() {
     let mut sink = Vec::with_capacity(512);
     let mut cfg = options::for_test();
     cfg.block_restart_interval = 3;
-    cfg.compressor = Some(compressor::SnappyCompressor::ID);
+    cfg.write_compressor = Some(std::sync::Arc::new(compressor::SnappyCompressor));
     let mut builder = TableBuilder::new_raw(cfg, &mut sink);
 
     let low = [
@@ -72,19 +72,15 @@ fn estimate_and_final_size_with_snappy() {
 #[test]
 fn block_boundaries_follow_block_size() {
     let cases = [
-        ("twelve byte blocks", 12, None, 2, None),
-        (
-            "one byte blocks",
-            1,
-            options::for_test().compressor,
-            2,
-            Some(1),
-        ),
+        ("twelve byte blocks", 12, false, 2, None),
+        ("one byte blocks", 1, true, 2, Some(1)),
     ];
-    for (label, block_size, compressor, flushed, pending) in cases {
+    for (label, block_size, compressed, flushed, pending) in cases {
         let mut cfg = options::for_test();
         cfg.block_size = block_size;
-        cfg.compressor = compressor;
+        if !compressed {
+            cfg.write_compressor = None;
+        }
         let mut sink = Vec::new();
         let mut builder = TableBuilder::new_raw(cfg, &mut sink);
         for key in [b"p", b"q", b"r"] {
@@ -182,7 +178,7 @@ fn golden_bytes_are_stable() {
     let mut cfg = options::for_test();
     cfg.block_size = 64;
     cfg.block_restart_interval = 2;
-    cfg.compressor = Some(compressor::SnappyCompressor::ID);
+    cfg.write_compressor = Some(std::sync::Arc::new(compressor::SnappyCompressor));
     let mut out = Vec::new();
     let mut builder = TableBuilder::new_raw(cfg, &mut out);
     for (k, v) in golden_entries() {

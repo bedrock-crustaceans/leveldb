@@ -179,7 +179,7 @@ fn stage_open_edit(open: &mut Open, opt: &Options) -> Result<FileNum> {
     };
     open.manifest_number = Some(manifest);
     let mut edit = VersionEdit::new();
-    edit.set_comparator_name(opt.cmp.id());
+    edit.set_comparator_name(opt.cmp.name());
     edit.set_log_num(open.log_number);
     edit.set_prev_log_num(None);
     for meta in &open.recovered_files {

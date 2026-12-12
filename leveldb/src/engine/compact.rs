@@ -9,7 +9,7 @@ use crate::engine::work::{
     WorkId,
 };
 use crate::options::{Options, ReadOptions};
-use crate::util::cmp::Comparator;
+use crate::util::cmp::KeyOrder;
 use crate::util::error::{Error, ErrorKind, Result, err};
 use crate::util::key_types::{UserKey, UserKeyBuf};
 use crate::util::types::{FileNum, SequenceNumber};
@@ -121,14 +121,16 @@ impl Compact {
 
     pub(super) fn output_level_overlapping(
         &self,
-        cmp: &Comparator,
+        cmp: &KeyOrder,
         smallest: UserKey<'_>,
         largest: UserKey<'_>,
     ) -> Option<Level> {
         let (level, low, high) = self.output_span.as_ref()?;
-        let overlaps = cmp.cmp(largest.as_bytes(), low.as_key().as_bytes()).is_ge()
+        let overlaps = cmp
+            .compare(largest.as_bytes(), low.as_key().as_bytes())
+            .is_ge()
             && cmp
-                .cmp(smallest.as_bytes(), high.as_key().as_bytes())
+                .compare(smallest.as_bytes(), high.as_key().as_bytes())
                 .is_le();
         overlaps.then_some(*level)
     }
@@ -149,13 +151,13 @@ fn part_ranges(opt: &Options, compaction: &Compaction) -> Vec<UserKeyRange> {
     let mut starts: Vec<&[u8]> = files()
         .map(|f| f.smallest.as_key().user_key().as_bytes())
         .collect();
-    starts.sort_unstable_by(|a, b| opt.cmp.cmp(a, b));
-    starts.dedup_by(|a, b| opt.cmp.cmp(a, b) == Ordering::Equal);
+    starts.sort_unstable_by(|a, b| opt.cmp.compare(a, b));
+    starts.dedup_by(|a, b| opt.cmp.compare(a, b) == Ordering::Equal);
     let inner = starts.get(1..).unwrap_or_default();
     let mut bounds: Vec<&[u8]> = (1..wanted)
         .filter_map(|k| inner.get(k * inner.len() / wanted).copied())
         .collect();
-    bounds.dedup_by(|a, b| opt.cmp.cmp(a, b) == Ordering::Equal);
+    bounds.dedup_by(|a, b| opt.cmp.compare(a, b) == Ordering::Equal);
     let mut ranges = Vec::with_capacity(bounds.len() + 1);
     let mut start = None;
     for bound in bounds {

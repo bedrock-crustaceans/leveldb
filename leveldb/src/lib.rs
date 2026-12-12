@@ -96,6 +96,6 @@ pub use property::Property;
 pub use repair::{Destroy, Maintenance, MaintenanceInput, MaintenanceOutput, Repair};
 
 pub use table::filter::{BloomPolicy, FilterPolicy};
-pub use util::cmp::{Cmp, DefaultCmp, SharedCmp};
+pub use util::cmp::{BytewiseComparator, Comparator, SharedComparator};
 pub use util::error::{Error, ErrorKind, Result};
 pub use util::types::{FileNum, SequenceNumber};

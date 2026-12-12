@@ -1,6 +1,6 @@
 use crate::Result;
 use crate::table::filter::{self, BloomPolicy, FilterPolicy};
-use crate::util::cmp::{Cmp, Comparator};
+use crate::util::cmp::{Comparator, KeyOrder};
 use crate::util::compressor::{self, Compressor};
 use crate::{Error, ErrorKind};
 
@@ -43,7 +43,7 @@ pub enum Durability {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone)]
 pub struct Options {
-    pub(crate) cmp: Comparator,
+    pub(crate) cmp: KeyOrder,
     pub(crate) label: Option<Arc<str>>,
     pub(crate) instance_tag: u64,
     pub(crate) create_if_missing: bool,
@@ -60,7 +60,7 @@ pub struct Options {
     pub(crate) flush_parts: usize,
     pub(crate) compaction_parts: usize,
     pub(crate) block_restart_interval: usize,
-    pub(crate) compressor: Option<NonZeroU8>,
+    pub(crate) write_compressor: Option<Arc<dyn Compressor>>,
 
     pub(crate) compressor_list: Arc<CompressorList>,
     pub(crate) reuse_logs: bool,
@@ -82,7 +82,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Options {
         Options {
-            cmp: Comparator::Bytewise,
+            cmp: KeyOrder::Bytewise,
             label: None,
             instance_tag: 0,
             create_if_missing: false,
@@ -99,7 +99,7 @@ impl Default for Options {
             flush_parts: 1,
             compaction_parts: 1,
             block_restart_interval: 16,
-            compressor: Some(compressor::SnappyCompressor::ID),
+            write_compressor: Some(Arc::new(compressor::SnappyCompressor)),
             compressor_list: Arc::new(CompressorList::default()),
             reuse_logs: false,
             reuse_manifest: false,
@@ -123,8 +123,8 @@ impl Options {
     /// Sets the comparator that orders keys. A database must always be opened with the
     /// comparator it was created with.
     #[must_use]
-    pub fn comparator(mut self, comparator: impl Cmp + 'static) -> Options {
-        self.cmp = Comparator::new(comparator);
+    pub fn comparator(mut self, comparator: impl Comparator + 'static) -> Options {
+        self.cmp = KeyOrder::new(comparator);
         self
     }
 
@@ -408,9 +408,9 @@ impl Options {
     /// ```
     #[must_use]
     pub fn compressor(mut self, compressor: impl Compressor + 'static) -> Options {
-        let id = compressor.id();
-        Arc::make_mut(&mut self.compressor_list).set(compressor);
-        self.compressor = Some(id);
+        let compressor: Arc<dyn Compressor> = Arc::new(compressor);
+        Arc::make_mut(&mut self.compressor_list).set_shared(compressor.clone());
+        self.write_compressor = Some(compressor);
         self
     }
 
@@ -427,7 +427,7 @@ impl Options {
     /// Stores new table blocks uncompressed. Existing compressed blocks can still be read.
     #[must_use]
     pub fn no_compression(mut self) -> Options {
-        self.compressor = None;
+        self.write_compressor = None;
         self
     }
 
@@ -468,15 +468,6 @@ impl Options {
 
     pub(crate) fn sanitized(self) -> Result<Options> {
         let mut opt = self;
-        if let Some(id) = opt
-            .compressor
-            .filter(|&id| !opt.compressor_list.contains(id))
-        {
-            return Err(Error::new(
-                ErrorKind::InvalidArgument,
-                &format!("compressor id {id} is not registered in compressor_list"),
-            ));
-        }
         if opt.l0_compaction_trigger == 0
             || opt.l0_slowdown_writes_trigger < opt.l0_compaction_trigger
             || opt.l0_stop_writes_trigger < opt.l0_slowdown_writes_trigger
@@ -506,7 +497,7 @@ impl Options {
 impl fmt::Debug for Options {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Options")
-            .field("cmp", &self.cmp.id())
+            .field("cmp", &self.cmp.name())
             .field("label", &self.label)
             .field("create_if_missing", &self.create_if_missing)
             .field("error_if_exists", &self.error_if_exists)
@@ -522,7 +513,10 @@ impl fmt::Debug for Options {
             .field("flush_parts", &self.flush_parts)
             .field("compaction_parts", &self.compaction_parts)
             .field("block_restart_interval", &self.block_restart_interval)
-            .field("compressor", &self.compressor)
+            .field(
+                "write_compressor",
+                &self.write_compressor.as_ref().map(|c| c.id()),
+            )
             .field("compressor_list", &self.compressor_list)
             .field(
                 "filter_policy",
@@ -644,9 +638,16 @@ impl CompressorList {
         &mut self,
         compressor: impl Compressor + 'static,
     ) -> Option<Arc<dyn Compressor>> {
+        self.set_shared(Arc::new(compressor))
+    }
+
+    pub(crate) fn set_shared(
+        &mut self,
+        compressor: Arc<dyn Compressor>,
+    ) -> Option<Arc<dyn Compressor>> {
         self.compressors
             .get_mut(usize::from(compressor.id().get()))
-            .and_then(|slot| slot.replace(Arc::new(compressor)))
+            .and_then(|slot| slot.replace(compressor))
     }
 
     pub(crate) fn set_weight(&mut self, id: NonZeroU8, weight: usize) {
@@ -791,16 +792,16 @@ mod tests {
     fn test_register_and_select_compressor() {
         let id = NonZeroU8::new(9).unwrap();
         let registered = Options::default().register_compressor(Id9);
-        assert!(registered.compressor_list.contains(id));
+        assert!(registered.compressor_list.get(id.get()).is_ok());
         assert_eq!(
-            registered.compressor,
+            registered.write_compressor.as_ref().map(|c| c.id()),
             Some(compressor::SnappyCompressor::ID)
         );
 
         let selected = Options::default().compressor(Id9);
-        assert!(selected.compressor_list.contains(id));
-        assert_eq!(selected.compressor, Some(id));
-        assert_eq!(selected.no_compression().compressor, None);
+        assert!(selected.compressor_list.get(id.get()).is_ok());
+        assert_eq!(selected.write_compressor.as_ref().map(|c| c.id()), Some(id));
+        assert!(selected.no_compression().write_compressor.is_none());
     }
 
     #[test]

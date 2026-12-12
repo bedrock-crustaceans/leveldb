@@ -210,21 +210,98 @@ impl<H> Handles<H> {
         }
     }
 
-    /// Carries out `request` on `files` and returns its result.
+    /// Answers `request` from the table, or runs it on `files` right away when `inline` and
+    /// absorbs the handle it gained, or hands back the [`Work`] to run elsewhere. A panic in an
+    /// inline file operation fails the request with [`ErrorKind::Internal`].
+    pub fn dispatch<F: Files<Handle = H>>(
+        &mut self,
+        files: &F,
+        request: IoRequest,
+        inline: bool,
+    ) -> Dispatched<H> {
+        match self.prepare(request) {
+            Prepared::Answered(result) => Dispatched::Done(result),
+            Prepared::Run(work) if inline => Dispatched::Done(self.finish(files, work)),
+            Prepared::Run(work) => Dispatched::Deferred(work),
+        }
+    }
+
+    fn finish<F: Files<Handle = H>>(&mut self, files: &F, work: Work<H>) -> IoResult {
+        let (result, gained) = work.run_caught(files);
+        self.absorb(gained);
+        result
+    }
+
+    /// Carries out `request` on `files` and returns its result. A panic in `files` fails the
+    /// request with `Internal` instead of unwinding.
     ///
     /// # Errors
     ///
     /// Fails with the error of the file operation, and with `Internal` if the request names a
     /// file without the handle it needs.
     pub fn execute<F: Files<Handle = H>>(&mut self, files: &F, request: IoRequest) -> IoResult {
-        match self.prepare(request) {
-            Prepared::Answered(result) => result,
-            Prepared::Run(work) => {
-                let (result, gained) = work.run(files);
-                self.absorb(gained);
-                result
-            }
+        match self.dispatch(files, request, true) {
+            Dispatched::Done(result) => result,
+            Dispatched::Deferred(work) => self.finish(files, work),
         }
+    }
+}
+
+/// What [`Handles::dispatch`] did with a request.
+#[derive(Debug)]
+pub enum Dispatched<H> {
+    /// The request is answered.
+    Done(IoResult),
+    /// The request needs this file operation, to run on any thread; pass the [`Gained`] handle to
+    /// [`Handles::absorb`] afterwards.
+    Deferred(Work<H>),
+}
+
+#[cfg(test)]
+pub(crate) struct Panicking;
+
+#[cfg(test)]
+impl Files for Panicking {
+    type Handle = u8;
+
+    fn lock(&self) -> Result<u8> {
+        panic!("lock")
+    }
+    fn list(&self) -> Result<Vec<FileId>> {
+        panic!("list")
+    }
+    fn open(&self, _: FileId) -> Result<u8> {
+        panic!("open")
+    }
+    fn read_all(&self, _: FileId) -> Result<leveldb::engine::Bytes> {
+        panic!("read_all")
+    }
+    fn open_append(&self, _: FileId) -> Result<u8> {
+        panic!("open_append")
+    }
+    fn read(&self, _: &u8, _: u64, _: usize) -> Result<leveldb::engine::Bytes> {
+        panic!("read")
+    }
+    fn create(&self, _: FileId) -> Result<u8> {
+        panic!("create")
+    }
+    fn append(&self, _: &u8, _: Vec<u8>) -> Result<Option<Vec<u8>>> {
+        panic!("append")
+    }
+    fn sync(&self, _: &u8) -> Result<()> {
+        panic!("sync")
+    }
+    fn rename(&self, _: FileId, _: FileId) -> Result<()> {
+        panic!("rename")
+    }
+    fn remove(&self, _: FileId) -> Result<()> {
+        panic!("remove")
+    }
+    fn archive(&self, _: FileId) -> Result<()> {
+        panic!("archive")
+    }
+    fn sync_dir(&self) -> Result<()> {
+        panic!("sync_dir")
     }
 }
 
@@ -282,5 +359,26 @@ mod tests {
         assert!(handles.execute(&files, IoRequest::Lock).is_err());
         handles.execute(&files, IoRequest::Unlock).unwrap();
         handles.execute(&files, IoRequest::Lock).unwrap();
+    }
+
+    #[test]
+    fn test_a_panicking_files_fails_the_request_instead_of_unwinding() {
+        let mut handles = Handles::new();
+        let error = handles.execute(&Panicking, IoRequest::List).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Internal);
+    }
+
+    #[test]
+    fn test_dispatch_defers_file_operations_unless_inline() {
+        let files = MemFiles::new();
+        let mut handles = Handles::new();
+        assert!(matches!(
+            handles.dispatch(&files, IoRequest::List, false),
+            Dispatched::Deferred(_)
+        ));
+        assert!(matches!(
+            handles.dispatch(&files, IoRequest::List, true),
+            Dispatched::Done(Ok(_))
+        ));
     }
 }

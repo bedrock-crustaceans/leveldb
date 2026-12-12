@@ -108,7 +108,7 @@ impl Core {
         let polled = match step {
             IterStep::SeekFirst => iter.poll_seek_first(&self.memtables),
             IterStep::SeekLast => iter.poll_seek_last(&self.memtables),
-            IterStep::Seek(key) => iter.poll_seek(&key, &self.memtables),
+            IterStep::Seek(key) => iter.poll_seek_ge(&key, &self.memtables),
             IterStep::Next {
                 max_entries,
                 max_bytes,

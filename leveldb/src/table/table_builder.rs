@@ -7,7 +7,7 @@ use crate::table::filter_block::FilterBlockBuilder;
 use crate::table::format::{
     BLOCK_TRAILER_LEN, FULL_FOOTER_LENGTH, Footer, TABLE_BLOCK_COMPRESS_LEN,
 };
-use crate::util::cmp::Comparator;
+use crate::util::cmp::KeyOrder;
 use crate::util::compressor::{Compressor, NO_COMPRESSION, Scratch};
 use crate::util::crc::{self, mask_crc};
 use crate::util::error::{Error, ErrorKind, Result, err};
@@ -103,13 +103,13 @@ pub(crate) struct StoredBlock {
 }
 
 fn require_increasing(
-    cmp: &Comparator,
+    cmp: &KeyOrder,
     last: Option<&[u8]>,
     key: &[u8],
     message: &str,
 ) -> Result<()> {
     match last {
-        Some(last) if cmp.cmp(last, key) != Ordering::Less => {
+        Some(last) if cmp.compare(last, key) != Ordering::Less => {
             err(ErrorKind::InvalidArgument, message)
         }
         _ => Ok(()),
@@ -121,12 +121,6 @@ fn add_handle_entry(block: &mut BlockBuilder, key: &[u8], handle: BlockHandle) {
     block.add(key, handle.encode_to(&mut scratch));
 }
 
-fn block_compressor(opt: &Options) -> Result<Option<&dyn Compressor>> {
-    opt.compressor
-        .map(|id| opt.compressor_list.get(id.get()))
-        .transpose()
-}
-
 fn flush_block<Dst: Write>(
     block: &mut BlockBuilder,
     last_key: &mut Vec<u8>,
@@ -135,7 +129,7 @@ fn flush_block<Dst: Write>(
 ) -> Result<BlockHandle> {
     last_key.clear();
     last_key.extend_from_slice(block.last_key());
-    let handle = sink.put(block.finish_in_place()?, block_compressor(opt)?)?;
+    let handle = sink.put(block.finish_in_place()?, opt.write_compressor.as_deref())?;
     block.reset();
     Ok(handle)
 }
@@ -147,13 +141,13 @@ fn check_separator(
     next: &[u8],
     context: &str,
 ) -> Result<()> {
-    if opt.cmp.cmp(sep, next) != Ordering::Less {
+    if opt.cmp.compare(sep, next) != Ordering::Less {
         return err(
             ErrorKind::InvalidArgument,
             &format!("{context}: the index separator does not sort before the next block"),
         );
     }
-    if opt.cmp.cmp(last, sep) == Ordering::Greater {
+    if opt.cmp.compare(last, sep) == Ordering::Greater {
         return err(
             ErrorKind::InvalidArgument,
             &format!("{context}: the index separator sorts before the block's last key"),
@@ -166,7 +160,7 @@ impl<Dst: Write> TableBuilder<Dst> {
     /// Creates a table builder for internal keys. The comparator and filter policy of `opt` are
     /// wrapped for internal keys.
     pub fn new(mut opt: Options, dst: Dst) -> TableBuilder<Dst> {
-        opt.cmp = Comparator::internal(opt.cmp.clone());
+        opt.cmp = KeyOrder::internal(opt.cmp.clone());
         opt.filter_policy = opt
             .filter_policy
             .map(|policy| -> SharedFilterPolicy { Arc::new(InternalFilterPolicy::new(policy)) });
@@ -259,7 +253,7 @@ impl<Dst: Write> TableBuilder<Dst> {
         let Some((last, handle)) = self.pending.take() else {
             return Ok(());
         };
-        let sep = self.opt.cmp.find_shortest_sep(&last, next_key);
+        let sep = self.opt.cmp.separator(&last, next_key);
         check_separator(&self.opt, &last, &sep, next_key, "TableBuilder")?;
         add_handle_entry(&mut self.index_block, &sep, handle);
         Ok(())
@@ -300,7 +294,8 @@ impl<Dst: Write> TableBuilder<Dst> {
         let handle = if contents == &*block.contents {
             self.sink.put_stored(&block.stored)?
         } else {
-            self.sink.put(contents, block_compressor(&self.opt)?)?
+            self.sink
+                .put(contents, self.opt.write_compressor.as_deref())?
         };
         self.data_block.reset();
         self.pending = Some((self.prev_block_last_key.clone(), handle));
@@ -315,11 +310,8 @@ impl<Dst: Write> TableBuilder<Dst> {
     }
 
     fn write_data_block_before(&mut self, next_key: &[u8]) -> Result<()> {
-        let sep = self
-            .opt
-            .cmp
-            .find_shortest_sep(self.data_block.last_key(), next_key);
-        if self.opt.cmp.cmp(&sep, next_key) != Ordering::Less {
+        let sep = self.opt.cmp.separator(self.data_block.last_key(), next_key);
+        if self.opt.cmp.compare(&sep, next_key) != Ordering::Less {
             return err(
                 ErrorKind::InvalidArgument,
                 "TableBuilder: the index separator does not sort before the next block",
@@ -329,7 +321,7 @@ impl<Dst: Write> TableBuilder<Dst> {
     }
 
     fn write_data_block(&mut self, sep: &[u8]) -> Result<()> {
-        if self.opt.cmp.cmp(self.data_block.last_key(), sep) == Ordering::Greater {
+        if self.opt.cmp.compare(self.data_block.last_key(), sep) == Ordering::Greater {
             return err(
                 ErrorKind::InvalidArgument,
                 "TableBuilder: the index separator sorts before the block's last key",
@@ -413,12 +405,12 @@ impl<Dst: Write> TableBuilder<Dst> {
         self.ensure_healthy()?;
 
         if let Some((last, handle)) = self.pending.take() {
-            let sep = self.opt.cmp.find_short_succ(&last);
+            let sep = self.opt.cmp.successor(&last);
             add_handle_entry(&mut self.index_block, &sep, handle);
             self.start_filter_block()?;
         }
         if self.data_block.entries() > 0 {
-            let sep = self.opt.cmp.find_short_succ(self.data_block.last_key());
+            let sep = self.opt.cmp.successor(self.data_block.last_key());
             self.write_data_block(&sep)?;
         }
 
@@ -429,7 +421,7 @@ impl<Dst: Write> TableBuilder<Dst> {
             filter_block,
             ..
         } = self;
-        let compressor = block_compressor(&opt)?;
+        let compressor = opt.write_compressor.as_deref();
 
         let mut meta_index = BlockBuilder::new(&opt);
         if let Some(filter_block) = filter_block {
@@ -508,7 +500,7 @@ pub(crate) struct BlockRun {
 
 impl BlockRun {
     pub(crate) fn new(mut opt: Options, hint: usize) -> BlockRun {
-        opt.cmp = Comparator::internal(opt.cmp.clone());
+        opt.cmp = KeyOrder::internal(opt.cmp.clone());
         BlockRun {
             keys: opt
                 .filter_policy
@@ -539,11 +531,8 @@ impl BlockRun {
         let full =
             self.data_block.entries() > 0 && self.data_block.size_estimate() >= self.opt.block_size;
         if full {
-            let sep = self
-                .opt
-                .cmp
-                .find_shortest_sep(self.data_block.last_key(), key);
-            if self.opt.cmp.cmp(&sep, key) != Ordering::Less {
+            let sep = self.opt.cmp.separator(self.data_block.last_key(), key);
+            if self.opt.cmp.compare(&sep, key) != Ordering::Less {
                 return err(
                     ErrorKind::InvalidArgument,
                     "BlockRun: the index separator does not sort before the next block",

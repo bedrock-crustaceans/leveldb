@@ -1,6 +1,6 @@
 #![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
 
-use crate::util::cmp::Cmp;
+use crate::util::cmp::Comparator;
 use crate::util::error::{ErrorKind, Result, err};
 use crate::util::types::SequenceNumber;
 
@@ -10,15 +10,15 @@ use std::fmt;
 /// What an entry does to its key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValueType {
-    TypeDeletion = 0,
-    TypeValue = 1,
+    Deletion = 0,
+    Value = 1,
 }
 
 impl TryFrom<u8> for ValueType {
     type Error = u8;
 
     fn try_from(byte: u8) -> std::result::Result<ValueType, u8> {
-        [ValueType::TypeDeletion, ValueType::TypeValue]
+        [ValueType::Deletion, ValueType::Value]
             .into_iter()
             .find(|t| *t as u8 == byte)
             .ok_or(byte)
@@ -33,17 +33,17 @@ const TAG_LEN: usize = size_of::<u64>();
 pub struct Tag(u64);
 
 impl Tag {
-    pub const fn pack(seq: SequenceNumber, t: ValueType) -> Tag {
+    pub const fn new(seq: SequenceNumber, t: ValueType) -> Tag {
         Tag((seq.get() << 8) | t as u64)
     }
 
     /// Takes a tag as read from an encoded key; its type byte may be unknown.
     #[cfg(test)]
-    pub const fn from_u64(tag: u64) -> Tag {
+    pub const fn from_raw(tag: u64) -> Tag {
         Tag(tag)
     }
 
-    pub const fn to_u64(self) -> u64 {
+    pub const fn raw(self) -> u64 {
         self.0
     }
 
@@ -202,7 +202,7 @@ pub(crate) fn append_internal_key(
 ) {
     dst.reserve(ukey.len().saturating_add(TAG_LEN));
     dst.extend_from_slice(ukey);
-    dst.extend_from_slice(&Tag::pack(seq, t).to_bytes());
+    dst.extend_from_slice(&Tag::new(seq, t).to_bytes());
 }
 
 /// An owned `InternalKey`.
@@ -292,10 +292,10 @@ pub struct LookupKey(Vec<u8>);
 
 impl LookupKey {
     pub fn new<'a>(k: impl Into<UserKey<'a>>, s: SequenceNumber) -> LookupKey {
-        LookupKey::new_full(k, s, ValueType::TypeValue)
+        LookupKey::with_type(k, s, ValueType::Value)
     }
 
-    pub fn new_full<'a>(k: impl Into<UserKey<'a>>, s: SequenceNumber, t: ValueType) -> LookupKey {
+    pub fn with_type<'a>(k: impl Into<UserKey<'a>>, s: SequenceNumber, t: ValueType) -> LookupKey {
         let mut bytes = Vec::new();
         append_internal_key(&mut bytes, k.into().as_bytes(), s, t);
         LookupKey(bytes)
@@ -313,15 +313,15 @@ impl LookupKey {
 }
 
 /// Compares two internal keys, parsing only the parts a comparison needs.
-pub fn cmp_internal_key<C: Cmp + ?Sized>(
+pub fn compare_internal_keys<C: Comparator + ?Sized>(
     ucmp: &C,
     a: InternalKey<'_>,
     b: InternalKey<'_>,
 ) -> Ordering {
     match (a.split(), b.split()) {
         (Some((user_a, tag_a)), Some((user_b, tag_b))) => ucmp
-            .cmp(user_a.0, user_b.0)
-            .then_with(|| tag_b.to_u64().cmp(&tag_a.to_u64())),
+            .compare(user_a.0, user_b.0)
+            .then_with(|| tag_b.raw().cmp(&tag_a.raw())),
         (Some(_), None) => Ordering::Greater,
         (None, Some(_)) => Ordering::Less,
         (None, None) => a.0.cmp(b.0),
@@ -331,7 +331,7 @@ pub fn cmp_internal_key<C: Cmp + ?Sized>(
 /// Turns a user key into the internal key that sorts before every entry of that user key, by
 /// appending the largest possible tag.
 pub(crate) fn with_max_tag(mut user: Vec<u8>) -> Vec<u8> {
-    user.extend_from_slice(&Tag::pack(SequenceNumber::MAX, ValueType::TypeValue).to_bytes());
+    user.extend_from_slice(&Tag::new(SequenceNumber::MAX, ValueType::Value).to_bytes());
     user
 }
 
@@ -372,9 +372,9 @@ mod tests {
 
     #[test]
     fn internal_key_fixed_bytes() {
-        let key = InternalKeyBuf::new(b"xyabxy", seq(97), ValueType::TypeValue);
+        let key = InternalKeyBuf::new(b"xyabxy", seq(97), ValueType::Value);
         assert_eq!(key.as_key().as_bytes(), b"xyabxy\x01a\0\0\0\0\0\0");
-        let del = InternalKeyBuf::new(b"k", seq(0x0102), ValueType::TypeDeletion);
+        let del = InternalKeyBuf::new(b"k", seq(0x0102), ValueType::Deletion);
         assert_eq!(del.as_key().as_bytes(), b"k\x00\x02\x01\0\0\0\0\0");
     }
 
@@ -383,7 +383,7 @@ mod tests {
         let lk = LookupKey::new("abcde", seq(123));
         assert_eq!(lk.user_key().as_bytes(), b"abcde");
         assert_eq!(lk.internal_key().len(), 13);
-        assert_eq!(lk.internal_key().value_type(), Some(ValueType::TypeValue));
+        assert_eq!(lk.internal_key().value_type(), Some(ValueType::Value));
         assert_eq!(lk.internal_key().seq(), Some(seq(123)));
     }
 
@@ -392,14 +392,14 @@ mod tests {
         let key = with_max_tag(b"ab".to_vec());
         let parsed = InternalKey::from_bytes(&key).parse().unwrap();
         assert_eq!(parsed.seq, SequenceNumber::MAX);
-        assert_eq!(parsed.value_type, ValueType::TypeValue);
+        assert_eq!(parsed.value_type, ValueType::Value);
         assert_eq!(parsed.user_key.as_bytes(), b"ab");
         assert_eq!(&key[2..], &[1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
     }
 
     #[test]
     fn debug_format() {
-        let key = LookupKey::new_full(b"a\0~\x7f", seq(7), ValueType::TypeDeletion);
+        let key = LookupKey::with_type(b"a\0~\x7f", seq(7), ValueType::Deletion);
         assert_eq!(
             debug_internal_key(key.internal_key()),
             "'a\\x00~\\x7f' @ 7 : 0"
@@ -421,27 +421,27 @@ mod tests {
 
     #[test]
     fn tag_layout() {
-        let tag = Tag::pack(seq(5), ValueType::TypeValue);
-        assert_eq!(tag.to_u64(), 0x501);
+        let tag = Tag::new(seq(5), ValueType::Value);
+        assert_eq!(tag.raw(), 0x501);
         assert_eq!(tag.seq(), seq(5));
-        assert_eq!(tag.value_type(), Some(ValueType::TypeValue));
+        assert_eq!(tag.value_type(), Some(ValueType::Value));
         for (raw, expected) in [
-            (0x500, Some(ValueType::TypeDeletion)),
+            (0x500, Some(ValueType::Deletion)),
             (0x502, None),
             (0x5ff, None),
         ] {
-            assert_eq!(Tag::from_u64(raw).value_type(), expected);
-            assert_eq!(Tag::from_u64(raw).seq(), seq(5));
+            assert_eq!(Tag::from_raw(raw).value_type(), expected);
+            assert_eq!(Tag::from_raw(raw).seq(), seq(5));
         }
     }
 
     #[test]
     fn parse_reports_corruption() {
-        let good = LookupKey::new_full(b"ab", seq(7), ValueType::TypeDeletion);
+        let good = LookupKey::with_type(b"ab", seq(7), ValueType::Deletion);
         let parsed = good.internal_key().parse().unwrap();
         assert_eq!(parsed.user_key.as_bytes(), b"ab");
         assert_eq!(parsed.seq, seq(7));
-        assert_eq!(parsed.value_type, ValueType::TypeDeletion);
+        assert_eq!(parsed.value_type, ValueType::Deletion);
 
         let mut bad_type = good.internal_key().as_bytes().to_vec();
         bad_type[2] = 0x42;
@@ -464,16 +464,20 @@ mod tests {
         assert_eq!(SequenceNumber::new(max + 1), None);
         assert_eq!(SequenceNumber::MAX.checked_add(1), None);
         assert_eq!(seq(max - 1).checked_add(1), Some(SequenceNumber::MAX));
-        let packed = InternalKeyBuf::new("k", SequenceNumber::MAX, ValueType::TypeValue);
+        let packed = InternalKeyBuf::new("k", SequenceNumber::MAX, ValueType::Value);
         assert_eq!(packed.as_key().seq(), Some(SequenceNumber::MAX));
     }
 
     #[test]
     fn ordering_is_user_key_then_newest_first() {
-        let key = |u: &str, n| InternalKeyBuf::new(u, seq(n), ValueType::TypeValue);
+        let key = |u: &str, n| InternalKeyBuf::new(u, seq(n), ValueType::Value);
         let (a5, a9, b1) = (key("a", 5), key("a", 9), key("b", 1));
         let cmp = |x: &InternalKeyBuf, y: &InternalKeyBuf| {
-            cmp_internal_key(&crate::util::cmp::DefaultCmp, x.as_key(), y.as_key())
+            compare_internal_keys(
+                &crate::util::cmp::BytewiseComparator,
+                x.as_key(),
+                y.as_key(),
+            )
         };
         assert_eq!(cmp(&a9, &a5), Ordering::Less);
         assert_eq!(cmp(&a5, &b1), Ordering::Less);
@@ -495,7 +499,7 @@ mod proptests {
 
         #[test]
         fn arbitrary_tag_never_panics(raw in any::<u64>()) {
-            let tag = Tag::from_u64(raw);
+            let tag = Tag::from_raw(raw);
             let _ = (tag.seq(), tag.value_type());
         }
 
@@ -503,8 +507,8 @@ mod proptests {
         fn arbitrary_bytes_never_panic(a in vec(any::<u8>(), 0..256), b in vec(any::<u8>(), 0..128)) {
             let _ = InternalKey::from_bytes(&a).parse();
             let _ = debug_internal_key(InternalKey::from_bytes(&a));
-            let _ = cmp_internal_key(
-                &crate::util::cmp::DefaultCmp,
+            let _ = compare_internal_keys(
+                &crate::util::cmp::BytewiseComparator,
                 InternalKey::from_bytes(&a),
                 InternalKey::from_bytes(&b),
             );
@@ -516,7 +520,7 @@ mod proptests {
             n in 0u64..SequenceNumber::MAX.get(),
             is_value in any::<bool>(),
         ) {
-            let kind = if is_value { ValueType::TypeValue } else { ValueType::TypeDeletion };
+            let kind = if is_value { ValueType::Value } else { ValueType::Deletion };
             let key = InternalKeyBuf::new(&user, SequenceNumber::of(n), kind);
             let parsed = key.as_key().parse().unwrap();
             prop_assert_eq!(parsed.user_key.as_bytes(), user.as_slice());

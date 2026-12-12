@@ -44,8 +44,8 @@ async fn main() -> Result<()> {
     println!(
         "loaded {count} entries ({}) in {loaded:.2?}: {:.0} entries/s, {:.1} MiB/s",
         mib(bytes),
-        count as f64 / loaded.as_secs_f64(),
-        bytes as f64 / (1024.0 * 1024.0) / loaded.as_secs_f64(),
+        approx(count) / loaded.as_secs_f64(),
+        approx(bytes) / (1024.0 * 1024.0) / loaded.as_secs_f64(),
     );
     println!("layout before compaction");
     layout(&db).await?;
@@ -139,5 +139,10 @@ async fn layout(db: &Db) -> Result<()> {
 }
 
 fn mib(bytes: u64) -> String {
-    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    format!("{:.1} MiB", approx(bytes) / (1024.0 * 1024.0))
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn approx(n: u64) -> f64 {
+    n as f64
 }

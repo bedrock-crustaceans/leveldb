@@ -10,11 +10,11 @@ fn ikey(user: &str, seq: u64, kind: ValueType) -> Vec<u8> {
 }
 
 fn value_key(user: &str, seq: u64) -> Vec<u8> {
-    ikey(user, seq, ValueType::TypeValue)
+    ikey(user, seq, ValueType::Value)
 }
 
 fn max_key(user: &str) -> Vec<u8> {
-    ikey(user, SequenceNumber::MAX.get(), ValueType::TypeValue)
+    ikey(user, SequenceNumber::MAX.get(), ValueType::Value)
 }
 
 #[test]
@@ -29,7 +29,7 @@ fn separator_shortens_when_a_gap_exists() {
         (b"", b"abc", b""),
     ];
     for (from, to, expected) in cases {
-        assert_eq!(DefaultCmp.find_shortest_sep(from, to), expected);
+        assert_eq!(BytewiseComparator.separator(from, to), expected);
     }
 }
 
@@ -43,7 +43,7 @@ fn separator_keeps_from_when_inputs_are_adjacent_or_equal() {
         (b"", b""),
     ];
     for (from, to) in cases {
-        assert_eq!(DefaultCmp.find_shortest_sep(from, to), from);
+        assert_eq!(BytewiseComparator.separator(from, to), from);
     }
 }
 
@@ -66,10 +66,10 @@ fn separator_properties_hold_on_random_keys() {
         if a > b {
             std::mem::swap(&mut a, &mut b);
         }
-        let sep = DefaultCmp.find_shortest_sep(&a, &b);
+        let sep = BytewiseComparator.separator(&a, &b);
         assert!(sep >= a && sep.len() <= a.len());
         assert!(sep < b || sep == a);
-        let succ = DefaultCmp.find_short_succ(&a);
+        let succ = BytewiseComparator.successor(&a);
         assert!(succ >= a && succ.len() <= a.len());
     }
 }
@@ -84,13 +84,13 @@ fn successor_bumps_the_first_non_ff_byte() {
         (&[0xff, 0xff], &[0xff, 0xff]),
     ];
     for (key, expected) in cases {
-        assert_eq!(DefaultCmp.find_short_succ(key), expected);
+        assert_eq!(BytewiseComparator.successor(key), expected);
     }
 }
 
 #[test]
 fn prefix_upper_bounds() {
-    let upper = |p: &[u8]| DefaultCmp.prefix_upper(p);
+    let upper = |p: &[u8]| BytewiseComparator.prefix_bound(p);
     assert_eq!(upper(b"ab"), Some(Bound::Excluded(b"ac".to_vec())));
     assert_eq!(
         upper(&[b'a', 0xff, 0xff]),
@@ -98,36 +98,36 @@ fn prefix_upper_bounds() {
     );
     assert_eq!(upper(&[0xff]), Some(Bound::Unbounded));
     assert_eq!(upper(&[]), Some(Bound::Unbounded));
-    assert!(Comparator::InternalBytewise.prefix_upper(b"a").is_none());
+    assert!(KeyOrder::InternalBytewise.prefix_bound(b"a").is_none());
 }
 
 #[test]
 fn internal_order_is_user_key_then_newest_first() {
-    let cmp = InternalKeyCmp(Comparator::Bytewise);
+    let cmp = InternalKeyComparator(KeyOrder::Bytewise);
     let (new, old, next) = (
         value_key("abc", 2),
         value_key("abc", 1),
         value_key("abd", 3),
     );
-    assert_eq!(cmp.cmp(&new, &old), Ordering::Less);
-    assert_eq!(cmp.cmp(&old, &new), Ordering::Greater);
-    assert_eq!(cmp.cmp(&new, &new), Ordering::Equal);
-    assert_eq!(cmp.cmp(&new, &next), Ordering::Less);
+    assert_eq!(cmp.compare(&new, &old), Ordering::Less);
+    assert_eq!(cmp.compare(&old, &new), Ordering::Greater);
+    assert_eq!(cmp.compare(&new, &new), Ordering::Equal);
+    assert_eq!(cmp.compare(&new, &next), Ordering::Less);
     let (low, high) = (UserKey::from_bytes(b"xyy"), UserKey::from_bytes(b"xyz"));
-    assert_eq!(cmp.user_compare(low, high), Ordering::Less);
-    assert_eq!(cmp.user_compare(high, low), Ordering::Greater);
-    assert_eq!(cmp.id(), "leveldb.InternalKeyComparator");
+    assert_eq!(cmp.compare_user_keys(low, high), Ordering::Less);
+    assert_eq!(cmp.compare_user_keys(high, low), Ordering::Greater);
+    assert_eq!(cmp.name(), "leveldb.InternalKeyComparator");
 }
 
 #[test]
 fn internal_separator() {
-    let cmp = InternalKeyCmp(Comparator::Bytewise);
+    let cmp = InternalKeyComparator(KeyOrder::Bytewise);
     assert_eq!(
-        cmp.find_shortest_sep(&value_key("abc", 1), &value_key("zzz", 2)),
+        cmp.separator(&value_key("abc", 1), &value_key("zzz", 2)),
         max_key("b")
     );
     assert_eq!(
-        cmp.find_shortest_sep(&value_key("foo", 100), &value_key("hello", 200)),
+        cmp.separator(&value_key("foo", 100), &value_key("hello", 200)),
         max_key("g")
     );
     let unchanged = [
@@ -142,66 +142,62 @@ fn internal_separator() {
     ];
     for (a, b) in unchanged {
         let from = value_key(a, 100);
-        assert_eq!(cmp.find_shortest_sep(&from, &value_key(b, 99)), from);
+        assert_eq!(cmp.separator(&from, &value_key(b, 99)), from);
     }
-    for kind in [ValueType::TypeValue, ValueType::TypeDeletion] {
+    for kind in [ValueType::Value, ValueType::Deletion] {
         let from = value_key("foo", 100);
-        assert_eq!(cmp.find_shortest_sep(&from, &ikey("foo", 100, kind)), from);
+        assert_eq!(cmp.separator(&from, &ikey("foo", 100, kind)), from);
     }
 }
 
 #[test]
 fn internal_successor() {
-    let cmp = InternalKeyCmp(Comparator::Bytewise);
-    assert_eq!(cmp.find_short_succ(&value_key("foo", 100)), max_key("g"));
-    let all_ff = InternalKeyBuf::new(
-        &[0xffu8, 0xff],
-        SequenceNumber::of(100),
-        ValueType::TypeValue,
-    );
+    let cmp = InternalKeyComparator(KeyOrder::Bytewise);
+    assert_eq!(cmp.successor(&value_key("foo", 100)), max_key("g"));
+    let all_ff = InternalKeyBuf::new(&[0xffu8, 0xff], SequenceNumber::of(100), ValueType::Value);
     let all_ff = all_ff.as_key().as_bytes();
-    assert_eq!(cmp.find_short_succ(all_ff), all_ff);
+    assert_eq!(cmp.successor(all_ff), all_ff);
 }
 
 #[test]
 fn comparator_dispatch_matches_the_wrapped_order() {
     struct Reverse;
-    impl Cmp for Reverse {
-        fn cmp(&self, a: &[u8], b: &[u8]) -> Ordering {
+    impl Comparator for Reverse {
+        fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
             b.cmp(a)
         }
-        fn find_shortest_sep(&self, from: &[u8], _to: &[u8]) -> Vec<u8> {
+        fn separator(&self, from: &[u8], _to: &[u8]) -> Vec<u8> {
             from.to_vec()
         }
-        fn find_short_succ(&self, key: &[u8]) -> Vec<u8> {
+        fn successor(&self, key: &[u8]) -> Vec<u8> {
             key.to_vec()
         }
-        fn id(&self) -> &'static str {
+        fn name(&self) -> &'static str {
             "test.Reverse"
         }
     }
 
-    let bytewise = Comparator::new(DefaultCmp);
-    assert!(matches!(bytewise, Comparator::Bytewise));
+    let bytewise = KeyOrder::new(BytewiseComparator);
+    assert!(matches!(bytewise, KeyOrder::Bytewise));
     assert!(matches!(
-        Comparator::internal(bytewise.clone()),
-        Comparator::InternalBytewise
+        KeyOrder::internal(bytewise.clone()),
+        KeyOrder::InternalBytewise
     ));
 
-    let custom = Comparator::new(Reverse);
-    assert_eq!(custom.id(), "test.Reverse");
-    assert_eq!(custom.cmp(b"a", b"b"), Ordering::Greater);
-    assert!(custom.prefix_upper(b"a").is_none());
+    let custom = KeyOrder::new(Reverse);
+    assert_eq!(custom.name(), "test.Reverse");
+    assert_eq!(custom.compare(b"a", b"b"), Ordering::Greater);
+    assert!(custom.prefix_bound(b"a").is_none());
 
-    let internal = Comparator::internal(custom);
-    assert_eq!(internal.id(), "leveldb.InternalKeyComparator");
+    let internal = KeyOrder::internal(custom);
+    assert_eq!(internal.name(), "leveldb.InternalKeyComparator");
     assert_eq!(
-        internal.cmp(&value_key("a", 1), &value_key("b", 1)),
+        internal.compare(&value_key("a", 1), &value_key("b", 1)),
         Ordering::Greater
     );
-    let plain = Comparator::internal(bytewise);
+    let plain = KeyOrder::internal(bytewise);
     assert_eq!(
-        plain.cmp(&value_key("a", 1), &value_key("b", 1)),
+        plain.compare(&value_key("a", 1), &value_key("b", 1)),
         Ordering::Less
     );
 }

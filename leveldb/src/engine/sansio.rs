@@ -1,7 +1,7 @@
 use crate::table::block::{Block, BlockContents};
 use crate::table::table_reader::Table;
+use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::{Error, ErrorKind, Result};
-use crate::util::iterator::LdbIterator;
 use crate::util::types::FileNum;
 
 use std::sync::Arc;
@@ -51,26 +51,19 @@ pub fn mismatch() -> Error {
     )
 }
 
-/// An iterator that reports what it needs instead of reading it. [`PollIterator::drive`] feeds
-/// it from [`PollIterator::resolve`] for callers that can answer a need on the spot.
-pub trait PollIterator {
-    fn poll_advance(&mut self) -> Poll;
-    fn poll_seek(&mut self, key: &[u8]) -> Poll;
-    fn poll_prev(&mut self) -> Poll;
-    fn poll_seek_to_last(&mut self) -> Poll;
+/// A cursor that reports what it needs instead of reading it. [`PollCursor::drive`] feeds it
+/// from [`PollCursor::resolve`] for callers that can answer a need on the spot.
+pub trait PollCursor: EntryCursor {
+    fn poll_step_forward(&mut self) -> Poll;
+    fn poll_step_back(&mut self) -> Poll;
+    fn poll_seek_ge(&mut self, key: &[u8]) -> Poll;
+    fn poll_seek_last(&mut self) -> Poll;
     fn supply(&mut self, supplied: Result<Supplied>) -> Poll;
     fn resolve(&self, _need: &Need) -> Result<Supplied> {
         Err(mismatch())
     }
-    fn entry(&self) -> Option<(&[u8], &[u8])>;
     fn block_start(&self) -> Option<BlockStart> {
         None
-    }
-    fn is_valid(&self) -> bool;
-    fn rewind(&mut self);
-
-    fn failure(&self) -> Result<()> {
-        Ok(())
     }
 
     fn drive(&mut self, mut poll: Poll) {
@@ -81,42 +74,26 @@ pub trait PollIterator {
     }
 }
 
-impl<T: PollIterator + ?Sized> LdbIterator for T {
-    fn advance(&mut self) -> bool {
-        let poll = self.poll_advance();
+impl<T: PollCursor + ?Sized> BlockingCursor for T {
+    fn step_forward(&mut self) -> bool {
+        let poll = self.poll_step_forward();
         self.drive(poll);
         self.is_valid()
     }
 
-    fn current_entry(&self) -> Option<(&[u8], &[u8])> {
-        self.entry()
-    }
-
-    fn seek(&mut self, key: &[u8]) {
-        let poll = self.poll_seek(key);
-        self.drive(poll);
-    }
-
-    fn reset(&mut self) {
-        self.rewind();
-    }
-
-    fn valid(&self) -> bool {
-        self.is_valid()
-    }
-
-    fn prev(&mut self) -> bool {
-        let poll = self.poll_prev();
+    fn step_back(&mut self) -> bool {
+        let poll = self.poll_step_back();
         self.drive(poll);
         self.is_valid()
     }
 
-    fn seek_to_last(&mut self) {
-        let poll = self.poll_seek_to_last();
+    fn seek_ge(&mut self, key: &[u8]) {
+        let poll = self.poll_seek_ge(key);
         self.drive(poll);
     }
 
-    fn status(&self) -> Result<()> {
-        self.failure()
+    fn seek_last(&mut self) {
+        let poll = self.poll_seek_last();
+        self.drive(poll);
     }
 }

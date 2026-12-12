@@ -1,24 +1,24 @@
 use super::*;
 
 use crate::engine::sansio::{Need, ReadRequest};
+use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::ErrorKind;
-use crate::util::iterator::LdbIterator;
-use crate::util::test_util::{LdbIteratorIter, TestLdbIter, test_iterator_properties};
+use crate::util::test_util::{CursorIter, TestCursor, test_iterator_properties};
 use crate::util::types::FileNum;
 
-type Child = Box<dyn PollIterator + Send + Sync>;
+type Child = Box<dyn PollCursor + Send + Sync>;
 type Keys = &'static [&'static str];
 
 const PAYLOAD: &[u8] = b"payload";
 
 fn memory_child(keys: Keys) -> Child {
     let entries = keys.iter().map(|k| (k.as_bytes(), PAYLOAD)).collect();
-    Box::new(TestLdbIter::new(entries))
+    Box::new(TestCursor::new(entries))
 }
 
 fn merge_memory(groups: &[Keys]) -> MergingIter {
     let children = groups.iter().map(|keys| memory_child(keys)).collect();
-    MergingIter::new(Comparator::Bytewise, children)
+    MergingIter::new(KeyOrder::Bytewise, children)
 }
 
 fn expected_order(groups: &[Keys]) -> Vec<Vec<u8>> {
@@ -31,11 +31,11 @@ fn expected_order(groups: &[Keys]) -> Vec<Vec<u8>> {
 }
 
 fn drain_keys(iter: &mut MergingIter) -> Vec<Vec<u8>> {
-    LdbIteratorIter::wrap(iter).map(|(k, _)| k).collect()
+    CursorIter::wrap(iter).map(|(k, _)| k).collect()
 }
 
 fn key_here(iter: &MergingIter) -> Option<Vec<u8>> {
-    iter.current().map(|(k, _)| k)
+    iter.entry_to_vecs().map(|(k, _)| k)
 }
 
 fn key_of(s: &str) -> Vec<u8> {
@@ -85,7 +85,7 @@ fn forward_scan_matches_sorted_union() {
 #[test]
 fn forward_scan_yields_values_of_children() {
     let mut iter = merge_memory(&[&["k1", "k3"], &["k2"]]);
-    let all: Vec<_> = LdbIteratorIter::wrap(&mut iter).collect();
+    let all: Vec<_> = CursorIter::wrap(&mut iter).collect();
     assert_eq!(all.len(), 3);
     assert!(all.iter().all(|(_, v)| v == PAYLOAD));
 }
@@ -116,10 +116,10 @@ fn seek_lands_on_first_key_not_below_target() {
         let model = expected_order(groups);
         for target in targets {
             let mut iter = merge_memory(groups);
-            iter.seek(target.as_bytes());
+            iter.seek_ge(target.as_bytes());
             let want = model.iter().find(|k| k.as_slice() >= target.as_bytes());
             assert_eq!(key_here(&iter).as_ref(), want, "{name} seek {target:?}");
-            assert_eq!(iter.valid(), want.is_some(), "{name} seek {target:?}");
+            assert_eq!(iter.is_valid(), want.is_some(), "{name} seek {target:?}");
         }
     }
 }
@@ -130,7 +130,7 @@ fn seek_then_scan_continues_in_order() {
         let model = expected_order(groups);
         for from in 0..model.len() {
             let mut iter = merge_memory(groups);
-            iter.seek(&model[from]);
+            iter.seek_ge(&model[from]);
             let first_equal = model.iter().position(|k| *k == model[from]).unwrap();
             let mut got = vec![key_here(&iter).unwrap()];
             got.extend(drain_keys(&mut iter));
@@ -257,10 +257,10 @@ fn prev_after_seek_steps_to_predecessor() {
     let model = expected_order(groups);
     for at in 1..model.len() {
         let mut iter = merge_memory(groups);
-        iter.seek(&model[at]);
+        iter.seek_ge(&model[at]);
         assert!(back(&mut iter));
         assert_eq!(key_here(&iter).as_ref(), Some(&model[at - 1]));
-        iter.seek(&model[at]);
+        iter.seek_ge(&model[at]);
         assert!(back(&mut iter));
         assert_eq!(key_here(&iter).as_ref(), Some(&model[at - 1]));
     }
@@ -331,42 +331,20 @@ impl FaultyChild {
     }
 }
 
-impl PollIterator for FaultyChild {
-    fn poll_advance(&mut self) -> Poll {
-        if !self.spent {
-            let next = self.pos.map_or(0, |p| p + 1);
-            self.land(Some(next).filter(|&p| p < self.keys.len()));
-        }
-        Ok(())
+impl EntryCursor for FaultyChild {
+    fn is_valid(&self) -> bool {
+        self.pos.is_some()
     }
-    fn poll_seek(&mut self, key: &[u8]) -> Poll {
-        let pos = self.keys.iter().position(|k| k.as_slice() >= key);
-        self.land(pos);
-        Ok(())
-    }
-    fn poll_prev(&mut self) -> Poll {
-        if let Some(p) = self.pos {
-            self.land(p.checked_sub(1));
-        }
-        Ok(())
-    }
-    fn poll_seek_to_last(&mut self) -> Poll {
-        self.land(self.keys.len().checked_sub(1));
-        Ok(())
-    }
-    fn supply(&mut self, _supplied: Result<Supplied>) -> Poll {
-        Ok(())
-    }
+
     fn entry(&self) -> Option<(&[u8], &[u8])> {
         self.pos.map(|p| (self.keys[p].as_slice(), &[][..]))
     }
+
     fn rewind(&mut self) {
         self.pos = None;
         self.spent = false;
     }
-    fn is_valid(&self) -> bool {
-        self.pos.is_some()
-    }
+
     fn failure(&self) -> crate::util::error::Result<()> {
         if self.poisoned {
             crate::util::error::err(ErrorKind::Corruption, "injected fault")
@@ -376,9 +354,41 @@ impl PollIterator for FaultyChild {
     }
 }
 
+impl PollCursor for FaultyChild {
+    fn poll_step_forward(&mut self) -> Poll {
+        if !self.spent {
+            let next = self.pos.map_or(0, |p| p + 1);
+            self.land(Some(next).filter(|&p| p < self.keys.len()));
+        }
+        Ok(())
+    }
+
+    fn poll_seek_ge(&mut self, key: &[u8]) -> Poll {
+        let pos = self.keys.iter().position(|k| k.as_slice() >= key);
+        self.land(pos);
+        Ok(())
+    }
+
+    fn poll_step_back(&mut self) -> Poll {
+        if let Some(p) = self.pos {
+            self.land(p.checked_sub(1));
+        }
+        Ok(())
+    }
+
+    fn poll_seek_last(&mut self) -> Poll {
+        self.land(self.keys.len().checked_sub(1));
+        Ok(())
+    }
+
+    fn supply(&mut self, _supplied: Result<Supplied>) -> Poll {
+        Ok(())
+    }
+}
+
 fn healthy_plus_faulty() -> MergingIter {
     MergingIter::new(
-        Comparator::Bytewise,
+        KeyOrder::Bytewise,
         vec![
             memory_child(&["a", "c", "e"]),
             FaultyChild::boxed(&["b", "d", "f"], "d"),
@@ -388,7 +398,7 @@ fn healthy_plus_faulty() -> MergingIter {
 
 fn assert_halted_with_corruption(iter: &MergingIter) {
     assert!(!alive(iter));
-    assert_eq!(iter.status().unwrap_err().kind(), ErrorKind::Corruption);
+    assert_eq!(iter.failure().unwrap_err().kind(), ErrorKind::Corruption);
 }
 
 #[test]
@@ -410,18 +420,18 @@ fn child_fault_ends_forward_scan_and_sticks() {
 #[test]
 fn child_fault_is_reported_by_seeks() {
     let mut by_key = healthy_plus_faulty();
-    by_key.seek(b"c");
+    by_key.seek_ge(b"c");
     assert_halted_with_corruption(&by_key);
 
     let mut by_last = healthy_plus_faulty();
-    by_last.seek_to_last();
+    by_last.seek_last();
     assert_halted_with_corruption(&by_last);
 }
 
 #[test]
 fn child_fault_ends_backward_step() {
     let mut iter = MergingIter::new(
-        Comparator::Bytewise,
+        KeyOrder::Bytewise,
         vec![
             memory_child(&["a", "c", "e"]),
             FaultyChild::boxed(&["b", "d"], "b"),
@@ -442,7 +452,7 @@ enum Pending {
 }
 
 struct BlockingChild {
-    inner: TestLdbIter<'static>,
+    inner: TestCursor<'static>,
     pending: Option<Pending>,
 }
 
@@ -450,7 +460,7 @@ impl BlockingChild {
     fn boxed(keys: Keys) -> Child {
         let entries = keys.iter().map(|k| (k.as_bytes(), PAYLOAD)).collect();
         Box::new(BlockingChild {
-            inner: TestLdbIter::new(entries),
+            inner: TestCursor::new(entries),
             pending: None,
         })
     }
@@ -465,40 +475,49 @@ impl BlockingChild {
     }
 }
 
-impl PollIterator for BlockingChild {
-    fn poll_advance(&mut self) -> Poll {
+impl EntryCursor for BlockingChild {
+    fn is_valid(&self) -> bool {
+        self.inner.is_valid()
+    }
+
+    fn entry(&self) -> Option<(&[u8], &[u8])> {
+        self.inner.entry()
+    }
+
+    fn rewind(&mut self) {
+        self.inner.rewind();
+    }
+}
+
+impl PollCursor for BlockingChild {
+    fn poll_step_forward(&mut self) -> Poll {
         self.park(Pending::Advance)
     }
-    fn poll_seek(&mut self, key: &[u8]) -> Poll {
+
+    fn poll_seek_ge(&mut self, key: &[u8]) -> Poll {
         self.park(Pending::Seek(key.to_vec()))
     }
-    fn poll_prev(&mut self) -> Poll {
+
+    fn poll_step_back(&mut self) -> Poll {
         self.park(Pending::Prev)
     }
-    fn poll_seek_to_last(&mut self) -> Poll {
+
+    fn poll_seek_last(&mut self) -> Poll {
         self.park(Pending::Last)
     }
+
     fn supply(&mut self, _supplied: Result<Supplied>) -> Poll {
         match self.pending.take().expect("a read was requested") {
             Pending::Advance => {
-                self.inner.advance();
+                self.inner.step_forward();
             }
-            Pending::Seek(key) => self.inner.seek(&key),
+            Pending::Seek(key) => self.inner.seek_ge(&key),
             Pending::Prev => {
-                self.inner.prev();
+                self.inner.step_back();
             }
-            Pending::Last => self.inner.seek_to_last(),
+            Pending::Last => self.inner.seek_last(),
         }
         Ok(())
-    }
-    fn entry(&self) -> Option<(&[u8], &[u8])> {
-        self.inner.current_entry()
-    }
-    fn rewind(&mut self) {
-        self.inner.reset();
-    }
-    fn is_valid(&self) -> bool {
-        self.inner.valid()
     }
 }
 
@@ -529,7 +548,7 @@ fn blocking_children_behave_like_in_memory_children() {
     for seed in [1_u64, 99, 0xdead_beef, 2024] {
         let mut direct = merge_memory(BLOCKING_GROUPS);
         let mut polled = MergingIter::new(
-            Comparator::Bytewise,
+            KeyOrder::Bytewise,
             BLOCKING_GROUPS
                 .iter()
                 .map(|k| BlockingChild::boxed(k))
@@ -542,32 +561,36 @@ fn blocking_children_behave_like_in_memory_children() {
             let target = [b'a' + u8::try_from((roll >> 20) % 13).unwrap()];
             let poll = match roll % 9 {
                 0..=2 => {
-                    direct.advance();
-                    polled.poll_advance()
+                    direct.step_forward();
+                    polled.poll_step_forward()
                 }
                 3 | 4 => {
-                    direct.prev();
-                    polled.poll_prev()
+                    direct.step_back();
+                    polled.poll_step_back()
                 }
                 5 | 6 => {
-                    direct.seek(&target);
-                    polled.poll_seek(&target)
+                    direct.seek_ge(&target);
+                    polled.poll_seek_ge(&target)
                 }
                 7 => {
-                    direct.seek_to_last();
-                    polled.poll_seek_to_last()
+                    direct.seek_last();
+                    polled.poll_seek_last()
                 }
                 _ => {
-                    direct.reset();
-                    polled.reset();
+                    direct.rewind();
+                    polled.rewind();
                     Ok(())
                 }
             };
             reads += drive_to_completion(&mut polled, poll);
-            assert_eq!(direct.valid(), polled.valid(), "seed {seed} step {step}");
             assert_eq!(
-                direct.current(),
-                polled.current(),
+                direct.is_valid(),
+                polled.is_valid(),
+                "seed {seed} step {step}"
+            );
+            assert_eq!(
+                direct.entry_to_vecs(),
+                polled.entry_to_vecs(),
                 "seed {seed} step {step}"
             );
         }
@@ -576,33 +599,76 @@ fn blocking_children_behave_like_in_memory_children() {
 }
 
 fn fwd(iter: &mut MergingIter) -> bool {
-    iter.advance()
+    iter.step_forward()
 }
 
 fn back(iter: &mut MergingIter) -> bool {
-    iter.prev()
+    iter.step_back()
 }
 
 fn to_end(iter: &mut MergingIter) {
-    iter.seek_to_last();
+    iter.seek_last();
 }
 
 fn to_start(iter: &mut MergingIter) {
-    iter.seek_to_first();
+    iter.seek_first();
 }
 
 fn rewind_all(iter: &mut MergingIter) {
-    iter.reset();
+    iter.rewind();
 }
 
 fn hop(iter: &mut MergingIter, target: &[u8]) {
-    iter.seek(target);
+    iter.seek_ge(target);
 }
 
 fn alive(iter: &MergingIter) -> bool {
-    iter.valid()
+    iter.is_valid()
 }
 
 fn healthy(iter: &MergingIter) -> bool {
-    iter.status().is_ok()
+    iter.failure().is_ok()
+}
+
+#[test]
+#[ignore = "timing probe for the compaction merge path, run with --release --nocapture"]
+fn merge_poll_throughput() {
+    let keys: &'static [Vec<u8>] = Box::leak(
+        (0..200_000u32)
+            .map(|i| format!("key{i:08}").into_bytes())
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    );
+    let groups = 4;
+    let mut best = std::time::Duration::MAX;
+    for _ in 0..5 {
+        let children: Vec<Child> = (0..groups)
+            .map(|g| {
+                let entries = keys
+                    .iter()
+                    .skip(g)
+                    .step_by(groups)
+                    .map(|k| (k.as_slice(), PAYLOAD))
+                    .collect();
+                Box::new(TestCursor::new(entries)) as Child
+            })
+            .collect();
+        let mut iter = MergingIter::new(KeyOrder::Bytewise, children);
+        let start = std::time::Instant::now();
+        let mut count = 0usize;
+        while iter.poll_step_forward().is_ok() && iter.is_valid() {
+            count += 1;
+        }
+        best = best.min(start.elapsed());
+        assert_eq!(count, keys.len());
+    }
+    println!("merge_poll_throughput best {best:?}");
+}
+
+#[test]
+fn memtable_children_fail_instead_of_panicking_when_polled_without_memtables() {
+    let mut iter = MergingIter::with_memtables(KeyOrder::Bytewise, &[0], Vec::new());
+    assert!(iter.poll_step_forward().is_ok());
+    assert!(!iter.is_valid());
+    assert_eq!(iter.failure().unwrap_err().kind(), ErrorKind::Internal);
 }

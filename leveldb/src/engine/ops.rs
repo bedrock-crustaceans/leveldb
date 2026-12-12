@@ -132,6 +132,7 @@ impl<P> Ops<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::Bounds;
     use crate::engine::IterId;
     use crate::{ReadOptions, WriteOptions};
 
@@ -169,9 +170,25 @@ mod tests {
     }
 
     #[test]
+    fn test_ops_abandon_cancels_flush_and_wait_idle() {
+        let mut ops = Ops::new();
+        for request in [Request::Flush, Request::WaitIdle] {
+            let op = ops.track(&request, ());
+            assert!(matches!(
+                ops.abandon(op),
+                (Some(()), Some(Request::Cancel(target))) if target == op
+            ));
+        }
+    }
+
+    #[test]
     fn test_ops_abandon_cancels_once_and_releases_the_late_answer() {
         let mut ops = Ops::new();
-        let read = ops.track(&Request::new_iterator(None), 1);
+        let waiting = ReadOptions::default().wait_for_pending_writes(true);
+        let read = ops.track(
+            &Request::new_bounded_iterator(None, &Bounds::all(), waiting),
+            1,
+        );
         let write = ops.track(&Request::put(b"k", b"v", WriteOptions::default()), 2);
         assert!(matches!(
             ops.abandon(read),

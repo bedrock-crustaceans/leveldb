@@ -4,8 +4,7 @@
 //! [`Files`] implementation, with a [`Handles`] table keeping the open files and producing each
 //! [`IoResult`]. [`StdFiles`] works on a directory and [`MemFiles`] keeps everything in memory.
 //!
-//! [`run_maintenance`] drives a repair or destroy machine, and [`step_job`] steps a background
-//! [`Job`](leveldb::engine::Job). [`IoPool`] runs [`Work`] on its own threads, to keep file
+//! [`run_maintenance`] drives a repair or destroy machine, and [`IoPool`] runs [`Work`] on its own threads, to keep file
 //! operations off an event loop.
 //!
 //! Features: `mmap` adds the unsafe [`StdFiles::new_mapped`], and `zip` adds
@@ -39,15 +38,13 @@
 
 mod files;
 mod handles;
-mod job;
 mod lock;
 mod maintenance;
 mod mem;
 mod pool;
 
 pub use files::{Files, StdFiles, StdHandle};
-pub use handles::{Gained, Handles, Prepared, Work};
-pub use job::{Stepped, step_job};
+pub use handles::{Dispatched, Gained, Handles, Prepared, Work};
 pub use leveldb::engine::{Bytes, FileId, IoDone, IoRequest, IoResult};
 pub use maintenance::{remove_db_dir, run_maintenance};
 #[cfg(feature = "zip")]

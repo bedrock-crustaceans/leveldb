@@ -90,14 +90,12 @@ impl MemHost {
                     engine.handle(Time::ZERO, Input::Work(id, report));
                     return;
                 }
-                step => {
-                    if matches!(step, JobStep::ReadAhead(_)) {
+                JobStep::Report(report) => {
+                    if matches!(report, JobReport::ReadAhead(_)) {
                         self.ahead_reports += 1;
                     }
-                    let done = matches!(step, JobStep::Done(_));
-                    if let Some(report) = step.into_report() {
-                        engine.handle(Time::ZERO, Input::Work(id, report));
-                    }
+                    let done = report.is_done();
+                    engine.handle(Time::ZERO, Input::Work(id, report));
                     if done {
                         return;
                     }

@@ -1,11 +1,12 @@
 use crate::exec::Executor;
 use crate::files::Files;
 use leveldb::engine::{
-    Engine, Input, Job, JobReport, OpId, Ops, Output, Request, Response, Routed, Time, WorkId,
+    Engine, Input, Job, JobReport, JobStep, OpId, Ops, Output, Request, Response, Routed, Time,
+    WorkId,
 };
 use leveldb::{Error, ErrorKind, Options, Result};
 
-use leveldb_files::{IoPool, Stepped, step_job};
+use leveldb_files::IoPool;
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -151,7 +152,7 @@ impl<F: Files> Task<F> {
                     self.handle(Input::Completed(id, result));
                 }
                 Some(event) = self.reports.recv() => {
-                    if matches!(event.report, JobReport::Done(_)) {
+                    if event.report.is_done() {
                         self.jobs.remove(&event.id);
                     }
                     self.handle(Input::Work(event.id, event.report));
@@ -316,18 +317,18 @@ impl<F: Files> Task<F> {
 
 fn run_job(id: WorkId, mut job: Job, stop: &AtomicBool, reports: &mpsc::Sender<JobEvent>) {
     while !stop.load(Ordering::Acquire) {
-        let report = match step_job(&mut job) {
-            Stepped::More => continue,
-            Stepped::Wait => {
+        let report = match job.step() {
+            JobStep::More => continue,
+            JobStep::Wait => {
                 let _ = reports.blocking_send(JobEvent {
                     id,
                     report: JobReport::Wait(job),
                 });
                 return;
             }
-            Stepped::Report(report) => report,
+            JobStep::Report(report) => report,
         };
-        let done = matches!(report, JobReport::Done(_));
+        let done = report.is_done();
         if reports.blocking_send(JobEvent { id, report }).is_err() || done {
             return;
         }

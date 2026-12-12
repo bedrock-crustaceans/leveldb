@@ -12,8 +12,8 @@
 //!   table, a request for data or the final output.
 //! - A compaction reads its input a range at a time. When it needs data it returns
 //!   [`JobStep::Wait`]. Forward it as [`JobReport::Wait`] and the engine hands the job out again
-//!   with the data. When about half a range is used it returns [`JobStep::ReadAhead`] without
-//!   stopping. Forward it as [`JobReport::ReadAhead`] and keep stepping.
+//!   with the data. A [`JobStep::Report`] carries a streamed table or read-ahead request, which
+//!   you forward as it is while you keep stepping, or the final output, which ends the job.
 //! - `Input::Work(id, job.run())` handles all of this. `run` also waits after each output table, so
 //!   the engine writes tables while the job keeps merging. You may switch between `run` and `step`
 //!   on one job. A [`Job`] is `Send`.

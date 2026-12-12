@@ -14,14 +14,14 @@ include = ["src/**/*", "Cargo.toml", "README.md"]
 
 [dependencies]
 bytes = "1.9"
-crc32c = "0.6.9"
+crc32c.workspace = true
 integer-encoding = "4.1"
 rustc-hash.workspace = true
 snap = "1.1"
 tracing.workspace = true
 
 zstd = { optional = true, version = "0.14" }
-flate2 = { optional = true, version = "1.1", default-features = false, features = ["zlib-rs"] }
+flate2 = { workspace = true, optional = true }
 lru = "0.19"
 smallvec = "1"
 
@@ -30,11 +30,8 @@ zstd = ["dep:zstd"]
 zlib = ["dep:flate2"]
 
 [dev-dependencies]
-rand = "0.10"
-proptest = "1.11"
+rand.workspace = true
+proptest.workspace = true
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
-
-[lints.clippy]
-pedantic = { level = "warn", priority = -1 }
+[lints]
+workspace = true

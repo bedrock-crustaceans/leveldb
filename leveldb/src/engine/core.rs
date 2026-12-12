@@ -237,15 +237,8 @@ impl Core {
             ox.respond(op, Err(closed_status()));
             return;
         }
-        let waits = match &request {
-            Request::Get { options, .. }
-            | Request::GetSnapshot { options }
-            | Request::NewIterator { options, .. } => options.wait_for_pending_writes,
-            Request::Flush | Request::WaitIdle => true,
-            _ => false,
-        };
-        let cancellable =
-            waits || matches!(request, Request::Get { .. } | Request::ApproximateSizes(_));
+        let waits = request.waits_for_writes();
+        let cancellable = request.is_cancellable();
         if cancellable && (self.parked.contains(op) || self.reads.is_live(op)) {
             let in_use = Error::new(ErrorKind::InvalidArgument, "the op id is in use");
             ox.respond(op, Err(in_use));

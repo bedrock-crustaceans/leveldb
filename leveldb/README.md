@@ -48,8 +48,8 @@ The engine decides, the host executes. A host needs the engine, a clock and some
    - `Open`, `OpenAppend` and `Create` give you a handle to keep until the matching `Close`, so a plain map is enough. If a `Read`, `Append` or `Sync` names a file you hold no handle for, fail it; do not open one yourself.
    - Answer an `Append` with `IoDone::Appended(buffer)` to give the buffer back for reuse, or `IoDone::Done` if you keep it.
 3. **Jobs.** `Output::Work(id, job)` is CPU work: a flush, a compaction or a block decode. Run it anywhere. `job.run()` runs it to the end; `job.step()` does one small unit (64 entries or 64 KiB) so you can stop at a time budget. Send every report back as `Input::Work(id, report)`.
-   - A compaction that needs more input returns `JobReport::Wait(job)`. The engine reads the data and hands the job out again as `Output::Work`.
-   - `JobStep::ReadAhead` asks for data it will need soon; report it and keep stepping.
+   - `step()` returns `JobStep::{More, Wait, Report(report)}`. Forward a `Report` as it is and keep stepping until it is `JobReport::Done`; `JobReport::ReadAhead` asks for data the job will need soon.
+   - On `JobStep::Wait` the compaction needs more input: send `JobReport::Wait(job)`. The engine reads the data and hands the job out again as `Output::Work`.
    - Decode jobs are what reads wait on, so run them before flushes and compactions.
    - On `Output::Abandon(id)`, drop the job. Late reports for it are ignored.
 4. **Continue.** Answer `Output::Continue` with `Input::Continue`, preferably after other pending work. The engine uses it to split long work across `handle` calls.

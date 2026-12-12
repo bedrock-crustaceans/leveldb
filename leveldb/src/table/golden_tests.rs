@@ -4,7 +4,7 @@ use crate::table::block_builder::BlockBuilder;
 use crate::table::filter::{BloomPolicy, FilterPolicy};
 use crate::table::filter_block::FilterBlockBuilder;
 use crate::table::table_builder::TableBuilder;
-use crate::util::iterator::LdbIterator;
+use crate::util::entry_cursor::BlockingCursor;
 use std::sync::Arc;
 
 fn hex(bytes: &[u8]) -> String {
@@ -180,7 +180,7 @@ fn test_golden_block_roundtrips() {
     let block = Block::new(options::for_test().cmp, BlockContents::new(bytes)).unwrap();
     let mut it = block.iter();
     let mut got = Vec::new();
-    while let Some((k, v)) = it.next() {
+    while let Some((k, v)) = it.next_entry() {
         got.push((k, v));
     }
     assert_eq!(got, block_entries());

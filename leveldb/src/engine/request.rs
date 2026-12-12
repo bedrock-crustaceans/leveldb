@@ -65,17 +65,26 @@ impl Request {
         }
     }
 
-    /// Whether [`Request::Cancel`] can stop this request while it waits: the reads other than
-    /// iterator steps, and [`Request::ApproximateSizes`].
+    /// Whether the engine holds this request back until the writes accepted before it are
+    /// applied: [`Request::Flush`], [`Request::WaitIdle`], and the reads that set
+    /// `wait_for_pending_writes`.
+    #[must_use]
+    pub fn waits_for_writes(&self) -> bool {
+        match self {
+            Request::Get { options, .. }
+            | Request::GetSnapshot { options }
+            | Request::NewIterator { options, .. } => options.wait_for_pending_writes,
+            Request::Flush | Request::WaitIdle => true,
+            _ => false,
+        }
+    }
+
+    /// Whether [`Request::Cancel`] can stop this request while it waits: the requests that wait
+    /// for pending writes, [`Request::Get`] and [`Request::ApproximateSizes`].
     #[must_use]
     pub fn is_cancellable(&self) -> bool {
-        matches!(
-            self,
-            Request::Get { .. }
-                | Request::GetSnapshot { .. }
-                | Request::NewIterator { .. }
-                | Request::ApproximateSizes(_)
-        )
+        self.waits_for_writes()
+            || matches!(self, Request::Get { .. } | Request::ApproximateSizes(_))
     }
 
     /// Moves the iterator `id` by `step`.

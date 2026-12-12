@@ -3,11 +3,9 @@
 use super::*;
 use crate::options::{self};
 use crate::table::block_builder::BlockBuilder as Builder;
+use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::ErrorKind;
-use crate::util::iterator::LdbIterator;
-use crate::util::test_util::{
-    LdbIteratorIter, test_iterator_matches_model, test_iterator_properties,
-};
+use crate::util::test_util::{CursorIter, test_iterator_matches_model, test_iterator_properties};
 
 type Pair = (Vec<u8>, Vec<u8>);
 
@@ -24,7 +22,7 @@ fn pair(k: &[u8], v: &[u8]) -> Pair {
     (k.to_vec(), v.to_vec())
 }
 
-fn comparator() -> Comparator {
+fn comparator() -> KeyOrder {
     crate::options::for_test().cmp
 }
 
@@ -55,7 +53,7 @@ fn with_trailer(mut body: Vec<u8>, restarts: &[u32]) -> Vec<u8> {
 }
 
 fn expect_corruption(cur: &BlockIter, needle: &str) {
-    let err = cur.status().expect_err("status should carry an error");
+    let err = cur.failure().expect_err("status should carry an error");
     assert_eq!(err.kind(), ErrorKind::Corruption);
     assert!(err.message().contains(needle), "unexpected message: {err}");
 }
@@ -66,7 +64,7 @@ fn expect_bad_entry(cur: &BlockIter) {
 
 fn drain(cur: &mut BlockIter) -> Vec<Pair> {
     let mut out = Vec::new();
-    while let Some(p) = cur.next() {
+    while let Some(p) = cur.next_entry() {
         out.push(p);
     }
     out
@@ -85,7 +83,7 @@ fn builder_output_of_nothing_is_a_bare_trailer() {
     assert_eq!(*contents, vec![0, 0, 0, 0, 1, 0, 0, 0]);
 
     let block = Block::new(comparator(), contents).unwrap();
-    assert_eq!(LdbIteratorIter::wrap(&mut block.iter()).count(), 0);
+    assert_eq!(CursorIter::wrap(&mut block.iter()).count(), 0);
 }
 
 #[test]
@@ -131,19 +129,19 @@ fn bad_entry_after_good_one_poisons_the_iterator() {
     let block = open(bytes).unwrap();
     let mut cur = block.iter();
 
-    assert!(cur.advance());
-    assert_eq!(cur.current().unwrap().0, b"q");
-    assert!(cur.status().is_ok());
+    assert!(cur.step_forward());
+    assert_eq!(cur.entry_to_vecs().unwrap().0, b"q");
+    assert!(cur.failure().is_ok());
 
-    assert!(!cur.advance());
+    assert!(!cur.step_forward());
     expect_bad_entry(&cur);
 
-    cur.reset();
-    assert!(!cur.advance());
-    cur.seek(b"q");
-    assert!(!cur.valid());
-    cur.seek_to_last();
-    assert!(!cur.valid());
+    cur.rewind();
+    assert!(!cur.step_forward());
+    cur.seek_ge(b"q");
+    assert!(!cur.is_valid());
+    cur.seek_last();
+    assert!(!cur.is_valid());
     expect_bad_entry(&cur);
 }
 
@@ -155,9 +153,9 @@ fn prev_into_restart_entry_that_shares_a_prefix_is_corruption() {
     let block = open(with_trailer(body, &[0, 6])).unwrap();
     let mut cur = block.iter();
 
-    assert!(cur.advance() && cur.advance() && cur.advance());
-    assert_eq!(cur.current().unwrap().0, b"zz");
-    assert!(!cur.prev());
+    assert!(cur.step_forward() && cur.step_forward() && cur.step_forward());
+    assert_eq!(cur.entry_to_vecs().unwrap().0, b"zz");
+    assert!(!cur.step_back());
     expect_bad_entry(&cur);
 }
 
@@ -167,8 +165,8 @@ fn seek_through_a_corrupt_restart_entry_fails() {
     let block = open(with_trailer(body, &[0, 5])).unwrap();
     let mut cur = block.iter();
 
-    cur.seek(b"b");
-    assert!(!cur.valid());
+    cur.seek_ge(b"b");
+    assert!(!cur.is_valid());
     expect_bad_entry(&cur);
 }
 
@@ -212,14 +210,14 @@ fn single_entry_corruptions_are_detected_by_every_operation() {
         let block = open(with_trailer(case.entry.to_vec(), &[0])).unwrap();
         let mut cur = block.iter();
 
-        assert_eq!(cur.next(), None, "{}", case.name);
-        assert!(!cur.valid(), "{}", case.name);
-        cur.seek(case.probe);
-        assert!(!cur.valid(), "{}", case.name);
-        cur.seek_to_last();
-        assert!(!cur.valid(), "{}", case.name);
+        assert_eq!(cur.next_entry(), None, "{}", case.name);
+        assert!(!cur.is_valid(), "{}", case.name);
+        cur.seek_ge(case.probe);
+        assert!(!cur.is_valid(), "{}", case.name);
+        cur.seek_last();
+        assert!(!cur.is_valid(), "{}", case.name);
         if case.check_prev {
-            assert!(!cur.prev(), "{}", case.name);
+            assert!(!cur.step_back(), "{}", case.name);
         }
         expect_bad_entry(&cur);
     }
@@ -230,26 +228,26 @@ fn healthy_blocks_never_report_errors() {
     let block = build_block(&SAMPLE, 16);
     let mut cur = block.iter();
     drain(&mut cur);
-    cur.seek(b"zzz");
-    cur.seek_to_last();
-    while cur.prev() {}
-    assert!(cur.status().is_ok());
+    cur.seek_ge(b"zzz");
+    cur.seek_last();
+    while cur.step_back() {}
+    assert!(cur.failure().is_ok());
 
     let empty = build_block(&[], 16);
     let mut cur = empty.iter();
-    assert!(!cur.advance());
-    cur.seek_to_last();
-    assert!(!cur.valid());
-    cur.seek(b"a");
-    assert!(!cur.valid());
-    assert!(cur.status().is_ok());
+    assert!(!cur.step_forward());
+    cur.seek_last();
+    assert!(!cur.is_valid());
+    cur.seek_ge(b"a");
+    assert!(!cur.is_valid());
+    assert!(cur.failure().is_ok());
 }
 
 #[test]
 fn forward_scan_yields_every_entry_in_order() {
     let block = build_block(&SAMPLE, 16);
     let mut cur = block.iter();
-    assert!(!cur.valid());
+    assert!(!cur.is_valid());
 
     let got = drain(&mut cur);
     let want: Vec<Pair> = SAMPLE.iter().map(|(k, v)| pair(k, v)).collect();
@@ -261,15 +259,15 @@ fn zero_length_key_is_an_ordinary_entry() {
     let block = build_block(&[(b"", b"first"), (b"z", b"second")], 16);
     let mut cur = block.iter();
 
-    assert_eq!(cur.next(), Some(pair(b"", b"first")));
-    assert_eq!(cur.next(), Some(pair(b"z", b"second")));
-    assert_eq!(cur.next(), None);
+    assert_eq!(cur.next_entry(), Some(pair(b"", b"first")));
+    assert_eq!(cur.next_entry(), Some(pair(b"z", b"second")));
+    assert_eq!(cur.next_entry(), None);
 
-    cur.seek(b"");
-    assert_eq!(cur.current(), Some(pair(b"", b"first")));
-    cur.seek_to_last();
-    assert!(cur.prev());
-    assert_eq!(cur.current(), Some(pair(b"", b"first")));
+    cur.seek_ge(b"");
+    assert_eq!(cur.entry_to_vecs(), Some(pair(b"", b"first")));
+    cur.seek_last();
+    assert!(cur.step_back());
+    assert_eq!(cur.entry_to_vecs(), Some(pair(b"", b"first")));
 }
 
 #[test]
@@ -277,20 +275,20 @@ fn stepping_backwards_across_restart_boundaries() {
     let block = build_block(&SAMPLE, 3);
     let mut cur = block.iter();
 
-    assert!(!cur.valid());
-    assert_eq!(cur.next(), Some(pair(b"apple", b"red")));
-    assert!(cur.valid());
-    cur.next();
-    assert!(cur.valid());
-    cur.prev();
-    assert!(cur.valid());
-    assert_eq!(cur.current(), Some(pair(b"apple", b"red")));
-    cur.prev();
-    assert!(!cur.valid());
+    assert!(!cur.is_valid());
+    assert_eq!(cur.next_entry(), Some(pair(b"apple", b"red")));
+    assert!(cur.is_valid());
+    cur.next_entry();
+    assert!(cur.is_valid());
+    cur.step_back();
+    assert!(cur.is_valid());
+    assert_eq!(cur.entry_to_vecs(), Some(pair(b"apple", b"red")));
+    cur.step_back();
+    assert!(!cur.is_valid());
 
-    cur.seek_to_last();
-    assert!(cur.prev());
-    assert_eq!(cur.current(), Some(pair(b"user/0002", b"x")));
+    cur.seek_last();
+    assert!(cur.step_back());
+    assert_eq!(cur.entry_to_vecs(), Some(pair(b"user/0002", b"x")));
 }
 
 #[test]
@@ -300,10 +298,10 @@ fn full_reverse_walk_matches_forward_walk() {
         let mut cur = block.iter();
         let forward = drain(&mut cur);
 
-        cur.seek_to_last();
-        let mut backward = vec![cur.current().unwrap()];
-        while cur.prev() {
-            backward.push(cur.current().unwrap());
+        cur.seek_last();
+        let mut backward = vec![cur.entry_to_vecs().unwrap()];
+        while cur.step_back() {
+            backward.push(cur.entry_to_vecs().unwrap());
         }
         backward.reverse();
         assert_eq!(backward, forward, "restart interval {interval}");
@@ -316,13 +314,13 @@ fn prev_fails_after_exhaustion_or_reset() {
     let mut cur = block.iter();
 
     drain(&mut cur);
-    assert!(!cur.prev());
-    assert!(!cur.valid());
+    assert!(!cur.step_back());
+    assert!(!cur.is_valid());
 
-    cur.seek(b"c");
-    cur.reset();
-    assert!(!cur.prev());
-    assert!(!cur.valid());
+    cur.seek_ge(b"c");
+    cur.rewind();
+    assert!(!cur.step_back());
+    assert!(!cur.is_valid());
 }
 
 #[test]
@@ -341,10 +339,10 @@ fn seek_lands_on_first_key_not_less_than_target() {
     ];
 
     for (target, expected) in hits {
-        cur.seek(target);
+        cur.seek_ge(target);
         let want = expected.map(|(k, v)| pair(k, v));
-        assert_eq!(cur.valid(), want.is_some(), "target {target:?}");
-        assert_eq!(cur.current(), want, "target {target:?}");
+        assert_eq!(cur.is_valid(), want.is_some(), "target {target:?}");
+        assert_eq!(cur.entry_to_vecs(), want, "target {target:?}");
     }
 }
 
@@ -353,10 +351,10 @@ fn seek_to_last_is_independent_of_restart_interval() {
     for interval in [1, 2, 6, 10, 100] {
         let block = build_block(&SAMPLE, interval);
         let mut cur = block.iter();
-        cur.seek_to_last();
-        assert!(cur.valid(), "interval {interval}");
+        cur.seek_last();
+        assert!(cur.is_valid(), "interval {interval}");
         assert_eq!(
-            cur.current(),
+            cur.entry_to_vecs(),
             Some(pair(b"user/0003", b"x")),
             "interval {interval}"
         );

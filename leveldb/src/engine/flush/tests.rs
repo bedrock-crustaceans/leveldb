@@ -6,7 +6,7 @@ use crate::engine::work::{JobKind, JobReport};
 use crate::options;
 use crate::options::Options;
 use crate::table::table_reader::Table;
-use crate::util::iterator::LdbIterator;
+use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::key_types::InternalKeyBuf;
 use bytes::Bytes;
 use std::collections::HashMap;
@@ -23,8 +23,8 @@ fn table_entries(bytes: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let table = Table::new(FileNum::of(1), options::for_test(), file, bytes.len()).unwrap();
     let mut iter = table.iter();
     let mut out = Vec::new();
-    while iter.advance() {
-        out.push(iter.current().unwrap());
+    while iter.step_forward() {
+        out.push(iter.entry_to_vecs().unwrap());
     }
     out
 }

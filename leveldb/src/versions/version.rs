@@ -1,5 +1,5 @@
 use crate::options::Options;
-use crate::util::cmp::{Comparator, InternalKeyCmp};
+use crate::util::cmp::{InternalKeyComparator, KeyOrder};
 use crate::util::key_types::{InternalKey, LookupKey, UserKey, ValueType, debug_internal_key};
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::files::{
@@ -23,8 +23,8 @@ pub(crate) struct LookupCursor {
 }
 
 pub struct Version {
-    pub(crate) user_cmp: Comparator,
-    icmp: InternalKeyCmp,
+    pub(crate) user_cmp: KeyOrder,
+    icmp: InternalKeyComparator,
     max_file_size: usize,
     pub files: PerLevel<Vec<FileMetaHandle>>,
     /// The level most in need of a size compaction, and its score: it needs one if the score is
@@ -36,7 +36,7 @@ impl Version {
     pub fn new(opt: &Options) -> Version {
         Version {
             user_cmp: opt.cmp.clone(),
-            icmp: InternalKeyCmp(opt.cmp.clone()),
+            icmp: InternalKeyComparator(opt.cmp.clone()),
             max_file_size: opt.max_file_size,
             files: PerLevel::default(),
             size_compaction: None,
@@ -56,7 +56,7 @@ impl Version {
         let file = find_file(&self.icmp, files, key).and_then(|ix| files.get(ix))?;
         (!self
             .icmp
-            .user_compare(key.user_key(), file.smallest_user())
+            .compare_user_keys(key.user_key(), file.smallest_user())
             .is_lt())
         .then_some(file)
     }
@@ -133,7 +133,7 @@ impl Version {
             return Level::ZERO;
         }
         let first = LookupKey::new(min, SequenceNumber::MAX);
-        let last = LookupKey::new_full(max, SequenceNumber::ZERO, ValueType::TypeDeletion);
+        let last = LookupKey::with_type(max, SequenceNumber::ZERO, ValueType::Deletion);
         let grandparent_limit = max_grandparent_overlap_bytes(self.max_file_size);
 
         let mut level = Level::ZERO;
@@ -248,12 +248,12 @@ impl Version {
                 }
                 let (low, high) = (f.smallest_user(), f.largest_user());
                 if let Some(bound) = range.low
-                    && self.icmp.user_compare(low, bound).is_lt()
+                    && self.icmp.compare_user_keys(low, bound).is_lt()
                 {
                     range.low = Some(low);
                 }
                 if let Some(bound) = range.high
-                    && self.icmp.user_compare(high, bound).is_gt()
+                    && self.icmp.compare_user_keys(high, bound).is_gt()
                 {
                     range.high = Some(high);
                 }

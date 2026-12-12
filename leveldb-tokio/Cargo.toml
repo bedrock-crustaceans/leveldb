@@ -16,13 +16,13 @@ include = ["src/**/*", "Cargo.toml", "README.md"]
 name = "leveldb_tokio"
 
 [dependencies]
-leveldb = { path = "../leveldb", version = "0.1.0" }
-leveldb-files = { path = "../leveldb-files", version = "0.1.0" }
+leveldb.workspace = true
+leveldb-files.workspace = true
 rustc-hash.workspace = true
 tracing = { workspace = true, optional = true }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"], optional = true }
-futures-core = "0.3"
-tokio = { version = "1.40", features = ["rt", "sync", "time", "macros"] }
+tracing-subscriber = { workspace = true, optional = true }
+futures-core.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 
 [features]
 zstd = ["leveldb/zstd"]
@@ -32,23 +32,22 @@ zip = ["leveldb-files/zip"]
 log-file = ["dep:tracing", "dep:tracing-subscriber"]
 
 [target.'cfg(unix)'.dev-dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [dev-dependencies]
-zip = { version = "9.7", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip.workspace = true
 leveldb-tokio = { path = ".", features = ["log-file"] }
-tracing = { workspace = true }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
-rand = "0.10"
-crc32c = "0.6.9"
-proptest = "1.11"
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+rand.workspace = true
+crc32c.workspace = true
+proptest.workspace = true
 criterion = { version = "0.8", features = ["async_tokio"] }
-futures-core = "0.3"
 
 [[bench]]
 name = "db_bench"
 harness = false
 
-[lints.clippy]
-pedantic = { level = "warn", priority = -1 }
+[lints]
+workspace = true

@@ -1,8 +1,8 @@
 use crate::engine::memtables::Memtables;
-use crate::util::cmp::Comparator;
-use crate::util::error::{Error, Result};
+use crate::util::cmp::KeyOrder;
+use crate::util::error::{Error, ErrorKind, Result};
 use crate::util::key_types::{
-    InternalKey, LookupKey, UserKey, ValueType, append_internal_key, cmp_internal_key,
+    InternalKey, LookupKey, UserKey, ValueType, append_internal_key, compare_internal_keys,
 };
 use crate::util::types::SequenceNumber;
 
@@ -36,7 +36,7 @@ fn user_key_prefix(internal_key: &[u8]) -> u64 {
 }
 
 trait Slot: Ord {
-    fn new(data: Box<[u8]>, key_len: usize, cmp: &Comparator) -> Self;
+    fn new(data: Box<[u8]>, key_len: usize, cmp: &KeyOrder) -> Self;
     fn data(&self) -> &[u8];
     fn key_len(&self) -> usize;
 
@@ -56,7 +56,7 @@ struct Bytewise {
 }
 
 impl Slot for Bytewise {
-    fn new(data: Box<[u8]>, key_len: usize, _cmp: &Comparator) -> Bytewise {
+    fn new(data: Box<[u8]>, key_len: usize, _cmp: &KeyOrder) -> Bytewise {
         debug_assert!(key_len <= data.len());
         let prefix = user_key_prefix(data.get(..key_len).unwrap_or_default());
         Bytewise {
@@ -80,7 +80,7 @@ impl Ord for Bytewise {
         self.prefix.cmp(&other.prefix).then_with(|| {
             let a = InternalKey::from_bytes(self.key());
             let b = InternalKey::from_bytes(other.key());
-            cmp_internal_key(&Comparator::Bytewise, a, b)
+            compare_internal_keys(&KeyOrder::Bytewise, a, b)
         })
     }
 }
@@ -101,12 +101,12 @@ impl Eq for Bytewise {}
 
 struct Custom {
     data: Box<[u8]>,
-    cmp: Comparator,
+    cmp: KeyOrder,
     key_len: usize,
 }
 
 impl Slot for Custom {
-    fn new(data: Box<[u8]>, key_len: usize, cmp: &Comparator) -> Custom {
+    fn new(data: Box<[u8]>, key_len: usize, cmp: &KeyOrder) -> Custom {
         debug_assert!(key_len <= data.len());
         Custom {
             data,
@@ -128,7 +128,7 @@ impl Ord for Custom {
     fn cmp(&self, other: &Custom) -> Ordering {
         let a = InternalKey::from_bytes(self.key());
         let b = InternalKey::from_bytes(other.key());
-        cmp_internal_key(&self.cmp, a, b)
+        compare_internal_keys(&self.cmp, a, b)
     }
 }
 
@@ -162,7 +162,7 @@ enum Read<'k> {
 
 fn find<'a, S: Slot>(
     set: &'a BTreeSet<S>,
-    cmp: &Comparator,
+    cmp: &KeyOrder,
     read: Read<'_>,
 ) -> Option<(&'a [u8], &'a [u8])> {
     let probe = |key: &[u8]| S::new(key.into(), key.len(), cmp);
@@ -182,7 +182,7 @@ fn find<'a, S: Slot>(
 
 fn after<'a, S: Slot>(
     set: &'a BTreeSet<S>,
-    cmp: &Comparator,
+    cmp: &KeyOrder,
     after: Option<&[u8]>,
 ) -> impl Iterator<Item = (&'a [u8], &'a [u8])> + use<'a, S> {
     let start = match after {
@@ -216,14 +216,14 @@ const CUSTOM_OVERHEAD: usize = size_of::<Custom>();
 /// borrow use a [`MemCursor`].
 pub struct MemTable {
     entries: Entries,
-    cmp: Comparator,
+    cmp: KeyOrder,
     usage: usize,
 }
 
 impl MemTable {
     /// Returns an empty memtable ordered by `cmp` on user keys.
-    pub fn new(cmp: Comparator) -> MemTable {
-        let entries = if matches!(cmp, Comparator::Bytewise) {
+    pub fn new(cmp: KeyOrder) -> MemTable {
+        let entries = if matches!(cmp, KeyOrder::Bytewise) {
             Entries::Bytewise(BTreeSet::new())
         } else {
             Entries::Custom(BTreeSet::new())
@@ -259,7 +259,7 @@ impl MemTable {
     }
 
     fn user_cmp(&self, a: &[u8], b: &[u8]) -> Ordering {
-        self.cmp.cmp(a, b)
+        self.cmp.compare(a, b)
     }
 
     /// Adds an entry. Returns false, leaving the memtable unchanged, if an entry with the same
@@ -288,14 +288,14 @@ impl MemTable {
 
     /// Looks up the newest entry for `key`'s user key at or below its sequence number.
     pub fn get(&self, key: &LookupKey) -> LookupResult {
-        let Some((found, value)) = self.seek(key.internal_key().as_bytes()) else {
+        let Some((found, value)) = self.seek_ge(key.internal_key().as_bytes()) else {
             return LookupResult::NotFound;
         };
         let ikey = InternalKey::from_bytes(found);
         if self.user_cmp(key.user_key().as_bytes(), ikey.user_key().as_bytes()) != Ordering::Equal {
             return LookupResult::NotFound;
         }
-        if ikey.value_type() == Some(ValueType::TypeValue) {
+        if ikey.value_type() == Some(ValueType::Value) {
             LookupResult::Value(value.to_vec())
         } else {
             LookupResult::Deleted
@@ -317,7 +317,7 @@ impl MemTable {
         self.find(Read::Last)
     }
 
-    pub fn seek(&self, key: &[u8]) -> Option<(&[u8], &[u8])> {
+    pub fn seek_ge(&self, key: &[u8]) -> Option<(&[u8], &[u8])> {
         self.find(Read::Seek(key))
     }
 
@@ -386,7 +386,14 @@ impl MemCursor {
         }
     }
 
-    fn table<'a>(&mut self, tables: &'a Memtables) -> Option<&'a MemTable> {
+    fn table<'a>(&mut self, tables: Option<&'a Memtables>) -> Option<&'a MemTable> {
+        let Some(tables) = tables else {
+            self.place = Place::Stopped(Error::new(
+                ErrorKind::Internal,
+                "a memtable cursor was moved without its memtables",
+            ));
+            return None;
+        };
         match tables.table(self.id) {
             Ok(table) => Some(table),
             Err(e) => {
@@ -396,7 +403,7 @@ impl MemCursor {
         }
     }
 
-    pub(super) fn advance(&mut self, tables: &Memtables) {
+    pub(super) fn step_forward(&mut self, tables: Option<&Memtables>) {
         let before_first = match self.place {
             Place::BeforeFirst => true,
             Place::On => false,
@@ -413,7 +420,7 @@ impl MemCursor {
         self.land(found);
     }
 
-    pub(super) fn seek(&mut self, tables: &Memtables, to: &[u8]) {
+    pub(super) fn seek_ge(&mut self, tables: Option<&Memtables>, to: &[u8]) {
         if let Place::Stopped(_) = self.place {
             return;
         }
@@ -423,10 +430,10 @@ impl MemCursor {
         let Some(table) = self.table(tables) else {
             return;
         };
-        self.land(table.seek(target.internal_key().as_bytes()));
+        self.land(table.seek_ge(target.internal_key().as_bytes()));
     }
 
-    pub(super) fn prev(&mut self, tables: &Memtables) {
+    pub(super) fn step_back(&mut self, tables: Option<&Memtables>) {
         if !matches!(self.place, Place::On) {
             return;
         }
@@ -436,7 +443,7 @@ impl MemCursor {
         self.land(table.before(&self.key));
     }
 
-    pub(super) fn seek_to_last(&mut self, tables: &Memtables) {
+    pub(super) fn seek_last(&mut self, tables: Option<&Memtables>) {
         if let Place::Stopped(_) = self.place {
             return;
         }

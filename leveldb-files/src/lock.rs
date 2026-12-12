@@ -3,13 +3,6 @@ use leveldb::{Error, ErrorKind, Result};
 use std::fs::{self, File, OpenOptions};
 use std::path::Path;
 
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-use std::collections::HashSet;
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-use std::path::PathBuf;
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-use std::sync::{Mutex, PoisonError};
-
 #[derive(Debug)]
 pub(crate) struct LockFile {
     _file: File,
@@ -18,18 +11,22 @@ pub(crate) struct LockFile {
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-static HELD: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+static HELD: std::sync::LazyLock<papaya::HashSet<(u64, u64)>> =
+    std::sync::LazyLock::new(papaya::HashSet::new);
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 #[derive(Debug)]
-struct ProcessEntry(PathBuf);
+struct ProcessEntry((u64, u64));
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 impl ProcessEntry {
-    fn claim(path: PathBuf) -> Result<ProcessEntry> {
-        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-        if held.get_or_insert_with(HashSet::new).insert(path.clone()) {
-            Ok(ProcessEntry(path))
+    fn claim(dir: &Path) -> Result<ProcessEntry> {
+        use std::os::unix::fs::MetadataExt;
+
+        let meta = fs::metadata(dir)?;
+        let key = (meta.dev(), meta.ino());
+        if HELD.pin().insert(key) {
+            Ok(ProcessEntry(key))
         } else {
             Err(locked())
         }
@@ -39,10 +36,7 @@ impl ProcessEntry {
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 impl Drop for ProcessEntry {
     fn drop(&mut self) {
-        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(held) = held.as_mut() {
-            held.remove(&self.0);
-        }
+        HELD.pin().remove(&self.0);
     }
 }
 
@@ -110,7 +104,7 @@ fn lock_file(file: &File) -> Result<()> {
 pub(crate) fn lock_dir(dir: &Path) -> Result<LockFile> {
     fs::create_dir_all(dir)?;
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-    let entry = ProcessEntry::claim(fs::canonicalize(dir)?.join("LOCK"))?;
+    let entry = ProcessEntry::claim(dir)?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -123,4 +117,44 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<LockFile> {
         #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
         _entry: entry,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!(
+            "leveldb-lock-{name}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn test_a_second_lock_in_the_same_process_is_refused_until_the_first_drops() {
+        let dir = scratch_dir("twice");
+        let first = lock_dir(&dir).unwrap();
+        let refused = lock_dir(&dir).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Locked);
+        drop(first);
+        drop(lock_dir(&dir).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_symlinked_path_to_a_locked_directory_is_refused_too() {
+        let dir = scratch_dir("real");
+        let link = scratch_dir("link");
+        let first = lock_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let refused = lock_dir(&link).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Locked);
+        drop(first);
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

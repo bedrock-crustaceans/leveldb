@@ -42,7 +42,7 @@ fn user(n: u64) -> Vec<u8> {
 }
 
 fn ikey(n: u64, seq: u64) -> InternalKeyBuf {
-    InternalKeyBuf::new(&user(n)[..], SequenceNumber::of(seq), ValueType::TypeValue)
+    InternalKeyBuf::new(&user(n)[..], SequenceNumber::of(seq), ValueType::Value)
 }
 
 fn size(rng: &mut Rng) -> usize {
@@ -231,12 +231,12 @@ fn run_scenario(seed: u64, log: &mut String) {
                     smallest: InternalKeyBuf::new(
                         low.as_key().as_bytes(),
                         SequenceNumber::MAX,
-                        ValueType::TypeValue,
+                        ValueType::Value,
                     ),
                     largest: InternalKeyBuf::new(
                         high.as_key().as_bytes(),
                         SequenceNumber::ZERO,
-                        ValueType::TypeValue,
+                        ValueType::Value,
                     ),
                 },
             );

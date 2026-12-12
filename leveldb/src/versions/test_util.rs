@@ -4,13 +4,13 @@
     clippy::assert_is_empty
 )]
 
-use crate::engine::sansio::{Need, Poll, PollIterator, Supplied};
+use crate::engine::sansio::{Need, Poll, PollCursor, Supplied};
 use crate::options::{self, Options};
 use crate::table::table_builder::TableBuilder;
 use crate::table::table_reader::Table;
+use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::ErrorKind;
 use crate::util::error::{Error, Result};
-use crate::util::iterator::LdbIterator;
 use crate::util::key_types::InternalKeyBuf;
 use crate::util::key_types::ValueType;
 use crate::util::key_types::{InternalKey, LookupKey};
@@ -61,8 +61,8 @@ pub fn manifest_file(num: u64, smallest: &[u8], largest: &[u8]) -> NewFile {
     NewFile {
         num: FileNum::of(num),
         size: 100,
-        smallest: InternalKeyBuf::new(smallest, SequenceNumber::of(5), ValueType::TypeValue),
-        largest: InternalKeyBuf::new(largest, SequenceNumber::of(1), ValueType::TypeValue),
+        smallest: InternalKeyBuf::new(smallest, SequenceNumber::of(5), ValueType::Value),
+        largest: InternalKeyBuf::new(largest, SequenceNumber::of(1), ValueType::Value),
     }
 }
 
@@ -127,7 +127,7 @@ impl TableStore {
         key: InternalKey<'_>,
     ) -> Result<(Option<Vec<u8>>, GetStats)> {
         let parsed = key.parse()?;
-        let owned = LookupKey::new_full(parsed.user_key, parsed.seq, parsed.value_type);
+        let owned = LookupKey::with_type(parsed.user_key, parsed.seq, parsed.value_type);
         let mut op = GetOp::start(owned);
         let mut step = op.poll(version);
         loop {
@@ -167,36 +167,45 @@ impl<'a> Driven<'a> {
     }
 }
 
-impl LdbIterator for Driven<'_> {
-    fn advance(&mut self) -> bool {
-        let poll = self.iter.poll_advance();
+impl EntryCursor for Driven<'_> {
+    fn is_valid(&self) -> bool {
+        self.iter.is_valid()
+    }
+
+    fn entry(&self) -> Option<(&[u8], &[u8])> {
+        self.iter.entry()
+    }
+
+    fn rewind(&mut self) {
+        self.iter.rewind();
+    }
+
+    fn failure(&self) -> Result<()> {
+        self.iter.failure()
+    }
+}
+
+impl BlockingCursor for Driven<'_> {
+    fn step_forward(&mut self) -> bool {
+        let poll = self.iter.poll_step_forward();
         self.settle(poll);
-        self.iter.valid()
+        self.iter.is_valid()
     }
-    fn current_entry(&self) -> Option<(&[u8], &[u8])> {
-        self.iter.current_entry()
-    }
-    fn seek(&mut self, key: &[u8]) {
-        let poll = self.iter.poll_seek(key);
+
+    fn seek_ge(&mut self, key: &[u8]) {
+        let poll = self.iter.poll_seek_ge(key);
         self.settle(poll);
     }
-    fn reset(&mut self) {
-        self.iter.reset();
-    }
-    fn valid(&self) -> bool {
-        self.iter.valid()
-    }
-    fn seek_to_last(&mut self) {
-        let poll = self.iter.poll_seek_to_last();
+
+    fn seek_last(&mut self) {
+        let poll = self.iter.poll_seek_last();
         self.settle(poll);
     }
-    fn prev(&mut self) -> bool {
-        let poll = self.iter.poll_prev();
+
+    fn step_back(&mut self) -> bool {
+        let poll = self.iter.poll_step_back();
         self.settle(poll);
-        self.iter.valid()
-    }
-    fn status(&self) -> Result<()> {
-        self.iter.status()
+        self.iter.is_valid()
     }
 }
 
@@ -213,7 +222,7 @@ pub fn write_table(
     let mut builder = TableBuilder::new(options::for_test(), Vec::new());
     let mut last_seq = startseq;
     for (offset, &(user, value, kind)) in (startseq..).zip(contents) {
-        let key = LookupKey::new_full(user, SequenceNumber::of(offset), kind);
+        let key = LookupKey::with_type(user, SequenceNumber::of(offset), kind);
         builder.add(key.internal_key().as_bytes(), value).unwrap();
         last_seq = offset;
     }
@@ -232,21 +241,21 @@ const L0_TABLES: [(u64, u64, &[Row<'static>]); 2] = [
         1,
         22,
         &[
-            (b"aaa", b"val1", ValueType::TypeValue),
-            (b"aab", b"val2", ValueType::TypeValue),
-            (b"aac", b"val3", ValueType::TypeValue),
-            (b"aba", b"val4", ValueType::TypeValue),
+            (b"aaa", b"val1", ValueType::Value),
+            (b"aab", b"val2", ValueType::Value),
+            (b"aac", b"val3", ValueType::Value),
+            (b"aba", b"val4", ValueType::Value),
         ],
     ),
     (
         2,
         26,
         &[
-            (b"aac", b"val1", ValueType::TypeDeletion),
-            (b"aax", b"val2", ValueType::TypeValue),
-            (b"aba", b"val3", ValueType::TypeValue),
-            (b"bab", b"val4", ValueType::TypeValue),
-            (b"bba", b"val5", ValueType::TypeValue),
+            (b"aac", b"val1", ValueType::Deletion),
+            (b"aax", b"val2", ValueType::Value),
+            (b"aba", b"val3", ValueType::Value),
+            (b"bab", b"val4", ValueType::Value),
+            (b"bba", b"val5", ValueType::Value),
         ],
     ),
 ];
@@ -259,27 +268,27 @@ const DEEPER_TABLES: [(usize, &[(u64, u64, &[Row<'static>])]); 3] = [
                 3,
                 19,
                 &[
-                    (b"aaa", b"val0", ValueType::TypeValue),
-                    (b"cab", b"val2", ValueType::TypeValue),
-                    (b"cba", b"val3", ValueType::TypeValue),
+                    (b"aaa", b"val0", ValueType::Value),
+                    (b"cab", b"val2", ValueType::Value),
+                    (b"cba", b"val3", ValueType::Value),
                 ],
             ),
             (
                 4,
                 16,
                 &[
-                    (b"daa", b"val1", ValueType::TypeValue),
-                    (b"dab", b"val2", ValueType::TypeValue),
-                    (b"dba", b"val3", ValueType::TypeValue),
+                    (b"daa", b"val1", ValueType::Value),
+                    (b"dab", b"val2", ValueType::Value),
+                    (b"dba", b"val3", ValueType::Value),
                 ],
             ),
             (
                 5,
                 13,
                 &[
-                    (b"eaa", b"val1", ValueType::TypeValue),
-                    (b"eab", b"val2", ValueType::TypeValue),
-                    (b"fab", b"val3", ValueType::TypeValue),
+                    (b"eaa", b"val1", ValueType::Value),
+                    (b"eab", b"val2", ValueType::Value),
+                    (b"fab", b"val3", ValueType::Value),
                 ],
             ),
         ],
@@ -291,20 +300,20 @@ const DEEPER_TABLES: [(usize, &[(u64, u64, &[Row<'static>])]); 3] = [
                 6,
                 10,
                 &[
-                    (b"cab", b"val1", ValueType::TypeValue),
-                    (b"fab", b"val2", ValueType::TypeValue),
-                    (b"fba", b"val3", ValueType::TypeValue),
+                    (b"cab", b"val1", ValueType::Value),
+                    (b"fab", b"val2", ValueType::Value),
+                    (b"fba", b"val3", ValueType::Value),
                 ],
             ),
             (
                 7,
                 5,
                 &[
-                    (b"gaa", b"val1", ValueType::TypeValue),
-                    (b"gab", b"val2", ValueType::TypeValue),
-                    (b"gba", b"val3", ValueType::TypeValue),
-                    (b"gca", b"val4", ValueType::TypeDeletion),
-                    (b"gda", b"val5", ValueType::TypeValue),
+                    (b"gaa", b"val1", ValueType::Value),
+                    (b"gab", b"val2", ValueType::Value),
+                    (b"gba", b"val3", ValueType::Value),
+                    (b"gca", b"val4", ValueType::Deletion),
+                    (b"gda", b"val5", ValueType::Value),
                 ],
             ),
         ],
@@ -316,16 +325,16 @@ const DEEPER_TABLES: [(usize, &[(u64, u64, &[Row<'static>])]); 3] = [
                 8,
                 3,
                 &[
-                    (b"haa", b"val1", ValueType::TypeValue),
-                    (b"hba", b"val2", ValueType::TypeValue),
+                    (b"haa", b"val1", ValueType::Value),
+                    (b"hba", b"val2", ValueType::Value),
                 ],
             ),
             (
                 9,
                 1,
                 &[
-                    (b"iaa", b"val1", ValueType::TypeValue),
-                    (b"iba", b"val2", ValueType::TypeValue),
+                    (b"iaa", b"val1", ValueType::Value),
+                    (b"iba", b"val2", ValueType::Value),
                 ],
             ),
         ],

@@ -87,7 +87,7 @@ pub use log_file::{LogFile, log_file};
 pub use maintenance::{destroy, destroy_with, repair, repair_with};
 
 pub use leveldb::{
-    BatchOp, BloomPolicy, Cmp, Compressor, DefaultCmp, Durability, Error, ErrorKind, FileNum,
-    FilterPolicy, Options, Property, ReadOptions, Result, SequenceNumber, WriteBatch, WriteOptions,
-    compressor, engine,
+    BatchOp, BloomPolicy, BytewiseComparator, Comparator, Compressor, Durability, Error, ErrorKind,
+    FileNum, FilterPolicy, Options, Property, ReadOptions, Result, SequenceNumber, WriteBatch,
+    WriteOptions, compressor, engine,
 };

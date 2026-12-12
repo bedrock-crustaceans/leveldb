@@ -13,7 +13,7 @@ pub(crate) mod test_util;
 pub(crate) mod version;
 
 use crate::options::Options;
-use crate::util::cmp::InternalKeyCmp;
+use crate::util::cmp::InternalKeyComparator;
 use crate::util::error::{Error, ErrorKind, Result, err};
 use crate::util::key_types::{InternalKey, InternalKeyBuf};
 use crate::util::types::{FileNum, SequenceNumber};
@@ -32,7 +32,7 @@ use std::sync::{Arc, Weak};
 /// MANIFEST record and installed once the host has written that record.
 pub struct Versions {
     opt: Options,
-    cmp: InternalKeyCmp,
+    cmp: InternalKeyComparator,
     current: Arc<Version>,
     compaction_ptrs: PerLevel<Option<InternalKeyBuf>>,
     next_file: FileNum,
@@ -67,7 +67,7 @@ impl Versions {
         let current = Arc::new(Version::new(opt));
         Versions {
             opt: opt.clone(),
-            cmp: InternalKeyCmp(opt.cmp.clone()),
+            cmp: InternalKeyComparator(opt.cmp.clone()),
             live: vec![Arc::downgrade(&current)],
             seek_candidate: None,
             seeks_charged: FxHashMap::default(),
@@ -208,7 +208,7 @@ impl Versions {
 
     pub fn snapshot_record(&self) -> Vec<u8> {
         let mut edit = VersionEdit::new();
-        edit.set_comparator_name(self.opt.cmp.id());
+        edit.set_comparator_name(self.opt.cmp.name());
         for (level, ptr) in self.compaction_ptrs.iter_levels() {
             if let Some(ptr) = ptr {
                 edit.set_compact_pointer(level, ptr.as_key());
@@ -311,14 +311,14 @@ impl Recovery {
     pub fn feed(&mut self, record: &[u8]) -> Result<()> {
         let edit = VersionEdit::decode_from(record)?;
         if let Some(name) = edit.comparator_name()
-            && name != self.opt.cmp.id()
+            && name != self.opt.cmp.name()
         {
             return err(
                 ErrorKind::InvalidArgument,
                 &format!(
                     "comparator '{}' from MANIFEST does not match existing comparator '{}'",
                     name,
-                    self.opt.cmp.id()
+                    self.opt.cmp.name()
                 ),
             );
         }

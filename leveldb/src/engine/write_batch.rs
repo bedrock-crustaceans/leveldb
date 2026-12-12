@@ -85,7 +85,7 @@ impl WriteBatch {
     /// Adds a put of `key` with `value`. A write of a batch with `u32::MAX` or more entries fails with
     /// `InvalidArgument`.
     pub fn put(&mut self, key: &[u8], value: &[u8]) {
-        self.entries.push(ValueType::TypeValue as u8);
+        self.entries.push(ValueType::Value as u8);
         push_length_prefixed(&mut self.entries, key);
         push_length_prefixed(&mut self.entries, value);
         self.set_count(self.count().saturating_add(1));
@@ -93,7 +93,7 @@ impl WriteBatch {
 
     /// Adds a delete of `key`.
     pub fn delete(&mut self, key: &[u8]) {
-        self.entries.push(ValueType::TypeDeletion as u8);
+        self.entries.push(ValueType::Deletion as u8);
         push_length_prefixed(&mut self.entries, key);
         self.set_count(self.count().saturating_add(1));
     }
@@ -203,8 +203,8 @@ impl WriteBatch {
             };
             found = found.saturating_add(1);
             let inserted = match value {
-                Some(value) => memtable.add(seq, ValueType::TypeValue, key, value),
-                None => memtable.add(seq, ValueType::TypeDeletion, key, b""),
+                Some(value) => memtable.add(seq, ValueType::Value, key, value),
+                None => memtable.add(seq, ValueType::Deletion, key, b""),
             };
             if !inserted {
                 duplicates = duplicates.saturating_add(1);
@@ -272,11 +272,11 @@ impl<'a> WriteBatchIter<'a> {
 
     fn take_record(&mut self, tag: u8) -> Result<(&'a [u8], Option<&'a [u8]>)> {
         match ValueType::try_from(tag) {
-            Ok(ValueType::TypeValue) => {
+            Ok(ValueType::Value) => {
                 let key = self.take_prefixed()?;
                 Ok((key, Some(self.take_prefixed()?)))
             }
-            Ok(ValueType::TypeDeletion) => Ok((self.take_prefixed()?, None)),
+            Ok(ValueType::Deletion) => Ok((self.take_prefixed()?, None)),
             Err(_) => err(ErrorKind::Corruption, "unknown WriteBatch tag"),
         }
     }

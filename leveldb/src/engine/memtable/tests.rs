@@ -1,13 +1,13 @@
 use super::*;
 use crate::options;
-use crate::util::cmp::{Cmp, Comparator};
-use crate::util::iterator::LdbIterator;
+use crate::util::cmp::{Comparator, KeyOrder};
+use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::key_types::Tag;
-use crate::util::test_util::{LdbIteratorIter, test_iterator_properties};
+use crate::util::test_util::{CursorIter, test_iterator_properties};
 use std::collections::BTreeMap;
 
-const PUT: ValueType = ValueType::TypeValue;
-const DEL: ValueType = ValueType::TypeDeletion;
+const PUT: ValueType = ValueType::Value;
+const DEL: ValueType = ValueType::Deletion;
 
 struct Walker {
     tables: Memtables,
@@ -23,32 +23,41 @@ fn walker(table: MemTable) -> Walker {
     }
 }
 
-impl LdbIterator for Walker {
-    fn advance(&mut self) -> bool {
-        self.inner.advance(&self.tables);
+impl EntryCursor for Walker {
+    fn is_valid(&self) -> bool {
         self.inner.is_valid()
     }
-    fn seek(&mut self, key: &[u8]) {
-        self.inner.seek(&self.tables, key);
-    }
-    fn prev(&mut self) -> bool {
-        self.inner.prev(&self.tables);
-        self.inner.is_valid()
-    }
-    fn seek_to_last(&mut self) {
-        self.inner.seek_to_last(&self.tables);
-    }
-    fn current_entry(&self) -> Option<(&[u8], &[u8])> {
+
+    fn entry(&self) -> Option<(&[u8], &[u8])> {
         self.inner.entry()
     }
-    fn reset(&mut self) {
+
+    fn rewind(&mut self) {
         self.inner.rewind();
     }
-    fn valid(&self) -> bool {
+
+    fn failure(&self) -> Result<()> {
+        self.inner.failure()
+    }
+}
+
+impl BlockingCursor for Walker {
+    fn step_forward(&mut self) -> bool {
+        self.inner.step_forward(Some(&self.tables));
         self.inner.is_valid()
     }
-    fn status(&self) -> Result<()> {
-        self.inner.failure()
+
+    fn seek_ge(&mut self, key: &[u8]) {
+        self.inner.seek_ge(Some(&self.tables), key);
+    }
+
+    fn step_back(&mut self) -> bool {
+        self.inner.step_back(Some(&self.tables));
+        self.inner.is_valid()
+    }
+
+    fn seek_last(&mut self) {
+        self.inner.seek_last(Some(&self.tables));
     }
 }
 
@@ -101,17 +110,17 @@ fn split(ikey: &[u8]) -> (Vec<u8>, u64) {
     )
 }
 
-fn current_split(cur: &impl LdbIterator) -> Option<(Vec<u8>, u64)> {
+fn current_split(cur: &impl BlockingCursor) -> Option<(Vec<u8>, u64)> {
     cur.key().map(split)
 }
 
-fn current_user(cur: &impl LdbIterator) -> Option<Vec<u8>> {
+fn current_user(cur: &impl BlockingCursor) -> Option<Vec<u8>> {
     current_split(cur).map(|(user, _)| user)
 }
 
 fn seek_user(cur: &mut Walker, user: &[u8]) {
     let key = LookupKey::new(user, SequenceNumber::MAX);
-    cur.seek(key.internal_key().as_bytes());
+    cur.seek_ge(key.internal_key().as_bytes());
 }
 
 fn letter_table() -> MemTable {
@@ -126,11 +135,11 @@ fn letter_table() -> MemTable {
 #[test]
 fn tag_decodes_sequence_and_kind() {
     for seq in [0u64, 1, 12345, 1 << 40] {
-        let tag = Tag::from_u64((seq << 8) | 1);
+        let tag = Tag::from_raw((seq << 8) | 1);
         assert_eq!(tag.value_type(), Some(PUT));
         assert_eq!(tag.seq(), SequenceNumber::of(seq));
     }
-    let deleted = Tag::from_u64(77 << 8);
+    let deleted = Tag::from_raw(77 << 8);
     assert_eq!(deleted.value_type(), Some(DEL));
     assert_eq!(deleted.seq(), SequenceNumber::of(77));
 }
@@ -147,7 +156,7 @@ fn single_entry_is_stored_as_internal_key_plus_value() {
     assert_eq!(table.entries().count(), 1);
 
     let mut cur = walker(table);
-    assert!(cur.advance());
+    assert!(cur.step_forward());
     assert_eq!(cur.key().unwrap(), expected.as_slice());
 }
 
@@ -189,22 +198,22 @@ fn rejected_duplicate_keeps_original_value() {
 #[test]
 fn cursor_is_unpositioned_until_advanced_and_rewinds() {
     let mut cur = walker(table_from(&sample_rows()));
-    assert!(!cur.valid(), "cursor should be parked");
-    assert_eq!(cur.current_entry(), None);
+    assert!(!cur.is_valid(), "cursor should be parked");
+    assert_eq!(cur.entry(), None);
 
-    assert!(cur.advance());
+    assert!(cur.step_forward());
     assert_eq!(current_split(&cur), Some((b"mango".to_vec(), 35)));
 
-    cur.reset();
-    assert!(!cur.valid(), "cursor should be parked");
-    assert!(cur.advance());
+    cur.rewind();
+    assert!(!cur.is_valid(), "cursor should be parked");
+    assert!(cur.step_forward());
     assert_eq!(current_split(&cur), Some((b"mango".to_vec(), 35)));
 }
 
 #[test]
 fn seek_lands_on_first_entry_not_before_target() {
     let mut cur = walker(table_from(&sample_rows()));
-    assert!(!cur.valid(), "cursor should be parked");
+    assert!(!cur.is_valid(), "cursor should be parked");
 
     let cases: [(&[u8], Option<Entry>); 6] = [
         (b"mango", Some((b"mango", b"m-new"))),
@@ -216,7 +225,7 @@ fn seek_lands_on_first_entry_not_before_target() {
     ];
     for (target, expected) in cases {
         seek_user(&mut cur, target);
-        let got = cur.current_entry().map(|(k, v)| (split(k).0, v.to_vec()));
+        let got = cur.entry().map(|(k, v)| (split(k).0, v.to_vec()));
         let want = expected.map(|(k, v)| (k.to_vec(), v.to_vec()));
         assert_eq!(got, want, "seek {:?}", String::from_utf8_lossy(target));
     }
@@ -225,7 +234,7 @@ fn seek_lands_on_first_entry_not_before_target() {
 #[test]
 fn forward_iteration_yields_newest_version_first_within_a_key() {
     let mut cur = walker(table_from(&sample_rows()));
-    let values: Vec<Vec<u8>> = LdbIteratorIter::wrap(&mut cur).map(|(_, v)| v).collect();
+    let values: Vec<Vec<u8>> = CursorIter::wrap(&mut cur).map(|(_, v)| v).collect();
     let want: Vec<&[u8]> = vec![b"m-new", b"m-old", b"melon-v", b"ignored", b"mocha-v"];
     assert_eq!(values, want);
 }
@@ -240,15 +249,15 @@ fn stepping_forward_then_backward_retraces_entries() {
     ];
 
     for expected in &order {
-        assert!(cur.advance());
+        assert!(cur.step_forward());
         assert_eq!(current_split(&cur).as_ref(), Some(expected));
     }
     for expected in order.iter().rev().skip(1) {
-        assert!(cur.prev());
+        assert!(cur.step_back());
         assert_eq!(current_split(&cur).as_ref(), Some(expected));
     }
-    assert!(!cur.prev());
-    assert!(!cur.valid(), "cursor should be parked");
+    assert!(!cur.step_back());
+    assert!(!cur.is_valid(), "cursor should be parked");
 }
 
 #[test]
@@ -295,21 +304,21 @@ fn model_check_across_length_prefix_boundaries() {
 
     let mut cur = walker(table);
     for ((key, std::cmp::Reverse(seq)), value) in &model {
-        assert!(cur.advance());
-        let (ikey, stored) = cur.current().unwrap();
+        assert!(cur.step_forward());
+        let (ikey, stored) = cur.entry_to_vecs().unwrap();
         assert_eq!(split(&ikey), (key.clone(), *seq));
         assert_eq!(&stored, value);
     }
-    assert!(!cur.advance());
+    assert!(!cur.step_forward());
 
-    cur.seek_to_last();
+    cur.seek_last();
     for ((key, std::cmp::Reverse(seq)), value) in model.iter().rev() {
-        let (ikey, stored) = cur.current().unwrap();
+        let (ikey, stored) = cur.entry_to_vecs().unwrap();
         assert_eq!(split(&ikey), (key.clone(), *seq));
         assert_eq!(&stored, value);
-        cur.prev();
+        cur.step_back();
     }
-    assert!(!cur.valid(), "cursor should be parked");
+    assert!(!cur.is_valid(), "cursor should be parked");
 }
 
 #[test]
@@ -332,9 +341,9 @@ fn zero_length_user_key_is_a_valid_key() {
     let mut cur = walker(table);
     seek_user(&mut cur, b"");
     assert_eq!(current_split(&cur), Some((Vec::new(), 3)));
-    assert!(cur.advance());
+    assert!(cur.step_forward());
     assert_eq!(current_split(&cur), Some((Vec::new(), 2)));
-    assert!(cur.advance());
+    assert!(cur.step_forward());
     assert_eq!(current_split(&cur), Some((b"x".to_vec(), 4)));
 }
 
@@ -373,24 +382,24 @@ fn largest_sequence_number_is_ordered_first() {
 
 struct IgnoreCase;
 
-impl Cmp for IgnoreCase {
-    fn cmp(&self, lhs: &[u8], rhs: &[u8]) -> std::cmp::Ordering {
+impl Comparator for IgnoreCase {
+    fn compare(&self, lhs: &[u8], rhs: &[u8]) -> std::cmp::Ordering {
         lhs.to_ascii_lowercase().cmp(&rhs.to_ascii_lowercase())
     }
-    fn id(&self) -> &'static str {
+    fn name(&self) -> &'static str {
         "memtable-tests.IgnoreCase"
     }
-    fn find_shortest_sep(&self, from: &[u8], _to: &[u8]) -> Vec<u8> {
+    fn separator(&self, from: &[u8], _to: &[u8]) -> Vec<u8> {
         from.to_vec()
     }
-    fn find_short_succ(&self, key: &[u8]) -> Vec<u8> {
+    fn successor(&self, key: &[u8]) -> Vec<u8> {
         key.to_vec()
     }
 }
 
 #[test]
 fn custom_comparator_folds_case_when_looking_up() {
-    let mut table = MemTable::new(Comparator::new(IgnoreCase));
+    let mut table = MemTable::new(KeyOrder::new(IgnoreCase));
     assert!(put(&mut table, 10, PUT, b"Widget", b"v10"));
     assert!(put(&mut table, 20, DEL, b"WIDGET", b""));
     assert!(put(&mut table, 30, PUT, b"wIdGeT", b"v30"));
@@ -410,26 +419,26 @@ fn custom_comparator_folds_case_when_looking_up() {
 fn empty_table_cursor_never_becomes_valid() {
     let mut cur = walker(empty_table());
     seek_user(&mut cur, b"anything");
-    assert!(!cur.valid(), "cursor should be parked");
-    cur.reset();
-    assert!(!cur.advance());
-    cur.seek_to_last();
-    assert!(!cur.valid(), "cursor should be parked");
-    assert!(!cur.prev());
-    assert!(cur.status().is_ok());
+    assert!(!cur.is_valid(), "cursor should be parked");
+    cur.rewind();
+    assert!(!cur.step_forward());
+    cur.seek_last();
+    assert!(!cur.is_valid(), "cursor should be parked");
+    assert!(!cur.step_back());
+    assert!(cur.failure().is_ok());
 }
 
 #[test]
 fn prev_before_first_entry_invalidates_cursor() {
     let mut cur = walker(letter_table());
-    assert!(!cur.valid(), "cursor should be parked");
-    assert!(cur.advance());
-    assert!(!cur.prev());
-    assert!(!cur.valid(), "cursor should be parked");
-    assert!(!cur.prev());
+    assert!(!cur.is_valid(), "cursor should be parked");
+    assert!(cur.step_forward());
+    assert!(!cur.step_back());
+    assert!(!cur.is_valid(), "cursor should be parked");
+    assert!(!cur.step_back());
 
     seek_user(&mut cur, b"abm");
-    assert!(cur.prev());
+    assert!(cur.step_back());
     assert_eq!(current_user(&cur), Some(b"abl".to_vec()));
 }
 
@@ -440,44 +449,44 @@ fn seeking_and_stepping_at_both_ends() {
     seek_user(&mut cur, b"abz");
     assert_eq!(current_user(&cur), Some(b"abz".to_vec()));
     seek_user(&mut cur, b"ab{");
-    assert!(!cur.valid(), "cursor should be parked");
+    assert!(!cur.is_valid(), "cursor should be parked");
 
     seek_user(&mut cur, b"");
     assert_eq!(current_user(&cur), Some(b"aba".to_vec()));
-    assert!(!cur.prev());
-    assert!(!cur.valid(), "cursor should be parked");
+    assert!(!cur.step_back());
+    assert!(!cur.is_valid(), "cursor should be parked");
 
-    cur.seek_to_last();
+    cur.seek_last();
     assert_eq!(current_user(&cur), Some(b"abz".to_vec()));
-    assert!(!cur.advance());
-    assert!(!cur.advance());
-    assert!(!cur.prev());
-    assert_eq!(cur.current(), None);
+    assert!(!cur.step_forward());
+    assert!(!cur.step_forward());
+    assert!(!cur.step_back());
+    assert_eq!(cur.entry_to_vecs(), None);
 }
 
 #[test]
 fn backward_walk_from_last_visits_every_entry() {
     let mut cur = walker(letter_table());
-    cur.seek_to_last();
+    cur.seek_last();
     let mut visited = vec![current_user(&cur).unwrap()];
-    while cur.prev() {
+    while cur.step_back() {
         visited.push(current_user(&cur).unwrap());
     }
     assert_eq!(visited.len(), 26);
     assert_eq!(visited.first().unwrap(), b"abz");
     assert_eq!(visited.last().unwrap(), b"aba");
     assert!(visited.windows(2).all(|pair| pair[0] > pair[1]));
-    assert!(!cur.valid(), "cursor should be parked");
+    assert!(!cur.is_valid(), "cursor should be parked");
 }
 
 #[test]
 fn cursor_picks_up_entries_added_between_moves() {
     let mut cur = walker(letter_table());
-    assert!(cur.advance());
+    assert!(cur.step_forward());
     assert_eq!(current_user(&cur), Some(b"aba".to_vec()));
 
     assert!(put(&mut cur.tables.active, 500, PUT, b"abaa", b"fresh"));
-    assert!(cur.advance());
+    assert!(cur.step_forward());
     assert_eq!(current_user(&cur), Some(b"abaa".to_vec()));
 }
 
@@ -485,9 +494,9 @@ fn cursor_picks_up_entries_added_between_moves() {
 fn cursor_reports_failure_when_its_table_is_missing() {
     let mut cur = walker(letter_table());
     cur.inner = MemCursor::new(9);
-    assert!(!cur.advance());
-    assert!(!cur.valid(), "cursor should be parked");
-    assert!(cur.status().is_err());
-    cur.reset();
-    assert!(cur.status().is_err());
+    assert!(!cur.step_forward());
+    assert!(!cur.is_valid(), "cursor should be parked");
+    assert!(cur.failure().is_err());
+    cur.rewind();
+    assert!(cur.failure().is_err());
 }

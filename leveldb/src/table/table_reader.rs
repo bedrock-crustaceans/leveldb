@@ -1,4 +1,4 @@
-use crate::engine::sansio::{BlockStart, Need, Poll, PollIterator, Supplied, mismatch};
+use crate::engine::sansio::{BlockStart, Need, Poll, PollCursor, Supplied, mismatch};
 use crate::options::Options;
 use crate::table::block::{Block, BlockIter};
 use crate::table::blockhandle::BlockHandle;
@@ -9,10 +9,10 @@ use crate::table::table_block::{self, ReadRequest};
 use crate::table::table_open::{Opening, TableMeta, TableOpen};
 #[cfg(test)]
 use crate::table::table_open::{parse_footer, plan_footer_read};
-use crate::util::cmp::Comparator;
+use crate::util::cmp::KeyOrder;
 use crate::util::compressor::Scratch;
+use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::{self, Error, Result, err};
-use crate::util::iterator::LdbIterator;
 use crate::util::types::FileNum;
 use bytes::Bytes;
 
@@ -90,7 +90,7 @@ impl Table {
     /// Returns `opt` adapted to read tables of internal keys, with the internal key comparator
     /// and filter policy.
     pub fn internal_options(mut opt: Options) -> Options {
-        opt.cmp = Comparator::internal(opt.cmp.clone());
+        opt.cmp = KeyOrder::internal(opt.cmp.clone());
         opt.filter_policy = opt
             .filter_policy
             .map(|policy| -> filter::SharedFilterPolicy {
@@ -208,7 +208,7 @@ impl Table {
     pub fn stored_data_blocks(&self, file: &[u8]) -> Vec<Vec<u8>> {
         let mut iter = self.indexblock.iter();
         let mut blocks = Vec::new();
-        while iter.advance() {
+        while iter.step_forward() {
             let (handle, _) = iter.value().and_then(BlockHandle::decode).unwrap();
             let start = usize::try_from(handle.offset()).unwrap();
             let end = start + usize::try_from(handle.size()).unwrap() + 5;
@@ -221,7 +221,7 @@ impl Table {
     pub fn approx_offset_of(&self, key: &[u8]) -> usize {
         let mut iter = self.indexblock.iter();
 
-        iter.seek(key);
+        iter.seek_ge(key);
 
         let offset = match iter.value().and_then(BlockHandle::decode) {
             Some((location, _)) => location.offset(),
@@ -275,7 +275,7 @@ impl Table {
     /// block or the filter rules it out.
     pub fn locate_block(&self, key: &[u8]) -> Result<Option<BlockHandle>> {
         let in_index = self.indexblock.seek_with(key, |separator, encoded| {
-            if self.opt.cmp.cmp(key, separator) == Ordering::Greater {
+            if self.opt.cmp.compare(key, separator) == Ordering::Greater {
                 return Ok(None);
             }
             BlockHandle::decode(encoded)
@@ -293,7 +293,7 @@ impl Table {
         let excluded = self
             .filters
             .as_ref()
-            .is_some_and(|filters| !filters.key_may_match(handle.offset(), key));
+            .is_some_and(|filters| !filters.may_contain(handle.offset(), key));
         Ok((!excluded).then_some(handle))
     }
 
@@ -307,7 +307,7 @@ impl Table {
     ) -> Result<Option<R>> {
         let cmp = &self.opt.cmp;
         let found = block.seek_with(key, |k, v| {
-            if cmp.cmp(k, key) == Ordering::Less {
+            if cmp.compare(k, key) == Ordering::Less {
                 None
             } else {
                 saver(k, v)
@@ -409,11 +409,11 @@ impl TableIterator {
         };
         let mut iter = block.iter();
         match landing {
-            Landing::Seek => iter.seek(&self.seek_key),
+            Landing::Seek => iter.seek_ge(&self.seek_key),
             Landing::First => {
-                iter.advance();
+                iter.step_forward();
             }
-            Landing::Last => iter.seek_to_last(),
+            Landing::Last => iter.seek_last(),
         }
         self.current_block = Some(iter);
         self.current_handle = handle.or(self.current_handle);
@@ -428,7 +428,7 @@ impl TableIterator {
     }
 
     fn release_block(&mut self) {
-        let status = self.current_block.take().map(|block| block.status());
+        let status = self.current_block.take().map(|block| block.failure());
         if let Some(Err(e)) = status {
             self.note_error(e);
         }
@@ -436,8 +436,8 @@ impl TableIterator {
 
     fn step_index(&mut self, heading: Heading) -> bool {
         match heading {
-            Heading::Forward => self.index_block.advance(),
-            Heading::Backward => self.index_block.prev(),
+            Heading::Forward => self.index_block.step_forward(),
+            Heading::Backward => self.index_block.step_back(),
         }
     }
 
@@ -453,27 +453,55 @@ impl TableIterator {
     }
 }
 
-impl PollIterator for TableIterator {
-    fn poll_advance(&mut self) -> Poll {
+impl EntryCursor for TableIterator {
+    fn is_valid(&self) -> bool {
+        self.current_block
+            .as_ref()
+            .is_some_and(EntryCursor::is_valid)
+    }
+
+    fn entry(&self) -> Option<(&[u8], &[u8])> {
+        self.current_block.as_ref()?.entry()
+    }
+
+    fn rewind(&mut self) {
+        self.awaiting = None;
+        self.index_block.rewind();
+        self.release_block();
+    }
+
+    fn failure(&self) -> Result<()> {
+        self.index_block.failure()?;
+        if let Some(e) = &self.err {
+            return Err(e.clone());
+        }
+        self.current_block
+            .as_ref()
+            .map_or(Ok(()), EntryCursor::failure)
+    }
+}
+
+impl PollCursor for TableIterator {
+    fn poll_step_forward(&mut self) -> Poll {
         self.awaiting = None;
         if self
             .current_block
             .as_mut()
-            .is_some_and(LdbIterator::advance)
+            .is_some_and(BlockingCursor::step_forward)
         {
             return Ok(());
         }
         self.skip_empty(Heading::Forward)
     }
 
-    fn poll_seek(&mut self, to: &[u8]) -> Poll {
+    fn poll_seek_ge(&mut self, to: &[u8]) -> Poll {
         self.awaiting = None;
         if self.stopped() {
             return Ok(());
         }
         self.release_block();
-        self.index_block.seek(to);
-        if !self.index_block.valid() {
+        self.index_block.seek_ge(to);
+        if !self.index_block.is_valid() {
             return Ok(());
         }
         self.seek_key.clear();
@@ -482,25 +510,25 @@ impl PollIterator for TableIterator {
         self.skip_empty(Heading::Forward)
     }
 
-    fn poll_prev(&mut self) -> Poll {
+    fn poll_step_back(&mut self) -> Poll {
         self.awaiting = None;
-        let Some(block) = self.current_block.as_mut().filter(|block| block.valid()) else {
+        let Some(block) = self.current_block.as_mut().filter(|block| block.is_valid()) else {
             return Ok(());
         };
-        if block.prev() {
+        if block.step_back() {
             return Ok(());
         }
         self.skip_empty(Heading::Backward)
     }
 
-    fn poll_seek_to_last(&mut self) -> Poll {
+    fn poll_seek_last(&mut self) -> Poll {
         self.awaiting = None;
         if self.stopped() {
             return Ok(());
         }
         self.release_block();
-        self.index_block.seek_to_last();
-        if !self.index_block.valid() {
+        self.index_block.seek_last();
+        if !self.index_block.is_valid() {
             return Ok(());
         }
         self.load(Landing::Last, Heading::Backward)?;
@@ -534,20 +562,6 @@ impl PollIterator for TableIterator {
         }
     }
 
-    fn rewind(&mut self) {
-        self.awaiting = None;
-        self.index_block.reset();
-        self.release_block();
-    }
-
-    fn is_valid(&self) -> bool {
-        self.current_block.as_ref().is_some_and(LdbIterator::valid)
-    }
-
-    fn entry(&self) -> Option<(&[u8], &[u8])> {
-        self.current_block.as_ref()?.current_entry()
-    }
-
     fn block_start(&self) -> Option<BlockStart> {
         let block = self
             .current_block
@@ -562,16 +576,6 @@ impl PollIterator for TableIterator {
             last_key,
             entries,
         })
-    }
-
-    fn failure(&self) -> Result<()> {
-        self.index_block.status()?;
-        if let Some(e) = &self.err {
-            return Err(e.clone());
-        }
-        self.current_block
-            .as_ref()
-            .map_or(Ok(()), LdbIterator::status)
     }
 }
 

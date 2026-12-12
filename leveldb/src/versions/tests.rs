@@ -56,7 +56,7 @@ fn test_recovery_does_not_reuse_the_log_number_when_next_file_is_stale() {
     let opt = options::for_test();
     let mut recovery = Recovery::new(&opt);
     let mut edit = VersionEdit::new();
-    edit.set_comparator_name(opt.cmp.id());
+    edit.set_comparator_name(opt.cmp.name());
     edit.set_log_num(Some(FileNum::of(10)));
     edit.set_next_file(FileNum::of(5));
     edit.set_last_seq(SequenceNumber::ZERO);
@@ -70,7 +70,7 @@ fn test_recovery_rejects_a_file_with_smallest_above_largest() {
     let opt = options::for_test();
     let mut recovery = Recovery::new(&opt);
     let mut edit = VersionEdit::new();
-    edit.set_comparator_name(opt.cmp.id());
+    edit.set_comparator_name(opt.cmp.name());
     edit.set_log_num(None);
     edit.set_next_file(FileNum::of(9));
     edit.set_last_seq(SequenceNumber::ZERO);
@@ -87,7 +87,7 @@ fn test_recovery_drops_only_the_deleted_files() {
     let opt = options::for_test();
     let mut recovery = Recovery::new(&opt);
     let mut edit = VersionEdit::new();
-    edit.set_comparator_name(opt.cmp.id());
+    edit.set_comparator_name(opt.cmp.name());
     edit.set_log_num(None);
     edit.set_next_file(FileNum::of(20));
     edit.set_last_seq(SequenceNumber::ZERO);
@@ -108,7 +108,7 @@ fn test_recovery_requires_the_meta_entries() {
     let opt = options::for_test();
     let mut recovery = Recovery::new(&opt);
     let mut edit = VersionEdit::new();
-    edit.set_comparator_name(opt.cmp.id());
+    edit.set_comparator_name(opt.cmp.name());
     recovery.feed(&edit.encode()).unwrap();
     assert_eq!(
         recovery.finish().err().map(|e| e.kind()),

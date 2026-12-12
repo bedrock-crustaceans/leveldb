@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 
 use leveldb_tokio::files::MemFiles;
-use leveldb_tokio::{Cmp, Db, ErrorKind, FilterPolicy, Options, WriteBatch, WriteOptions};
+use leveldb_tokio::{Comparator, Db, ErrorKind, FilterPolicy, Options, WriteBatch, WriteOptions};
 use support::store_db::{Harness, default_opts, dkey};
 
 fn arm(flag: &AtomicBool) {
@@ -157,20 +157,20 @@ impl BracketedNumbers {
     }
 }
 
-impl Cmp for BracketedNumbers {
-    fn cmp(&self, left: &[u8], right: &[u8]) -> Ordering {
+impl Comparator for BracketedNumbers {
+    fn compare(&self, left: &[u8], right: &[u8]) -> Ordering {
         Self::decode(left).cmp(&Self::decode(right))
     }
 
-    fn find_shortest_sep(&self, lo: &[u8], _hi: &[u8]) -> Vec<u8> {
+    fn separator(&self, lo: &[u8], _hi: &[u8]) -> Vec<u8> {
         lo.to_vec()
     }
 
-    fn find_short_succ(&self, k: &[u8]) -> Vec<u8> {
+    fn successor(&self, k: &[u8]) -> Vec<u8> {
         k.to_vec()
     }
 
-    fn id(&self) -> &'static str {
+    fn name(&self) -> &'static str {
         "test.BracketedNumbers"
     }
 }
@@ -182,9 +182,9 @@ impl FilterPolicy for AcceptAll {
         "test.AcceptAll"
     }
 
-    fn create_filter(&self, _set: &[&[u8]], _out: &mut Vec<u8>) {}
+    fn build_filter(&self, _set: &[&[u8]], _out: &mut Vec<u8>) {}
 
-    fn key_may_match(&self, _k: &[u8], _bits: &[u8]) -> bool {
+    fn may_contain(&self, _k: &[u8], _bits: &[u8]) -> bool {
         true
     }
 }
@@ -229,20 +229,20 @@ async fn custom_comparator_orders_by_numeric_value() {
 
 struct Reversed;
 
-impl Cmp for Reversed {
-    fn cmp(&self, left: &[u8], right: &[u8]) -> Ordering {
+impl Comparator for Reversed {
+    fn compare(&self, left: &[u8], right: &[u8]) -> Ordering {
         right.cmp(left)
     }
 
-    fn find_shortest_sep(&self, lo: &[u8], _hi: &[u8]) -> Vec<u8> {
+    fn separator(&self, lo: &[u8], _hi: &[u8]) -> Vec<u8> {
         lo.to_vec()
     }
 
-    fn find_short_succ(&self, k: &[u8]) -> Vec<u8> {
+    fn successor(&self, k: &[u8]) -> Vec<u8> {
         k.to_vec()
     }
 
-    fn id(&self) -> &'static str {
+    fn name(&self) -> &'static str {
         "test.Reversed"
     }
 }

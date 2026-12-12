@@ -1374,17 +1374,13 @@ impl Sim {
                     self.stat("job.wait");
                     self.jobs[i].outq.push_back(JobReport::Wait(job));
                 }
-                other => {
-                    let ra = matches!(other, JobStep::ReadAhead(_));
-                    let out = matches!(other, JobStep::Output(_));
-                    if ra {
-                        self.stat("job.readahead");
+                JobStep::Report(report) => {
+                    match report {
+                        JobReport::ReadAhead(_) => self.stat("job.readahead"),
+                        JobReport::Output(_) => self.stat("job.output"),
+                        JobReport::Wait(_) | JobReport::Done(_) => {}
                     }
-                    if out {
-                        self.stat("job.output");
-                    }
-                    let report = other.into_report().unwrap();
-                    let done = matches!(report, JobReport::Done(_));
+                    let done = report.is_done();
                     self.jobs[i].outq.push_back(report);
                     if !done {
                         self.jobs[i].job = Some(job);
@@ -3214,9 +3210,8 @@ impl Direct {
                                         self.feed(Input::Work(id, JobReport::Wait(job)));
                                         break;
                                     }
-                                    other => {
-                                        let report = other.into_report().unwrap();
-                                        let done = matches!(report, JobReport::Done(_));
+                                    JobStep::Report(report) => {
+                                        let done = report.is_done();
                                         self.feed(Input::Work(id, report));
                                         if done {
                                             break;
@@ -3531,7 +3526,7 @@ fn regression_sim2_wait_idle_hangs_when_the_write_slowdown_delay_is_the_last_blo
 
 mod r2 {
     use super::*;
-    use leveldb::{Cmp, Maintenance, MaintenanceInput, MaintenanceOutput, Repair};
+    use leveldb::{Comparator, Maintenance, MaintenanceInput, MaintenanceOutput, Repair};
     use std::cmp::Ordering;
     use std::collections::BTreeSet;
     use std::ops::Bound;
@@ -3573,11 +3568,11 @@ mod r2 {
 
     pub struct R2Cmp(pub CK);
 
-    impl Cmp for R2Cmp {
-        fn cmp(&self, a: &[u8], b: &[u8]) -> Ordering {
+    impl Comparator for R2Cmp {
+        fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
             ck_cmp(self.0, a, b)
         }
-        fn find_shortest_sep(&self, from: &[u8], to: &[u8]) -> Vec<u8> {
+        fn separator(&self, from: &[u8], to: &[u8]) -> Vec<u8> {
             if self.0 == CK::Shortlex && from.len() + 1 < to.len() {
                 let mut v = from.to_vec();
                 v.push(0);
@@ -3585,7 +3580,7 @@ mod r2 {
             }
             from.to_vec()
         }
-        fn find_short_succ(&self, key: &[u8]) -> Vec<u8> {
+        fn successor(&self, key: &[u8]) -> Vec<u8> {
             if self.0 == CK::Shortlex {
                 let mut v = key.to_vec();
                 v.push(0xff);
@@ -3593,7 +3588,7 @@ mod r2 {
             }
             key.to_vec()
         }
-        fn id(&self) -> &'static str {
+        fn name(&self) -> &'static str {
             match self.0 {
                 CK::Bytewise => "leveldb.BytewiseComparator",
                 CK::Reverse => "sim2.reverse-bytewise",
@@ -5890,7 +5885,7 @@ mod r2 {
             };
             let wrong = with_cmp(opts.clone(), other);
             let wrong = if other == CK::Bytewise {
-                wrong.comparator(leveldb::DefaultCmp)
+                wrong.comparator(leveldb::BytewiseComparator)
             } else {
                 wrong
             };

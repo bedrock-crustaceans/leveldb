@@ -1,9 +1,9 @@
 use crate::engine::memtable::MemCursor;
 use crate::engine::memtables::Memtables;
-use crate::engine::sansio::{BlockStart, Poll, PollIterator, Supplied};
-use crate::util::cmp::Comparator;
+use crate::engine::sansio::{BlockStart, Poll, PollCursor, Supplied};
+use crate::util::cmp::KeyOrder;
+use crate::util::entry_cursor::EntryCursor;
 use crate::util::error::{Error, ErrorKind, Result};
-use crate::util::iterator::LdbIterator;
 
 use std::cmp::Ordering;
 
@@ -17,79 +17,79 @@ enum Position {
 
 enum Child {
     Mem(MemCursor),
-    Polled(Box<dyn PollIterator + Send + Sync>),
+    Polled(Box<dyn PollCursor + Send + Sync>),
 }
 
 impl Child {
-    fn valid(&self) -> bool {
+    fn is_valid(&self) -> bool {
         match self {
             Child::Mem(it) => it.is_valid(),
-            Child::Polled(it) => it.valid(),
+            Child::Polled(it) => it.is_valid(),
         }
     }
 
     fn key(&self) -> Option<&[u8]> {
-        self.current_entry().map(|(key, _)| key)
+        self.entry().map(|(key, _)| key)
     }
 
-    fn current_entry(&self) -> Option<(&[u8], &[u8])> {
+    fn entry(&self) -> Option<(&[u8], &[u8])> {
         match self {
             Child::Mem(it) => it.entry(),
-            Child::Polled(it) => it.current_entry(),
+            Child::Polled(it) => it.entry(),
         }
     }
 
-    fn status(&self) -> Result<()> {
+    fn failure(&self) -> Result<()> {
         match self {
             Child::Mem(it) => it.failure(),
-            Child::Polled(it) => it.status(),
+            Child::Polled(it) => it.failure(),
         }
     }
 
-    fn reset(&mut self) {
+    fn rewind(&mut self) {
         match self {
             Child::Mem(it) => it.rewind(),
-            Child::Polled(it) => it.reset(),
+            Child::Polled(it) => it.rewind(),
         }
     }
 
-    fn poll_advance(&mut self, mem: &Memtables) -> Poll {
+    fn poll_step_forward(&mut self, mem: Option<&Memtables>) -> Poll {
         match self {
             Child::Mem(it) => {
-                it.advance(mem);
+                it.step_forward(mem);
                 Ok(())
             }
-            Child::Polled(it) => it.poll_advance(),
+            Child::Polled(it) => it.poll_step_forward(),
         }
     }
 
-    fn poll_seek(&mut self, mem: &Memtables, key: &[u8]) -> Poll {
+    fn poll_seek_ge(&mut self, mem: Option<&Memtables>, key: &[u8]) -> Poll {
         match self {
             Child::Mem(it) => {
-                it.seek(mem, key);
+                it.seek_ge(mem, key);
                 Ok(())
             }
-            Child::Polled(it) => it.poll_seek(key),
+            Child::Polled(it) => it.poll_seek_ge(key),
         }
     }
 
-    fn poll_prev(&mut self, mem: &Memtables) -> Poll {
+    fn poll_step_back(&mut self, mem: Option<&Memtables>) -> Poll {
         match self {
             Child::Mem(it) => {
-                it.prev(mem);
+                it.step_back(mem);
                 Ok(())
             }
-            Child::Polled(it) => it.poll_prev(),
+            Child::Polled(it) => it.poll_step_back(),
         }
     }
 
-    fn poll_seek_to_last(&mut self, mem: &Memtables) -> Poll {
+    fn poll_seek_last(&mut self, mem: Option<&Memtables>) -> Poll {
         match self {
             Child::Mem(it) => {
-                it.seek_to_last(mem);
+                it.seek_last(mem);
                 Ok(())
             }
-            Child::Polled(it) => it.poll_seek_to_last(),
+            Child::Polled(it) => it.poll_seek_last(),
         }
     }
 }
@@ -99,7 +99,7 @@ impl Child {
 pub struct MergingIter {
     iters: Vec<Child>,
     pos: Position,
-    cmp: Comparator,
+    cmp: KeyOrder,
     motion: Option<Motion>,
     waiting: Option<usize>,
     heap: Vec<usize>,
@@ -144,14 +144,14 @@ impl Motion {
 
 impl MergingIter {
     /// Construct a new merging iterator.
-    pub fn new(cmp: Comparator, iters: Vec<Box<dyn PollIterator + Send + Sync>>) -> MergingIter {
+    pub fn new(cmp: KeyOrder, iters: Vec<Box<dyn PollCursor + Send + Sync>>) -> MergingIter {
         MergingIter::with_memtables(cmp, &[], iters)
     }
 
     pub(super) fn with_memtables(
-        cmp: Comparator,
+        cmp: KeyOrder,
         memtables: &[u64],
-        iters: Vec<Box<dyn PollIterator + Send + Sync>>,
+        iters: Vec<Box<dyn PollCursor + Send + Sync>>,
     ) -> MergingIter {
         let mut children: Vec<Child> = memtables
             .iter()
@@ -173,12 +173,12 @@ impl MergingIter {
         let reuse = stepped
             .is_some_and(|ix| self.heap_forward == forward && self.heap.first() == Some(&ix));
         let failed = match stepped {
-            Some(ix) if reuse => self.iters.get(ix).and_then(|it| it.status().err()),
+            Some(ix) if reuse => self.iters.get(ix).and_then(|it| it.failure().err()),
             _ => self
                 .iters
                 .iter()
-                .filter(|it| !it.valid())
-                .find_map(|it| it.status().err()),
+                .filter(|it| !it.is_valid())
+                .find_map(|it| it.failure().err()),
         };
         if failed.is_none() {
             if reuse {
@@ -193,7 +193,7 @@ impl MergingIter {
             (None, Some(&ix)) => Position::Rev(ix),
             (None, None) => Position::Exhausted,
         };
-        self.valid()
+        self.is_valid()
     }
 
     fn comes_first(&self, a: usize, b: usize, forward: bool) -> bool {
@@ -202,7 +202,7 @@ impl MergingIter {
             .get(a)
             .and_then(Child::key)
             .zip(self.iters.get(b).and_then(Child::key));
-        match keys.map(|(ka, kb)| self.cmp.cmp(ka, kb)) {
+        match keys.map(|(ka, kb)| self.cmp.compare(ka, kb)) {
             Some(Ordering::Less) => forward,
             Some(Ordering::Greater) => !forward,
             _ => a < b,
@@ -302,11 +302,11 @@ impl MergingIter {
                 };
                 if forward {
                     if let Some(child_key) = it.key()
-                        && self.cmp.cmp(child_key, &motion.key) == Ordering::Equal
+                        && self.cmp.compare(child_key, &motion.key) == Ordering::Equal
                     {
                         return Some((i, Call::Advance));
                     }
-                } else if it.valid() {
+                } else if it.is_valid() {
                     return Some((i, Call::Prev));
                 } else {
                     return Some((i, Call::SeekLast));
@@ -315,26 +315,26 @@ impl MergingIter {
         }
     }
 
-    fn run(&mut self, mem: &Memtables) -> Poll {
+    fn run(&mut self, mem: Option<&Memtables>) -> Poll {
         while let Some((i, call)) = self.next_call() {
             let Some(it) = self.iters.get_mut(i) else {
                 continue;
             };
             let poll = match call {
                 Call::ResetAdvance => {
-                    it.reset();
-                    it.poll_advance(mem)
+                    it.rewind();
+                    it.poll_step_forward(mem)
                 }
                 Call::Seek => {
                     let Some(motion) = &self.motion else {
                         self.pos = Position::Failed(internal("a merge seek has no key"));
                         return Ok(());
                     };
-                    it.poll_seek(mem, &motion.key)
+                    it.poll_seek_ge(mem, &motion.key)
                 }
-                Call::SeekLast => it.poll_seek_to_last(mem),
-                Call::Advance => it.poll_advance(mem),
-                Call::Prev => it.poll_prev(mem),
+                Call::SeekLast => it.poll_seek_last(mem),
+                Call::Advance => it.poll_step_forward(mem),
+                Call::Prev => it.poll_step_back(mem),
             };
             if let Err(need) = poll {
                 self.waiting = Some(i);
@@ -354,7 +354,7 @@ impl MergingIter {
         Ok(())
     }
 
-    fn start(&mut self, motion: Motion, mem: &Memtables) -> Poll {
+    fn start(&mut self, motion: Motion, mem: Option<&Memtables>) -> Poll {
         self.motion = Some(motion);
         self.waiting = None;
         self.run(mem)
@@ -374,7 +374,7 @@ impl MergingIter {
             i == ix
                 || it
                     .key()
-                    .is_none_or(|key| self.cmp.cmp(key, &start.last_key) == Ordering::Greater)
+                    .is_none_or(|key| self.cmp.compare(key, &start.last_key) == Ordering::Greater)
         });
         clear.then_some(start)
     }
@@ -403,7 +403,7 @@ impl MergingIter {
 }
 
 impl MergingIter {
-    pub(super) fn advance_in(&mut self, mem: &Memtables) -> Poll {
+    pub(super) fn advance_in(&mut self, mem: Option<&Memtables>) -> Poll {
         self.motion = None;
         self.waiting = None;
         let motion = match self.pos {
@@ -418,7 +418,7 @@ impl MergingIter {
         self.start(motion, mem)
     }
 
-    pub(super) fn seek_in(&mut self, mem: &Memtables, key: &[u8]) -> Poll {
+    pub(super) fn seek_in(&mut self, mem: Option<&Memtables>, key: &[u8]) -> Poll {
         self.motion = None;
         self.waiting = None;
         if let Position::Failed(_) = self.pos {
@@ -427,7 +427,7 @@ impl MergingIter {
         self.start(Motion::new(Kind::Seek, key.to_vec(), true), mem)
     }
 
-    pub(super) fn prev_in(&mut self, mem: &Memtables) -> Poll {
+    pub(super) fn prev_in(&mut self, mem: Option<&Memtables>) -> Poll {
         self.motion = None;
         self.waiting = None;
         let motion = match self.pos {
@@ -441,7 +441,7 @@ impl MergingIter {
         self.start(motion, mem)
     }
 
-    pub(super) fn seek_to_last_in(&mut self, mem: &Memtables) -> Poll {
+    pub(super) fn seek_to_last_in(&mut self, mem: Option<&Memtables>) -> Poll {
         self.motion = None;
         self.waiting = None;
         if let Position::Failed(_) = self.pos {
@@ -450,7 +450,11 @@ impl MergingIter {
         self.start(Motion::new(Kind::SeekLast, Vec::new(), false), mem)
     }
 
-    pub(super) fn supply_in(&mut self, mem: &Memtables, supplied: Result<Supplied>) -> Poll {
+    pub(super) fn supply_in(
+        &mut self,
+        mem: Option<&Memtables>,
+        supplied: Result<Supplied>,
+    ) -> Poll {
         let Some(i) = self.waiting.take() else {
             return Ok(());
         };
@@ -465,25 +469,18 @@ impl MergingIter {
     }
 }
 
-impl PollIterator for MergingIter {
-    fn poll_advance(&mut self) -> Poll {
-        self.advance_in(&Memtables::detached())
-    }
-    fn poll_seek(&mut self, key: &[u8]) -> Poll {
-        self.seek_in(&Memtables::detached(), key)
-    }
-    fn poll_prev(&mut self) -> Poll {
-        self.prev_in(&Memtables::detached())
-    }
-    fn poll_seek_to_last(&mut self) -> Poll {
-        self.seek_to_last_in(&Memtables::detached())
-    }
-    fn supply(&mut self, supplied: Result<Supplied>) -> Poll {
-        self.supply_in(&Memtables::detached(), supplied)
-    }
+impl EntryCursor for MergingIter {
     fn is_valid(&self) -> bool {
         matches!(self.pos, Position::Fwd(_) | Position::Rev(_))
     }
+
+    fn entry(&self) -> Option<(&[u8], &[u8])> {
+        match self.pos {
+            Position::Fwd(ix) | Position::Rev(ix) => self.iters.get(ix)?.entry(),
+            _ => None,
+        }
+    }
+
     fn rewind(&mut self) {
         self.motion = None;
         self.waiting = None;
@@ -491,21 +488,38 @@ impl PollIterator for MergingIter {
             return;
         }
         for it in &mut self.iters {
-            it.reset();
+            it.rewind();
         }
         self.pos = Position::BeforeFirst;
     }
-    fn entry(&self) -> Option<(&[u8], &[u8])> {
-        match self.pos {
-            Position::Fwd(ix) | Position::Rev(ix) => self.iters.get(ix)?.current_entry(),
-            _ => None,
-        }
-    }
+
     fn failure(&self) -> Result<()> {
         match &self.pos {
             Position::Failed(e) => Err(e.clone()),
-            _ => self.iters.iter().try_for_each(Child::status),
+            _ => self.iters.iter().try_for_each(Child::failure),
         }
+    }
+}
+
+impl PollCursor for MergingIter {
+    fn poll_step_forward(&mut self) -> Poll {
+        self.advance_in(None)
+    }
+
+    fn poll_seek_ge(&mut self, key: &[u8]) -> Poll {
+        self.seek_in(None, key)
+    }
+
+    fn poll_step_back(&mut self) -> Poll {
+        self.prev_in(None)
+    }
+
+    fn poll_seek_last(&mut self) -> Poll {
+        self.seek_to_last_in(None)
+    }
+
+    fn supply(&mut self, supplied: Result<Supplied>) -> Poll {
+        self.supply_in(None, supplied)
     }
 }
 

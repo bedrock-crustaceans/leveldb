@@ -1,4 +1,4 @@
-use crate::util::cmp::Cmp;
+use crate::util::cmp::Comparator;
 use crate::util::error::{Error, ErrorKind, Result};
 use crate::util::key_types::{InternalKey, ParsedInternalKey, UserKey, ValueType};
 use crate::util::types::SequenceNumber;
@@ -23,7 +23,7 @@ impl DropFilter {
 
     pub(super) fn should_drop(
         &mut self,
-        cmp: &dyn Cmp,
+        cmp: &dyn Comparator,
         key: InternalKey<'_>,
         is_base_level: impl FnOnce(UserKey<'_>) -> bool,
     ) -> Result<bool> {
@@ -46,7 +46,7 @@ impl DropFilter {
         let same = self
             .current_ukey
             .as_deref()
-            .is_some_and(|current| cmp.cmp(user_key.as_bytes(), current) == Ordering::Equal);
+            .is_some_and(|current| cmp.compare(user_key.as_bytes(), current) == Ordering::Equal);
         if !same {
             let current = self.current_ukey.get_or_insert_with(Vec::new);
             current.clear();
@@ -54,7 +54,7 @@ impl DropFilter {
             self.last_seq_for_key = SequenceNumber::MAX;
         }
         let drop = self.last_seq_for_key <= self.smallest_seq
-            || (value_type == ValueType::TypeDeletion
+            || (value_type == ValueType::Deletion
                 && seq <= self.smallest_seq
                 && is_base_level(user_key));
         self.last_seq_for_key = seq;
@@ -68,8 +68,8 @@ mod tests {
     use crate::options;
     use crate::util::key_types::InternalKeyBuf;
 
-    const PUT: ValueType = ValueType::TypeValue;
-    const DEL: ValueType = ValueType::TypeDeletion;
+    const PUT: ValueType = ValueType::Value;
+    const DEL: ValueType = ValueType::Deletion;
 
     fn seq(n: u64) -> SequenceNumber {
         SequenceNumber::new(n).unwrap()

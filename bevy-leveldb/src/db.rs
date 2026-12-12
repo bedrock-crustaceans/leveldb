@@ -6,11 +6,10 @@ use crate::waker::SharedWaker;
 use bevy_ecs::resource::Resource;
 use leveldb::cursor::Bounds;
 use leveldb::engine::{
-    Engine, Input, IoClass, IoId, IoRequest, Job, JobLane, JobQueue, JobReport, OpId, Ops, Output,
-    Request, Response, Routed, Time, Urgency, WorkId,
+    Engine, Input, IoClass, IoId, IoRequest, Job, JobLane, JobQueue, JobReport, JobStep, OpId, Ops,
+    Output, Request, Response, Routed, Time, Urgency, WorkId,
 };
 use leveldb::{Error, ErrorKind, Options, Property, ReadOptions, Result, WriteBatch, WriteOptions};
-use leveldb_files::{Stepped, step_job};
 
 use crossbeam_channel::Select;
 use rustc_hash::FxHashMap;
@@ -465,11 +464,11 @@ impl LevelDb {
     }
 
     fn step_taken(&mut self, id: WorkId, mut job: Job, now: Instant) {
-        match step_job(&mut job) {
-            Stepped::Wait => self.handle(now, Input::Work(id, JobReport::Wait(job))),
-            Stepped::More => self.jobs.resume(id, job),
-            Stepped::Report(report) => {
-                if !matches!(report, JobReport::Done(_)) {
+        match job.step() {
+            JobStep::Wait => self.handle(now, Input::Work(id, JobReport::Wait(job))),
+            JobStep::More => self.jobs.resume(id, job),
+            JobStep::Report(report) => {
+                if !report.is_done() {
                     self.jobs.resume(id, job);
                 }
                 self.handle(now, Input::Work(id, report));

@@ -1,5 +1,4 @@
 use crate::engine::memtable::MemTable;
-use crate::util::cmp::Comparator;
 use crate::util::error::{Error, ErrorKind, Result};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -23,10 +22,6 @@ impl Memtables {
             pins: FxHashMap::default(),
             retired: FxHashMap::default(),
         }
-    }
-
-    pub(super) fn detached() -> Memtables {
-        Memtables::new(MemTable::new(Comparator::Bytewise))
     }
 
     pub(super) fn active_id(&self) -> u64 {

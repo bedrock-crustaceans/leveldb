@@ -1,14 +1,14 @@
-use crate::engine::sansio::{Poll, PollIterator, Supplied};
-use crate::util::cmp::{Cmp, DefaultCmp};
+use crate::engine::sansio::{Poll, PollCursor, Supplied};
+use crate::util::cmp::{BytewiseComparator, Comparator};
+use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::Result;
-use crate::util::iterator::LdbIterator;
 
 use std::collections::BTreeMap;
 
 type Pair = (Vec<u8>, Vec<u8>);
 
 /// An in-memory iterator over entries sorted by key.
-pub struct TestLdbIter<'a> {
+pub struct TestCursor<'a> {
     entries: Vec<(&'a [u8], &'a [u8])>,
     cursor: Cursor,
 }
@@ -20,9 +20,9 @@ enum Cursor {
     Done,
 }
 
-impl<'a> TestLdbIter<'a> {
-    pub fn new(entries: Vec<(&'a [u8], &'a [u8])>) -> TestLdbIter<'a> {
-        TestLdbIter {
+impl<'a> TestCursor<'a> {
+    pub fn new(entries: Vec<(&'a [u8], &'a [u8])>) -> TestCursor<'a> {
+        TestCursor {
             entries,
             cursor: Cursor::Fresh,
         }
@@ -36,43 +36,9 @@ impl<'a> TestLdbIter<'a> {
     }
 }
 
-impl PollIterator for TestLdbIter<'_> {
-    fn poll_advance(&mut self) -> Poll {
-        match self.cursor {
-            Cursor::Fresh => self.land(Some(0)),
-            Cursor::At(i) => self.land(i.checked_add(1)),
-            Cursor::Done => {}
-        }
-        Ok(())
-    }
-
-    fn poll_seek(&mut self, key: &[u8]) -> Poll {
-        let index = self
-            .entries
-            .iter()
-            .position(|(k, _)| DefaultCmp.cmp(k, key).is_ge());
-        self.land(index);
-        Ok(())
-    }
-
-    fn poll_prev(&mut self) -> Poll {
-        if let Cursor::At(i) = self.cursor {
-            self.land(i.checked_sub(1));
-        }
-        Ok(())
-    }
-
-    fn poll_seek_to_last(&mut self) -> Poll {
-        self.land(self.entries.len().checked_sub(1));
-        Ok(())
-    }
-
-    fn supply(&mut self, _supplied: Result<Supplied>) -> Poll {
-        Ok(())
-    }
-
-    fn rewind(&mut self) {
-        self.cursor = Cursor::Fresh;
+impl EntryCursor for TestCursor<'_> {
+    fn is_valid(&self) -> bool {
+        matches!(self.cursor, Cursor::At(_))
     }
 
     fn entry(&self) -> Option<(&[u8], &[u8])> {
@@ -82,84 +48,120 @@ impl PollIterator for TestLdbIter<'_> {
         }
     }
 
-    fn is_valid(&self) -> bool {
-        matches!(self.cursor, Cursor::At(_))
+    fn rewind(&mut self) {
+        self.cursor = Cursor::Fresh;
     }
 }
 
-/// Adapts an `LdbIterator` to `std::iter::Iterator`.
-pub struct LdbIteratorIter<'a, It: 'a> {
+impl PollCursor for TestCursor<'_> {
+    fn poll_step_forward(&mut self) -> Poll {
+        match self.cursor {
+            Cursor::Fresh => self.land(Some(0)),
+            Cursor::At(i) => self.land(i.checked_add(1)),
+            Cursor::Done => {}
+        }
+        Ok(())
+    }
+
+    fn poll_seek_ge(&mut self, key: &[u8]) -> Poll {
+        let index = self
+            .entries
+            .iter()
+            .position(|(k, _)| BytewiseComparator.compare(k, key).is_ge());
+        self.land(index);
+        Ok(())
+    }
+
+    fn poll_step_back(&mut self) -> Poll {
+        if let Cursor::At(i) = self.cursor {
+            self.land(i.checked_sub(1));
+        }
+        Ok(())
+    }
+
+    fn poll_seek_last(&mut self) -> Poll {
+        self.land(self.entries.len().checked_sub(1));
+        Ok(())
+    }
+
+    fn supply(&mut self, _supplied: Result<Supplied>) -> Poll {
+        Ok(())
+    }
+}
+
+/// Adapts an `BlockingCursor` to `std::iter::Iterator`.
+pub struct CursorIter<'a, It: 'a> {
     inner: &'a mut It,
 }
 
-impl<'a, It: LdbIterator> LdbIteratorIter<'a, It> {
-    pub fn wrap(it: &'a mut It) -> LdbIteratorIter<'a, It> {
-        LdbIteratorIter { inner: it }
+impl<'a, It: BlockingCursor> CursorIter<'a, It> {
+    pub fn wrap(it: &'a mut It) -> CursorIter<'a, It> {
+        CursorIter { inner: it }
     }
 }
 
-impl<It: LdbIterator> Iterator for LdbIteratorIter<'_, It> {
+impl<It: BlockingCursor> Iterator for CursorIter<'_, It> {
     type Item = Pair;
 
     fn next(&mut self) -> Option<Pair> {
-        LdbIterator::next(self.inner)
+        BlockingCursor::next_entry(self.inner)
     }
 }
 
-fn collect_forward<It: LdbIterator>(it: &mut It) -> Vec<Pair> {
-    it.reset();
-    LdbIteratorIter::wrap(it).collect()
+fn collect_forward<It: BlockingCursor>(it: &mut It) -> Vec<Pair> {
+    it.rewind();
+    CursorIter::wrap(it).collect()
 }
 
 /// Checks that an iterator with exactly four entries obeys the cursor contract in every
 /// direction and at both ends.
-pub fn test_iterator_properties<It: LdbIterator>(mut it: It) {
-    assert!(!it.valid());
+pub fn test_iterator_properties<It: BlockingCursor>(mut it: It) {
+    assert!(!it.is_valid());
     let entries = collect_forward(&mut it);
     assert_eq!(entries.len(), 4);
-    assert!(!it.valid());
-    assert!(!it.advance());
-    assert!(!it.prev());
+    assert!(!it.is_valid());
+    assert!(!it.step_forward());
+    assert!(!it.step_back());
 
-    let at = |it: &It, i: usize| assert_eq!(it.current().as_ref(), entries.get(i));
+    let at = |it: &It, i: usize| assert_eq!(it.entry_to_vecs().as_ref(), entries.get(i));
 
-    it.reset();
-    assert!(!it.valid());
+    it.rewind();
+    assert!(!it.is_valid());
     for i in 0..4 {
-        assert!(it.advance());
+        assert!(it.step_forward());
         at(&it, i);
     }
 
     for i in (0..3).rev() {
-        assert!(it.prev());
+        assert!(it.step_back());
         at(&it, i);
     }
-    assert!(!it.prev());
-    assert!(!it.valid());
-    assert!(!it.advance());
+    assert!(!it.step_back());
+    assert!(!it.is_valid());
+    assert!(!it.step_forward());
 
     for (i, (key, _)) in entries.iter().enumerate() {
-        it.seek(key);
+        it.seek_ge(key);
         at(&it, i);
     }
     let mut beyond = entries[3].0.clone();
     beyond.push(0xff);
-    it.seek(&beyond);
-    assert!(!it.valid());
-    assert!(!it.advance());
+    it.seek_ge(&beyond);
+    assert!(!it.is_valid());
+    assert!(!it.step_forward());
 
-    it.reset();
-    assert!(!it.prev());
-    assert!(it.advance());
+    it.rewind();
+    assert!(!it.step_back());
+    assert!(it.step_forward());
     at(&it, 0);
 
-    it.seek_to_last();
+    it.seek_last();
     at(&it, 3);
-    it.seek(&entries[1].0);
-    assert!(it.prev());
+    it.seek_ge(&entries[1].0);
+    assert!(it.step_back());
     at(&it, 0);
-    assert!(!it.prev());
-    assert!(it.status().is_ok());
+    assert!(!it.step_back());
+    assert!(it.failure().is_ok());
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -174,7 +176,7 @@ enum Step {
 /// Replays 200 random steps against a sorted model and compares the iterator after each one,
 /// after a full forward and a full backward scan. `make_iter` must return a fresh iterator over
 /// the model's entries on each call. Only existing keys are seeked.
-pub fn test_iterator_matches_model<It: LdbIterator>(
+pub fn test_iterator_matches_model<It: BlockingCursor>(
     model: &BTreeMap<Vec<u8>, Vec<u8>>,
     mut make_iter: impl FnMut() -> It,
     rnd: &mut crate::rand::rngs::StdRng,
@@ -184,17 +186,17 @@ pub fn test_iterator_matches_model<It: LdbIterator>(
     let expected: Vec<Pair> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
 
     let mut it = make_iter();
-    assert!(!it.valid());
+    assert!(!it.is_valid());
     assert_eq!(collect_forward(&mut it), expected);
 
     let mut it = make_iter();
     if let Some((last, _)) = expected.last() {
-        it.seek(last);
+        it.seek_ge(last);
     }
     let mut backward = Vec::new();
-    while let Some(entry) = it.current() {
+    while let Some(entry) = it.entry_to_vecs() {
         backward.push(entry);
-        it.prev();
+        it.step_back();
     }
     backward.reverse();
     assert_eq!(backward, expected);
@@ -210,37 +212,37 @@ pub fn test_iterator_matches_model<It: LdbIterator>(
             _ => Step::SeekLast,
         };
         match step {
-            Step::Advance if it.valid() => {
-                it.advance();
+            Step::Advance if it.is_valid() => {
+                it.step_forward();
                 at += 1;
             }
-            Step::Prev if it.valid() => {
-                it.prev();
+            Step::Prev if it.is_valid() => {
+                it.step_back();
                 at = at.checked_sub(1).unwrap_or(expected.len());
             }
             Step::SeekFirst => {
-                it.reset();
-                it.advance();
+                it.rewind();
+                it.step_forward();
                 at = 0;
             }
             Step::SeekExisting if !expected.is_empty() => {
                 let target = (rnd.next_u32() as usize) % expected.len();
-                it.seek(&expected[target].0);
+                it.seek_ge(&expected[target].0);
                 at = target;
             }
             Step::SeekLast => {
-                it.seek_to_last();
+                it.seek_last();
                 at = expected.len().saturating_sub(1);
                 if expected.is_empty() {
-                    it.reset();
+                    it.rewind();
                     at = 0;
                 }
             }
             _ => continue,
         }
         match expected.get(at) {
-            Some(entry) => assert_eq!(it.current().as_ref(), Some(entry), "{step:?} at {at}"),
-            None => assert!(!it.valid(), "{step:?} should leave the cursor invalid"),
+            Some(entry) => assert_eq!(it.entry_to_vecs().as_ref(), Some(entry), "{step:?} at {at}"),
+            None => assert!(!it.is_valid(), "{step:?} should leave the cursor invalid"),
         }
     }
 }
@@ -258,13 +260,13 @@ mod tests {
 
     #[test]
     fn iterates_in_order() {
-        let mut it = TestLdbIter::new(ENTRIES.to_vec());
-        assert_eq!(it.next(), Some((b"abc".to_vec(), b"def".to_vec())));
-        assert_eq!(LdbIteratorIter::wrap(&mut it).count(), 3);
+        let mut it = TestCursor::new(ENTRIES.to_vec());
+        assert_eq!(it.next_entry(), Some((b"abc".to_vec(), b"def".to_vec())));
+        assert_eq!(CursorIter::wrap(&mut it).count(), 3);
     }
 
     #[test]
     fn satisfies_the_iterator_contract() {
-        test_iterator_properties(TestLdbIter::new(ENTRIES.to_vec()));
+        test_iterator_properties(TestCursor::new(ENTRIES.to_vec()));
     }
 }

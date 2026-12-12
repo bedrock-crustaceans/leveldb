@@ -16,15 +16,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [sim, sim2]
-        variant: [default, strict]
         include:
-          - variant: default
-            scale: 1
-          - variant: strict
-            scale: 2
-    env:
-      SIM_SCALE: ${{ matrix.scale }}
+          - test: sim
+            variant: default
+            switches: SIM_SCALE=1
+          - test: sim
+            variant: strict
+            switches: SIM_SCALE=2 SIM_STRICT_CLOSE_ORDER=1 SIM_STRICT_FILE_LEAK=1 SIM_STRICT_OVERLAP_LATCH=1
+          - test: sim2
+            variant: default
+            switches: ""
+          - test: sim2
+            variant: strict
+            switches: SIM2_DIR_EXT4=1
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -33,12 +37,9 @@ jobs:
         run: |
           start=$(( (${{ github.run_number }} % 400) * 5000 ))
           echo "RANGE=${start}..$(( start + 5000 ))" >> "$GITHUB_ENV"
-      - name: Strict switches
-        if: matrix.variant == 'strict'
+      - name: Apply switches
         run: |
-          echo "SIM_STRICT_CLOSE_ORDER=1" >> "$GITHUB_ENV"
-          echo "SIM_STRICT_FILE_LEAK=1" >> "$GITHUB_ENV"
-          echo "SIM_STRICT_OVERLAP_LATCH=1" >> "$GITHUB_ENV"
+          for switch in ${{ matrix.switches }}; do echo "$switch" >> "$GITHUB_ENV"; done
       - name: Run
         run: |
           if [ "${{ matrix.test }}" = sim ]; then export SIM_SEEDS="$RANGE"; else export SIM2_SEEDS="$RANGE"; fi

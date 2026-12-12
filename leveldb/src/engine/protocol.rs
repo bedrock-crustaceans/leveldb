@@ -108,7 +108,7 @@ pub enum Request {
     /// comparator. Seeks and movements are clamped to the bounds, and tables holding only keys
     /// beyond a bound are not opened. Bounds with a prefix fail with
     /// [`ErrorKind::InvalidArgument`](crate::ErrorKind::InvalidArgument) unless the comparator
-    /// defines [`Cmp::prefix_upper`](crate::Cmp::prefix_upper).
+    /// defines [`Comparator::prefix_bound`](crate::Comparator::prefix_bound).
     NewIterator {
         /// The snapshot to iterate as of, or `None` for the latest data.
         snapshot: Option<Snapshot>,

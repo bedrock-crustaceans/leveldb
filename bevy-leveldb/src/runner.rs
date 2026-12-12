@@ -1,5 +1,4 @@
-use leveldb::engine::{Job, JobKind, JobReport, WorkId};
-use leveldb_files::{Stepped, step_job};
+use leveldb::engine::{Job, JobKind, JobReport, JobStep, WorkId};
 
 use crate::waker::SharedWaker;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
@@ -43,14 +42,14 @@ impl JobRunner {
         let Ok(mut job) = self.take.try_recv() else {
             return false;
         };
-        match step_job(&mut job) {
-            Stepped::More => {}
-            Stepped::Wait => {
+        match job.step() {
+            JobStep::More => {}
+            JobStep::Wait => {
                 self.report(JobReport::Wait(job));
                 return false;
             }
-            Stepped::Report(report) => {
-                let done = matches!(report, JobReport::Done(_));
+            JobStep::Report(report) => {
+                let done = report.is_done();
                 self.report(report);
                 if done {
                     return false;

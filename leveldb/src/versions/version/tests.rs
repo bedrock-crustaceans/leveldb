@@ -7,10 +7,10 @@
 use super::*;
 use crate::engine::sansio::Need;
 use crate::options;
+use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::ErrorKind;
-use crate::util::iterator::LdbIterator;
 use crate::util::key_types::InternalKeyBuf;
-use crate::util::test_util::{LdbIteratorIter, test_iterator_properties};
+use crate::util::test_util::{CursorIter, test_iterator_properties};
 use crate::util::types::FileNum;
 use crate::versions::files::*;
 use crate::versions::get::{GetOp, GetStep};
@@ -18,8 +18,8 @@ use crate::versions::level_iter::new_level_iter;
 use crate::versions::test_util::*;
 use std::sync::Arc;
 
-fn bytewise() -> InternalKeyCmp {
-    InternalKeyCmp(Comparator::Bytewise)
+fn bytewise() -> InternalKeyComparator {
+    InternalKeyComparator(KeyOrder::Bytewise)
 }
 
 fn ukey(bytes: &[u8]) -> UserKey<'_> {
@@ -48,7 +48,7 @@ fn read(store: &TableStore, v: &Version, key: &[u8], seq: u64) -> Option<Vec<u8>
 }
 
 fn user_keys(iter: &mut Driven) -> Vec<Vec<u8>> {
-    LdbIteratorIter::wrap(iter)
+    CursorIter::wrap(iter)
         .map(|(k, _)| InternalKeyBuf::from_vec(k).into_user_key().into_vec())
         .collect()
 }
@@ -78,7 +78,7 @@ fn level_iterators_yield_every_entry() {
     for (level, entries) in [(1, 9), (2, 8), (3, 4), (4, 0)] {
         let mut iter = Driven::level(&v, &store, Level::of(level));
         assert_eq!(
-            LdbIteratorIter::wrap(&mut iter).count(),
+            CursorIter::wrap(&mut iter).count(),
             entries,
             "level {level}"
         );
@@ -90,14 +90,14 @@ fn level_iterators_agree_in_both_directions_and_poll() {
     let (v, store) = make_version();
     for level in 1..4 {
         let mut iter = Driven::level(&v, &store, Level::of(level));
-        let ascending: Vec<_> = LdbIteratorIter::wrap(&mut iter).collect();
+        let ascending: Vec<_> = CursorIter::wrap(&mut iter).collect();
         assert!(!ascending.is_empty());
 
-        iter.seek_to_last();
+        iter.seek_last();
         let mut descending = Vec::new();
-        while let Some(entry) = iter.current() {
+        while let Some(entry) = iter.entry_to_vecs() {
             descending.push(entry);
-            iter.prev();
+            iter.step_back();
         }
         descending.reverse();
         assert_eq!(descending, ascending, "level {level}");
@@ -113,26 +113,26 @@ fn level_iterator_stops_when_a_table_is_missing() {
 
     let mut iter = Driven::level(&v, &store, Level::of(1));
     assert_eq!(user_keys(&mut iter), survivors);
-    assert!(iter.status().is_err());
-    iter.seek_to_first();
-    assert!(!iter.valid());
-    assert!(iter.status().is_err());
+    assert!(iter.failure().is_err());
+    iter.seek_first();
+    assert!(!iter.is_valid());
+    assert!(iter.failure().is_err());
 
     let mut iter = Driven::level(&v, &store, Level::of(1));
     let target = LookupKey::new(b"dab", SequenceNumber::MAX);
-    iter.seek(target.internal_key().as_bytes());
-    assert!(!iter.valid());
-    assert!(iter.status().is_err());
+    iter.seek_ge(target.internal_key().as_bytes());
+    assert!(!iter.is_valid());
+    assert!(iter.failure().is_err());
 
     let mut iter = Driven::level(&v, &store, Level::of(1));
-    iter.seek_to_last();
+    iter.seek_last();
     let mut walked = 0;
-    while iter.valid() {
+    while iter.is_valid() {
         walked += 1;
-        iter.prev();
+        iter.step_back();
     }
     assert_eq!(walked, survivors.len());
-    assert!(iter.status().is_err());
+    assert!(iter.failure().is_err());
 }
 
 #[test]
@@ -142,7 +142,7 @@ fn level_iterator_reports_corruption() {
 
     let mut iter = Driven::level(&v, &store, Level::of(1));
     assert_eq!(user_keys(&mut iter), vec![&b"aaa"[..], b"cab", b"cba"]);
-    let err = iter.status().unwrap_err();
+    let err = iter.failure().unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Corruption, "{err}");
 }
 
@@ -156,33 +156,33 @@ fn level_iterator_satisfies_iterator_properties() {
 fn level_iterator_stays_exhausted_until_reset() {
     let (v, store) = make_version();
     let mut iter = Driven::level(&v, &store, Level::of(1));
-    assert_eq!(LdbIteratorIter::wrap(&mut iter).count(), 9);
-    assert!(!iter.valid());
-    assert!(!iter.prev());
-    assert!(!iter.advance());
-    assert!(!iter.valid());
+    assert_eq!(CursorIter::wrap(&mut iter).count(), 9);
+    assert!(!iter.is_valid());
+    assert!(!iter.step_back());
+    assert!(!iter.step_forward());
+    assert!(!iter.is_valid());
 
-    iter.seek_to_first();
-    assert!(iter.valid());
-    assert!(!iter.prev());
-    assert!(!iter.advance());
-    assert!(!iter.valid());
+    iter.seek_first();
+    assert!(iter.is_valid());
+    assert!(!iter.step_back());
+    assert!(!iter.step_forward());
+    assert!(!iter.is_valid());
 
-    iter.reset();
-    assert_eq!(LdbIteratorIter::wrap(&mut iter).count(), 9);
+    iter.rewind();
+    assert_eq!(CursorIter::wrap(&mut iter).count(), 9);
 }
 
 #[test]
 fn level_iterator_over_no_files_is_inert() {
     let (v, store) = make_version();
     let mut iter = Driven::new(new_level_iter(vec![], v.user_cmp.clone()), &store);
-    assert!(!iter.advance());
-    iter.seek_to_last();
-    assert!(!iter.valid());
+    assert!(!iter.step_forward());
+    iter.seek_last();
+    assert!(!iter.is_valid());
     let target = LookupKey::new(b"a", SequenceNumber::MAX);
-    iter.seek(target.internal_key().as_bytes());
-    assert!(!iter.valid());
-    assert!(iter.status().is_ok());
+    iter.seek_ge(target.internal_key().as_bytes());
+    assert!(!iter.is_valid());
+    assert!(iter.failure().is_ok());
 }
 
 #[test]
@@ -274,9 +274,9 @@ fn get_charges_the_first_consulted_file_only_when_it_missed() {
     };
     assert_eq!(charged(&v, &store), (2, 0));
 
-    let deleted = write_table(&mut store, &[(b"aay", b"", ValueType::TypeDeletion)], 1, 10);
+    let deleted = write_table(&mut store, &[(b"aay", b"", ValueType::Deletion)], 1, 10);
     v.files[Level::of(2)].insert(0, deleted);
-    let stale = write_table(&mut store, &[(b"aay", b"x", ValueType::TypeValue)], 0, 11);
+    let stale = write_table(&mut store, &[(b"aay", b"x", ValueType::Value)], 0, 11);
     v.files[Level::of(3)].insert(0, stale);
     assert_eq!(charged(&v, &store), (2, 0));
 

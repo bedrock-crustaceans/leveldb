@@ -9,10 +9,10 @@ pub trait FilterPolicy: Send + Sync {
     fn name(&self) -> &'static str;
     /// Appends a filter for `keys` to `dst`, leaving existing bytes untouched. `keys` may contain
     /// duplicates.
-    fn create_filter(&self, keys: &[&[u8]], dst: &mut Vec<u8>);
+    fn build_filter(&self, keys: &[&[u8]], dst: &mut Vec<u8>);
     /// Whether `key` may be in the set `filter` was built from. It must return true for every
     /// key of that set and should return false for most others.
-    fn key_may_match(&self, key: &[u8], filter: &[u8]) -> bool;
+    fn may_contain(&self, key: &[u8], filter: &[u8]) -> bool;
 }
 
 pub(crate) type SharedFilterPolicy = Arc<dyn FilterPolicy>;
@@ -85,7 +85,7 @@ impl FilterPolicy for BloomPolicy {
         "leveldb.BuiltinBloomFilter2"
     }
 
-    fn create_filter(&self, keys: &[&[u8]], dst: &mut Vec<u8>) {
+    fn build_filter(&self, keys: &[&[u8]], dst: &mut Vec<u8>) {
         let bits = self.filter_bits(keys.len());
         let byte_len = (bits / 8) as usize;
         let start = dst.len();
@@ -106,7 +106,7 @@ impl FilterPolicy for BloomPolicy {
         }
     }
 
-    fn key_may_match(&self, key: &[u8], filter: &[u8]) -> bool {
+    fn may_contain(&self, key: &[u8], filter: &[u8]) -> bool {
         let Some((&probes, array)) = filter.split_last() else {
             return false;
         };
@@ -163,13 +163,13 @@ impl FilterPolicy for InternalFilterPolicy {
         self.user.name()
     }
 
-    fn create_filter(&self, keys: &[&[u8]], dst: &mut Vec<u8>) {
+    fn build_filter(&self, keys: &[&[u8]], dst: &mut Vec<u8>) {
         let user_keys: Vec<&[u8]> = keys.iter().filter_map(|key| user_part(key)).collect();
-        self.user.create_filter(&user_keys, dst);
+        self.user.build_filter(&user_keys, dst);
     }
 
-    fn key_may_match(&self, key: &[u8], filter: &[u8]) -> bool {
-        user_part(key).is_none_or(|user| self.user.key_may_match(user, filter))
+    fn may_contain(&self, key: &[u8], filter: &[u8]) -> bool {
+        user_part(key).is_none_or(|user| self.user.may_contain(user, filter))
     }
 }
 

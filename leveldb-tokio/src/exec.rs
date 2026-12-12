@@ -1,6 +1,6 @@
 use crate::files::Files;
 use leveldb::engine::{IoClass, IoId, IoRequest, IoResult};
-use leveldb_files::{Completed, Handles, IoPool, Prepared};
+use leveldb_files::{Completed, Dispatched, Handles, IoPool};
 
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
@@ -39,14 +39,10 @@ impl<F: Files> Executor<F> {
     }
 
     pub(crate) fn submit(&mut self, id: IoId, request: IoRequest, class: IoClass) {
-        match self.handles.prepare(request) {
-            Prepared::Answered(result) => self.ready.push_back((id, result)),
-            Prepared::Run(work) if class == IoClass::Inline => {
-                let (result, gained) = work.run_caught(&*self.files);
-                self.handles.absorb(gained);
-                self.ready.push_back((id, result));
-            }
-            Prepared::Run(work) => {
+        let inline = class == IoClass::Inline;
+        match self.handles.dispatch(&*self.files, request, inline) {
+            Dispatched::Done(result) => self.ready.push_back((id, result)),
+            Dispatched::Deferred(work) => {
                 self.in_flight = self.in_flight.saturating_add(1);
                 let sink = self.completions.clone();
                 let retained = self.retained.clone();

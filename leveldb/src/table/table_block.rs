@@ -2,7 +2,7 @@ use crate::options::CompressorList;
 use crate::table::block::{Block, BlockContents};
 use crate::table::blockhandle::BlockHandle;
 use crate::table::format::{BLOCK_TRAILER_LEN, TABLE_BLOCK_COMPRESS_LEN};
-use crate::util::cmp::Comparator;
+use crate::util::cmp::KeyOrder;
 use crate::util::compressor::{NO_COMPRESSION, Scratch};
 use crate::util::crc;
 use crate::util::crc::unmask_crc;
@@ -150,7 +150,7 @@ pub fn decode_block_contents(
 }
 
 pub fn decode_table_block(
-    cmp: Comparator,
+    cmp: KeyOrder,
     compressors: &CompressorList,
     verify_checksums: bool,
     request: ReadRequest,
@@ -162,7 +162,7 @@ pub fn decode_table_block(
 }
 
 pub fn decode_table_block_from(
-    cmp: Comparator,
+    cmp: KeyOrder,
     compressors: &CompressorList,
     verify_checksums: bool,
     request: ReadRequest,
@@ -194,7 +194,7 @@ pub fn fetch(src: &Bytes, request: ReadRequest) -> Bytes {
 
 #[cfg(test)]
 pub fn read_table_block(
-    cmp: Comparator,
+    cmp: KeyOrder,
     compressors: &CompressorList,
     verify_checksums: bool,
     src: &[u8],
@@ -245,7 +245,7 @@ mod tests {
     #[test]
     fn test_decoding_from_a_window_shares_the_window_and_matches_decoding_a_copy() {
         use crate::table::block_builder::BlockBuilder;
-        use crate::util::iterator::LdbIterator;
+        use crate::util::entry_cursor::BlockingCursor;
 
         let opt = options::for_test();
         let mut builder = BlockBuilder::new(opt.clone());
@@ -286,7 +286,7 @@ mod tests {
 
         assert_eq!(shared.len(), data_size);
         let (mut a, mut b) = (shared.iter(), copied.iter());
-        while let (Some(x), Some(y)) = (a.next(), b.next()) {
+        while let (Some(x), Some(y)) = (a.next_entry(), b.next_entry()) {
             assert_eq!(x, y);
         }
     }

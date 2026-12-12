@@ -6,10 +6,10 @@ use bytes::Bytes;
 use integer_encoding::VarInt;
 use smallvec::SmallVec;
 
-use crate::util::cmp::Comparator;
+use crate::util::cmp::KeyOrder;
 use crate::util::coding::slice_within;
+use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::{ErrorKind, Result, err};
-use crate::util::iterator::LdbIterator;
 
 const RESTART_WIDTH: usize = 4;
 const INLINE_KEY_LEN: usize = 32;
@@ -149,14 +149,14 @@ impl Restarts {
 #[derive(Clone)]
 pub struct Block {
     contents: BlockContents,
-    cmp: Comparator,
+    cmp: KeyOrder,
     restarts: Restarts,
 }
 
 impl Block {
     /// Returns a block over `contents`, ordered by `cmp`. Fails with `Corruption` if the restart
     /// array is too short, has an impossible count, or does not start at offset 0.
-    pub fn new(cmp: Comparator, contents: BlockContents) -> Result<Block> {
+    pub fn new(cmp: KeyOrder, contents: BlockContents) -> Result<Block> {
         match Restarts::locate(&contents) {
             Some(restarts) => Ok(Block {
                 contents,
@@ -188,8 +188,8 @@ impl Block {
         found: impl FnOnce(&[u8], &[u8]) -> R,
     ) -> Result<Option<R>> {
         let mut cursor = Cursor::new(self.restarts);
-        cursor.seek(&self.contents, &self.cmp, key);
-        cursor.status()?;
+        cursor.seek_ge(&self.contents, &self.cmp, key);
+        cursor.failure()?;
         Ok(cursor
             .current_entry(&self.contents)
             .map(|(k, v)| found(k, v)))
@@ -244,7 +244,7 @@ impl Cursor {
         self.place = Place::Before(offset);
     }
 
-    fn reset(&mut self) {
+    fn rewind(&mut self) {
         self.start_at(0);
     }
 
@@ -258,7 +258,7 @@ impl Cursor {
         self.finish()
     }
 
-    fn valid(&self) -> bool {
+    fn is_valid(&self) -> bool {
         matches!(self.place, Place::On(_))
     }
 
@@ -269,7 +269,7 @@ impl Cursor {
         }
     }
 
-    fn advance(&mut self, block: &[u8]) -> bool {
+    fn step_forward(&mut self, block: &[u8]) -> bool {
         if self.error.is_some() {
             return false;
         }
@@ -300,7 +300,7 @@ impl Cursor {
         true
     }
 
-    fn prev(&mut self, block: &[u8]) -> bool {
+    fn step_back(&mut self, block: &[u8]) -> bool {
         let Some(from) = self.entry() else {
             return false;
         };
@@ -315,7 +315,7 @@ impl Cursor {
             return self.corrupt();
         };
         self.start_at(restart);
-        while self.advance(block) {
+        while self.step_forward(block) {
             if self.entry().is_some_and(|entry| entry.end >= from.start) {
                 return true;
             }
@@ -323,8 +323,8 @@ impl Cursor {
         false
     }
 
-    fn seek(&mut self, block: &[u8], cmp: &Comparator, target: &[u8]) {
-        self.reset();
+    fn seek_ge(&mut self, block: &[u8], cmp: &KeyOrder, target: &[u8]) {
+        self.rewind();
         if self.error.is_some() {
             self.finish();
             return;
@@ -336,7 +336,7 @@ impl Cursor {
                 self.corrupt();
                 return;
             };
-            if cmp.cmp(key, target) == Ordering::Less {
+            if cmp.compare(key, target) == Ordering::Less {
                 low = mid + 1;
             } else {
                 high = mid;
@@ -347,14 +347,14 @@ impl Cursor {
             return;
         };
         self.start_at(restart);
-        while self.advance(block) {
-            if cmp.cmp(&self.key, target) != Ordering::Less {
+        while self.step_forward(block) {
+            if cmp.compare(&self.key, target) != Ordering::Less {
                 return;
             }
         }
     }
 
-    fn seek_to_last(&mut self, block: &[u8]) {
+    fn seek_last(&mut self, block: &[u8]) {
         let last_restart = self.restarts.offset(block, self.restarts.count - 1);
         if self.error.is_some() || self.restarts.start == 0 {
             self.finish();
@@ -367,7 +367,7 @@ impl Cursor {
                 return;
             }
         }
-        while self.advance(block) {
+        while self.step_forward(block) {
             if self.entry().is_some_and(|e| e.end >= self.restarts.start) {
                 return;
             }
@@ -375,9 +375,9 @@ impl Cursor {
     }
 
     fn last_key_and_count(&mut self, block: &[u8]) -> Option<(Vec<u8>, usize)> {
-        self.reset();
+        self.rewind();
         let mut count = 0_usize;
-        while self.advance(block) {
+        while self.step_forward(block) {
             count = count.saturating_add(1);
             if self.entry()?.end >= self.restarts.start {
                 return Some((self.key.to_vec(), count));
@@ -391,7 +391,7 @@ impl Cursor {
         Some((&self.key, block.get(entry.value..entry.end)?))
     }
 
-    fn status(&self) -> Result<()> {
+    fn failure(&self) -> Result<()> {
         match self.error {
             Some(msg) => err(ErrorKind::Corruption, msg),
             None => Ok(()),
@@ -402,7 +402,7 @@ impl Cursor {
 /// An iterator over the entries in a block. It does not borrow the [`Block`].
 pub struct BlockIter {
     block: BlockContents,
-    cmp: Comparator,
+    cmp: KeyOrder,
     cursor: Cursor,
 }
 
@@ -424,37 +424,39 @@ impl BlockIter {
     }
 }
 
-impl LdbIterator for BlockIter {
-    fn advance(&mut self) -> bool {
-        self.cursor.advance(&self.block)
+impl EntryCursor for BlockIter {
+    fn is_valid(&self) -> bool {
+        self.cursor.is_valid()
     }
 
-    fn reset(&mut self) {
-        self.cursor.reset();
-    }
-
-    fn prev(&mut self) -> bool {
-        self.cursor.prev(&self.block)
-    }
-
-    fn seek(&mut self, to: &[u8]) {
-        self.cursor.seek(&self.block, &self.cmp, to);
-    }
-
-    fn valid(&self) -> bool {
-        self.cursor.valid()
-    }
-
-    fn current_entry(&self) -> Option<(&[u8], &[u8])> {
+    fn entry(&self) -> Option<(&[u8], &[u8])> {
         self.cursor.current_entry(&self.block)
     }
 
-    fn seek_to_last(&mut self) {
-        self.cursor.seek_to_last(&self.block);
+    fn rewind(&mut self) {
+        self.cursor.rewind();
     }
 
-    fn status(&self) -> Result<()> {
-        self.cursor.status()
+    fn failure(&self) -> Result<()> {
+        self.cursor.failure()
+    }
+}
+
+impl BlockingCursor for BlockIter {
+    fn step_forward(&mut self) -> bool {
+        self.cursor.step_forward(&self.block)
+    }
+
+    fn step_back(&mut self) -> bool {
+        self.cursor.step_back(&self.block)
+    }
+
+    fn seek_ge(&mut self, to: &[u8]) {
+        self.cursor.seek_ge(&self.block, &self.cmp, to);
+    }
+
+    fn seek_last(&mut self) {
+        self.cursor.seek_last(&self.block);
     }
 }
 
@@ -512,15 +514,15 @@ mod proptests {
         if let Place::On(entry) = it.cursor.place {
             assert!(entry.start < entry.value || entry.value == entry.end);
             assert!(entry.value <= entry.end && entry.end <= it.cursor.restarts.start);
-            assert!(it.current_entry().is_some());
+            assert!(it.entry().is_some());
         } else {
-            assert!(it.current_entry().is_none());
+            assert!(it.entry().is_none());
         }
     }
 
     fn drain(it: &mut BlockIter) {
         let mut steps = 0;
-        while it.advance() {
+        while it.step_forward() {
             steps += 1;
             assert!(steps <= STEP_LIMIT, "forward walk did not end");
         }
@@ -539,11 +541,11 @@ mod proptests {
             };
             let mut it = block.iter();
             drain(&mut it);
-            it.seek(&target);
+            it.seek_ge(&target);
             drain(&mut it);
-            it.seek_to_last();
+            it.seek_last();
             let mut steps = 0;
-            while it.prev() {
+            while it.step_back() {
                 steps += 1;
                 assert!(steps <= STEP_LIMIT, "backward walk did not end");
             }
@@ -571,16 +573,16 @@ mod proptests {
             for (op, key) in ops {
                 match op {
                     0 => {
-                        it.advance();
+                        it.step_forward();
                     }
                     1 => {
-                        if it.prev() {
-                            assert!(it.valid());
+                        if it.step_back() {
+                            assert!(it.is_valid());
                         }
                     }
-                    2 => it.seek(&key),
-                    3 => it.seek_to_last(),
-                    _ => it.reset(),
+                    2 => it.seek_ge(&key),
+                    3 => it.seek_last(),
+                    _ => it.rewind(),
                 }
                 check_invariants(&it);
             }
@@ -604,10 +606,10 @@ mod proptests {
             let block = Block::new(opt.cmp, builder.finish().unwrap()).unwrap();
             let mut it = block.iter();
             let mut seen = Vec::new();
-            while let Some(pair) = it.next() {
+            while let Some(pair) = it.next_entry() {
                 seen.push(pair);
             }
-            assert!(it.status().is_ok());
+            assert!(it.failure().is_ok());
             assert!(seen.into_iter().eq(pairs.clone()));
             let expected = pairs.keys().next_back().map(|k| (k.clone(), pairs.len()));
             assert_eq!(it.last_key_and_entries(), expected);

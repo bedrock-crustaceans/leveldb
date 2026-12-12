@@ -3,11 +3,11 @@ use crate::engine::core::{IterStep, MAX_STEP_ENTRIES, OpId, Response};
 use crate::engine::memtables::Memtables;
 use crate::engine::merging_iter::MergingIter;
 use crate::engine::sampler::ReadSampler;
-use crate::engine::sansio::{Poll, PollIterator, Supplied};
+use crate::engine::sansio::{Poll, PollCursor, Supplied};
 use crate::options::{Options, ReadOptions};
-use crate::util::cmp::Comparator;
+use crate::util::cmp::KeyOrder;
+use crate::util::entry_cursor::EntryCursor;
 use crate::util::error::{Error, ErrorKind, Result};
-use crate::util::iterator::LdbIterator;
 use crate::util::key_types::{
     InternalKey, InternalKeyBuf, LookupKey, UserKey, UserKeyBuf, ValueType,
 };
@@ -57,7 +57,7 @@ impl Mode {
         Mode::Backward {
             key,
             val,
-            value_type: ValueType::TypeDeletion,
+            value_type: ValueType::Deletion,
         }
     }
 }
@@ -83,7 +83,7 @@ pub(super) enum Stepped {
 }
 
 pub(super) struct EngineIter {
-    cmp: Comparator,
+    cmp: KeyOrder,
     iter: MergingIter,
     seq: SequenceNumber,
     pinned: Vec<u64>,
@@ -105,24 +105,24 @@ pub(super) struct EngineIter {
 
 pub(super) const EXAMINE_BUDGET: usize = 1024;
 
-fn within_lower(cmp: &Comparator, lower: &Bound<Vec<u8>>, key: &[u8]) -> bool {
+fn within_lower(cmp: &KeyOrder, lower: &Bound<Vec<u8>>, key: &[u8]) -> bool {
     match lower {
-        Bound::Included(lower) => cmp.cmp(key, lower) != Ordering::Less,
-        Bound::Excluded(lower) => cmp.cmp(key, lower) == Ordering::Greater,
+        Bound::Included(lower) => cmp.compare(key, lower) != Ordering::Less,
+        Bound::Excluded(lower) => cmp.compare(key, lower) == Ordering::Greater,
         Bound::Unbounded => true,
     }
 }
 
-fn within_upper(cmp: &Comparator, upper: &Bound<Vec<u8>>, key: &[u8]) -> bool {
+fn within_upper(cmp: &KeyOrder, upper: &Bound<Vec<u8>>, key: &[u8]) -> bool {
     match upper {
-        Bound::Included(upper) => cmp.cmp(key, upper) != Ordering::Greater,
-        Bound::Excluded(upper) => cmp.cmp(key, upper) == Ordering::Less,
+        Bound::Included(upper) => cmp.compare(key, upper) != Ordering::Greater,
+        Bound::Excluded(upper) => cmp.compare(key, upper) == Ordering::Less,
         Bound::Unbounded => true,
     }
 }
 
 pub(super) fn overlapping_range(
-    cmp: &Comparator,
+    cmp: &KeyOrder,
     files: &[FileMetaHandle],
     lower: &Bound<Vec<u8>>,
     upper: &Bound<Vec<u8>>,
@@ -152,7 +152,7 @@ impl EngineIter {
             within_lower(&opt.cmp, &lower, largest.as_bytes())
                 && within_upper(&opt.cmp, &upper, smallest.as_bytes())
         };
-        let mut children: Vec<Box<dyn PollIterator + Send + Sync>> = Vec::new();
+        let mut children: Vec<Box<dyn PollCursor + Send + Sync>> = Vec::new();
         let pinned: Vec<u64> = memtables.into_iter().flatten().collect();
         for (level, files) in version.files.iter_levels() {
             if level == Level::ZERO {
@@ -174,7 +174,7 @@ impl EngineIter {
                 )));
             }
         }
-        let internal = Comparator::internal(opt.cmp.clone());
+        let internal = KeyOrder::internal(opt.cmp.clone());
         EngineIter {
             cmp: opt.cmp.clone(),
             iter: MergingIter::with_memtables(internal, &pinned, children),
@@ -214,10 +214,10 @@ impl EngineIter {
         &self.pinned
     }
 
-    pub(super) fn current_entry(&self) -> Option<(&[u8], &[u8])> {
+    pub(super) fn entry(&self) -> Option<(&[u8], &[u8])> {
         match &self.state {
             State::Forward => {
-                let (key, val) = self.iter.current_entry()?;
+                let (key, val) = self.iter.entry()?;
                 Some((InternalKey::from_bytes(key).user_key().as_bytes(), val))
             }
             State::Reverse { key, val } => Some((key.as_key().as_bytes(), val)),
@@ -239,18 +239,18 @@ impl EngineIter {
             forward,
         });
         if forward {
-            self.poll_next(mem)
+            self.poll_step_forward(mem)
         } else {
-            self.poll_prev(mem)
+            self.poll_step_back(mem)
         }
     }
 
     pub(super) fn begin_single(&mut self, forward: bool, mem: &Memtables) -> Poll {
         self.batch = None;
         if forward {
-            self.poll_next(mem)
+            self.poll_step_forward(mem)
         } else {
-            self.poll_prev(mem)
+            self.poll_step_back(mem)
         }
     }
 
@@ -260,15 +260,15 @@ impl EngineIter {
     }
 
     pub(super) fn stepped(&mut self, mem: &Memtables) -> Stepped {
-        if let Err(e) = self.status() {
+        if let Err(e) = self.failure() {
             self.batch = None;
             return Stepped::Done(Err(e));
         }
         let Some(mut batch) = self.batch.take() else {
-            let entry = self.current_entry().map(|(k, v)| copy_entry(k, v));
+            let entry = self.entry().map(|(k, v)| copy_entry(k, v));
             return Stepped::Done(Ok(Response::Entry(entry)));
         };
-        let Some((key, value)) = self.current_entry() else {
+        let Some((key, value)) = self.entry() else {
             return Stepped::Done(Ok(Response::Entries(batch.page.finish(true))));
         };
         batch.page.push(key, value);
@@ -278,13 +278,13 @@ impl EngineIter {
         let forward = batch.forward;
         self.batch = Some(batch);
         Stepped::More(if forward {
-            self.poll_next(mem)
+            self.poll_step_forward(mem)
         } else {
-            self.poll_prev(mem)
+            self.poll_step_back(mem)
         })
     }
 
-    pub(super) fn status(&self) -> Result<()> {
+    pub(super) fn failure(&self) -> Result<()> {
         match &self.state {
             State::Stopped(e) => Err(e.clone()),
             _ => Ok(()),
@@ -320,7 +320,7 @@ impl EngineIter {
     }
 
     fn ran_out(&self) -> State {
-        match self.iter.status() {
+        match self.iter.failure() {
             Ok(()) => State::Exhausted,
             Err(e) => State::Stopped(e),
         }
@@ -328,14 +328,14 @@ impl EngineIter {
 
     fn do_move(&mut self, mv: Move, mem: &Memtables) -> Poll {
         match mv {
-            Move::Advance => self.iter.advance_in(mem),
-            Move::Prev => self.iter.prev_in(mem),
-            Move::Seek(key) => self.iter.seek_in(mem, &key),
+            Move::Advance => self.iter.advance_in(Some(mem)),
+            Move::Prev => self.iter.prev_in(Some(mem)),
+            Move::Seek(key) => self.iter.seek_in(Some(mem), &key),
             Move::First => {
-                self.iter.reset();
-                self.iter.advance_in(mem)
+                self.iter.rewind();
+                self.iter.advance_in(Some(mem))
             }
-            Move::Last => self.iter.seek_to_last_in(mem),
+            Move::Last => self.iter.seek_to_last_in(Some(mem)),
         }
     }
 
@@ -347,7 +347,7 @@ impl EngineIter {
         self.pump(mem)
     }
 
-    pub(super) fn poll_seek(&mut self, to: &[u8], mem: &Memtables) -> Poll {
+    pub(super) fn poll_seek_ge(&mut self, to: &[u8], mem: &Memtables) -> Poll {
         if self.stopped() {
             return Ok(());
         }
@@ -398,7 +398,7 @@ impl EngineIter {
         self.start(Mode::backward(key, Vec::new()), Some(Move::Last), mem)
     }
 
-    pub(super) fn poll_next(&mut self, mem: &Memtables) -> Poll {
+    pub(super) fn poll_step_forward(&mut self, mem: &Memtables) -> Poll {
         match mem::replace(&mut self.state, State::Exhausted) {
             State::BeforeFirst => {
                 let first = self.first_move();
@@ -414,7 +414,7 @@ impl EngineIter {
             }
             State::Reverse { key, .. } => {
                 self.skip = key;
-                let first = if self.iter.valid() {
+                let first = if self.iter.is_valid() {
                     Move::Advance
                 } else {
                     self.first_move()
@@ -428,7 +428,7 @@ impl EngineIter {
         }
     }
 
-    pub(super) fn poll_prev(&mut self, mem: &Memtables) -> Poll {
+    pub(super) fn poll_step_back(&mut self, mem: &Memtables) -> Poll {
         match mem::replace(&mut self.state, State::Exhausted) {
             State::Forward => {
                 let Some(current) = self.iter.key() else {
@@ -448,7 +448,7 @@ impl EngineIter {
     }
 
     pub(super) fn supply(&mut self, supplied: Result<Supplied>, mem: &Memtables) -> Poll {
-        self.iter.supply_in(mem, supplied)?;
+        self.iter.supply_in(Some(mem), supplied)?;
         self.pump(mem)
     }
 
@@ -480,7 +480,7 @@ impl EngineIter {
                     self.do_move(Move::Prev, mem)?;
                 }
                 Mode::BelowUpper { key } => {
-                    if self.iter.valid() {
+                    if self.iter.is_valid() {
                         self.mode = Mode::BeforeKey { key };
                         self.do_move(Move::Prev, mem)?;
                     } else {
@@ -495,7 +495,10 @@ impl EngineIter {
                         continue;
                     };
                     let current = InternalKey::from_bytes(current).user_key();
-                    if self.cmp.cmp(current.as_bytes(), key.as_key().as_bytes()) == Ordering::Equal
+                    if self
+                        .cmp
+                        .compare(current.as_bytes(), key.as_key().as_bytes())
+                        == Ordering::Equal
                     {
                         self.mode = Mode::PastUpper { key };
                         self.do_move(Move::Advance, mem)?;
@@ -511,7 +514,8 @@ impl EngineIter {
                         return Ok(());
                     };
                     let prev = InternalKey::from_bytes(prev).user_key();
-                    if self.cmp.cmp(prev.as_bytes(), key.as_key().as_bytes()) == Ordering::Less {
+                    if self.cmp.compare(prev.as_bytes(), key.as_key().as_bytes()) == Ordering::Less
+                    {
                         self.mode = Mode::backward(key, Vec::new());
                     } else {
                         self.mode = Mode::BeforeKey { key };
@@ -523,7 +527,7 @@ impl EngineIter {
     }
 
     fn scan_forward_step(&mut self, mut skipping: bool) -> bool {
-        let Some((key, val)) = self.iter.current_entry() else {
+        let Some((key, val)) = self.iter.entry() else {
             self.state = self.ran_out();
             return false;
         };
@@ -549,15 +553,15 @@ impl EngineIter {
         }
         if entry.seq <= self.seq {
             match entry.value_type {
-                ValueType::TypeDeletion => {
+                ValueType::Deletion => {
                     self.skip.assign(entry.user_key);
                     skipping = true;
                 }
-                ValueType::TypeValue => {
+                ValueType::Value => {
                     let hidden = skipping
                         && self
                             .cmp
-                            .cmp(entry.user_key.as_bytes(), self.skip.as_key().as_bytes())
+                            .compare(entry.user_key.as_bytes(), self.skip.as_key().as_bytes())
                             <= Ordering::Equal;
                     if !hidden {
                         self.state = State::Forward;
@@ -576,7 +580,7 @@ impl EngineIter {
         mut val: Vec<u8>,
         mut value_type: ValueType,
     ) -> bool {
-        let Some((ikey, ival)) = self.iter.current_entry() else {
+        let Some((ikey, ival)) = self.iter.entry() else {
             self.finish_backward(key, val, value_type);
             return false;
         };
@@ -597,17 +601,17 @@ impl EngineIter {
             return false;
         }
         if entry.seq <= self.seq {
-            if value_type != ValueType::TypeDeletion
+            if value_type != ValueType::Deletion
                 && self
                     .cmp
-                    .cmp(entry.user_key.as_bytes(), key.as_key().as_bytes())
+                    .compare(entry.user_key.as_bytes(), key.as_key().as_bytes())
                     == Ordering::Less
             {
                 self.finish_backward(key, val, value_type);
                 return false;
             }
             value_type = entry.value_type;
-            if value_type == ValueType::TypeDeletion {
+            if value_type == ValueType::Deletion {
                 key.clear();
                 val.clear();
             } else {
@@ -625,9 +629,9 @@ impl EngineIter {
     }
 
     fn finish_backward(&mut self, key: UserKeyBuf, val: Vec<u8>, value_type: ValueType) {
-        self.state = if !self.iter.valid() && self.iter.status().is_err() {
+        self.state = if !self.iter.is_valid() && self.iter.failure().is_err() {
             self.ran_out()
-        } else if value_type == ValueType::TypeDeletion {
+        } else if value_type == ValueType::Deletion {
             State::Exhausted
         } else {
             State::Reverse { key, val }

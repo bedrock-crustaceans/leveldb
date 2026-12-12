@@ -1,5 +1,5 @@
 use crate::options::Options;
-use crate::util::cmp::InternalKeyCmp;
+use crate::util::cmp::InternalKeyComparator;
 use crate::util::error::{Error, ErrorKind, Result};
 use crate::util::key_types::InternalKeyBuf;
 use crate::util::types::FileNum;
@@ -83,7 +83,7 @@ impl Builder {
     pub(crate) fn build(
         mut self,
         opt: &Options,
-        cmp: &InternalKeyCmp,
+        cmp: &InternalKeyComparator,
         base: &Version,
     ) -> Result<Version> {
         let mut version = Version::new(opt);
@@ -91,7 +91,7 @@ impl Builder {
             let mut merged = Vec::with_capacity(base.files[level].len() + self.added[level].len());
             merged.extend(base.files[level].iter().cloned());
             merged.append(&mut self.added[level]);
-            merged.sort_by(|a, b| cmp.compare(a.smallest.as_key(), b.smallest.as_key()));
+            merged.sort_by(|a, b| cmp.compare_keys(a.smallest.as_key(), b.smallest.as_key()));
             for file in merged {
                 if !self.deleted[level].contains(&file.num) {
                     push_checked(cmp, &mut version.files[level], level, file)?;
@@ -104,13 +104,13 @@ impl Builder {
 }
 
 fn push_checked(
-    cmp: &InternalKeyCmp,
+    cmp: &InternalKeyComparator,
     files: &mut Vec<FileMetaHandle>,
     level: Level,
     file: FileMetaHandle,
 ) -> Result<()> {
     if cmp
-        .compare(file.smallest.as_key(), file.largest.as_key())
+        .compare_keys(file.smallest.as_key(), file.largest.as_key())
         .is_gt()
     {
         return Err(corrupt("a file has a smallest key above its largest key"));
@@ -118,7 +118,7 @@ fn push_checked(
     if level > Level::ZERO
         && let Some(previous) = files.last()
         && cmp
-            .compare(previous.largest.as_key(), file.smallest.as_key())
+            .compare_keys(previous.largest.as_key(), file.smallest.as_key())
             .is_ge()
     {
         return Err(corrupt(

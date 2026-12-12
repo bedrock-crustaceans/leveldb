@@ -12,24 +12,27 @@ rust-version.workspace = true
 include = ["src/**/*", "Cargo.toml"]
 
 [dependencies]
-leveldb = { path = "../leveldb", version = "0.1.0" }
-arc-swap = "1"
+leveldb.workspace = true
+arc-swap.workspace = true
 boxcar = "0.2"
-crossbeam-channel = "0.5"
+crossbeam-channel.workspace = true
 rustc-hash.workspace = true
 memmap2 = { version = "0.9", optional = true }
 rawzip = { version = "0.5", optional = true }
-flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"], optional = true }
+flate2 = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
+
+[target.'cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))'.dependencies]
+papaya = "0.2"
 
 [features]
 mmap = ["dep:memmap2"]
 zip = ["dep:rawzip", "dep:flate2"]
 
-[lints.clippy]
-pedantic = { level = "warn", priority = -1 }
+[lints]
+workspace = true
 
 [dev-dependencies]
-zip = { version = "9.7", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip.workspace = true

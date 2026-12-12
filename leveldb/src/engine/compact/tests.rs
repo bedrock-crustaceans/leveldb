@@ -308,7 +308,7 @@ fn stream_held_compaction(
                     }
                 }
             }
-            JobStep::ReadAhead(ahead) => {
+            JobStep::Report(JobReport::ReadAhead(ahead)) => {
                 job = Some(running);
                 engine.handle(Time::ZERO, Input::Work(id, JobReport::ReadAhead(ahead)));
                 while let Some(output) = engine.poll() {
@@ -318,7 +318,7 @@ fn stream_held_compaction(
                     }
                 }
             }
-            JobStep::Output(table) => {
+            JobStep::Report(JobReport::Output(table)) => {
                 job = Some(running);
                 engine.handle(Time::ZERO, Input::Work(id, JobReport::Output(table)));
                 streamed.outputs += 1;
@@ -336,11 +336,12 @@ fn stream_held_compaction(
                 }
                 streamed.files_before_done = engine.version_files();
             }
-            JobStep::Done(output) => {
+            JobStep::Report(JobReport::Done(output)) => {
                 engine.handle(Time::ZERO, Input::Work(id, JobReport::Done(output)));
                 driver.run(engine);
                 return streamed;
             }
+            JobStep::Report(JobReport::Wait(_)) => panic!("a step never reports a wait"),
         }
     }
 }

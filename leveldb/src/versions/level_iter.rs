@@ -1,8 +1,8 @@
-use crate::engine::sansio::{BlockStart, Need, Poll, PollIterator, Supplied, mismatch};
+use crate::engine::sansio::{BlockStart, Need, Poll, PollCursor, Supplied, mismatch};
 use crate::table::table_reader::{Table, TableIterator};
-use crate::util::cmp::{Comparator, InternalKeyCmp};
+use crate::util::cmp::{InternalKeyComparator, KeyOrder};
+use crate::util::entry_cursor::EntryCursor;
 use crate::util::error::{Error, ErrorKind, Result};
-use crate::util::iterator::LdbIterator;
 use crate::util::key_types::InternalKey;
 use crate::versions::files::{FileMetaHandle, find_file};
 use crate::versions::level::Level;
@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 /// Returns an iterator over the entries of the ordered list of table `files`.
-pub fn new_level_iter(files: Vec<FileMetaHandle>, ucmp: Comparator) -> LevelIter {
+pub fn new_level_iter(files: Vec<FileMetaHandle>, ucmp: KeyOrder) -> LevelIter {
     LevelIter::with_files(LevelFiles::Owned(files), ucmp)
 }
 
@@ -21,7 +21,7 @@ pub fn new_version_level_iter(
     version: Arc<Version>,
     level: Level,
     range: Range<usize>,
-    ucmp: Comparator,
+    ucmp: KeyOrder,
 ) -> LevelIter {
     LevelIter::with_files(
         LevelFiles::Shared {
@@ -86,7 +86,7 @@ enum How {
 /// tables of a level. Deletion entries are returned like any other.
 pub struct LevelIter {
     files: LevelFiles,
-    cmp: InternalKeyCmp,
+    cmp: InternalKeyComparator,
 
     pos: LevelIterPos,
     verify_checksums: bool,
@@ -99,10 +99,10 @@ enum Toward {
 }
 
 impl LevelIter {
-    fn with_files(files: LevelFiles, ucmp: Comparator) -> LevelIter {
+    fn with_files(files: LevelFiles, ucmp: KeyOrder) -> LevelIter {
         LevelIter {
             files,
-            cmp: InternalKeyCmp(ucmp),
+            cmp: InternalKeyComparator(ucmp),
             pos: LevelIterPos::BeforeFirst,
             verify_checksums: false,
         }
@@ -141,9 +141,9 @@ impl LevelIter {
         toward: Toward,
     ) -> Poll {
         let poll = match how {
-            How::Advance => iter.poll_advance(),
-            How::Seek(key) => iter.poll_seek(key),
-            How::Last => iter.poll_seek_to_last(),
+            How::Advance => iter.poll_step_forward(),
+            How::Seek(key) => iter.poll_seek_ge(key),
+            How::Last => iter.poll_seek_last(),
         };
         self.after_iter(ix, iter, toward, poll)
     }
@@ -181,11 +181,11 @@ impl LevelIter {
     }
 
     fn settle(&mut self, ix: usize, iter: Box<TableIterator>, toward: Toward) -> Poll {
-        if iter.valid() {
+        if iter.is_valid() {
             self.pos = LevelIterPos::At(ix, iter);
             return Ok(());
         }
-        if let Err(e) = iter.status() {
+        if let Err(e) = iter.failure() {
             self.pos = LevelIterPos::Failed(e);
             return Ok(());
         }
@@ -201,13 +201,40 @@ impl LevelIter {
     }
 }
 
-impl PollIterator for LevelIter {
-    fn poll_advance(&mut self) -> Poll {
+impl EntryCursor for LevelIter {
+    fn is_valid(&self) -> bool {
+        matches!(self.pos, LevelIterPos::At(..))
+    }
+
+    fn entry(&self) -> Option<(&[u8], &[u8])> {
+        match &self.pos {
+            LevelIterPos::At(_, iter) => iter.entry(),
+            _ => None,
+        }
+    }
+
+    fn rewind(&mut self) {
+        if !self.failed() {
+            self.pos = LevelIterPos::BeforeFirst;
+        }
+    }
+
+    fn failure(&self) -> Result<()> {
+        match &self.pos {
+            LevelIterPos::Failed(e) => Err(e.clone()),
+            LevelIterPos::At(_, iter) => iter.failure(),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl PollCursor for LevelIter {
+    fn poll_step_forward(&mut self) -> Poll {
         match std::mem::replace(&mut self.pos, LevelIterPos::Exhausted) {
             LevelIterPos::BeforeFirst if self.files.as_slice().is_empty() => Ok(()),
             LevelIterPos::BeforeFirst => self.poll_to(0, How::Advance, Toward::Next),
             LevelIterPos::At(ix, mut iter) => {
-                let poll = iter.poll_advance();
+                let poll = iter.poll_step_forward();
                 self.after_iter(ix, iter, Toward::Next, poll)
             }
             pos => {
@@ -220,7 +247,7 @@ impl PollIterator for LevelIter {
         }
     }
 
-    fn poll_seek(&mut self, key: &[u8]) -> Poll {
+    fn poll_seek_ge(&mut self, key: &[u8]) -> Poll {
         if self.failed() {
             return Ok(());
         }
@@ -236,10 +263,10 @@ impl PollIterator for LevelIter {
         }
     }
 
-    fn poll_prev(&mut self) -> Poll {
+    fn poll_step_back(&mut self) -> Poll {
         match std::mem::replace(&mut self.pos, LevelIterPos::Exhausted) {
             LevelIterPos::At(ix, mut iter) => {
-                let poll = iter.poll_prev();
+                let poll = iter.poll_step_back();
                 self.after_iter(ix, iter, Toward::Prev, poll)
             }
             pos => {
@@ -252,7 +279,7 @@ impl PollIterator for LevelIter {
         }
     }
 
-    fn poll_seek_to_last(&mut self) -> Poll {
+    fn poll_seek_last(&mut self) -> Poll {
         if self.failed() {
             return Ok(());
         }
@@ -306,31 +333,10 @@ impl PollIterator for LevelIter {
         }
     }
 
-    fn entry(&self) -> Option<(&[u8], &[u8])> {
-        match &self.pos {
-            LevelIterPos::At(_, iter) => iter.current_entry(),
-            _ => None,
-        }
-    }
     fn block_start(&self) -> Option<BlockStart> {
         match &self.pos {
             LevelIterPos::At(_, iter) => iter.block_start(),
             _ => None,
-        }
-    }
-    fn rewind(&mut self) {
-        if !self.failed() {
-            self.pos = LevelIterPos::BeforeFirst;
-        }
-    }
-    fn is_valid(&self) -> bool {
-        matches!(self.pos, LevelIterPos::At(..))
-    }
-    fn failure(&self) -> Result<()> {
-        match &self.pos {
-            LevelIterPos::Failed(e) => Err(e.clone()),
-            LevelIterPos::At(_, iter) => iter.status(),
-            _ => Ok(()),
         }
     }
 }

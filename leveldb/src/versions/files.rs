@@ -1,4 +1,4 @@
-use crate::util::cmp::InternalKeyCmp;
+use crate::util::cmp::InternalKeyComparator;
 use crate::util::key_types::{InternalKey, InternalKeyBuf, LookupKey, UserKey};
 use crate::util::types::{FileNum, SequenceNumber};
 
@@ -51,16 +51,16 @@ impl FileMetaData {
     }
 
     /// Whether `key` lies between the file's smallest and largest user keys.
-    pub fn spans_user_key(&self, cmp: &InternalKeyCmp, key: UserKey<'_>) -> bool {
+    pub fn spans_user_key(&self, cmp: &InternalKeyComparator, key: UserKey<'_>) -> bool {
         !self.is_below(cmp, key) && !self.is_above(cmp, key)
     }
 
-    fn is_below(&self, cmp: &InternalKeyCmp, key: UserKey<'_>) -> bool {
-        cmp.user_compare(self.largest_user(), key) == Ordering::Less
+    fn is_below(&self, cmp: &InternalKeyComparator, key: UserKey<'_>) -> bool {
+        cmp.compare_user_keys(self.largest_user(), key) == Ordering::Less
     }
 
-    fn is_above(&self, cmp: &InternalKeyCmp, key: UserKey<'_>) -> bool {
-        cmp.user_compare(self.smallest_user(), key) == Ordering::Greater
+    fn is_above(&self, cmp: &InternalKeyComparator, key: UserKey<'_>) -> bool {
+        cmp.compare_user_keys(self.smallest_user(), key) == Ordering::Greater
     }
 }
 
@@ -91,7 +91,7 @@ pub fn total_size(files: &[FileMetaHandle]) -> usize {
 
 /// The smallest and largest internal keys over `files`, or `None` if there are none.
 pub fn key_span<'a>(
-    cmp: &InternalKeyCmp,
+    cmp: &InternalKeyComparator,
     files: impl IntoIterator<Item = &'a FileMetaHandle>,
 ) -> Option<(InternalKey<'a>, InternalKey<'a>)> {
     let mut files = files.into_iter();
@@ -100,12 +100,12 @@ pub fn key_span<'a>(
     Some(files.fold(init, |(low, high), f| {
         let (small, large) = (f.smallest.as_key(), f.largest.as_key());
         (
-            if cmp.compare(small, low).is_lt() {
+            if cmp.compare_keys(small, low).is_lt() {
                 small
             } else {
                 low
             },
-            if cmp.compare(large, high).is_gt() {
+            if cmp.compare_keys(large, high).is_gt() {
                 large
             } else {
                 high
@@ -117,11 +117,11 @@ pub fn key_span<'a>(
 /// The index of the first file in `files` whose largest key is not below `key`, or `None` if
 /// every file ends before it. `files` must be ordered and must not overlap.
 pub fn find_file(
-    cmp: &InternalKeyCmp,
+    cmp: &InternalKeyComparator,
     files: &[FileMetaHandle],
     key: InternalKey<'_>,
 ) -> Option<usize> {
-    let ix = files.partition_point(|f| cmp.compare(f.largest.as_key(), key).is_lt());
+    let ix = files.partition_point(|f| cmp.compare_keys(f.largest.as_key(), key).is_lt());
     (ix < files.len()).then_some(ix)
 }
 
@@ -138,18 +138,18 @@ impl<'a> UserRange<'a> {
     }
 
     /// Whether the user keys of `file` and this range have nothing in common.
-    pub fn excludes(&self, cmp: &InternalKeyCmp, file: &FileMetaData) -> bool {
+    pub fn excludes(&self, cmp: &InternalKeyComparator, file: &FileMetaData) -> bool {
         self.low.is_some_and(|low| file.is_below(cmp, low))
             || self.high.is_some_and(|high| file.is_above(cmp, high))
     }
 
     /// Whether any of `files`, which may overlap one another, intersects the range.
-    pub fn touches_any(&self, cmp: &InternalKeyCmp, files: &[FileMetaHandle]) -> bool {
+    pub fn touches_any(&self, cmp: &InternalKeyComparator, files: &[FileMetaHandle]) -> bool {
         files.iter().any(|f| !self.excludes(cmp, f))
     }
 
     /// Whether any of `files`, which are ordered and disjoint, intersects the range.
-    pub fn touches_sorted(&self, cmp: &InternalKeyCmp, files: &[FileMetaHandle]) -> bool {
+    pub fn touches_sorted(&self, cmp: &InternalKeyComparator, files: &[FileMetaHandle]) -> bool {
         let candidate = match self.low {
             Some(low) => {
                 let probe = LookupKey::new(low, SequenceNumber::MAX);
@@ -163,7 +163,7 @@ impl<'a> UserRange<'a> {
     /// The files of an ordered, disjoint run that intersect the range, as a slice of `files`.
     pub fn slice_sorted<'f>(
         &self,
-        cmp: &InternalKeyCmp,
+        cmp: &InternalKeyComparator,
         files: &'f [FileMetaHandle],
     ) -> &'f [FileMetaHandle] {
         let start = match self.low {

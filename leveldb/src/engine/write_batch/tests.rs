@@ -49,8 +49,8 @@ fn render(batch: &WriteBatch) -> String {
         } = InternalKey::from_bytes(internal).parse().unwrap();
         let name = String::from_utf8_lossy(user_key.as_bytes());
         parts.push(match value_type {
-            ValueType::TypeValue => format!("put:{name}={}#{seq}", String::from_utf8_lossy(value)),
-            ValueType::TypeDeletion => format!("del:{name}#{seq}"),
+            ValueType::Value => format!("put:{name}={}#{seq}", String::from_utf8_lossy(value)),
+            ValueType::Deletion => format!("del:{name}#{seq}"),
         });
     }
 
@@ -171,7 +171,7 @@ fn declared_count_larger_than_contents_is_corruption() {
 #[test]
 fn oversized_length_prefix_is_corruption_not_panic() {
     let mut raw = WriteBatch::new().encode(seq(1));
-    raw.push(ValueType::TypeValue as u8);
+    raw.push(ValueType::Value as u8);
     raw.write_varint(usize::MAX).unwrap();
     raw.extend_from_slice(b"y");
     let tampered = reload(&raw, Some(1));

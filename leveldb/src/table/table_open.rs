@@ -9,10 +9,10 @@ use crate::table::format::{FULL_FOOTER_LENGTH, Footer};
 use crate::table::table_block::{
     ReadRequest, decode_block_contents, decode_table_block, plan_block_read,
 };
-use crate::util::cmp::Comparator;
+use crate::util::cmp::KeyOrder;
 use crate::util::compressor::Scratch;
+use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::{Error, ErrorKind, Result, err};
-use crate::util::iterator::LdbIterator;
 use bytes::Bytes;
 use std::sync::Arc;
 
@@ -176,7 +176,7 @@ impl TableOpen {
         };
         let decoded = data.and_then(|data| {
             decode_table_block(
-                Comparator::Bytewise,
+                KeyOrder::Bytewise,
                 &self.opt.compressor_list,
                 self.opt.verify_checksums,
                 self.request,
@@ -197,13 +197,10 @@ impl TableOpen {
         let filter_name = format!("filter.{}", policy.name()).into_bytes();
 
         let mut meta_iter = meta_block.iter();
-        meta_iter.seek(&filter_name);
+        meta_iter.seek_ge(&filter_name);
 
-        let Some((_, val)) = meta_iter
-            .current_entry()
-            .filter(|(key, _)| *key == filter_name)
-        else {
-            return Ok(match meta_iter.status() {
+        let Some((_, val)) = meta_iter.entry().filter(|(key, _)| *key == filter_name) else {
+            return Ok(match meta_iter.failure() {
                 Ok(()) => Self::done(footer, index, None),
                 Err(e) => Self::without_filter(footer, index, &e.annotate("metaindex block")),
             });

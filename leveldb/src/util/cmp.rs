@@ -6,25 +6,26 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 /// A shared, thread-safe comparator.
-pub type SharedCmp = Arc<dyn Cmp>;
+pub type SharedComparator = Arc<dyn Comparator>;
 
-/// A key ordering. Implementations can wrap an inner comparator.
-pub trait Cmp: Send + Sync {
+/// A total order over keys. Implementations can wrap an inner comparator.
+pub trait Comparator: Send + Sync {
     /// Compares two byte strings.
-    fn cmp(&self, a: &[u8], b: &[u8]) -> Ordering;
+    fn compare(&self, a: &[u8], b: &[u8]) -> Ordering;
 
     /// Returns a short byte string that compares greater than `from` and less than `to`.
-    fn find_shortest_sep(&self, from: &[u8], to: &[u8]) -> Vec<u8>;
+    fn separator(&self, from: &[u8], to: &[u8]) -> Vec<u8>;
     /// Returns a short byte string that compares greater than `key`.
-    fn find_short_succ(&self, key: &[u8]) -> Vec<u8>;
+    fn successor(&self, key: &[u8]) -> Vec<u8>;
 
-    /// A unique identifier for the comparator. A wrapper may return its inner comparator's id.
-    fn id(&self) -> &'static str;
+    /// The comparator's name, recorded in the MANIFEST and checked when a database is reopened.
+    /// A wrapper may return its inner comparator's name.
+    fn name(&self) -> &'static str;
 
     /// The bound that every key starting with `prefix` is below, if the order keeps those keys
     /// together right after `prefix`. `None`, the default, means it does not, and an iterator
     /// over a prefix fails with `InvalidArgument`.
-    fn prefix_upper(&self, prefix: &[u8]) -> Option<Bound<Vec<u8>>> {
+    fn prefix_bound(&self, prefix: &[u8]) -> Option<Bound<Vec<u8>>> {
         let _ = prefix;
         None
     }
@@ -32,19 +33,19 @@ pub trait Cmp: Send + Sync {
 
 /// The default bytewise comparator.
 #[derive(Clone, Debug)]
-pub struct DefaultCmp;
+pub struct BytewiseComparator;
 
-impl Cmp for DefaultCmp {
+impl Comparator for BytewiseComparator {
     #[inline]
-    fn cmp(&self, a: &[u8], b: &[u8]) -> Ordering {
+    fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
         a.cmp(b)
     }
 
-    fn id(&self) -> &'static str {
+    fn name(&self) -> &'static str {
         "leveldb.BytewiseComparator"
     }
 
-    fn prefix_upper(&self, prefix: &[u8]) -> Option<Bound<Vec<u8>>> {
+    fn prefix_bound(&self, prefix: &[u8]) -> Option<Bound<Vec<u8>>> {
         Some(match prefix.iter().rposition(|&b| b != 0xff) {
             Some(i) => Bound::Excluded(increment_last(prefix, i.saturating_add(1))),
             None => Bound::Unbounded,
@@ -52,7 +53,7 @@ impl Cmp for DefaultCmp {
     }
 
     #[inline]
-    fn find_shortest_sep(&self, from: &[u8], to: &[u8]) -> Vec<u8> {
+    fn separator(&self, from: &[u8], to: &[u8]) -> Vec<u8> {
         let common = from.iter().zip(to).take_while(|(x, y)| x == y).count();
         if let (Some(&f), Some(&t)) = (from.get(common), to.get(common))
             && f < 0xff
@@ -64,7 +65,7 @@ impl Cmp for DefaultCmp {
     }
 
     #[inline]
-    fn find_short_succ(&self, key: &[u8]) -> Vec<u8> {
+    fn successor(&self, key: &[u8]) -> Vec<u8> {
         match key.iter().position(|&b| b != 0xff) {
             Some(i) => increment_last(key, i.saturating_add(1)),
             None => key.to_vec(),
@@ -80,121 +81,121 @@ fn increment_last(key: &[u8], len: usize) -> Vec<u8> {
     out
 }
 
-static INTERNAL_BYTEWISE: InternalKeyCmp = InternalKeyCmp(Comparator::Bytewise);
+static INTERNAL_BYTEWISE: InternalKeyComparator = InternalKeyComparator(KeyOrder::Bytewise);
 
 #[derive(Clone)]
-pub(crate) enum Comparator {
+pub(crate) enum KeyOrder {
     Bytewise,
-    Custom(SharedCmp),
+    Custom(SharedComparator),
     InternalBytewise,
-    Internal(Arc<InternalKeyCmp>),
+    Internal(Arc<InternalKeyComparator>),
 }
 
-impl Comparator {
-    pub(crate) fn new<C: Cmp + 'static>(cmp: C) -> Comparator {
-        if TypeId::of::<C>() == TypeId::of::<DefaultCmp>() {
-            Comparator::Bytewise
+impl KeyOrder {
+    pub(crate) fn new<C: Comparator + 'static>(cmp: C) -> KeyOrder {
+        if TypeId::of::<C>() == TypeId::of::<BytewiseComparator>() {
+            KeyOrder::Bytewise
         } else {
-            Comparator::Custom(Arc::new(cmp))
+            KeyOrder::Custom(Arc::new(cmp))
         }
     }
 
-    pub(crate) fn internal(user: Comparator) -> Comparator {
+    pub(crate) fn internal(user: KeyOrder) -> KeyOrder {
         match user {
-            Comparator::Bytewise => Comparator::InternalBytewise,
-            user => Comparator::Internal(Arc::new(InternalKeyCmp(user))),
+            KeyOrder::Bytewise => KeyOrder::InternalBytewise,
+            user => KeyOrder::Internal(Arc::new(InternalKeyComparator(user))),
         }
     }
 
-    fn as_dyn(&self) -> &dyn Cmp {
+    fn as_dyn(&self) -> &dyn Comparator {
         match self {
-            Comparator::Bytewise => &DefaultCmp,
-            Comparator::Custom(cmp) => cmp.as_ref(),
-            Comparator::InternalBytewise => &INTERNAL_BYTEWISE,
-            Comparator::Internal(cmp) => cmp.as_ref(),
+            KeyOrder::Bytewise => &BytewiseComparator,
+            KeyOrder::Custom(cmp) => cmp.as_ref(),
+            KeyOrder::InternalBytewise => &INTERNAL_BYTEWISE,
+            KeyOrder::Internal(cmp) => cmp.as_ref(),
         }
     }
 
     #[inline]
-    pub(crate) fn cmp(&self, a: &[u8], b: &[u8]) -> Ordering {
+    pub(crate) fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
         match self {
-            Comparator::Bytewise => a.cmp(b),
-            Comparator::Custom(cmp) => cmp.cmp(a, b),
-            Comparator::InternalBytewise => INTERNAL_BYTEWISE.cmp(a, b),
-            Comparator::Internal(cmp) => cmp.cmp(a, b),
+            KeyOrder::Bytewise => a.cmp(b),
+            KeyOrder::Custom(cmp) => cmp.compare(a, b),
+            KeyOrder::InternalBytewise => INTERNAL_BYTEWISE.compare(a, b),
+            KeyOrder::Internal(cmp) => cmp.compare(a, b),
         }
     }
 
-    pub(crate) fn find_shortest_sep(&self, from: &[u8], to: &[u8]) -> Vec<u8> {
-        self.as_dyn().find_shortest_sep(from, to)
+    pub(crate) fn separator(&self, from: &[u8], to: &[u8]) -> Vec<u8> {
+        self.as_dyn().separator(from, to)
     }
 
-    pub(crate) fn find_short_succ(&self, key: &[u8]) -> Vec<u8> {
-        self.as_dyn().find_short_succ(key)
+    pub(crate) fn successor(&self, key: &[u8]) -> Vec<u8> {
+        self.as_dyn().successor(key)
     }
 
-    pub(crate) fn id(&self) -> &'static str {
-        self.as_dyn().id()
+    pub(crate) fn name(&self) -> &'static str {
+        self.as_dyn().name()
     }
 
-    pub(crate) fn prefix_upper(&self, prefix: &[u8]) -> Option<Bound<Vec<u8>>> {
-        self.as_dyn().prefix_upper(prefix)
+    pub(crate) fn prefix_bound(&self, prefix: &[u8]) -> Option<Bound<Vec<u8>>> {
+        self.as_dyn().prefix_bound(prefix)
     }
 }
 
-impl Cmp for Comparator {
+impl Comparator for KeyOrder {
     #[inline]
-    fn cmp(&self, a: &[u8], b: &[u8]) -> Ordering {
-        Comparator::cmp(self, a, b)
+    fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
+        KeyOrder::compare(self, a, b)
     }
 
-    fn find_shortest_sep(&self, from: &[u8], to: &[u8]) -> Vec<u8> {
-        Comparator::find_shortest_sep(self, from, to)
+    fn separator(&self, from: &[u8], to: &[u8]) -> Vec<u8> {
+        KeyOrder::separator(self, from, to)
     }
 
-    fn find_short_succ(&self, key: &[u8]) -> Vec<u8> {
-        Comparator::find_short_succ(self, key)
+    fn successor(&self, key: &[u8]) -> Vec<u8> {
+        KeyOrder::successor(self, key)
     }
 
-    fn id(&self) -> &'static str {
-        Comparator::id(self)
+    fn name(&self) -> &'static str {
+        KeyOrder::name(self)
     }
 
-    fn prefix_upper(&self, prefix: &[u8]) -> Option<Bound<Vec<u8>>> {
-        Comparator::prefix_upper(self, prefix)
+    fn prefix_bound(&self, prefix: &[u8]) -> Option<Bound<Vec<u8>>> {
+        KeyOrder::prefix_bound(self, prefix)
     }
 }
 
 /// Orders internal keys by user key using the wrapped comparator, then by descending sequence
 /// number.
 #[derive(Clone)]
-pub struct InternalKeyCmp(pub(crate) Comparator);
+pub struct InternalKeyComparator(pub(crate) KeyOrder);
 
-impl Cmp for InternalKeyCmp {
+impl Comparator for InternalKeyComparator {
     #[inline]
-    fn cmp(&self, a: &[u8], b: &[u8]) -> Ordering {
-        self.compare(InternalKey::from_bytes(a), InternalKey::from_bytes(b))
+    fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
+        self.compare_keys(InternalKey::from_bytes(a), InternalKey::from_bytes(b))
     }
 
-    fn id(&self) -> &'static str {
+    fn name(&self) -> &'static str {
         "leveldb.InternalKeyComparator"
     }
 
-    fn find_shortest_sep(&self, a: &[u8], b: &[u8]) -> Vec<u8> {
+    fn separator(&self, a: &[u8], b: &[u8]) -> Vec<u8> {
         let from = InternalKey::from_bytes(a).user_key().as_bytes();
         let to = InternalKey::from_bytes(b).user_key().as_bytes();
-        let sep = self.0.find_shortest_sep(from, to);
-        if sep.len() < from.len() && self.0.cmp(from, &sep) == Ordering::Less {
+        let sep = self.0.separator(from, to);
+        if sep.len() < from.len() && self.0.compare(from, &sep) == Ordering::Less {
             with_max_tag(sep)
         } else {
             a.to_vec()
         }
     }
 
-    fn find_short_succ(&self, a: &[u8]) -> Vec<u8> {
+    fn successor(&self, a: &[u8]) -> Vec<u8> {
         let user = InternalKey::from_bytes(a).user_key().as_bytes();
-        let succ = self.0.find_short_succ(user);
-        if succ.len() < user.len() && self.0.cmp(user, &succ) == Ordering::Less {
+        let succ = self.0.successor(user);
+        if succ.len() < user.len() && self.0.compare(user, &succ) == Ordering::Less {
             with_max_tag(succ)
         } else {
             a.to_vec()
@@ -202,16 +203,16 @@ impl Cmp for InternalKeyCmp {
     }
 }
 
-impl InternalKeyCmp {
+impl InternalKeyComparator {
     /// Compares two internal keys.
     #[inline]
-    pub fn compare(&self, a: InternalKey<'_>, b: InternalKey<'_>) -> Ordering {
-        key_types::cmp_internal_key(&self.0, a, b)
+    pub fn compare_keys(&self, a: InternalKey<'_>, b: InternalKey<'_>) -> Ordering {
+        key_types::compare_internal_keys(&self.0, a, b)
     }
 
     /// Compares two user keys with the wrapped user comparator.
-    pub fn user_compare(&self, a: UserKey<'_>, b: UserKey<'_>) -> Ordering {
-        self.0.cmp(a.as_bytes(), b.as_bytes())
+    pub fn compare_user_keys(&self, a: UserKey<'_>, b: UserKey<'_>) -> Ordering {
+        self.0.compare(a.as_bytes(), b.as_bytes())
     }
 }
 

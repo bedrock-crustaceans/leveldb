@@ -1,6 +1,6 @@
 use crate::files::Files;
 use leveldb::engine::{IoClass, IoId, IoRequest, IoResult};
-use leveldb_files::{Gained, Handles, Prepared};
+use leveldb_files::{Dispatched, Gained, Handles};
 
 use crate::waker::SharedWaker;
 use crossbeam_channel::{Receiver, Select, Sender, bounded, unbounded};
@@ -115,9 +115,10 @@ impl<F: Files> Executor<F> {
 
 impl<F: Files> Execute for Executor<F> {
     fn submit(&mut self, id: IoId, request: IoRequest, class: IoClass, lend: bool) {
-        match self.handles.prepare(request) {
-            Prepared::Answered(result) => self.ready.push_back((id, result)),
-            Prepared::Run(work) if lend && class == IoClass::Pooled => {
+        let inline = !(lend && class == IoClass::Pooled);
+        match self.handles.dispatch(&*self.files, request, inline) {
+            Dispatched::Done(result) => self.ready.push_back((id, result)),
+            Dispatched::Deferred(work) => {
                 let files = self.files.clone();
                 let sink = self.sink.clone();
                 let waker = self.waker.clone();
@@ -130,11 +131,6 @@ impl<F: Files> Execute for Executor<F> {
                 let _ = put.send(task);
                 self.slots.insert(id, slot);
                 self.lendable.push_back(id);
-            }
-            Prepared::Run(work) => {
-                let (result, gained) = work.run_caught(&*self.files);
-                self.handles.absorb(gained);
-                self.ready.push_back((id, result));
             }
         }
     }

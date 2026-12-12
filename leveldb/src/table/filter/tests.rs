@@ -12,7 +12,7 @@ const SAMPLE_KEYS: [&[u8]; 5] = [
 
 fn bloom_filter(bits_per_key: u32, keys: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
-    BloomPolicy::new(bits_per_key).create_filter(keys, &mut out);
+    BloomPolicy::new(bits_per_key).build_filter(keys, &mut out);
     out
 }
 
@@ -28,7 +28,7 @@ fn false_positives(policy: &BloomPolicy, filter: &[u8]) -> f64 {
     let probes = 10_000u32;
     let hits = (0..probes)
         .map(|i| (i + 1_000_000_000).to_le_bytes())
-        .filter(|probe| policy.key_may_match(probe, filter))
+        .filter(|probe| policy.may_contain(probe, filter))
         .count();
     f64::from(u32::try_from(hits).unwrap()) / f64::from(probes)
 }
@@ -38,9 +38,9 @@ fn internal_policy_tolerates_keys_shorter_than_a_trailer() {
     let policy = InternalFilterPolicy::new(Arc::new(BloomPolicy::new(12)));
     let full = [b"owner".as_slice(), &[0; 8]].concat();
     let mut filter = Vec::new();
-    policy.create_filter(&[b"ab", b"", &full], &mut filter);
+    policy.build_filter(&[b"ab", b"", &full], &mut filter);
     for key in [full.as_slice(), b"ab"] {
-        assert!(policy.key_may_match(key, &filter));
+        assert!(policy.may_contain(key, &filter));
     }
 }
 
@@ -56,10 +56,10 @@ fn internal_policy_filter_equals_user_key_filter() {
         .map(|l| l.internal_key().as_bytes())
         .collect();
     let mut wrapped = Vec::new();
-    internal.create_filter(&encoded, &mut wrapped);
+    internal.build_filter(&encoded, &mut wrapped);
     assert_eq!(wrapped, bloom_filter(12, &SAMPLE_KEYS));
     for lookup in &lookups {
-        assert!(internal.key_may_match(lookup.internal_key().as_bytes(), &wrapped));
+        assert!(internal.may_contain(lookup.internal_key().as_bytes(), &wrapped));
     }
 }
 
@@ -69,14 +69,14 @@ fn bloom_golden_bytes_and_membership() {
     assert_eq!(filter, vec![202, 16, 147, 189, 93, 221, 157, 248, 8]);
     let policy = BloomPolicy::new(12);
     for key in SAMPLE_KEYS {
-        assert!(policy.key_may_match(key, &filter));
+        assert!(policy.may_contain(key, &filter));
     }
 }
 
 #[test]
 fn bloom_create_filter_appends_to_destination() {
     let mut dst = b"header".to_vec();
-    BloomPolicy::new(12).create_filter(&SAMPLE_KEYS, &mut dst);
+    BloomPolicy::new(12).build_filter(&SAMPLE_KEYS, &mut dst);
     assert_eq!(&dst[..6], b"header");
     assert_eq!(&dst[6..], bloom_filter(12, &SAMPLE_KEYS).as_slice());
 }
@@ -86,14 +86,14 @@ fn bloom_empty_and_tiny_filters() {
     let policy = BloomPolicy::new(10);
     let empty = bloom_filter(10, &[]);
     for probe in [b"left".as_slice(), b"right", b""] {
-        assert!(!policy.key_may_match(probe, &empty));
+        assert!(!policy.may_contain(probe, &empty));
     }
 
     let tiny = bloom_filter(10, &[b"north", b"south"]);
-    assert!(policy.key_may_match(b"north", &tiny));
-    assert!(policy.key_may_match(b"south", &tiny));
+    assert!(policy.may_contain(b"north", &tiny));
+    assert!(policy.may_contain(b"south", &tiny));
     for absent in [b"east".as_slice(), b"west", b"n"] {
-        assert!(!policy.key_may_match(absent, &tiny));
+        assert!(!policy.may_contain(absent, &tiny));
     }
 }
 
@@ -119,10 +119,7 @@ fn bloom_quality_across_key_counts() {
             "filter too large for {count} keys"
         );
         for (i, key) in owned.iter().enumerate() {
-            assert!(
-                policy.key_may_match(key, &filter),
-                "count={count} index={i}"
-            );
+            assert!(policy.may_contain(key, &filter), "count={count} index={i}");
         }
         let rate = false_positives(&policy, &filter);
         assert!(rate <= 0.02, "count={count} rate={rate}");

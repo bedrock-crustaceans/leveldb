@@ -46,10 +46,7 @@ fn record(parts: &[&[u8]]) -> Vec<u8> {
 }
 
 fn valid_key_bytes() -> Vec<u8> {
-    ikey(b"k", 1, ValueType::TypeValue)
-        .as_key()
-        .as_bytes()
-        .to_vec()
+    ikey(b"k", 1, ValueType::Value).as_key().as_bytes().to_vec()
 }
 
 fn assert_same(left: &VersionEdit, right: &VersionEdit) {
@@ -143,7 +140,7 @@ fn counters_round_trip() {
 fn compaction_pointers_keep_their_order() {
     let mut edit = VersionEdit::new();
     for (level, name) in [(5, "p"), (0, "q"), (5, "r")] {
-        let key = ikey(name.as_bytes(), level as u64 + 10, ValueType::TypeValue);
+        let key = ikey(name.as_bytes(), level as u64 + 10, ValueType::Value);
         edit.set_compact_pointer(Level::of(level), key.as_key());
     }
     let decoded = round_trip(&edit);
@@ -157,7 +154,7 @@ fn compaction_pointers_keep_their_order() {
         decoded.compaction_ptrs[1],
         CompactionPointer {
             level: Level::of(0),
-            key: ikey(b"q", 10, ValueType::TypeValue),
+            key: ikey(b"q", 10, ValueType::Value),
         }
     );
 }
@@ -203,14 +200,14 @@ fn values_beyond_two_to_the_fifty_survive() {
         NewFile {
             num: FileNum::of(HUGE + 5),
             size: usize::try_from(HUGE + 6).unwrap(),
-            smallest: ikey(b"lo", HUGE + 7, ValueType::TypeValue),
-            largest: ikey(b"hi", HUGE + 8, ValueType::TypeDeletion),
+            smallest: ikey(b"lo", HUGE + 7, ValueType::Value),
+            largest: ikey(b"hi", HUGE + 8, ValueType::Deletion),
         },
     );
     edit.delete_file(Level::of(5), FileNum::of(HUGE + 9));
     edit.set_compact_pointer(
         Level::of(4),
-        ikey(b"cp", HUGE + 10, ValueType::TypeValue).as_key(),
+        ikey(b"cp", HUGE + 10, ValueType::Value).as_key(),
     );
     let decoded = round_trip(&edit);
     assert_eq!(decoded.last_seq, Some(SequenceNumber::of(HUGE + 4)));
@@ -232,7 +229,7 @@ fn growing_edit_round_trips_at_every_step() {
     round_trip(&edit);
     edit.add_file(Level::of(1), manifest_file(6, b"x", b"y"));
     round_trip(&edit);
-    edit.set_compact_pointer(Level::of(1), ikey(b"z", 7, ValueType::TypeValue).as_key());
+    edit.set_compact_pointer(Level::of(1), ikey(b"z", 7, ValueType::Value).as_key());
     round_trip(&edit);
 }
 
@@ -244,7 +241,7 @@ fn golden_bytes_for_a_full_edit() {
     edit.set_prev_log_num(None);
     edit.set_next_file(FileNum::of(1000));
     edit.set_last_seq(SequenceNumber::of(1 << 21));
-    edit.set_compact_pointer(Level::of(1), ikey(b"pk", 3, ValueType::TypeValue).as_key());
+    edit.set_compact_pointer(Level::of(1), ikey(b"pk", 3, ValueType::Value).as_key());
     edit.delete_file(Level::of(1), FileNum::of(8));
     edit.delete_file(Level::ZERO, FileNum::of(90));
     edit.delete_file(Level::ZERO, FileNum::of(9));
@@ -254,8 +251,8 @@ fn golden_bytes_for_a_full_edit() {
         NewFile {
             num: FileNum::of(128),
             size: 5,
-            smallest: ikey(b"e", 4, ValueType::TypeDeletion),
-            largest: ikey(b"f", 2, ValueType::TypeValue),
+            smallest: ikey(b"e", 4, ValueType::Deletion),
+            largest: ikey(b"f", 2, ValueType::Value),
         },
     );
 

@@ -500,7 +500,9 @@ fn test_a_failed_table_read_fails_the_get_and_a_later_get_succeeds() {
 
 fn snappy(limit: usize) -> Options {
     let mut opt = small_buffer();
-    opt.compressor = Some(crate::util::compressor::SnappyCompressor::ID);
+    opt.write_compressor = Some(std::sync::Arc::new(
+        crate::util::compressor::SnappyCompressor,
+    ));
     opt.inline_decode_limit = limit;
     opt
 }

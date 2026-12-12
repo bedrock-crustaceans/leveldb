@@ -10,9 +10,9 @@ use crate::log::{LogDecoder, LogWriter, Next};
 use crate::options::Options;
 use crate::table::table_builder::TableBuilder;
 use crate::table::table_reader::{Table, TableIterator};
-use crate::util::cmp::Comparator;
+use crate::util::cmp::KeyOrder;
+use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::{Error, ErrorKind, Result, err};
-use crate::util::iterator::LdbIterator;
 use crate::util::key_types::{InternalKey, InternalKeyBuf};
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::builder::FIRST_MANIFEST;
@@ -423,10 +423,10 @@ impl ScanJob {
 
     fn step(&mut self) -> bool {
         for _ in 0..STEP_ENTRIES {
-            if !self.iter.advance() {
+            if !self.iter.step_forward() {
                 return true;
             }
-            let Some((key, _)) = self.iter.current() else {
+            let Some((key, _)) = self.iter.entry_to_vecs() else {
                 continue;
             };
             let key = InternalKeyBuf::from_vec(key);
@@ -451,7 +451,7 @@ impl ScanJob {
         let (Some(smallest), Some(largest)) = (self.smallest, self.largest) else {
             return Err(self
                 .iter
-                .status()
+                .failure()
                 .err()
                 .unwrap_or_else(|| Error::new(ErrorKind::Corruption, "table is empty")));
         };
@@ -464,7 +464,7 @@ impl ScanJob {
             },
             max_sequence: self.max_sequence,
         };
-        if let Err(e) = self.iter.status() {
+        if let Err(e) = self.iter.failure() {
             tracing::warn!(
                 "Table #{}: {} entries readable, rebuilding: {}",
                 self.number,
@@ -482,7 +482,7 @@ struct RebuildJob {
     copy: FileNum,
     builder: Option<TableBuilder<ChunkSink>>,
     iter: TableIterator,
-    cmp: Comparator,
+    cmp: KeyOrder,
     smallest: Option<InternalKeyBuf>,
     largest: Option<InternalKeyBuf>,
     max_sequence: SequenceNumber,
@@ -502,7 +502,7 @@ fn unusable(e: &Error) -> Error {
 impl RebuildJob {
     fn step(&mut self) -> Option<Result<Rebuilt>> {
         for _ in 0..STEP_ENTRIES {
-            let Some((k, v)) = self.iter.next() else {
+            let Some((k, v)) = self.iter.next_entry() else {
                 return Some(self.finish().map_err(|e| unusable(&e)));
             };
             if let Err(e) = self.add(&k, &v) {
@@ -525,7 +525,7 @@ impl RebuildJob {
             }
         };
         if let Some(last) = &self.largest
-            && self.cmp.cmp(last.as_key().as_bytes(), k) != Ordering::Less
+            && self.cmp.compare(last.as_key().as_bytes(), k) != Ordering::Less
         {
             tracing::warn!("Table #{}: skipping an out-of-order key", self.number);
             return Ok(());
@@ -951,7 +951,7 @@ impl Repair {
                         ChunkSink::new(IO_CHUNK),
                     )),
                     iter: table.salvage_iter(),
-                    cmp: Comparator::internal(self.opt.cmp.clone()),
+                    cmp: KeyOrder::internal(self.opt.cmp.clone()),
                     smallest: None,
                     largest: None,
                     max_sequence: SequenceNumber::ZERO,
@@ -991,7 +991,7 @@ impl Repair {
             .max()
             .unwrap_or(SequenceNumber::ZERO);
         let mut edit = VersionEdit::new();
-        edit.set_comparator_name(self.opt.cmp.id());
+        edit.set_comparator_name(self.opt.cmp.name());
         edit.set_log_num(log_number);
         edit.set_next_file(self.numbers.next);
         edit.set_last_seq(max_sequence);

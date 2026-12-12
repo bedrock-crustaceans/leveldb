@@ -6,7 +6,7 @@ use crate::log::{LogDecoder, LogWriter, Next};
 use crate::options::Options;
 use crate::table::table_builder::TableBuilder;
 use crate::table::table_reader::Table;
-use crate::util::iterator::LdbIterator;
+use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::key_types::LookupKey;
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::edit::VersionEdit;
@@ -78,22 +78,22 @@ pub fn table(data: &[u8]) {
     };
     let mut it = t.iter();
     let mut n = 0usize;
-    while it.advance() {
+    while it.step_forward() {
         n += 1;
         assert!(n < 10_000_000, "forward iteration does not end");
     }
-    let _ = it.status();
+    let _ = it.failure();
     let mut it = t.verifying_iter();
-    while it.advance() {}
-    let _ = it.status();
+    while it.step_forward() {}
+    let _ = it.failure();
     let mut it = t.salvage_iter();
-    while it.advance() {}
-    let _ = it.status();
+    while it.step_forward() {}
+    let _ = it.failure();
     let mut it = t.iter();
-    it.seek_to_last();
+    it.seek_last();
     let mut n = 0usize;
-    while it.valid() {
-        if !it.prev() {
+    while it.is_valid() {
+        if !it.step_back() {
             break;
         }
         n += 1;
@@ -103,10 +103,10 @@ pub fn table(data: &[u8]) {
         let k = format!("key{i:05}");
         let ik = internal_key(k.as_bytes(), 1000);
         let mut it = t.iter();
-        it.seek(&ik);
-        it.prev();
-        it.advance();
-        let _ = it.status();
+        it.seek_ge(&ik);
+        it.step_back();
+        it.step_forward();
+        let _ = it.failure();
         let _ = t.approx_offset_of(&ik);
         if let Ok(Some(h)) = t.locate_block(&ik) {
             if let Ok(req) = t.plan_block(&h) {
@@ -284,12 +284,12 @@ pub fn forge_manifest_extra(
             smallest: InternalKeyBuf::new(
                 &b"key00000"[..],
                 SequenceNumber::new(1).unwrap(),
-                ValueType::TypeValue,
+                ValueType::Value,
             ),
             largest: InternalKeyBuf::new(
                 &b"zzzzzzzz"[..],
                 SequenceNumber::new(1).unwrap(),
-                ValueType::TypeValue,
+                ValueType::Value,
             ),
         },
     );
@@ -302,12 +302,12 @@ pub fn forge_manifest_extra(
                 smallest: InternalKeyBuf::new(
                     &b"a"[..],
                     SequenceNumber::new(1).unwrap(),
-                    ValueType::TypeValue,
+                    ValueType::Value,
                 ),
                 largest: InternalKeyBuf::new(
                     &b"b"[..],
                     SequenceNumber::new(1).unwrap(),
-                    ValueType::TypeValue,
+                    ValueType::Value,
                 ),
             },
         );

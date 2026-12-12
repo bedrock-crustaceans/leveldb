@@ -1,4 +1,4 @@
-use crate::util::cmp::Comparator;
+use crate::util::cmp::KeyOrder;
 use crate::util::error::{ErrorKind, Result, err};
 
 use std::cmp::Ordering;
@@ -47,7 +47,7 @@ fn key_of(bound: &Bound<Vec<u8>>) -> Option<&[u8]> {
 /// The tighter of two bounds on the same side of a range. `wanted` is how `a` compares to `b`
 /// when `a` is the tighter one.
 fn tighter(
-    cmp: &Comparator,
+    cmp: &KeyOrder,
     a: Bound<Vec<u8>>,
     b: Bound<Vec<u8>>,
     wanted: Ordering,
@@ -55,7 +55,7 @@ fn tighter(
     let (Some(x), Some(y)) = (key_of(&a), key_of(&b)) else {
         return if matches!(a, Bound::Unbounded) { b } else { a };
     };
-    match cmp.cmp(x, y) {
+    match cmp.compare(x, y) {
         Ordering::Equal if matches!(b, Bound::Excluded(_)) => b,
         Ordering::Equal => a,
         order if order == wanted => a,
@@ -92,11 +92,11 @@ impl Bounds {
         }
     }
 
-    pub(crate) fn resolve(self, cmp: &Comparator) -> Result<KeyRange> {
+    pub(crate) fn resolve(self, cmp: &KeyOrder) -> Result<KeyRange> {
         let Some(prefix) = self.prefix else {
             return Ok((self.lower, self.upper));
         };
-        let Some(end) = cmp.prefix_upper(&prefix) else {
+        let Some(end) = cmp.prefix_bound(&prefix) else {
             return err(
                 ErrorKind::InvalidArgument,
                 "the comparator does not bound the keys of a prefix",
@@ -111,10 +111,10 @@ impl Bounds {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::cmp::Cmp;
+    use crate::util::cmp::Comparator;
 
     fn resolved(bounds: Bounds) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
-        bounds.resolve(&Comparator::Bytewise).unwrap()
+        bounds.resolve(&KeyOrder::Bytewise).unwrap()
     }
 
     fn inc(key: &[u8]) -> Bound<Vec<u8>> {
@@ -176,24 +176,24 @@ mod tests {
 
     struct Reverse;
 
-    impl Cmp for Reverse {
-        fn cmp(&self, a: &[u8], b: &[u8]) -> Ordering {
+    impl Comparator for Reverse {
+        fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
             b.cmp(a)
         }
-        fn find_shortest_sep(&self, from: &[u8], _: &[u8]) -> Vec<u8> {
+        fn separator(&self, from: &[u8], _: &[u8]) -> Vec<u8> {
             from.to_vec()
         }
-        fn find_short_succ(&self, key: &[u8]) -> Vec<u8> {
+        fn successor(&self, key: &[u8]) -> Vec<u8> {
             key.to_vec()
         }
-        fn id(&self) -> &'static str {
+        fn name(&self) -> &'static str {
             "reverse"
         }
     }
 
     #[test]
     fn test_a_prefix_needs_a_comparator_that_bounds_it() {
-        let cmp = Comparator::new(Reverse);
+        let cmp = KeyOrder::new(Reverse);
         let e = Bounds::prefix(b"a").resolve(&cmp).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::InvalidArgument);
         assert!(Bounds::range(b"a".as_slice()..).resolve(&cmp).is_ok());

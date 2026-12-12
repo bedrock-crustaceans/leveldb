@@ -2,19 +2,17 @@ use crate::engine::drop_filter::DropFilter;
 use crate::engine::io::{ChunkSink, Chunks, IO_CHUNK};
 use crate::engine::memtable::MemTable;
 use crate::engine::merging_iter::MergingIter;
-use crate::engine::sansio::{
-    BlockStart, Need, Poll, PollIterator, ReadRequest, Supplied, mismatch,
-};
+use crate::engine::sansio::{BlockStart, Need, Poll, PollCursor, ReadRequest, Supplied, mismatch};
 use crate::options::Options;
 use crate::table::block::Block;
 use crate::table::format::BLOCK_TRAILER_LEN;
 use crate::table::table_block;
 use crate::table::table_builder::{BlockRun, Run, StoredBlock, TableBuilder};
 use crate::table::table_reader::Table;
-use crate::util::cmp::Comparator;
+use crate::util::cmp::KeyOrder;
 use crate::util::compressor::{NO_COMPRESSION, Scratch};
+use crate::util::entry_cursor::EntryCursor;
 use crate::util::error::{Error, ErrorKind, Result, err};
-use crate::util::iterator::LdbIterator;
 use crate::util::key_types::{InternalKey, InternalKeyBuf, LookupKey};
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::compaction::{Compaction, OutputCursor};
@@ -26,7 +24,6 @@ use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::fmt;
-use std::num::NonZeroU8;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -51,33 +48,13 @@ pub enum JobKind {
 pub enum JobStep {
     /// The job has more to do; call [`Job::step`] again.
     More,
-    /// A compaction finished an output table and keeps merging. Forward it as
-    /// [`JobReport::Output`] under the job's id, in production order and before [`JobStep::Done`].
-    Output(TableOutput),
-    /// A compaction needs part of an input table. Forward the job as [`JobReport::Wait`]. The
-    /// engine reads the data and hands the job out again under the same id with
-    /// [`Output::Work`](crate::engine::Output::Work).
+    /// A compaction needs part of an input table. Forward the job as [`JobReport::Wait`] under its
+    /// id and stop stepping it. The engine reads the data and hands the job out again under the
+    /// same id with [`Output::Work`](crate::engine::Output::Work).
     Wait,
-    /// A compaction wants some input ranges soon and keeps merging. Forward them as
-    /// [`JobReport::ReadAhead`] and keep stepping. The engine reads the ranges and gives them to
-    /// the job the next time it waits.
-    ReadAhead(ReadAhead),
-    /// The job finished. Forward the output as [`JobReport::Done`].
-    Done(JobOutput),
-}
-
-impl JobStep {
-    /// The report to forward to the engine, or `None` for [`JobStep::More`] and
-    /// [`JobStep::Wait`], whose report is the job itself.
-    #[must_use]
-    pub fn into_report(self) -> Option<JobReport> {
-        match self {
-            JobStep::More | JobStep::Wait => None,
-            JobStep::Output(table) => Some(JobReport::Output(table)),
-            JobStep::ReadAhead(ahead) => Some(JobReport::ReadAhead(ahead)),
-            JobStep::Done(output) => Some(JobReport::Done(output)),
-        }
-    }
+    /// Forward the report to the engine under the job's id, in production order, and keep stepping
+    /// unless it is [`JobReport::Done`]. It is never [`JobReport::Wait`].
+    Report(JobReport),
 }
 
 /// What a [`Job`] hands to the engine, passed as [`Input::Work`](crate::engine::Input::Work). It is
@@ -85,14 +62,23 @@ impl JobStep {
 /// threads carry it together with the job's [`WorkId`].
 #[derive(Debug)]
 pub enum JobReport {
-    /// A finished compaction table, see [`JobStep::Output`].
+    /// A finished compaction table. The job keeps merging.
     Output(TableOutput),
     /// The job waits for data from storage, see [`JobStep::Wait`].
     Wait(Job),
-    /// Ranges the job would like soon, see [`JobStep::ReadAhead`].
+    /// Input ranges a compaction wants soon. The engine reads them and gives them to the job the
+    /// next time it waits. The job keeps merging.
     ReadAhead(ReadAhead),
-    /// The job's final output, see [`JobStep::Done`].
+    /// The job's final output. It ends the job.
     Done(JobOutput),
+}
+
+impl JobReport {
+    /// Whether this report ends the job.
+    #[must_use]
+    pub fn is_done(&self) -> bool {
+        matches!(self, JobReport::Done(_))
+    }
 }
 
 /// Input ranges a compaction [`Job`] wants before it next needs them, passed to the engine as
@@ -165,10 +151,10 @@ impl fmt::Debug for TableOutput {
 /// on the calling thread with [`step`](Job::step), or on another thread with [`run`](Job::run).
 /// Feed the result back as [`Input::Work`](crate::engine::Input::Work) under the job's id.
 ///
-/// A compaction job streams its output tables as [`JobStep::Output`] and reads its input a range
+/// A compaction job streams its output tables as [`JobReport::Output`] and reads its input a range
 /// at a time. When it needs more it returns [`JobStep::Wait`] and goes back to the engine until
 /// the data is in. After using about half of a range it asks for the next with
-/// [`JobStep::ReadAhead`] without stopping. A job holds or has requested at most 8 MiB of input
+/// [`JobReport::ReadAhead`] without stopping. A job holds or has requested at most 8 MiB of input
 /// ranges at a time.
 ///
 /// A decode job verifies and decompresses a table block that requests wait for. It finishes in one
@@ -264,7 +250,7 @@ impl Job {
         for until in bounds.into_iter().map(Some).chain(std::iter::once(None)) {
             jobs.push(Job {
                 kind: Kind::FlushPart(Box::new(FlushPartJob {
-                    cmp: Comparator::internal(opt.cmp.clone()),
+                    cmp: KeyOrder::internal(opt.cmp.clone()),
                     opt: opt.clone(),
                     mem: mem.clone(),
                     run: None,
@@ -400,11 +386,12 @@ impl Job {
 
     /// Does one bounded unit of work, at most 64 entries or 64 KiB of keys and values.
     ///
-    /// Returns [`JobStep::More`] if the job is not done, or [`JobStep::Wait`] if it needs data. A
-    /// host that wants a time budget loops over it with its own clock.
+    /// Returns [`JobStep::More`] if the job is not done, [`JobStep::Wait`] if it needs data, or
+    /// [`JobStep::Report`] with something for the engine. A host that wants a time budget loops over
+    /// it with its own clock.
     ///
-    /// Do not step a job after it returned [`JobStep::Done`]. A spent job answers [`JobStep::Done`]
-    /// again with an `InvalidArgument` failure.
+    /// Do not step a job after it reported [`JobReport::Done`]. A spent job answers it again with an
+    /// `InvalidArgument` failure.
     pub fn step(&mut self) -> JobStep {
         self.step_paced(Pace::bounded())
     }
@@ -415,40 +402,41 @@ impl Job {
     }
 
     fn step_paced(&mut self, mut pace: Pace) -> JobStep {
-        let kind = self.kind();
         let stepped = catch_unwind(AssertUnwindSafe(|| match &mut self.kind {
             Kind::Flush(job) => job
                 .step(&mut pace)
-                .map(|result| Stepped::Done(Product::Flush(result))),
+                .map(|result| Stepped::Done(result.map(Product::Flush))),
             Kind::FlushPart(job) => job
                 .step(&mut pace)
-                .map(|result| Stepped::Done(Product::FlushPart(result))),
+                .map(|result| Stepped::Done(result.map(Product::FlushPart))),
             Kind::Assemble(job) => job
                 .step()
-                .map(|result| Stepped::Done(Product::Flush(result))),
+                .map(|result| Stepped::Done(result.map(Product::Flush))),
             Kind::Compact(job) => job.step(&mut pace),
-            Kind::Decode(job) => Some(Stepped::Done(Product::Decode(job.run()))),
-            Kind::Spent(_) => Some(Stepped::Done(Product::failed(
-                kind,
-                Error::new(ErrorKind::InvalidArgument, "the job already finished"),
-            ))),
+            Kind::Decode(job) => Some(Stepped::Done(job.run().map(Product::Decode))),
+            Kind::Spent(_) => Some(Stepped::Done(Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "the job already finished",
+            )))),
         }));
         let stepped = stepped.unwrap_or_else(|_| {
-            Some(Stepped::Done(Product::failed(
-                kind,
-                Error::new(ErrorKind::Internal, "the job panicked"),
-            )))
+            Some(Stepped::Done(Err(Error::new(
+                ErrorKind::Internal,
+                "the job panicked",
+            ))))
         });
         match stepped {
             None => JobStep::More,
-            Some(Stepped::Output(file)) => JobStep::Output(TableOutput { file }),
+            Some(Stepped::Output(file)) => JobStep::Report(JobReport::Output(TableOutput { file })),
             Some(Stepped::Wait) => JobStep::Wait,
-            Some(Stepped::Ahead(reads)) => JobStep::ReadAhead(ReadAhead { reads }),
-            Some(Stepped::Done(product)) => {
-                self.kind = Kind::Spent(kind);
-                JobStep::Done(JobOutput {
-                    product: Box::new(product),
-                })
+            Some(Stepped::Ahead(reads)) => {
+                JobStep::Report(JobReport::ReadAhead(ReadAhead { reads }))
+            }
+            Some(Stepped::Done(result)) => {
+                self.kind = Kind::Spent(self.kind());
+                JobStep::Report(JobReport::Done(JobOutput {
+                    result: Box::new(result),
+                }))
             }
         }
     }
@@ -462,13 +450,15 @@ impl Job {
     pub fn run(mut self) -> JobReport {
         loop {
             match self.step_paced(Pace::never()) {
-                JobStep::More | JobStep::ReadAhead(_) => {}
-                JobStep::Output(table) => {
+                JobStep::More | JobStep::Report(JobReport::ReadAhead(_)) => {}
+                JobStep::Report(JobReport::Output(table)) => {
                     self.held.push(table.into_file());
                     return JobReport::Wait(self);
                 }
-                JobStep::Wait => return JobReport::Wait(self),
-                JobStep::Done(output) => {
+                JobStep::Wait | JobStep::Report(JobReport::Wait(_)) => {
+                    return JobReport::Wait(self);
+                }
+                JobStep::Report(JobReport::Done(output)) => {
                     return JobReport::Done(output.with_tables(std::mem::take(&mut self.held)));
                 }
             }
@@ -479,21 +469,12 @@ impl Job {
 /// The result of a finished [`Job`], passed to the engine with
 /// [`Input::Work`](crate::engine::Input::Work). Failures travel inside it.
 pub struct JobOutput {
-    product: Box<Product>,
+    result: Box<Result<Product>>,
 }
 
 impl fmt::Debug for JobOutput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let outcome = match &*self.product {
-            Product::Flush(Ok(_))
-            | Product::FlushPart(Ok(_))
-            | Product::Compact(Ok(_))
-            | Product::Decode(Ok(_)) => "ok",
-            Product::Flush(Err(_))
-            | Product::FlushPart(Err(_))
-            | Product::Compact(Err(_))
-            | Product::Decode(Err(_)) => "failed",
-        };
+        let outcome = if self.result.is_ok() { "ok" } else { "failed" };
         f.debug_struct("JobOutput")
             .field("outcome", &outcome)
             .finish()
@@ -504,24 +485,14 @@ enum Stepped {
     Output(TableFile),
     Wait,
     Ahead(Vec<JobRead>),
-    Done(Product),
+    Done(Result<Product>),
 }
 
 enum Product {
-    Flush(Result<Option<TableFile>>),
-    FlushPart(Result<Run>),
-    Compact(Result<Box<Merged>>),
-    Decode(Result<Block>),
-}
-
-impl Product {
-    fn failed(kind: JobKind, status: Error) -> Product {
-        match kind {
-            JobKind::Flush => Product::Flush(Err(status)),
-            JobKind::Compaction => Product::Compact(Err(status)),
-            JobKind::Decode => Product::Decode(Err(status)),
-        }
-    }
+    Flush(Option<TableFile>),
+    FlushPart(Run),
+    Compact(Box<Merged>),
+    Decode(Block),
 }
 
 pub(crate) struct TableFile {
@@ -537,55 +508,58 @@ pub(crate) struct Merged {
 
 impl JobOutput {
     #[cfg(test)]
-    pub(crate) fn failing(kind: JobKind, status: Error) -> JobOutput {
+    pub(crate) fn failing(status: Error) -> JobOutput {
         JobOutput {
-            product: Box::new(Product::failed(kind, status)),
+            result: Box::new(Err(status)),
         }
     }
 
     pub(crate) fn into_flush(self) -> Result<Option<TableFile>> {
-        match *self.product {
-            Product::Flush(result) => result,
-            Product::FlushPart(_) | Product::Compact(_) | Product::Decode(_) => Err(mismatch()),
+        match *self.result {
+            Ok(Product::Flush(table)) => Ok(table),
+            Ok(_) => Err(mismatch()),
+            Err(e) => Err(e),
         }
     }
 
     pub(crate) fn into_flush_part(self) -> Result<Run> {
-        match *self.product {
-            Product::FlushPart(result) => result,
-            Product::Flush(Err(e)) => Err(e),
-            Product::Flush(Ok(_)) | Product::Compact(_) | Product::Decode(_) => Err(mismatch()),
+        match *self.result {
+            Ok(Product::FlushPart(run)) => Ok(run),
+            Ok(_) => Err(mismatch()),
+            Err(e) => Err(e),
         }
     }
 
     pub(crate) fn into_block(self) -> Result<Block> {
-        match *self.product {
-            Product::Decode(result) => result,
-            Product::Flush(_) | Product::FlushPart(_) | Product::Compact(_) => Err(mismatch()),
+        match *self.result {
+            Ok(Product::Decode(block)) => Ok(block),
+            Ok(_) => Err(mismatch()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn into_merged(self) -> Result<Merged> {
+        match *self.result {
+            Ok(Product::Compact(merged)) => Ok(*merged),
+            Ok(_) => Err(mismatch()),
+            Err(e) => Err(e),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn flush_bytes(&self) -> Option<Vec<u8>> {
-        match &*self.product {
-            Product::Flush(Ok(Some(table))) => Some(table.bytes.concat()),
+        match &*self.result {
+            Ok(Product::Flush(Some(table))) => Some(table.bytes.concat()),
             _ => None,
         }
     }
 
     fn with_tables(mut self, mut streamed: Vec<TableFile>) -> JobOutput {
-        if let Product::Compact(Ok(merged)) = &mut *self.product {
+        if let Ok(Product::Compact(merged)) = &mut *self.result {
             streamed.append(&mut merged.tables);
             merged.tables = streamed;
         }
         self
-    }
-
-    pub(crate) fn into_merged(self) -> Result<Merged> {
-        match *self.product {
-            Product::Compact(result) => result.map(|merged| *merged),
-            Product::Flush(_) | Product::FlushPart(_) | Product::Decode(_) => Err(mismatch()),
-        }
     }
 }
 
@@ -707,7 +681,7 @@ impl FlushJob {
 
 struct FlushPartJob {
     opt: Options,
-    cmp: Comparator,
+    cmp: KeyOrder,
     mem: Arc<MemTable>,
     run: Option<BlockRun>,
     last: Option<Vec<u8>>,
@@ -726,7 +700,7 @@ impl FlushPartJob {
             if self
                 .until
                 .as_deref()
-                .is_some_and(|until| self.cmp.cmp(key, until) == Ordering::Greater)
+                .is_some_and(|until| self.cmp.compare(key, until) == Ordering::Greater)
             {
                 break;
             }
@@ -949,7 +923,11 @@ impl Source {
             crate::util::coding::slice_within(&window.bytes, from, to)
         })?;
         let kind = *stored.get(stored.len().checked_sub(BLOCK_TRAILER_LEN)?)?;
-        let configured = self.opt.compressor.map_or(NO_COMPRESSION, NonZeroU8::get);
+        let configured = self
+            .opt
+            .write_compressor
+            .as_ref()
+            .map_or(NO_COMPRESSION, |c| c.id().get());
         let reusable = kind == configured
             && (self.opt.paranoid_checks || table_block::stored_checksum_matches(&stored));
         reusable.then_some(StoredBlock {
@@ -1092,7 +1070,7 @@ impl Source {
 }
 
 fn input_iterator(opt: &Options, compaction: &Compaction) -> MergingIter {
-    let mut children: Vec<Box<dyn PollIterator + Send + Sync>> = Vec::new();
+    let mut children: Vec<Box<dyn PollCursor + Send + Sync>> = Vec::new();
     let inputs = [
         (compaction.level(), &compaction.inputs().level),
         (compaction.output_level(), &compaction.inputs().next),
@@ -1117,7 +1095,7 @@ fn input_iterator(opt: &Options, compaction: &Compaction) -> MergingIter {
             children.push(Box::new(make(files.clone())));
         }
     }
-    let internal = Comparator::internal(opt.cmp.clone());
+    let internal = KeyOrder::internal(opt.cmp.clone());
     MergingIter::new(internal, children)
 }
 
@@ -1227,7 +1205,7 @@ impl CompactJob {
                 Ok(Merge::Finished) => self.resume = Resume::Merged,
                 Ok(Merge::Waiting) if self.out.done.is_empty() => return Some(Stepped::Wait),
                 Ok(Merge::Paused | Merge::Waiting) => {}
-                Err(e) => return Some(Stepped::Done(Product::Compact(Err(e)))),
+                Err(e) => return Some(Stepped::Done(Err(e))),
             }
             if self.source.demand.is_none() && !self.source.outgoing.is_empty() {
                 return Some(Stepped::Ahead(std::mem::take(&mut self.source.outgoing)));
@@ -1238,7 +1216,7 @@ impl CompactJob {
             return Some(Stepped::Output(table));
         }
         (self.resume == Resume::Merged).then(|| {
-            Stepped::Done(Product::Compact(Ok(Box::new(Merged {
+            Stepped::Done(Ok(Product::Compact(Box::new(Merged {
                 tables: Vec::new(),
                 produced: self.produced,
             }))))
@@ -1251,13 +1229,13 @@ impl CompactJob {
         }
         let ready = if self.resume == Resume::Fresh {
             self.resume = Resume::Merging;
-            self.input.reset();
+            self.input.rewind();
             let poll = match &self.range.start {
                 Some(start) => {
                     let seek = LookupKey::new(start.as_slice(), SequenceNumber::MAX);
-                    self.input.poll_seek(seek.internal_key().as_bytes())
+                    self.input.poll_seek_ge(seek.internal_key().as_bytes())
                 }
-                None => self.input.poll_advance(),
+                None => self.input.poll_step_forward(),
             };
             self.source.drive(&mut self.input, poll)
         } else {
@@ -1270,12 +1248,12 @@ impl CompactJob {
             if !self.out.done.is_empty() {
                 return Ok(Merge::Paused);
             }
-            if !self.input.valid() {
-                self.input.status()?;
+            if !self.input.is_valid() {
+                self.input.failure()?;
                 self.out.finish()?;
                 return Ok(Merge::Finished);
             }
-            let Some((key, val)) = self.input.current_entry() else {
+            let Some((key, val)) = self.input.entry() else {
                 return err(
                     ErrorKind::Internal,
                     "the merging iterator is not on an entry",
@@ -1283,7 +1261,7 @@ impl CompactJob {
             };
             let key = InternalKey::from_bytes(key);
             if let Some(end) = &self.range.end
-                && self.source.opt.cmp.cmp(key.user_key().as_bytes(), end) != Ordering::Less
+                && self.source.opt.cmp.compare(key.user_key().as_bytes(), end) != Ordering::Less
             {
                 self.out.finish()?;
                 return Ok(Merge::Finished);
@@ -1318,7 +1296,7 @@ impl CompactJob {
                     self.out.cut_reusing(&passing.block)?;
                 }
             }
-            let poll = self.input.poll_advance();
+            let poll = self.input.poll_step_forward();
             if !self.source.drive(&mut self.input, poll) {
                 return Ok(Merge::Waiting);
             }
@@ -1332,6 +1310,7 @@ impl CompactJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::entry_cursor::BlockingCursor;
     use crate::util::key_types::ValueType;
 
     fn mixed_memtable(opt: &Options, count: usize) -> Arc<MemTable> {
@@ -1352,9 +1331,9 @@ mod tests {
                 })
                 .collect();
             let kind = if i % 11 == 0 {
-                ValueType::TypeDeletion
+                ValueType::Deletion
             } else {
-                ValueType::TypeValue
+                ValueType::Value
             };
             assert!(mem.add(
                 SequenceNumber::of(i as u64 + 1),
@@ -1382,10 +1361,10 @@ mod tests {
     fn contents(table: &Arc<Table>) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut iter = table.iter();
         let mut out = Vec::new();
-        while let Some(entry) = iter.next() {
+        while let Some(entry) = iter.next_entry() {
             out.push(entry);
         }
-        iter.status().unwrap();
+        iter.failure().unwrap();
         out
     }
 
@@ -1463,7 +1442,7 @@ mod tests {
         for i in 0..count {
             assert!(mem.add(
                 SequenceNumber::of(i as u64 + 1),
-                ValueType::TypeValue,
+                ValueType::Value,
                 format!("key{i:06}").as_bytes(),
                 &vec![7u8; 100 * 1024],
             ));
@@ -1476,7 +1455,7 @@ mod tests {
     fn test_a_step_stops_after_a_bounded_amount_of_bytes() {
         let mut job = flush_of_large_values(120);
         let mut steps = 0;
-        while !matches!(job.step(), JobStep::Done(_)) {
+        while !matches!(job.step(), JobStep::Report(JobReport::Done(_))) {
             steps += 1;
             assert!(steps < 1000);
         }
@@ -1495,9 +1474,12 @@ mod tests {
         let opt = Options::default();
         let mem = Arc::new(MemTable::new(opt.cmp.clone()));
         let mut job = Job::flush(opt, mem);
-        assert!(matches!(job.step_entries(1), JobStep::Done(_)));
+        assert!(matches!(
+            job.step_entries(1),
+            JobStep::Report(JobReport::Done(_))
+        ));
         assert_eq!(job.kind(), JobKind::Flush);
-        let JobStep::Done(again) = job.step_entries(1) else {
+        let JobStep::Report(JobReport::Done(again)) = job.step_entries(1) else {
             panic!("a spent job must answer");
         };
         let Err(status) = again.into_flush() else {

@@ -69,7 +69,7 @@ async fn main() -> Result<()> {
             totals.point_reads.load(Ordering::Relaxed),
             totals.scanned.load(Ordering::Relaxed),
         );
-        if tasks.iter().any(|task| task.is_finished()) {
+        if tasks.iter().any(tokio::task::JoinHandle::is_finished) {
             break;
         }
     }
@@ -86,12 +86,11 @@ async fn main() -> Result<()> {
 
     db.close().await?;
     std::fs::remove_dir_all(dir).ok();
-    match failure {
-        Some(error) => Err(error),
-        None => {
-            println!("ok: all reads verified");
-            Ok(())
-        }
+    if let Some(error) = failure {
+        Err(error)
+    } else {
+        println!("ok: all reads verified");
+        Ok(())
     }
 }
 
@@ -134,8 +133,8 @@ fn decode(key: &[u8], value: &[u8]) -> Result<u64> {
     }
 }
 
-fn violation(message: String) -> leveldb_tokio::Error {
-    leveldb_tokio::Error::new(leveldb_tokio::ErrorKind::Corruption, &message)
+fn violation(message: &str) -> leveldb_tokio::Error {
+    leveldb_tokio::Error::new(leveldb_tokio::ErrorKind::Corruption, message)
 }
 
 async fn write_loop(db: Db, writer: u64, stop: Arc<AtomicBool>, totals: Arc<Totals>) -> Result<()> {
@@ -164,14 +163,14 @@ async fn read_loop(db: Db, reader: u64, stop: Arc<AtomicBool>, totals: Arc<Total
     while !stop.load(Ordering::Relaxed) {
         for _ in 0..200 {
             state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             let key = key((state >> 33) % WRITERS, (state >> 20) % KEYS_PER_WRITER);
             if let Some(value) = db.get(&key).await? {
                 let version = decode(&key, &value)?;
                 let latest = seen.entry(key.clone()).or_insert(version);
                 if version < *latest {
-                    return Err(violation(format!(
+                    return Err(violation(&format!(
                         "{} went back from version {latest} to {version}",
                         String::from_utf8_lossy(&key)
                     )));
@@ -188,7 +187,7 @@ async fn read_loop(db: Db, reader: u64, stop: Arc<AtomicBool>, totals: Arc<Total
             let (key, value) = entry?;
             decode(&key, &value)?;
             if previous.as_deref().is_some_and(|p| p >= &key[..]) {
-                return Err(violation("scan returned keys out of order".to_owned()));
+                return Err(violation("scan returned keys out of order"));
             }
             previous = Some(key.to_vec());
             totals.scanned.fetch_add(1, Ordering::Relaxed);

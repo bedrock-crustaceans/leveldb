@@ -1,7 +1,7 @@
 use crate::engine::sansio::{Need, Supplied, mismatch};
 use crate::table::block::Block;
 use crate::table::table_reader::Table;
-use crate::util::cmp::Comparator;
+use crate::util::cmp::KeyOrder;
 use crate::util::error::Result;
 use crate::util::key_types::{InternalKey, LookupKey, ValueType};
 use crate::versions::files::FileMetaHandle;
@@ -112,7 +112,7 @@ impl GetOp {
         &mut self,
         table: &Table,
         block: &Block,
-        user_cmp: &Comparator,
+        user_cmp: &KeyOrder,
     ) -> Result<Option<GetStep>> {
         let ikey = self.key.internal_key();
         let ukey = ikey.user_key();
@@ -121,12 +121,12 @@ impl GetOp {
                 Ok(parsed) => parsed,
                 Err(e) => return Some(Err(e)),
             };
-            if user_cmp.cmp(parsed.user_key.as_bytes(), ukey.as_bytes()) != Ordering::Equal {
+            if user_cmp.compare(parsed.user_key.as_bytes(), ukey.as_bytes()) != Ordering::Equal {
                 return None;
             }
             Some(Ok(match parsed.value_type {
-                ValueType::TypeValue => Some(v.to_vec()),
-                ValueType::TypeDeletion => None,
+                ValueType::Value => Some(v.to_vec()),
+                ValueType::Deletion => None,
             }))
         })?;
         match found {

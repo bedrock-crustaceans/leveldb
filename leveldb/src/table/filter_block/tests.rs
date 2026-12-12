@@ -56,13 +56,13 @@ fn reader_finds_inserted_keys_and_rejects_others() {
     for offset in PROBE_OFFSETS {
         for key in BLOCK_KEYS {
             assert!(
-                reader.key_may_match(offset, key),
+                reader.may_contain(offset, key),
                 "offset={offset} key={key:?}"
             );
         }
         for key in NOT_PRESENT {
             assert!(
-                !reader.key_may_match(offset, key),
+                !reader.may_contain(offset, key),
                 "offset={offset} key={key:?}"
             );
         }
@@ -77,7 +77,7 @@ fn reader_accepts_everything_when_block_is_too_short() {
         assert_eq!(reader.num(), 0, "bytes={bytes:?}");
         for offset in [0, 2048, 9999] {
             for key in [b"whatever".as_slice(), b""] {
-                assert!(reader.key_may_match(offset, key));
+                assert!(reader.may_contain(offset, key));
             }
         }
     }
@@ -92,7 +92,7 @@ fn reader_ignores_block_with_bad_offset_array_position() {
     assert_eq!(reader.num(), 0);
     for offset in [0, 2048, 4096, 8000] {
         for key in BLOCK_KEYS.iter().chain(&NOT_PRESENT) {
-            assert!(reader.key_may_match(offset, key));
+            assert!(reader.may_contain(offset, key));
         }
     }
 }
@@ -103,7 +103,7 @@ fn reader_ignores_block_with_bad_base_lg() {
     *bytes.last_mut().unwrap() = 0xff;
     let reader = reader_over(bloom(), bytes);
     assert_eq!(reader.num(), 0);
-    assert!(reader.key_may_match(4096, b"unseen"));
+    assert!(reader.may_contain(4096, b"unseen"));
 }
 
 fn fnv_with_seed(data: &[u8], seed: u32) -> u32 {
@@ -125,11 +125,11 @@ impl FilterPolicy for HashListPolicy {
         "HashListPolicy"
     }
 
-    fn create_filter(&self, keys: &[&[u8]], dst: &mut Vec<u8>) {
+    fn build_filter(&self, keys: &[&[u8]], dst: &mut Vec<u8>) {
         dst.extend(keys.iter().flat_map(|k| Self::digest(k).to_le_bytes()));
     }
 
-    fn key_may_match(&self, key: &[u8], filter: &[u8]) -> bool {
+    fn may_contain(&self, key: &[u8], filter: &[u8]) -> bool {
         let wanted = Self::digest(key);
         filter
             .as_chunks::<4>()
@@ -159,7 +159,7 @@ fn builder_without_blocks_yields_minimal_block() {
 
     let reader = reader_over(Arc::new(HashListPolicy), block);
     for offset in [0, 100_000] {
-        assert!(reader.key_may_match(offset, b"foo"));
+        assert!(reader.may_contain(offset, b"foo"));
     }
 }
 
@@ -171,10 +171,10 @@ fn keys_in_one_range_share_a_single_filter() {
         (300, &[b"fox"]),
     ]);
     for key in [b"cat".as_slice(), b"dog", b"eel", b"fox"] {
-        assert!(reader.key_may_match(100, key), "key={key:?}");
+        assert!(reader.may_contain(100, key), "key={key:?}");
     }
     for key in [b"gnu".as_slice(), b"hen"] {
-        assert!(!reader.key_may_match(100, key), "key={key:?}");
+        assert!(!reader.may_contain(100, key), "key={key:?}");
     }
 }
 
@@ -196,7 +196,7 @@ fn each_filter_covers_its_own_offset_range() {
     for (offset, present) in expectations {
         for key in all {
             assert_eq!(
-                reader.key_may_match(offset, key),
+                reader.may_contain(offset, key),
                 present.contains(&key),
                 "offset={offset} key={key:?}"
             );
@@ -224,7 +224,7 @@ fn filter_boundaries_follow_base_log2() {
     ];
     for (offset, key, expected) in table {
         assert_eq!(
-            reader.key_may_match(offset, key),
+            reader.may_contain(offset, key),
             expected,
             "offset={offset} key={key:?}"
         );
@@ -243,7 +243,7 @@ fn offsets_past_the_last_filter_match_everything() {
     for offset in [beyond, wrapped_u32, enormous] {
         for key in [b"red".as_slice(), b"never-inserted"] {
             assert!(
-                reader.key_may_match(offset, key),
+                reader.may_contain(offset, key),
                 "offset={offset} key={key:?}"
             );
         }

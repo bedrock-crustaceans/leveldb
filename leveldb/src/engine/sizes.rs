@@ -3,7 +3,7 @@ use crate::engine::needs::{Awaited, ReadId, Waiter};
 use crate::engine::sansio::{Need, Supplied, mismatch};
 use crate::options::ReadOptions;
 use crate::table::table_reader::Table;
-use crate::util::cmp::InternalKeyCmp;
+use crate::util::cmp::InternalKeyComparator;
 use crate::util::error::{Error, ErrorKind, Result};
 use crate::util::key_types::{InternalKey, LookupKey};
 use crate::util::types::{FileNum, SequenceNumber};
@@ -27,17 +27,17 @@ pub(super) struct SizesOp {
 }
 
 fn straddling(
-    cmp: &InternalKeyCmp,
+    cmp: &InternalKeyComparator,
     version: &Version,
     key: InternalKey<'_>,
 ) -> Vec<FileMetaHandle> {
     let mut found = Vec::new();
     for (level, files) in version.files.iter_levels() {
         for f in files {
-            if cmp.compare(f.largest.as_key(), key) <= Ordering::Equal {
+            if cmp.compare_keys(f.largest.as_key(), key) <= Ordering::Equal {
                 continue;
             }
-            if cmp.compare(f.smallest.as_key(), key) == Ordering::Greater {
+            if cmp.compare_keys(f.smallest.as_key(), key) == Ordering::Greater {
                 if level > Level::ZERO {
                     break;
                 }
@@ -50,7 +50,7 @@ fn straddling(
 }
 
 fn offset_of(
-    cmp: &InternalKeyCmp,
+    cmp: &InternalKeyComparator,
     version: &Version,
     key: InternalKey<'_>,
     tables: &FxHashMap<FileNum, Arc<Table>>,
@@ -58,9 +58,9 @@ fn offset_of(
     let mut offset = 0_u64;
     for (level, files) in version.files.iter_levels() {
         for f in files {
-            if cmp.compare(f.largest.as_key(), key) <= Ordering::Equal {
+            if cmp.compare_keys(f.largest.as_key(), key) <= Ordering::Equal {
                 offset += f.size as u64;
-            } else if cmp.compare(f.smallest.as_key(), key) == Ordering::Greater {
+            } else if cmp.compare_keys(f.smallest.as_key(), key) == Ordering::Greater {
                 if level > Level::ZERO {
                     break;
                 }
@@ -73,7 +73,7 @@ fn offset_of(
 }
 
 impl SizesOp {
-    fn compute(&self, cmp: &InternalKeyCmp) -> Vec<u64> {
+    fn compute(&self, cmp: &InternalKeyComparator) -> Vec<u64> {
         self.ranges
             .iter()
             .map(|(start, limit)| {
@@ -99,7 +99,7 @@ impl Core {
             ox.respond(op, Err(e));
             return;
         }
-        let cmp = InternalKeyCmp(self.opt.cmp.clone());
+        let cmp = InternalKeyComparator(self.opt.cmp.clone());
         let version = self.versions.current().clone();
         let mut needed: BTreeMap<FileNum, FileMetaHandle> = BTreeMap::new();
         for (start, limit) in &ranges {
@@ -185,7 +185,7 @@ impl Core {
         if sizes.missing.is_empty()
             && let Some(sizes) = self.reads.sizes.remove(&op)
         {
-            let cmp = InternalKeyCmp(self.opt.cmp.clone());
+            let cmp = InternalKeyComparator(self.opt.cmp.clone());
             let result = sizes.compute(&cmp);
             ox.respond(op, Ok(Response::Sizes(result)));
         }

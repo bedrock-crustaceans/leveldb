@@ -84,7 +84,7 @@ impl FilterBlockBuilder {
             keys.push(key);
             begin = end;
         }
-        self.policy.create_filter(&keys, &mut self.filters);
+        self.policy.build_filter(&keys, &mut self.filters);
         self.pending_keys.clear();
         self.pending_ends.clear();
         Ok(())
@@ -183,9 +183,9 @@ impl FilterBlockReader {
 
     /// Whether `key` may be in the data block at `blk_offset`. Corruption or inconsistency
     /// counts as a possible match.
-    pub fn key_may_match(&self, blk_offset: u64, key: &[u8]) -> bool {
+    pub fn may_contain(&self, blk_offset: u64, key: &[u8]) -> bool {
         self.filter_for(blk_offset)
-            .is_none_or(|filter| self.policy.key_may_match(key, filter))
+            .is_none_or(|filter| self.policy.may_contain(key, filter))
     }
 }
 
@@ -212,7 +212,7 @@ mod proptests {
                 Arc::new(BloomPolicy::new(10)),
                 data,
             );
-            let _ = reader.key_may_match(blk_offset, &key);
+            let _ = reader.may_contain(blk_offset, &key);
         }
     }
 }

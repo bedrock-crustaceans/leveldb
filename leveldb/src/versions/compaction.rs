@@ -1,5 +1,5 @@
 use crate::options::Options;
-use crate::util::cmp::InternalKeyCmp;
+use crate::util::cmp::InternalKeyComparator;
 use crate::util::key_types::{InternalKey, InternalKeyBuf, UserKey, UserKeyBuf};
 use crate::versions::edit::VersionEdit;
 use crate::versions::files::{FileMetaHandle, key_span, max_grandparent_overlap_bytes, total_size};
@@ -31,7 +31,7 @@ pub struct Compaction {
     output_level: Level,
     max_file_size: usize,
     base: Arc<Version>,
-    icmp: InternalKeyCmp,
+    icmp: InternalKeyComparator,
     manual: bool,
     inputs: Inputs,
     grandparents: Vec<FileMetaHandle>,
@@ -61,12 +61,12 @@ impl Compaction {
             |(min, max), f| {
                 let (low, high) = (f.smallest_user(), f.largest_user());
                 (
-                    if self.icmp.user_compare(low, min).is_lt() {
+                    if self.icmp.compare_user_keys(low, min).is_lt() {
                         low
                     } else {
                         min
                     },
-                    if self.icmp.user_compare(high, max).is_gt() {
+                    if self.icmp.compare_user_keys(high, max).is_gt() {
                         high
                     } else {
                         max
@@ -138,13 +138,13 @@ impl OutputCursor {
             let ix = &mut self.level_ixs[level];
             while files
                 .get(*ix)
-                .is_some_and(|f| c.icmp.user_compare(f.largest_user(), k).is_lt())
+                .is_some_and(|f| c.icmp.compare_user_keys(f.largest_user(), k).is_lt())
             {
                 *ix += 1;
             }
             if files
                 .get(*ix)
-                .is_some_and(|f| c.icmp.user_compare(f.smallest_user(), k).is_le())
+                .is_some_and(|f| c.icmp.compare_user_keys(f.smallest_user(), k).is_le())
             {
                 return false;
             }
@@ -156,7 +156,7 @@ impl OutputCursor {
     /// bytes. Keys must be passed in increasing order.
     pub fn should_stop_before(&mut self, c: &Compaction, k: InternalKey<'_>) -> bool {
         while let Some(grandparent) = c.grandparents.get(self.grandparent_ix)
-            && c.icmp.compare(k, grandparent.largest.as_key()).is_gt()
+            && c.icmp.compare_keys(k, grandparent.largest.as_key()).is_gt()
         {
             if self.seen_key {
                 self.overlapped_bytes += grandparent.size;
@@ -175,7 +175,7 @@ impl OutputCursor {
 
 pub(crate) fn pick_compaction_in(
     opt: &Options,
-    cmp: &InternalKeyCmp,
+    cmp: &InternalKeyComparator,
     current: &Arc<Version>,
     compaction_ptrs: &mut PerLevel<Option<InternalKeyBuf>>,
     charged: Option<&(FileMetaHandle, Level)>,
@@ -187,7 +187,7 @@ pub(crate) fn pick_compaction_in(
             let after_pointer = files.iter().find(|f| {
                 compaction_ptrs[due]
                     .as_ref()
-                    .is_none_or(|ptr| cmp.compare(f.largest.as_key(), ptr.as_key()).is_gt())
+                    .is_none_or(|ptr| cmp.compare_keys(f.largest.as_key(), ptr.as_key()).is_gt())
             });
             (due, after_pointer.or(files.first())?.clone())
         } else {
@@ -210,7 +210,7 @@ pub(crate) fn pick_compaction_in(
 
 pub(crate) fn compact_range_in(
     opt: &Options,
-    cmp: &InternalKeyCmp,
+    cmp: &InternalKeyComparator,
     current: &Arc<Version>,
     compaction_ptrs: &mut PerLevel<Option<InternalKeyBuf>>,
     level: Level,
@@ -237,7 +237,7 @@ pub(crate) fn compact_range_in(
 
 fn plan_inputs(
     opt: &Options,
-    cmp: &InternalKeyCmp,
+    cmp: &InternalKeyComparator,
     current: &Arc<Version>,
     compaction_ptrs: &mut PerLevel<Option<InternalKeyBuf>>,
     level: Level,
@@ -315,7 +315,7 @@ fn plan_inputs(
 }
 
 fn add_boundary_inputs(
-    cmp: &InternalKeyCmp,
+    cmp: &InternalKeyComparator,
     level_files: &[FileMetaHandle],
     compaction_files: &mut Vec<FileMetaHandle>,
 ) {
@@ -332,21 +332,21 @@ fn add_boundary_inputs(
 /// The file of `level_files` that starts after `largest` on the same user key, preferring the
 /// one that starts first.
 fn smallest_boundary_file<'a>(
-    cmp: &InternalKeyCmp,
+    cmp: &InternalKeyComparator,
     level_files: &'a [FileMetaHandle],
     largest: InternalKey<'_>,
 ) -> Option<&'a FileMetaHandle> {
     level_files
         .iter()
         .filter(|f| {
-            cmp.compare(f.smallest.as_key(), largest).is_gt()
+            cmp.compare_keys(f.smallest.as_key(), largest).is_gt()
                 && cmp
-                    .user_compare(f.smallest_user(), largest.user_key())
+                    .compare_user_keys(f.smallest_user(), largest.user_key())
                     .is_eq()
         })
         .reduce(|best, f| {
             if cmp
-                .compare(f.smallest.as_key(), best.smallest.as_key())
+                .compare_keys(f.smallest.as_key(), best.smallest.as_key())
                 .is_lt()
             {
                 f
