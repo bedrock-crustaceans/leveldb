@@ -105,7 +105,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_levels_stop_at_the_last_one() {
+    fn levels_stop_at_the_last_one() {
         let last = Level::of(NUM_LEVELS - 1);
         assert_eq!(Level::new(NUM_LEVELS), None);
         assert_eq!(Level::new(usize::MAX), None);
@@ -115,7 +115,7 @@ mod tests {
     }
 
     #[test]
-    fn test_all_and_and_below_list_levels_in_order() {
+    fn all_and_and_below_list_levels_in_order() {
         let numbers =
             |levels: Vec<Level>| levels.into_iter().map(Level::as_usize).collect::<Vec<_>>();
         assert_eq!(numbers(Level::all().collect()), [0, 1, 2, 3, 4, 5, 6]);
@@ -124,7 +124,7 @@ mod tests {
     }
 
     #[test]
-    fn test_per_level_indexes_and_pairs_values_with_levels() {
+    fn per_level_indexes_and_pairs_values_with_levels() {
         let mut counts = PerLevel::<usize>::default();
         counts[Level::of(2)] = 5;
         counts[Level::of(6)] += 1;

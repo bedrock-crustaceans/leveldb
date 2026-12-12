@@ -2,8 +2,10 @@ use crate::table::format::{FULL_FOOTER_LENGTH, TABLE_BLOCK_CKSUM_LEN, TABLE_BLOC
 use crate::table::table_builder::TableBuilder;
 use crate::table::{block, block_builder::BlockBuilder, filter::BloomPolicy};
 use crate::util::key_types::LookupKey;
-use crate::util::poll_cursor::{Polled, ReadRequest};
-use crate::util::test_util::{CursorIter, test_iterator_matches_model, test_iterator_properties};
+use crate::util::poll_cursor::ReadRequest;
+use crate::util::test_util::{
+    CursorIter, Pair, pair, test_iterator_matches_model, test_iterator_properties,
+};
 use crate::util::types::SequenceNumber;
 use crate::util::{
     entry_cursor::{BlockingCursor, EntryCursor},
@@ -12,8 +14,6 @@ use crate::util::{
 use crate::{compressor, options};
 
 use super::*;
-
-type Pair = (Vec<u8>, Vec<u8>);
 
 const ZOO: [(&str, &str); 7] = [
     ("ant", "red"),
@@ -27,10 +27,6 @@ const ZOO: [(&str, &str); 7] = [
 
 fn assert_unfiltered(table: &Table) {
     assert!(table.filters.is_none(), "no filter expected");
-}
-
-fn pair(k: &[u8], v: &[u8]) -> Pair {
-    (k.to_vec(), v.to_vec())
 }
 
 fn zoo_pairs() -> Vec<Pair> {
@@ -906,16 +902,6 @@ fn planned_block_reads_match_get_with() {
     }
 }
 
-fn pump(it: &mut TableIterator, mut poll: Polled) -> usize {
-    let mut rounds = 0;
-    while let Err(need) = poll {
-        rounds += 1;
-        let reply = it.resolve(&need);
-        poll = it.supply(reply);
-    }
-    rounds
-}
-
 fn drain(it: &mut TableIterator, reverse: bool) -> (Vec<Pair>, usize) {
     let step = |it: &mut TableIterator| {
         if reverse {
@@ -930,11 +916,11 @@ fn drain(it: &mut TableIterator, reverse: bool) -> (Vec<Pair>, usize) {
     } else {
         it.poll_step_forward()
     };
-    let mut rounds = pump(it, first);
+    let mut rounds = it.drive(first);
     while let Some(entry) = it.entry_to_vecs() {
         collected.push(entry);
         let next = step(it);
-        rounds += pump(it, next);
+        rounds += it.drive(next);
     }
     (collected, rounds)
 }
@@ -965,7 +951,7 @@ fn polled_iteration_equals_blocking_iteration() {
         sync_iter.seek_ge(key);
         let mut async_iter = fresh().iter();
         let poll = async_iter.poll_seek_ge(key);
-        pump(&mut async_iter, poll);
+        async_iter.drive(poll);
         assert_eq!(
             sync_iter.entry_to_vecs(),
             async_iter.entry_to_vecs(),

@@ -36,7 +36,7 @@ fn refuse_lock(host: &mut MemHost, engine: &mut Engine, now: Time) -> Vec<Output
 }
 
 #[test]
-fn test_a_held_lock_is_retried_through_the_deadline_and_taken_once_it_frees() {
+fn a_held_lock_is_retried_through_the_deadline_and_taken_once_it_frees() {
     let (mut host, mut engine, start) = locked_open(Duration::from_millis(50));
     assert_eq!(
         engine.deadline(),
@@ -59,7 +59,7 @@ fn test_a_held_lock_is_retried_through_the_deadline_and_taken_once_it_frees() {
 }
 
 #[test]
-fn test_a_lock_that_stays_held_fails_after_the_retry_window() {
+fn a_lock_that_stays_held_fails_after_the_retry_window() {
     let window = Duration::from_millis(20);
     let (mut host, mut engine, start) = locked_open(window);
     let mut failed_at = None;
@@ -79,7 +79,7 @@ fn test_a_lock_that_stays_held_fails_after_the_retry_window() {
 }
 
 #[test]
-fn test_a_zero_lock_retry_fails_at_the_first_refusal() {
+fn a_zero_lock_retry_fails_at_the_first_refusal() {
     let (_driver, engine, _start) = locked_open(Duration::ZERO);
     assert_eq!(engine.deadline(), None);
     assert_eq!(
@@ -89,7 +89,7 @@ fn test_a_zero_lock_retry_fails_at_the_first_refusal() {
 }
 
 #[test]
-fn test_a_write_that_cannot_be_logged_fails_everything_queued_behind_it() {
+fn a_write_that_cannot_be_logged_fails_everything_queued_behind_it() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     call(&mut host, &mut engine, 1, put(b"a", b"1")).unwrap();
@@ -115,13 +115,13 @@ fn test_a_write_that_cannot_be_logged_fails_everything_queued_behind_it() {
 }
 
 #[test]
-fn test_the_engine_is_send_and_sync() {
+fn the_engine_is_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Engine>();
 }
 
 #[test]
-fn test_engine_open_rejects_options_that_cannot_work() {
+fn engine_open_rejects_options_that_cannot_work() {
     let mut opt = opts();
     opt.l0_compaction_trigger = 0;
     let rejected = Engine::open(opt, Time::ZERO).unwrap_err();
@@ -129,7 +129,7 @@ fn test_engine_open_rejects_options_that_cannot_work() {
 }
 
 #[test]
-fn test_engine_open_clips_options_that_would_break_the_database() {
+fn engine_open_clips_options_that_would_break_the_database() {
     let mut opt = opts();
     opt.block_restart_interval = 0;
     opt.max_open_files = 1;
@@ -142,7 +142,7 @@ fn test_engine_open_clips_options_that_would_break_the_database() {
 }
 
 #[test]
-fn test_engine_opens_a_fresh_database_and_serves_reads_and_writes() {
+fn engine_opens_a_fresh_database_and_serves_reads_and_writes() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     assert_eq!(
@@ -174,7 +174,7 @@ fn test_engine_opens_a_fresh_database_and_serves_reads_and_writes() {
 }
 
 #[test]
-fn test_engine_recovers_writes_from_the_log_after_a_reopen() {
+fn engine_recovers_writes_from_the_log_after_a_reopen() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     for (i, key) in [b"k1", b"k2", b"k3"].iter().enumerate() {
@@ -213,7 +213,7 @@ fn test_engine_recovers_writes_from_the_log_after_a_reopen() {
 }
 
 #[test]
-fn test_recovering_a_large_log_takes_one_bounded_chunk_per_step() {
+fn recovering_a_large_log_takes_one_bounded_chunk_per_step() {
     let mut big = opts();
     big.write_buffer_size = 64 << 20;
     let value = vec![9u8; 100 * 1024];
@@ -279,7 +279,7 @@ fn test_recovering_a_large_log_takes_one_bounded_chunk_per_step() {
 }
 
 #[test]
-fn test_recovery_builds_tables_as_flush_jobs_and_continues_when_they_finish() {
+fn recovery_builds_tables_as_flush_jobs_and_continues_when_they_finish() {
     use crate::engine::work::JobKind;
     let mut big = opts();
     big.write_buffer_size = 64 << 20;
@@ -346,7 +346,7 @@ fn get_with(key: &[u8], wait: bool) -> Request {
 }
 
 #[test]
-fn test_a_read_waits_for_pending_writes_only_when_it_asks_to() {
+fn a_read_waits_for_pending_writes_only_when_it_asks_to() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     call(&mut host, &mut engine, 1, put(b"k", b"old")).unwrap();
@@ -368,7 +368,7 @@ fn test_a_read_waits_for_pending_writes_only_when_it_asks_to() {
 }
 
 #[test]
-fn test_parked_reads_are_released_in_submission_order_and_not_held_by_later_writes() {
+fn parked_reads_are_released_in_submission_order_and_not_held_by_later_writes() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     host.defer = true;
@@ -411,7 +411,7 @@ fn test_parked_reads_are_released_in_submission_order_and_not_held_by_later_writ
 }
 
 #[test]
-fn test_a_read_that_waits_with_no_pending_writes_is_answered_at_once() {
+fn a_read_that_waits_with_no_pending_writes_is_answered_at_once() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     call(&mut host, &mut engine, 1, put(b"k", b"v")).unwrap();
@@ -422,7 +422,7 @@ fn test_a_read_that_waits_with_no_pending_writes_is_answered_at_once() {
 }
 
 #[test]
-fn test_returned_write_buffers_are_pooled_and_reused() {
+fn returned_write_buffers_are_pooled_and_reused() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     for i in 0..20_u64 {
@@ -434,7 +434,7 @@ fn test_returned_write_buffers_are_pooled_and_reused() {
 }
 
 #[test]
-fn test_engine_batches_queued_writes_into_one_append() {
+fn engine_batches_queued_writes_into_one_append() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     for i in 0..4_u64 {
@@ -503,7 +503,7 @@ fn acked_groups(host: &mut MemHost, engine: &mut Engine) -> Vec<Vec<OpId>> {
 }
 
 #[test]
-fn test_a_write_group_is_capped_and_a_sync_write_does_not_join_an_async_leader() {
+fn a_write_group_is_capped_and_a_sync_write_does_not_join_an_async_leader() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts().write_buffer_size(64 << 20));
     let now = Time::ZERO;
@@ -520,7 +520,7 @@ fn test_a_write_group_is_capped_and_a_sync_write_does_not_join_an_async_leader()
 }
 
 #[test]
-fn test_a_write_group_caps_its_record_count() {
+fn a_write_group_caps_its_record_count() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts().write_buffer_size(64 << 20));
     let now = Time::ZERO;
@@ -542,7 +542,7 @@ fn host_execute(host: &mut MemHost, request: IoRequest) -> IoResult {
 }
 
 #[test]
-fn test_engine_latches_a_failed_log_append() {
+fn engine_latches_a_failed_log_append() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     let wal = *host
@@ -561,7 +561,7 @@ fn test_engine_latches_a_failed_log_append() {
 }
 
 #[test]
-fn test_engine_requests_made_while_opening_wait_for_the_open() {
+fn engine_requests_made_while_opening_wait_for_the_open() {
     let mut host = MemHost::new();
     let mut engine = Engine::open(opts(), Time::ZERO).unwrap();
     engine.handle(Time::ZERO, Input::Request(OpId(1), put(b"a", b"1")));
@@ -575,7 +575,7 @@ fn test_engine_requests_made_while_opening_wait_for_the_open() {
 }
 
 #[test]
-fn test_requests_queued_while_opening_are_served_in_slices_and_capped() {
+fn requests_queued_while_opening_are_served_in_slices_and_capped() {
     let mut host = MemHost::new();
     let mut engine = Engine::open(opts(), Time::ZERO).unwrap();
     let now = Time::ZERO;
@@ -602,7 +602,7 @@ fn test_requests_queued_while_opening_are_served_in_slices_and_capped() {
 }
 
 #[test]
-fn test_a_request_after_the_open_waits_behind_the_queued_ones() {
+fn a_request_after_the_open_waits_behind_the_queued_ones() {
     let mut host = MemHost::new();
     let mut engine = Engine::open(opts(), Time::ZERO).unwrap();
     let now = Time::ZERO;
@@ -640,7 +640,7 @@ fn test_a_request_after_the_open_waits_behind_the_queued_ones() {
 }
 
 #[test]
-fn test_engine_open_honours_create_if_missing_and_error_if_exists() {
+fn engine_open_honours_create_if_missing_and_error_if_exists() {
     let mut host = MemHost::new();
     let mut opt = opts();
     opt.create_if_missing = false;
@@ -662,7 +662,7 @@ fn test_engine_open_honours_create_if_missing_and_error_if_exists() {
 }
 
 #[test]
-fn test_recovered_log_records_are_persisted_before_the_log_is_dropped() {
+fn recovered_log_records_are_persisted_before_the_log_is_dropped() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     call(&mut host, &mut engine, 1, put(b"a", b"1")).unwrap();
@@ -690,7 +690,7 @@ fn test_recovered_log_records_are_persisted_before_the_log_is_dropped() {
 }
 
 #[test]
-fn test_a_failed_open_of_a_file_is_not_followed_by_a_close_of_it() {
+fn a_failed_open_of_a_file_is_not_followed_by_a_close_of_it() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     call(&mut host, &mut engine, 1, Request::Close { flush: true }).unwrap();
@@ -711,7 +711,7 @@ fn test_a_failed_open_of_a_file_is_not_followed_by_a_close_of_it() {
 }
 
 #[test]
-fn test_a_duplicate_completion_is_ignored_without_disturbing_the_engine() {
+fn a_duplicate_completion_is_ignored_without_disturbing_the_engine() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     engine.handle(Time::ZERO, Input::Request(OpId(1), put(b"a", b"1")));
@@ -739,7 +739,7 @@ fn is_written(result: Option<&Result<Response>>) -> bool {
 }
 
 #[test]
-fn test_a_report_for_an_unknown_job_is_ignored_without_disturbing_the_engine() {
+fn a_report_for_an_unknown_job_is_ignored_without_disturbing_the_engine() {
     use crate::engine::work::{JobOutput, JobReport, WorkId};
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
@@ -781,7 +781,7 @@ fn drive_holding_continues(
 }
 
 #[test]
-fn test_requests_still_backlogged_when_the_database_closes_are_answered() {
+fn requests_still_backlogged_when_the_database_closes_are_answered() {
     let mut host = MemHost::new();
     let mut engine = Engine::open(opts(), Time::ZERO).unwrap();
     for i in 0..100 {
@@ -812,7 +812,7 @@ fn test_requests_still_backlogged_when_the_database_closes_are_answered() {
 }
 
 #[test]
-fn test_a_cancel_reaches_a_request_waiting_in_the_backlog() {
+fn a_cancel_reaches_a_request_waiting_in_the_backlog() {
     let mut host = MemHost::new();
     let mut engine = Engine::open(opts(), Time::ZERO).unwrap();
     for i in 0..200 {
@@ -836,7 +836,7 @@ fn test_a_cancel_reaches_a_request_waiting_in_the_backlog() {
 }
 
 #[test]
-fn test_a_cancel_reaches_a_flush_waiting_in_the_backlog() {
+fn a_cancel_reaches_a_flush_waiting_in_the_backlog() {
     let mut host = MemHost::new();
     let mut engine = Engine::open(opts(), Time::ZERO).unwrap();
     for i in 0..200 {
@@ -865,7 +865,7 @@ fn test_a_cancel_reaches_a_flush_waiting_in_the_backlog() {
 }
 
 #[test]
-fn test_writes_backlogged_while_opening_are_refused_past_the_queue_limit() {
+fn writes_backlogged_while_opening_are_refused_past_the_queue_limit() {
     let mut host = MemHost::new();
     let mut engine = Engine::open(opts().max_queued_write_bytes(32), Time::ZERO).unwrap();
     let value = vec![1u8; 100];
@@ -886,7 +886,7 @@ fn test_writes_backlogged_while_opening_are_refused_past_the_queue_limit() {
 }
 
 #[test]
-fn test_a_current_file_that_vanishes_after_the_listing_fails_the_open_clearly() {
+fn a_current_file_that_vanishes_after_the_listing_fails_the_open_clearly() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     call(&mut host, &mut engine, 1, Request::Close { flush: true }).unwrap();
@@ -899,7 +899,7 @@ fn test_a_current_file_that_vanishes_after_the_listing_fails_the_open_clearly() 
 }
 
 #[test]
-fn test_wait_idle_is_answered_once_the_write_slowdown_delay_ends() {
+fn wait_idle_is_answered_once_the_write_slowdown_delay_ends() {
     let mut opt = opts();
     opt.write_buffer_size = 1 << 20;
     opt.l0_compaction_trigger = 1;
@@ -931,7 +931,7 @@ fn test_wait_idle_is_answered_once_the_write_slowdown_delay_ends() {
 }
 
 #[test]
-fn test_wait_idle_behind_a_filling_write_waits_for_the_flush_it_starts() {
+fn wait_idle_behind_a_filling_write_waits_for_the_flush_it_starts() {
     let mut opt = opts();
     opt.write_buffer_size = 4096;
     let mut host = MemHost::new();

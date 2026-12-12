@@ -728,7 +728,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_defaults_and_debug() {
+    fn defaults_and_debug() {
         let opt = Options::default();
         let debug = format!("{opt:?}");
         assert!(
@@ -742,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn test_level_tuning_defaults_match_leveldb() {
+    fn level_tuning_defaults_match_leveldb() {
         let opt = Options::default().sanitized().unwrap();
         assert_eq!(opt.l0_compaction_trigger, 4);
         assert_eq!(opt.l0_slowdown_writes_trigger, 8);
@@ -752,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn test_invalid_level_tuning_is_rejected() {
+    fn invalid_level_tuning_is_rejected() {
         let invalid = [
             Options::default().l0_compaction_trigger(0),
             Options::default().l0_compaction_trigger(9),
@@ -789,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn test_register_and_select_compressor() {
+    fn register_and_select_compressor() {
         let id = NonZeroU8::new(9).unwrap();
         let registered = Options::default().register_compressor(Id9);
         assert!(registered.compressor_list.get(id.get()).is_ok());
@@ -805,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn test_decode_weight_defaults_and_overrides() {
+    fn decode_weight_defaults_and_overrides() {
         let id = NonZeroU8::new(9).unwrap();
         let snappy = compressor::SnappyCompressor::ID;
         let options = Options::default().register_compressor(Id9);

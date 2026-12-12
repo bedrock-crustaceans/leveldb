@@ -50,14 +50,14 @@ fn key(i: usize) -> Vec<u8> {
 }
 
 #[test]
-fn test_flush_appends_a_large_table_in_chunks_and_writes_the_same_bytes() {
+fn flush_appends_a_large_table_in_chunks_and_writes_the_same_bytes() {
     let mut opt = opts();
     opt.sync_each_chunk = true;
     check_large_table_chunks(opt);
 }
 
 #[test]
-fn test_flush_appends_a_large_table_in_chunks_without_syncing_each_chunk() {
+fn flush_appends_a_large_table_in_chunks_without_syncing_each_chunk() {
     check_large_table_chunks(opts());
 }
 
@@ -107,7 +107,7 @@ fn check_large_table_chunks(opt: Options) {
 }
 
 #[test]
-fn test_flush_writes_a_table_and_keeps_every_key_reachable() {
+fn flush_writes_a_table_and_keeps_every_key_reachable() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     let count = 200;
@@ -134,7 +134,7 @@ fn test_flush_writes_a_table_and_keeps_every_key_reachable() {
 }
 
 #[test]
-fn test_a_cold_get_reads_the_table_tail_once_before_the_data_block() {
+fn a_cold_get_reads_the_table_tail_once_before_the_data_block() {
     let mut opt = small_buffer();
     opt.filter_policy = Some(Arc::new(crate::table::filter::BloomPolicy::new(10)));
     let mut host = MemHost::new();
@@ -163,7 +163,7 @@ fn test_a_cold_get_reads_the_table_tail_once_before_the_data_block() {
 }
 
 #[test]
-fn test_flush_removes_the_obsolete_log_and_keeps_one_manifest() {
+fn flush_removes_the_obsolete_log_and_keeps_one_manifest() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     for i in 0..300 {
@@ -176,7 +176,7 @@ fn test_flush_removes_the_obsolete_log_and_keeps_one_manifest() {
 }
 
 #[test]
-fn test_a_forced_freeze_waits_for_the_write_group_in_flight() {
+fn a_forced_freeze_waits_for_the_write_group_in_flight() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     call(&mut host, &mut engine, 1, put(b"a", b"1")).unwrap();
@@ -229,7 +229,7 @@ fn test_a_forced_freeze_waits_for_the_write_group_in_flight() {
 }
 
 #[test]
-fn test_writes_queued_across_a_flush_all_complete() {
+fn writes_queued_across_a_flush_all_complete() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     let total = 150_u64;
@@ -250,7 +250,7 @@ fn test_writes_queued_across_a_flush_all_complete() {
 }
 
 #[test]
-fn test_reopen_after_a_flush_keeps_the_tables_and_replays_only_newer_logs() {
+fn reopen_after_a_flush_keeps_the_tables_and_replays_only_newer_logs() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     for i in 0..200 {
@@ -301,7 +301,7 @@ fn table_sequence(host: &MemHost) -> Vec<bool> {
 }
 
 #[test]
-fn test_full_durability_appends_a_table_in_chunks_and_syncs_it_once() {
+fn full_durability_appends_a_table_in_chunks_and_syncs_it_once() {
     let mut opt = opts();
     opt.write_buffer_size = 64 << 20;
     let host = flushed_large_table(opt);
@@ -312,7 +312,7 @@ fn test_full_durability_appends_a_table_in_chunks_and_syncs_it_once() {
 }
 
 #[test]
-fn test_sync_each_chunk_syncs_after_every_appended_chunk() {
+fn sync_each_chunk_syncs_after_every_appended_chunk() {
     let mut opt = opts();
     opt.write_buffer_size = 64 << 20;
     opt.sync_each_chunk = true;
@@ -325,7 +325,7 @@ fn test_sync_each_chunk_syncs_after_every_appended_chunk() {
 }
 
 #[test]
-fn test_no_durability_emits_no_sync_at_all() {
+fn no_durability_emits_no_sync_at_all() {
     let mut opt = opts();
     opt.write_buffer_size = 64 << 20;
     opt.durability = crate::options::Durability::None;
@@ -335,7 +335,7 @@ fn test_no_durability_emits_no_sync_at_all() {
 }
 
 #[test]
-fn test_no_durability_compacts_and_reopens_without_syncing() {
+fn no_durability_compacts_and_reopens_without_syncing() {
     let mut opt = small_buffer();
     opt.durability = crate::options::Durability::None;
     opt.reuse_manifest = true;
@@ -359,7 +359,7 @@ fn test_no_durability_compacts_and_reopens_without_syncing() {
 }
 
 #[test]
-fn test_a_failed_table_append_latches_the_engine() {
+fn a_failed_table_append_latches_the_engine() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     host.fail_appends_matching = Some(|file| matches!(file, FileId::Table(_)));
@@ -374,7 +374,7 @@ fn test_a_failed_table_append_latches_the_engine() {
 }
 
 #[test]
-fn test_a_pending_flush_job_leaves_the_frozen_memtable_readable() {
+fn a_pending_flush_job_leaves_the_frozen_memtable_readable() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     host.hold = Some(JobKind::Flush);
@@ -409,7 +409,7 @@ fn test_a_pending_flush_job_leaves_the_frozen_memtable_readable() {
 }
 
 #[test]
-fn test_a_flush_run_in_tiny_slices_builds_the_same_table() {
+fn a_flush_run_in_tiny_slices_builds_the_same_table() {
     let tables_after = |slice: u64| {
         let mut host = MemHost::new();
         host.slice = slice;
@@ -425,7 +425,7 @@ fn test_a_flush_run_in_tiny_slices_builds_the_same_table() {
 }
 
 #[test]
-fn test_a_block_above_the_size_limit_is_stored_raw_and_reads_back() {
+fn a_block_above_the_size_limit_is_stored_raw_and_reads_back() {
     let opt = opts()
         .compressor(crate::compressor::SnappyCompressor)
         .max_block_size(4096);
@@ -470,7 +470,7 @@ fn log_steps(host: &MemHost) -> Vec<String> {
 }
 
 #[test]
-fn test_the_first_group_after_a_switch_syncs_the_unsynced_old_log() {
+fn the_first_group_after_a_switch_syncs_the_unsynced_old_log() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     call(&mut host, &mut engine, 1, unsynced(b"a")).unwrap();
@@ -493,7 +493,7 @@ fn test_the_first_group_after_a_switch_syncs_the_unsynced_old_log() {
 }
 
 #[test]
-fn test_flushes_built_in_parts_keep_every_write_across_a_reopen() {
+fn flushes_built_in_parts_keep_every_write_across_a_reopen() {
     let mut host = MemHost::new();
     let opt = small_buffer().flush_parts(3).bloom_filter(10);
     let mut engine = open(&mut host, opt.clone());

@@ -112,7 +112,7 @@ mod tests {
     }
 
     #[test]
-    fn test_unknown_names_and_names_without_the_prefix_are_none() {
+    fn unknown_names_and_names_without_the_prefix_are_none() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
         for name in ["", "stats", "leveldb.", "leveldb.nothing", "rocksdb.stats"] {
@@ -121,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    fn test_the_file_count_of_a_level_is_a_number_and_bad_levels_are_none() {
+    fn the_file_count_of_a_level_is_a_number_and_bad_levels_are_none() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
         flushed(&mut host, &mut engine);
@@ -139,7 +139,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sstables_lists_every_level_and_the_files_in_it() {
+    fn sstables_lists_every_level_and_the_files_in_it() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
         let empty = property(&mut host, &mut engine, "leveldb.sstables").unwrap();
@@ -150,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stats_have_a_header_and_a_row_for_each_level_with_files() {
+    fn stats_have_a_header_and_a_row_for_each_level_with_files() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
         let empty = property(&mut host, &mut engine, "leveldb.stats").unwrap();
@@ -162,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn test_memory_usage_grows_with_the_memtable() {
+    fn memory_usage_grows_with_the_memtable() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
         let name = "leveldb.approximate-memory-usage";
@@ -173,7 +173,7 @@ mod tests {
     }
 
     #[test]
-    fn test_the_block_cache_reports_hits_misses_and_capacity() {
+    fn the_block_cache_reports_hits_misses_and_capacity() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
         let report = property(&mut host, &mut engine, "leveldb.block-cache").unwrap();
@@ -183,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn test_iterators_and_snapshots_are_counted_and_capped() {
+    fn iterators_and_snapshots_are_counted_and_capped() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts().max_iterators(2).max_snapshots(1));
         call(&mut host, &mut engine, 1, put(b"k", b"v")).unwrap();

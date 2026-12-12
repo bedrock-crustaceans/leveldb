@@ -136,7 +136,7 @@ fn scan_backward(host: &mut MemHost, engine: &mut Engine, id: IterId) -> Vec<Ent
 }
 
 #[test]
-fn test_iterator_matches_a_model_across_memtables_and_tables() {
+fn iterator_matches_a_model_across_memtables_and_tables() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     let model = populate(&mut host, &mut engine);
@@ -156,7 +156,7 @@ fn single(host: &mut MemHost, engine: &mut Engine, id: IterId, step: IterStep) -
 }
 
 #[test]
-fn test_single_steps_answer_with_one_entry_and_match_the_model() {
+fn single_steps_answer_with_one_entry_and_match_the_model() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     let model = populate(&mut host, &mut engine);
@@ -197,7 +197,7 @@ fn test_single_steps_answer_with_one_entry_and_match_the_model() {
 }
 
 #[test]
-fn test_iterator_over_cold_caches_after_a_reopen_matches_the_model() {
+fn iterator_over_cold_caches_after_a_reopen_matches_the_model() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     let model = populate(&mut host, &mut engine);
@@ -211,7 +211,7 @@ fn test_iterator_over_cold_caches_after_a_reopen_matches_the_model() {
 }
 
 #[test]
-fn test_iterator_seek_and_direction_changes() {
+fn iterator_seek_and_direction_changes() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     let model = populate(&mut host, &mut engine);
@@ -317,7 +317,7 @@ fn paged_scan(
 }
 
 #[test]
-fn test_batched_steps_match_single_steps_in_both_directions() {
+fn batched_steps_match_single_steps_in_both_directions() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     let model = populate(&mut host, &mut engine);
@@ -334,7 +334,7 @@ fn test_batched_steps_match_single_steps_in_both_directions() {
 }
 
 #[test]
-fn test_a_batch_stops_at_max_bytes_and_leaves_the_iterator_on_its_last_entry() {
+fn a_batch_stops_at_max_bytes_and_leaves_the_iterator_on_its_last_entry() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     let model = populate(&mut host, &mut engine);
@@ -361,7 +361,7 @@ fn test_a_batch_stops_at_max_bytes_and_leaves_the_iterator_on_its_last_entry() {
 }
 
 #[test]
-fn test_a_batch_that_runs_out_reports_it_and_stays_exhausted() {
+fn a_batch_that_runs_out_reports_it_and_stays_exhausted() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     write(
@@ -383,7 +383,7 @@ fn test_a_batch_that_runs_out_reports_it_and_stays_exhausted() {
 }
 
 #[test]
-fn test_bounded_iterators_yield_exactly_the_keys_inside_the_bounds() {
+fn bounded_iterators_yield_exactly_the_keys_inside_the_bounds() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     let model = populate(&mut host, &mut engine);
@@ -424,7 +424,7 @@ fn test_bounded_iterators_yield_exactly_the_keys_inside_the_bounds() {
 }
 
 #[test]
-fn test_the_overlapping_range_of_a_level_matches_a_filter_over_every_file() {
+fn the_overlapping_range_of_a_level_matches_a_filter_over_every_file() {
     use super::{overlapping_range, within_lower, within_upper};
     use crate::util::cmp::{BytewiseComparator, KeyOrder};
     use crate::util::key_types::{InternalKeyBuf, ValueType};
@@ -488,7 +488,7 @@ fn test_the_overlapping_range_of_a_level_matches_a_filter_over_every_file() {
 }
 
 #[test]
-fn test_a_bounded_iterator_reads_only_the_tables_that_overlap_its_bounds() {
+fn a_bounded_iterator_reads_only_the_tables_that_overlap_its_bounds() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     for i in 0..600 {
@@ -521,7 +521,7 @@ fn test_a_bounded_iterator_reads_only_the_tables_that_overlap_its_bounds() {
 }
 
 #[test]
-fn test_snapshot_iterators_and_gets_ignore_later_writes() {
+fn snapshot_iterators_and_gets_ignore_later_writes() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     write(
@@ -585,7 +585,7 @@ fn test_snapshot_iterators_and_gets_ignore_later_writes() {
 }
 
 #[test]
-fn test_a_foreign_snapshot_is_rejected() {
+fn a_foreign_snapshot_is_rejected() {
     let mut first = MemHost::new();
     let mut other = MemHost::new();
     let mut engine = open(&mut first, small_buffer());
@@ -612,7 +612,7 @@ fn test_a_foreign_snapshot_is_rejected() {
 }
 
 #[test]
-fn test_closing_an_iterator_answers_its_step_in_flight() {
+fn closing_an_iterator_answers_its_step_in_flight() {
     use crate::engine::core::{Input, OpId, Output};
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
@@ -709,7 +709,7 @@ fn snapshot(host: &mut MemHost, engine: &mut Engine) -> crate::engine::Snapshot 
 }
 
 #[test]
-fn test_an_iterator_pins_the_memtable_it_reads_until_it_is_closed() {
+fn an_iterator_pins_the_memtable_it_reads_until_it_is_closed() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     write(&mut host, &mut engine, 1, &[(1, Some(1)), (2, Some(2))]);
@@ -721,7 +721,7 @@ fn test_an_iterator_pins_the_memtable_it_reads_until_it_is_closed() {
 }
 
 #[test]
-fn test_an_iterator_keeps_a_flushed_memtable_readable_and_releases_it_on_close() {
+fn an_iterator_keeps_a_flushed_memtable_readable_and_releases_it_on_close() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     write(&mut host, &mut engine, 1, &[(1, Some(1)), (2, Some(2))]);
@@ -739,7 +739,7 @@ fn test_an_iterator_keeps_a_flushed_memtable_readable_and_releases_it_on_close()
 }
 
 #[test]
-fn test_each_of_several_iterators_holds_its_own_pin() {
+fn each_of_several_iterators_holds_its_own_pin() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     write(&mut host, &mut engine, 1, &[(1, Some(1))]);
@@ -755,7 +755,7 @@ fn test_each_of_several_iterators_holds_its_own_pin() {
 }
 
 #[test]
-fn test_closing_an_iterator_twice_does_not_release_a_pin_it_does_not_hold() {
+fn closing_an_iterator_twice_does_not_release_a_pin_it_does_not_hold() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     write(&mut host, &mut engine, 1, &[(1, Some(1))]);
@@ -769,7 +769,7 @@ fn test_closing_an_iterator_twice_does_not_release_a_pin_it_does_not_hold() {
 }
 
 #[test]
-fn test_a_released_snapshot_stops_pinning_even_with_an_iterator_open_on_it() {
+fn a_released_snapshot_stops_pinning_even_with_an_iterator_open_on_it() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     write(&mut host, &mut engine, 1, &[(1, Some(1))]);
@@ -789,7 +789,7 @@ fn test_a_released_snapshot_stops_pinning_even_with_an_iterator_open_on_it() {
 }
 
 #[test]
-fn test_a_snapshot_pins_no_memtable_and_reads_through_a_flush() {
+fn a_snapshot_pins_no_memtable_and_reads_through_a_flush() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     write(&mut host, &mut engine, 1, &[(1, Some(1))]);
@@ -851,7 +851,7 @@ fn next(host: &mut MemHost, engine: &mut Engine, id: IterId) -> Result<Option<En
 }
 
 #[test]
-fn test_a_failed_seek_stops_the_iterator_for_good() {
+fn a_failed_seek_stops_the_iterator_for_good() {
     let mut host = MemHost::new();
     let mut engine = cold_engine(&mut host);
     let id = new_iter(&mut host, &mut engine);
@@ -862,7 +862,7 @@ fn test_a_failed_seek_stops_the_iterator_for_good() {
 }
 
 #[test]
-fn test_a_failed_seek_from_a_valid_position_does_not_resume_the_old_one() {
+fn a_failed_seek_from_a_valid_position_does_not_resume_the_old_one() {
     let mut host = MemHost::new();
     let mut options = small_buffer();
     options.block_size = 128;
@@ -890,7 +890,7 @@ fn test_a_failed_seek_from_a_valid_position_does_not_resume_the_old_one() {
 }
 
 #[test]
-fn test_a_failed_next_is_not_reported_as_the_end() {
+fn a_failed_next_is_not_reported_as_the_end() {
     let mut host = MemHost::new();
     let mut engine = cold_engine(&mut host);
     let id = new_iter(&mut host, &mut engine);
@@ -922,7 +922,7 @@ fn tombstones(host: &mut MemHost, engine: &mut Engine, count: usize) {
 }
 
 #[test]
-fn test_a_step_over_many_deleted_entries_yields_in_bounded_slices() {
+fn a_step_over_many_deleted_entries_yields_in_bounded_slices() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts().write_buffer_size(64 << 20));
     tombstones(&mut host, &mut engine, 5000);
@@ -938,7 +938,7 @@ fn test_a_step_over_many_deleted_entries_yields_in_bounded_slices() {
 }
 
 #[test]
-fn test_a_write_between_slices_does_not_change_the_step() {
+fn a_write_between_slices_does_not_change_the_step() {
     use crate::engine::core::{Input, OpId, Output};
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts().write_buffer_size(64 << 20));

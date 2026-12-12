@@ -1,7 +1,7 @@
 use leveldb::engine::FileId as F;
 use leveldb::engine::Request;
 use leveldb::{Options, ReadOptions, WriteBatch};
-use leveldb_fuzz::{Host, Mem, pack};
+use leveldb_fuzz::{Host, Mem, Order, pack};
 use std::fs;
 
 fn main() {
@@ -48,7 +48,7 @@ fn main() {
         if bloom {
             o = o.bloom_filter(10);
         }
-        let mut host = Host::start(Mem::default(), o).unwrap();
+        let mut host = Host::start(Mem::strict(), o, Order::Forward);
         let mut b = WriteBatch::new();
         for i in 0..300 {
             b.put(
@@ -56,25 +56,25 @@ fn main() {
                 format!("value-{i}-{}", "y".repeat(i % 40)).as_bytes(),
             );
         }
-        host.call(Request::Write {
+        host.try_call(Request::Write {
             batch: b,
             sync: true,
         })
         .unwrap()
         .unwrap();
-        host.call(Request::Flush).unwrap().unwrap();
+        host.try_call(Request::Flush).unwrap().unwrap();
         let mut b = WriteBatch::new();
         for i in 300..320 {
             b.put(format!("key{i:05}").as_bytes(), b"tail");
         }
         b.delete(b"key00003");
-        host.call(Request::Write {
+        host.try_call(Request::Write {
             batch: b,
             sync: true,
         })
         .unwrap()
         .unwrap();
-        let _ = host.call(Request::get(b"key00001", None, ReadOptions::default()));
+        let _ = host.try_call(Request::get(b"key00001", None, ReadOptions::default()));
         let files = host.mem.files.clone();
         let mut manifest = (0, vec![]);
         let mut log = (0, vec![]);

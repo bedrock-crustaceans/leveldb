@@ -199,7 +199,7 @@ mod tests {
     }
 
     #[test]
-    fn test_page_iterates_entries_by_reference_in_order() {
+    fn page_iterates_entries_by_reference_in_order() {
         let page = sample();
         let seen: Vec<_> = page.iter().collect();
         assert_eq!(
@@ -217,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn test_page_hands_out_entries_in_order() {
+    fn page_hands_out_entries_in_order() {
         let entries: Vec<Entry> = sample().into_entries().collect();
         assert_eq!(
             entries,
@@ -230,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn test_page_entries_share_the_page_buffer_without_copying() {
+    fn page_entries_share_the_page_buffer_without_copying() {
         let page = sample();
         let base = page.bytes.as_ptr() as usize;
         let (key, value) = page.get_entry(2).unwrap();
@@ -240,13 +240,13 @@ mod tests {
     }
 
     #[test]
-    fn test_copied_entry_splits_key_and_value() {
+    fn copied_entry_splits_key_and_value() {
         let (key, value) = copy_entry(b"key", b"value");
         assert_eq!((&key[..], &value[..]), (&b"key"[..], &b"value"[..]));
     }
 
     #[test]
-    fn test_empty_page_has_no_entries() {
+    fn empty_page_has_no_entries() {
         let page = Page::new();
         assert!(page.is_empty());
         assert_eq!(page.iter().count(), 0);

@@ -126,7 +126,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_range_keeps_its_bounds() {
+    fn a_range_keeps_its_bounds() {
         assert_eq!(
             resolved(Bounds::range(b"a".as_slice()..b"c".as_slice())),
             (inc(b"a"), exc(b"c"))
@@ -145,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_bytewise_prefix_ends_at_its_increment() {
+    fn a_bytewise_prefix_ends_at_its_increment() {
         assert_eq!(resolved(Bounds::prefix(b"ab")), (inc(b"ab"), exc(b"ac")));
         assert_eq!(
             resolved(Bounds::prefix([b'a', 0xff])),
@@ -159,7 +159,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_prefix_narrows_a_range() {
+    fn a_prefix_narrows_a_range() {
         let bounds = Bounds {
             lower: exc(b"abc"),
             upper: inc(b"zz"),
@@ -192,7 +192,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_prefix_needs_a_comparator_that_bounds_it() {
+    fn a_prefix_needs_a_comparator_that_bounds_it() {
         let cmp = KeyOrder::new(Reverse);
         let e = Bounds::prefix(b"a").resolve(&cmp).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::InvalidArgument);

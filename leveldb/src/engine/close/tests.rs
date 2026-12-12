@@ -70,7 +70,7 @@ fn reopened_values(host: &mut MemHost, keys: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
 }
 
 #[test]
-fn test_close_after_a_write_and_a_flush_back_to_back_answers_all_before_unlocking() {
+fn close_after_a_write_and_a_flush_back_to_back_answers_all_before_unlocking() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     submit(&mut engine, 1, put(b"a", b"1"));
@@ -86,7 +86,7 @@ fn test_close_after_a_write_and_a_flush_back_to_back_answers_all_before_unlockin
 }
 
 #[test]
-fn test_close_flushes_for_a_flush_waiter_that_arrived_before_it() {
+fn close_flushes_for_a_flush_waiter_that_arrived_before_it() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     call(&mut host, &mut engine, 1, put(b"a", b"1")).unwrap();
@@ -103,7 +103,7 @@ fn test_close_flushes_for_a_flush_waiter_that_arrived_before_it() {
 }
 
 #[test]
-fn test_close_answers_a_parked_flush_when_the_pending_write_adds_nothing() {
+fn close_answers_a_parked_flush_when_the_pending_write_adds_nothing() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     host.defer = true;
@@ -126,7 +126,7 @@ fn test_close_answers_a_parked_flush_when_the_pending_write_adds_nothing() {
 }
 
 #[test]
-fn test_close_without_flush_fails_a_flush_waiter_and_leaves_the_data_in_the_log() {
+fn close_without_flush_fails_a_flush_waiter_and_leaves_the_data_in_the_log() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     call(&mut host, &mut engine, 1, put(b"a", b"1")).unwrap();
@@ -145,7 +145,7 @@ fn test_close_without_flush_fails_a_flush_waiter_and_leaves_the_data_in_the_log(
 }
 
 #[test]
-fn test_close_completes_the_write_in_flight_and_the_queued_ones() {
+fn close_completes_the_write_in_flight_and_the_queued_ones() {
     for flush in [true, false] {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
@@ -178,7 +178,7 @@ fn test_close_completes_the_write_in_flight_and_the_queued_ones() {
 }
 
 #[test]
-fn test_close_fails_queued_writes_stalled_on_a_full_level_zero() {
+fn close_fails_queued_writes_stalled_on_a_full_level_zero() {
     for flush in [true, false] {
         let mut host = MemHost::new();
         host.hold = Some(JobKind::Compaction);
@@ -222,7 +222,7 @@ fn test_close_fails_queued_writes_stalled_on_a_full_level_zero() {
 }
 
 #[test]
-fn test_close_fails_idle_waiters_manual_compactions_and_later_requests() {
+fn close_fails_idle_waiters_manual_compactions_and_later_requests() {
     for flush in [true, false] {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
@@ -255,7 +255,7 @@ fn test_close_fails_idle_waiters_manual_compactions_and_later_requests() {
 }
 
 #[test]
-fn test_close_fails_an_iterator_step_in_flight_and_waits_for_its_read() {
+fn close_fails_an_iterator_step_in_flight_and_waits_for_its_read() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     call(&mut host, &mut engine, 1, put(b"a", b"1")).unwrap();
@@ -287,7 +287,7 @@ fn test_close_fails_an_iterator_step_in_flight_and_waits_for_its_read() {
 }
 
 #[test]
-fn test_a_close_without_flush_abandons_the_flush_job_and_a_late_report_is_ignored() {
+fn a_close_without_flush_abandons_the_flush_job_and_a_late_report_is_ignored() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     call(&mut host, &mut engine, 1, put(b"a", b"1")).unwrap();
@@ -306,7 +306,7 @@ fn test_a_close_without_flush_abandons_the_flush_job_and_a_late_report_is_ignore
 }
 
 #[test]
-fn test_close_waits_for_a_flush_job_only_when_it_flushes() {
+fn close_waits_for_a_flush_job_only_when_it_flushes() {
     for flush in [true, false] {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
@@ -337,7 +337,7 @@ fn small_buffer() -> Options {
 }
 
 #[test]
-fn test_close_does_not_wait_for_a_running_compaction_job() {
+fn close_does_not_wait_for_a_running_compaction_job() {
     for flush in [true, false] {
         let mut host = MemHost::new();
         host.hold = Some(JobKind::Compaction);
@@ -373,7 +373,7 @@ fn test_close_does_not_wait_for_a_running_compaction_job() {
 }
 
 #[test]
-fn test_close_completes_one_storage_request_at_a_time_in_any_order() {
+fn close_completes_one_storage_request_at_a_time_in_any_order() {
     for from_the_back in [false, true] {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
@@ -399,7 +399,7 @@ fn test_close_completes_one_storage_request_at_a_time_in_any_order() {
 }
 
 #[test]
-fn test_close_with_a_failing_flush_unlocks_and_reports_the_error() {
+fn close_with_a_failing_flush_unlocks_and_reports_the_error() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     call(&mut host, &mut engine, 1, put(b"a", b"1")).unwrap();
@@ -413,7 +413,7 @@ fn test_close_with_a_failing_flush_unlocks_and_reports_the_error() {
 }
 
 #[test]
-fn test_a_failed_open_needs_no_close_and_keeps_its_error() {
+fn a_failed_open_needs_no_close_and_keeps_its_error() {
     let mut host = MemHost::new();
     let mut engine = Engine::open(Options::default(), Time::ZERO).unwrap();
     host.run(&mut engine);
@@ -434,7 +434,7 @@ fn assert_open_aborted(outputs: &[Output], close: u64) {
 }
 
 #[test]
-fn test_a_close_made_while_opening_aborts_the_open_and_fails_what_was_queued() {
+fn a_close_made_while_opening_aborts_the_open_and_fails_what_was_queued() {
     let mut host = MemHost::new();
     let mut engine = Engine::open(opts(), Time::ZERO).unwrap();
     submit(&mut engine, 1, put(b"a", b"1"));
@@ -454,7 +454,7 @@ fn test_a_close_made_while_opening_aborts_the_open_and_fails_what_was_queued() {
 }
 
 #[test]
-fn test_a_close_made_mid_recovery_stops_at_the_next_completion_and_unlocks() {
+fn a_close_made_mid_recovery_stops_at_the_next_completion_and_unlocks() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     call(&mut host, &mut engine, 1, put(b"a", b"1")).unwrap();
@@ -479,7 +479,7 @@ fn test_a_close_made_mid_recovery_stops_at_the_next_completion_and_unlocks() {
 }
 
 #[test]
-fn test_a_close_made_while_recovery_builds_a_table_abandons_the_job() {
+fn a_close_made_while_recovery_builds_a_table_abandons_the_job() {
     use crate::engine::work::JobKind;
     let mut big = opts();
     big.write_buffer_size = 64 << 20;
@@ -511,7 +511,7 @@ fn test_a_close_made_while_recovery_builds_a_table_abandons_the_job() {
 }
 
 #[test]
-fn test_a_close_made_while_waiting_to_retry_the_lock_ends_without_unlocking() {
+fn a_close_made_while_waiting_to_retry_the_lock_ends_without_unlocking() {
     let mut host = MemHost::new();
     host.locked = true;
     let start = Time::ZERO;

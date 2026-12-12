@@ -134,7 +134,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_second_lock_in_the_same_process_is_refused_until_the_first_drops() {
+    fn a_second_lock_in_the_same_process_is_refused_until_the_first_drops() {
         let dir = scratch_dir("twice");
         let first = lock_dir(&dir).unwrap();
         let refused = lock_dir(&dir).unwrap_err();
@@ -146,7 +146,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_a_symlinked_path_to_a_locked_directory_is_refused_too() {
+    fn a_symlinked_path_to_a_locked_directory_is_refused_too() {
         let dir = scratch_dir("real");
         let link = scratch_dir("link");
         let first = lock_dir(&dir).unwrap();

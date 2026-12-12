@@ -123,7 +123,7 @@ mod tests {
     }
 
     #[test]
-    fn test_names_parse_to_their_kind() {
+    fn names_parse_to_their_kind() {
         let cases = [
             ("CURRENT", FileId::Current),
             ("LOCK", FileId::Lock),
@@ -143,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    fn test_other_names_are_rejected() {
+    fn other_names_are_rejected() {
         let rejected = [
             "",
             "foo",
@@ -190,7 +190,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_names_that_are_not_utf8_are_rejected() {
+    fn names_that_are_not_utf8_are_rejected() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
@@ -200,7 +200,7 @@ mod tests {
     }
 
     #[test]
-    fn test_formatted_names_read_back_and_only_tables_have_a_legacy_name() {
+    fn formatted_names_read_back_and_only_tables_have_a_legacy_name() {
         let names = [
             FileId::Log(num(7)),
             FileId::Table(num(1_234_567)),

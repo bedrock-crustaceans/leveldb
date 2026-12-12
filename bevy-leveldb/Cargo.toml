@@ -35,6 +35,7 @@ mmap = ["leveldb-files/mmap"]
 zip = ["leveldb-files/zip"]
 
 [dev-dependencies]
+tempfile.workspace = true
 bevy_tasks = { version = "0.20.0", features = ["multi_threaded"] }
 zip.workspace = true
 proptest.workspace = true

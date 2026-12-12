@@ -95,7 +95,7 @@ fn scan(host: &mut MemHost, engine: &mut Engine) -> Entries {
 }
 
 #[test]
-fn test_compaction_pushes_data_down_and_preserves_every_entry() {
+fn compaction_pushes_data_down_and_preserves_every_entry() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     let model = churn(&mut host, &mut engine, 3000, 400);
@@ -120,7 +120,7 @@ fn test_compaction_pushes_data_down_and_preserves_every_entry() {
 }
 
 #[test]
-fn test_compaction_reads_its_inputs_in_ranges_through_table_handles() {
+fn compaction_reads_its_inputs_in_ranges_through_table_handles() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     let model = churn(&mut host, &mut engine, 3000, 400);
@@ -136,7 +136,7 @@ fn test_compaction_reads_its_inputs_in_ranges_through_table_handles() {
 }
 
 #[test]
-fn test_a_compaction_whose_inputs_cannot_be_read_fails_and_commits_nothing() {
+fn a_compaction_whose_inputs_cannot_be_read_fails_and_commits_nothing() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     let _ = hold_a_compaction(&mut host, &mut engine);
@@ -160,7 +160,7 @@ fn large_tables() -> Options {
 }
 
 #[test]
-fn test_a_compaction_over_large_tables_reads_ahead_within_a_bounded_number_of_windows() {
+fn a_compaction_over_large_tables_reads_ahead_within_a_bounded_number_of_windows() {
     let mut host = MemHost::new();
     host.hold = Some(JobKind::Compaction);
     host.slice = 64;
@@ -196,7 +196,7 @@ fn test_a_compaction_over_large_tables_reads_ahead_within_a_bounded_number_of_wi
 }
 
 #[test]
-fn test_compaction_in_small_slices_preserves_every_entry() {
+fn compaction_in_small_slices_preserves_every_entry() {
     let mut host = MemHost::new();
     host.slice = 5;
     let mut engine = open(&mut host, small_buffer());
@@ -209,7 +209,7 @@ fn test_compaction_in_small_slices_preserves_every_entry() {
 }
 
 #[test]
-fn test_writes_and_reads_carry_on_while_a_compaction_job_is_pending() {
+fn writes_and_reads_carry_on_while_a_compaction_job_is_pending() {
     let mut host = MemHost::new();
     host.hold = Some(JobKind::Compaction);
     let mut engine = open(&mut host, small_buffer());
@@ -375,7 +375,7 @@ fn io_trace_of_a_flush_compaction_and_obsolete_removal() -> Vec<String> {
 }
 
 #[test]
-fn test_two_identical_runs_emit_identical_io_request_sequences() {
+fn two_identical_runs_emit_identical_io_request_sequences() {
     let first = io_trace_of_a_flush_compaction_and_obsolete_removal();
     let second = io_trace_of_a_flush_compaction_and_obsolete_removal();
     assert!(first.iter().any(|request| request.contains("Remove(")));
@@ -383,7 +383,7 @@ fn test_two_identical_runs_emit_identical_io_request_sequences() {
 }
 
 #[test]
-fn test_compaction_outputs_are_written_while_the_job_keeps_merging() {
+fn compaction_outputs_are_written_while_the_job_keeps_merging() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     let model = hold_a_compaction(&mut host, &mut engine);
@@ -401,7 +401,7 @@ fn test_compaction_outputs_are_written_while_the_job_keeps_merging() {
 }
 
 #[test]
-fn test_a_compaction_failing_midway_commits_nothing_and_the_database_reopens() {
+fn a_compaction_failing_midway_commits_nothing_and_the_database_reopens() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     let model = hold_a_compaction(&mut host, &mut engine);
@@ -422,7 +422,7 @@ fn test_a_compaction_failing_midway_commits_nothing_and_the_database_reopens() {
 }
 
 #[test]
-fn test_compaction_removes_the_tables_it_replaced() {
+fn compaction_removes_the_tables_it_replaced() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     churn(&mut host, &mut engine, 3000, 400);
@@ -430,7 +430,7 @@ fn test_compaction_removes_the_tables_it_replaced() {
 }
 
 #[test]
-fn test_a_compacted_database_reopens_with_the_same_contents() {
+fn a_compacted_database_reopens_with_the_same_contents() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     let model = churn(&mut host, &mut engine, 3000, 400);
@@ -444,7 +444,7 @@ fn test_a_compacted_database_reopens_with_the_same_contents() {
 }
 
 #[test]
-fn test_a_live_iterator_keeps_replaced_tables_until_it_is_closed() {
+fn a_live_iterator_keeps_replaced_tables_until_it_is_closed() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     churn(&mut host, &mut engine, 800, 300);
@@ -467,7 +467,7 @@ fn test_a_live_iterator_keeps_replaced_tables_until_it_is_closed() {
 }
 
 #[test]
-fn test_a_snapshot_keeps_overwritten_values_readable_through_compaction() {
+fn a_snapshot_keeps_overwritten_values_readable_through_compaction() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     let mut batch = WriteBatch::new();
@@ -515,7 +515,7 @@ fn test_a_snapshot_keeps_overwritten_values_readable_through_compaction() {
 }
 
 #[test]
-fn test_a_snapshot_pins_old_versions_until_it_is_released() {
+fn a_snapshot_pins_old_versions_until_it_is_released() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     let mut batch = WriteBatch::new();
@@ -594,7 +594,7 @@ fn test_a_snapshot_pins_old_versions_until_it_is_released() {
 }
 
 #[test]
-fn test_trivial_moves_are_not_counted_as_compaction_reads() {
+fn trivial_moves_are_not_counted_as_compaction_reads() {
     let mut opt = opts();
     opt.max_file_size = 1 << 20;
     let mut host = MemHost::new();
@@ -669,18 +669,18 @@ fn with_a_short_key_in_a_table(paranoid: bool) -> Result<Response> {
 }
 
 #[test]
-fn test_compaction_rejects_a_key_shorter_than_a_tag_under_paranoid_checks() {
+fn compaction_rejects_a_key_shorter_than_a_tag_under_paranoid_checks() {
     let error = with_a_short_key_in_a_table(true).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Corruption);
 }
 
 #[test]
-fn test_compaction_drops_a_key_shorter_than_a_tag_without_paranoid_checks() {
+fn compaction_drops_a_key_shorter_than_a_tag_without_paranoid_checks() {
     assert!(with_a_short_key_in_a_table(false).is_ok());
 }
 
 #[test]
-fn test_wait_idle_waits_for_the_obsolete_files_to_be_removed() {
+fn wait_idle_waits_for_the_obsolete_files_to_be_removed() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     for round in 0..2u8 {
@@ -740,7 +740,7 @@ fn test_wait_idle_waits_for_the_obsolete_files_to_be_removed() {
     assert!(idle(&done));
 }
 #[test]
-fn test_run_hands_back_each_output_table_before_writing_the_next() {
+fn run_hands_back_each_output_table_before_writing_the_next() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     let model = hold_a_compaction(&mut host, &mut engine);
@@ -803,7 +803,7 @@ impl crate::Compressor for CountingCompressor {
 }
 
 #[test]
-fn test_a_compaction_copies_blocks_that_no_other_input_overlaps_as_they_are_stored() {
+fn a_compaction_copies_blocks_that_no_other_input_overlaps_as_they_are_stored() {
     let encodes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut host = MemHost::new();
     let mut opt = opts().compressor(CountingCompressor(encodes.clone()));
@@ -846,7 +846,7 @@ fn test_a_compaction_copies_blocks_that_no_other_input_overlaps_as_they_are_stor
 }
 
 #[test]
-fn test_a_compaction_over_interleaved_inputs_keeps_every_entry() {
+fn a_compaction_over_interleaved_inputs_keeps_every_entry() {
     let mut host = MemHost::new();
     let mut opt = opts().compressor(crate::compressor::SnappyCompressor);
     opt.write_buffer_size = 16 * 1024;
@@ -885,7 +885,7 @@ fn test_a_compaction_over_interleaved_inputs_keeps_every_entry() {
 }
 
 #[test]
-fn test_a_compaction_split_into_parts_runs_them_as_separate_jobs_and_keeps_every_entry() {
+fn a_compaction_split_into_parts_runs_them_as_separate_jobs_and_keeps_every_entry() {
     let mut host = MemHost::new();
     let opt = small_buffer().compaction_parts(4);
     let mut engine = open(&mut host, opt.clone());

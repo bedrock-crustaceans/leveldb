@@ -88,13 +88,13 @@ mod tests {
     }
 
     #[test]
-    fn test_newest_entry_of_a_key_is_kept() {
+    fn newest_entry_of_a_key_is_kept() {
         let mut filter = DropFilter::new(seq(100), false);
         assert!(!decide(&mut filter, b"a", 50, PUT, false));
     }
 
     #[test]
-    fn test_entry_shadowed_below_the_oldest_snapshot_is_dropped() {
+    fn entry_shadowed_below_the_oldest_snapshot_is_dropped() {
         let mut filter = DropFilter::new(seq(100), false);
         assert!(!decide(&mut filter, b"a", 90, PUT, false));
         assert!(decide(&mut filter, b"a", 80, PUT, false));
@@ -102,7 +102,7 @@ mod tests {
     }
 
     #[test]
-    fn test_entry_visible_to_a_snapshot_is_kept() {
+    fn entry_visible_to_a_snapshot_is_kept() {
         let mut filter = DropFilter::new(seq(60), false);
         assert!(!decide(&mut filter, b"a", 90, PUT, false));
         assert!(!decide(&mut filter, b"a", 80, PUT, false));
@@ -111,7 +111,7 @@ mod tests {
     }
 
     #[test]
-    fn test_the_shadow_state_resets_for_each_user_key() {
+    fn the_shadow_state_resets_for_each_user_key() {
         let mut filter = DropFilter::new(seq(100), false);
         assert!(!decide(&mut filter, b"a", 90, PUT, false));
         assert!(decide(&mut filter, b"a", 80, PUT, false));
@@ -119,32 +119,32 @@ mod tests {
     }
 
     #[test]
-    fn test_tombstone_is_kept_above_the_base_level() {
+    fn tombstone_is_kept_above_the_base_level() {
         let mut filter = DropFilter::new(seq(100), false);
         assert!(!decide(&mut filter, b"a", 50, DEL, false));
     }
 
     #[test]
-    fn test_tombstone_is_dropped_at_the_base_level() {
+    fn tombstone_is_dropped_at_the_base_level() {
         let mut filter = DropFilter::new(seq(100), false);
         assert!(decide(&mut filter, b"a", 50, DEL, true));
     }
 
     #[test]
-    fn test_tombstone_newer_than_a_snapshot_is_kept_at_the_base_level() {
+    fn tombstone_newer_than_a_snapshot_is_kept_at_the_base_level() {
         let mut filter = DropFilter::new(seq(40), false);
         assert!(!decide(&mut filter, b"a", 50, DEL, true));
     }
 
     #[test]
-    fn test_tombstone_and_the_value_it_hides_are_both_dropped_at_the_base_level() {
+    fn tombstone_and_the_value_it_hides_are_both_dropped_at_the_base_level() {
         let mut filter = DropFilter::new(seq(100), false);
         assert!(decide(&mut filter, b"a", 50, DEL, true));
         assert!(decide(&mut filter, b"a", 40, PUT, true));
     }
 
     #[test]
-    fn test_snapshot_keeps_the_tombstone_and_the_value_it_hides() {
+    fn snapshot_keeps_the_tombstone_and_the_value_it_hides() {
         let mut filter = DropFilter::new(seq(45), false);
         assert!(!decide(&mut filter, b"a", 50, DEL, true));
         assert!(!decide(&mut filter, b"a", 40, PUT, true));
@@ -152,7 +152,7 @@ mod tests {
     }
 
     #[test]
-    fn test_base_level_is_only_checked_for_a_tombstone_old_enough() {
+    fn base_level_is_only_checked_for_a_tombstone_old_enough() {
         let cmp = options::for_test().cmp;
         let mut filter = DropFilter::new(seq(40), false);
         let key = InternalKeyBuf::new(&b"a"[..], seq(50), DEL);
@@ -163,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_key_too_short_for_a_tag_is_dropped_or_rejected_when_paranoid() {
+    fn a_key_too_short_for_a_tag_is_dropped_or_rejected_when_paranoid() {
         let cmp = options::for_test().cmp;
         let short = InternalKey::from_bytes(b"abc");
         let mut lax = DropFilter::new(seq(100), false);
@@ -174,7 +174,7 @@ mod tests {
     }
 
     #[test]
-    fn test_an_unparseable_key_resets_the_shadow_state() {
+    fn an_unparseable_key_resets_the_shadow_state() {
         let cmp = options::for_test().cmp;
         let mut filter = DropFilter::new(seq(100), false);
         assert!(!decide(&mut filter, b"a", 90, PUT, false));

@@ -316,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn test_operations_on_a_file_without_a_handle_fail_instead_of_opening_one() {
+    fn operations_on_a_file_without_a_handle_fail_instead_of_opening_one() {
         let files = MemFiles::new();
         let mut handles = Handles::new();
         handles.execute(&files, IoRequest::Create(table())).unwrap();
@@ -336,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn test_close_drops_a_write_handle_and_a_read_handle() {
+    fn close_drops_a_write_handle_and_a_read_handle() {
         let files = MemFiles::new();
         let mut handles = Handles::new();
         handles.execute(&files, IoRequest::Create(table())).unwrap();
@@ -352,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn test_unlock_drops_the_lock_handle_and_a_second_lock_then_succeeds() {
+    fn unlock_drops_the_lock_handle_and_a_second_lock_then_succeeds() {
         let files = MemFiles::new();
         let mut handles = Handles::new();
         handles.execute(&files, IoRequest::Lock).unwrap();
@@ -362,14 +362,14 @@ mod tests {
     }
 
     #[test]
-    fn test_a_panicking_files_fails_the_request_instead_of_unwinding() {
+    fn a_panicking_files_fails_the_request_instead_of_unwinding() {
         let mut handles = Handles::new();
         let error = handles.execute(&Panicking, IoRequest::List).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Internal);
     }
 
     #[test]
-    fn test_dispatch_defers_file_operations_unless_inline() {
+    fn dispatch_defers_file_operations_unless_inline() {
         let files = MemFiles::new();
         let mut handles = Handles::new();
         assert!(matches!(

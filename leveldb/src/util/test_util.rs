@@ -1,11 +1,15 @@
 use crate::util::cmp::{BytewiseComparator, Comparator};
 use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::Result;
-use crate::util::poll_cursor::{PollCursor, Polled, Supplied};
+use crate::util::poll_cursor::{Need, PollCursor, Polled, Supplied};
 
 use std::collections::BTreeMap;
 
-type Pair = (Vec<u8>, Vec<u8>);
+pub type Pair = (Vec<u8>, Vec<u8>);
+
+pub fn pair(key: &[u8], value: &[u8]) -> Pair {
+    (key.to_vec(), value.to_vec())
+}
 
 /// An in-memory iterator over entries sorted by key.
 pub struct TestCursor<'a> {
@@ -244,6 +248,72 @@ pub fn test_iterator_matches_model<It: BlockingCursor>(
             Some(entry) => assert_eq!(it.entry_to_vecs().as_ref(), Some(entry), "{step:?} at {at}"),
             None => assert!(!it.is_valid(), "{step:?} should leave the cursor invalid"),
         }
+    }
+}
+
+/// Drives a [`PollCursor`] to completion, answering every need with `resolver` and counting them.
+pub struct Driven<C, R> {
+    pub cursor: C,
+    pub needs: usize,
+    resolver: R,
+}
+
+impl<C: PollCursor, R: Fn(&Need) -> Result<Supplied>> Driven<C, R> {
+    pub fn new(cursor: C, resolver: R) -> Driven<C, R> {
+        Driven {
+            cursor,
+            needs: 0,
+            resolver,
+        }
+    }
+
+    fn settle(&mut self, mut poll: Polled) {
+        while let Err(need) = poll {
+            self.needs += 1;
+            poll = self.cursor.supply((self.resolver)(&need));
+        }
+    }
+}
+
+impl<C: PollCursor, R: Fn(&Need) -> Result<Supplied>> EntryCursor for Driven<C, R> {
+    fn is_valid(&self) -> bool {
+        self.cursor.is_valid()
+    }
+
+    fn entry(&self) -> Option<(&[u8], &[u8])> {
+        self.cursor.entry()
+    }
+
+    fn rewind(&mut self) {
+        self.cursor.rewind();
+    }
+
+    fn failure(&self) -> Result<()> {
+        self.cursor.failure()
+    }
+}
+
+impl<C: PollCursor, R: Fn(&Need) -> Result<Supplied>> BlockingCursor for Driven<C, R> {
+    fn step_forward(&mut self) -> bool {
+        let poll = self.cursor.poll_step_forward();
+        self.settle(poll);
+        self.cursor.is_valid()
+    }
+
+    fn seek_ge(&mut self, key: &[u8]) {
+        let poll = self.cursor.poll_seek_ge(key);
+        self.settle(poll);
+    }
+
+    fn seek_last(&mut self) {
+        let poll = self.cursor.poll_seek_last();
+        self.settle(poll);
+    }
+
+    fn step_back(&mut self) -> bool {
+        let poll = self.cursor.poll_step_back();
+        self.settle(poll);
+        self.cursor.is_valid()
     }
 }
 

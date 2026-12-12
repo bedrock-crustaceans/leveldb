@@ -35,4 +35,5 @@ zip = ["dep:rawzip", "dep:flate2"]
 workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 zip.workspace = true

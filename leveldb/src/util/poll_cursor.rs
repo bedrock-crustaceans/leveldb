@@ -59,11 +59,14 @@ pub trait PollCursor: EntryCursor {
         None
     }
 
-    fn drive(&mut self, mut poll: Polled) {
+    fn drive(&mut self, mut poll: Polled) -> usize {
+        let mut rounds = 0;
         while let Err(need) = poll {
+            rounds += 1;
             let supplied = self.resolve(&need);
             poll = self.supply(supplied);
         }
+        rounds
     }
 }
 

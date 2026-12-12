@@ -9,7 +9,7 @@ fn next_io(repair: &mut Repair) -> (IoId, IoRequest) {
 }
 
 #[test]
-fn test_repair_closes_its_writer_when_an_append_fails() {
+fn repair_closes_its_writer_when_an_append_fails() {
     let mut repair = Repair::new(Options::default()).unwrap();
     let (id, request) = next_io(&mut repair);
     assert!(matches!(request, IoRequest::Lock));
@@ -43,7 +43,7 @@ fn test_repair_closes_its_writer_when_an_append_fails() {
 }
 
 #[test]
-fn test_repair_does_not_close_a_file_it_failed_to_create() {
+fn repair_does_not_close_a_file_it_failed_to_create() {
     let mut repair = Repair::new(Options::default()).unwrap();
     let (id, _) = next_io(&mut repair);
     repair.handle(MaintenanceInput::Completed(id, Ok(IoDone::Done)));

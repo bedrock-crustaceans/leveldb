@@ -87,7 +87,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_an_inline_request_is_answered_without_the_pool() {
+    async fn an_inline_request_is_answered_without_the_pool() {
         let mut exec = Executor::new(MemFiles::new(), pool(1));
         exec.submit(IoId(1), IoRequest::Create(table()), IoClass::Inline);
         let (id, result) = exec.next().await.unwrap();
@@ -97,7 +97,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_a_pooled_request_completes_through_the_channel() {
+    async fn a_pooled_request_completes_through_the_channel() {
         let mut exec = Executor::new(MemFiles::new(), pool(2));
         exec.submit(IoId(2), IoRequest::List, IoClass::Pooled);
         assert!(!exec.is_idle());
@@ -108,7 +108,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_unlock_after_the_pool_drained_is_answered_inline() {
+    async fn unlock_after_the_pool_drained_is_answered_inline() {
         let mut exec = Executor::new(MemFiles::new(), pool(1));
         exec.submit(IoId(1), IoRequest::Lock, IoClass::Pooled);
         let (_, locked) = exec.next().await.unwrap();
@@ -121,7 +121,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_a_request_for_a_file_without_a_handle_fails() {
+    async fn a_request_for_a_file_without_a_handle_fails() {
         let mut exec = Executor::new(MemFiles::new(), pool(1));
         exec.submit(IoId(4), IoRequest::Sync(table()), IoClass::Pooled);
         let (_, result) = exec.next().await.unwrap();

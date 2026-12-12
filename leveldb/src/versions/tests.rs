@@ -6,7 +6,7 @@ use crate::versions::level::Level;
 use crate::versions::test_util::manifest_file as file;
 
 #[test]
-fn test_versions_stage_install_and_recover_round_trip() {
+fn versions_stage_install_and_recover_round_trip() {
     let opt = options::for_test();
     let mut versions = Versions::new(&opt);
     let manifest = versions.reserve_manifest_number().unwrap();
@@ -52,7 +52,7 @@ fn test_versions_stage_install_and_recover_round_trip() {
 }
 
 #[test]
-fn test_recovery_does_not_reuse_the_log_number_when_next_file_is_stale() {
+fn recovery_does_not_reuse_the_log_number_when_next_file_is_stale() {
     let opt = options::for_test();
     let mut recovery = Recovery::new(&opt);
     let mut edit = VersionEdit::new();
@@ -66,7 +66,7 @@ fn test_recovery_does_not_reuse_the_log_number_when_next_file_is_stale() {
 }
 
 #[test]
-fn test_recovery_rejects_a_file_with_smallest_above_largest() {
+fn recovery_rejects_a_file_with_smallest_above_largest() {
     let opt = options::for_test();
     let mut recovery = Recovery::new(&opt);
     let mut edit = VersionEdit::new();
@@ -83,7 +83,7 @@ fn test_recovery_rejects_a_file_with_smallest_above_largest() {
 }
 
 #[test]
-fn test_recovery_drops_only_the_deleted_files() {
+fn recovery_drops_only_the_deleted_files() {
     let opt = options::for_test();
     let mut recovery = Recovery::new(&opt);
     let mut edit = VersionEdit::new();
@@ -104,7 +104,7 @@ fn test_recovery_drops_only_the_deleted_files() {
 }
 
 #[test]
-fn test_recovery_requires_the_meta_entries() {
+fn recovery_requires_the_meta_entries() {
     let opt = options::for_test();
     let mut recovery = Recovery::new(&opt);
     let mut edit = VersionEdit::new();
@@ -117,7 +117,7 @@ fn test_recovery_requires_the_meta_entries() {
 }
 
 #[test]
-fn test_recovery_rejects_a_different_comparator() {
+fn recovery_rejects_a_different_comparator() {
     let opt = options::for_test();
     let mut recovery = Recovery::new(&opt);
     let mut edit = VersionEdit::new();
@@ -144,7 +144,7 @@ fn sample(versions: &Versions, user_key: &[u8]) -> Option<(FileMetaHandle, Level
 }
 
 #[test]
-fn test_sample_read_charges_only_keys_spanning_several_files() {
+fn sample_read_charges_only_keys_spanning_several_files() {
     let mut versions = Versions::new(&options::for_test());
     install_files(
         &mut versions,
@@ -160,7 +160,7 @@ fn test_sample_read_charges_only_keys_spanning_several_files() {
 }
 
 #[test]
-fn test_charge_seek_marks_a_candidate_exactly_at_the_budget() {
+fn charge_seek_marks_a_candidate_exactly_at_the_budget() {
     let mut versions = Versions::new(&options::for_test());
     install_files(&mut versions, &[(Level::of(1), file(9, b"a", b"z"))]);
     let handle = versions.current().files[Level::of(1)][0].clone();
@@ -175,7 +175,7 @@ fn test_charge_seek_marks_a_candidate_exactly_at_the_budget() {
 }
 
 #[test]
-fn test_install_drops_the_charges_and_candidate_of_a_moved_file() {
+fn install_drops_the_charges_and_candidate_of_a_moved_file() {
     let mut versions = Versions::new(&options::for_test());
     install_files(&mut versions, &[(Level::of(1), file(9, b"a", b"z"))]);
     let handle = versions.current().files[Level::of(1)][0].clone();

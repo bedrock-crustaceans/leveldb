@@ -562,7 +562,7 @@ mod tests {
     use leveldb::FileNum;
 
     #[test]
-    fn test_mem_files_append_read_and_rename() {
+    fn mem_files_append_read_and_rename() {
         let files = MemFiles::new();
         let name = FileId::Log(FileNum::new(3).unwrap());
         let handle = files.create(name).unwrap();
@@ -579,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mem_files_read_any_range_across_chunks() {
+    fn mem_files_read_any_range_across_chunks() {
         let files = MemFiles::new();
         let name = FileId::Table(FileNum::new(4).unwrap());
         let handle = files.create(name).unwrap();
@@ -606,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mem_files_lock_is_exclusive_until_the_handle_drops() {
+    fn mem_files_lock_is_exclusive_until_the_handle_drops() {
         let first = MemFiles::new();
         let second = first.clone();
         let lock = first.lock().unwrap();
@@ -616,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mem_files_count_open_read_handles() {
+    fn mem_files_count_open_read_handles() {
         let files = MemFiles::new();
         let name = FileId::Table(FileNum::new(5).unwrap());
         files.write_file(name, b"abc".to_vec());
@@ -628,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_stale_lock_handle_dropping_keeps_the_new_holders_lock() {
+    fn a_stale_lock_handle_dropping_keeps_the_new_holders_lock() {
         let files = MemFiles::new();
         let old = files.lock().unwrap();
         files.unlock();
@@ -640,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn test_crash_drops_the_unsynced_tail_and_keeps_the_synced_prefix() {
+    fn crash_drops_the_unsynced_tail_and_keeps_the_synced_prefix() {
         let files = MemFiles::new();
         let name = FileId::Log(FileNum::new(3).unwrap());
         let handle = files.create(name).unwrap();
@@ -656,7 +656,7 @@ mod tests {
     }
 
     #[test]
-    fn test_crash_keeps_a_file_created_but_never_synced_empty() {
+    fn crash_keeps_a_file_created_but_never_synced_empty() {
         let files = MemFiles::new();
         let name = FileId::Table(FileNum::new(7).unwrap());
         let handle = files.create(name).unwrap();
@@ -665,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn test_crash_keeps_the_durable_length_across_a_rename_and_frees_the_lock() {
+    fn crash_keeps_the_durable_length_across_a_rename_and_frees_the_lock() {
         let files = MemFiles::new();
         let name = FileId::Table(FileNum::new(8).unwrap());
         let _lock = files.lock().unwrap();

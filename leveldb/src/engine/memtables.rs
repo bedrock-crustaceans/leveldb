@@ -104,7 +104,7 @@ mod tests {
     }
 
     #[test]
-    fn test_unknown_memtable_id_is_a_corruption_error() {
+    fn unknown_memtable_id_is_a_corruption_error() {
         let tables = Memtables::new(fresh());
         let e = tables.table(7).err().unwrap();
         assert_eq!(e.kind(), ErrorKind::Corruption);
@@ -112,7 +112,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pinned_memtable_stays_readable_after_retire_until_unpinned() {
+    fn pinned_memtable_stays_readable_after_retire_until_unpinned() {
         let mut tables = Memtables::new(fresh());
         tables.pin(0);
         tables.freeze(fresh());
@@ -126,7 +126,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_memtable_stays_pinned_until_every_pin_is_released() {
+    fn a_memtable_stays_pinned_until_every_pin_is_released() {
         let mut tables = Memtables::new(fresh());
         tables.pin(0);
         tables.pin(0);
@@ -142,7 +142,7 @@ mod tests {
     }
 
     #[test]
-    fn test_unpinning_an_id_that_was_never_pinned_changes_nothing() {
+    fn unpinning_an_id_that_was_never_pinned_changes_nothing() {
         let mut tables = Memtables::new(fresh());
         tables.pin(0);
         tables.unpin(5);
@@ -150,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_pin_on_the_immutable_memtable_does_not_retain_it_twice() {
+    fn a_pin_on_the_immutable_memtable_does_not_retain_it_twice() {
         let mut tables = Memtables::new(fresh());
         tables.freeze(fresh());
         tables.pin(0);
@@ -162,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn test_unpinned_memtable_is_dropped_on_retire() {
+    fn unpinned_memtable_is_dropped_on_retire() {
         let mut tables = Memtables::new(fresh());
         tables.freeze(fresh());
         tables.retire();

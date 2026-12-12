@@ -1,192 +1,11 @@
 use leveldb::cursor::{Bounds, IterReply, Scan, ScanInput, Scanned};
-use leveldb::engine::{
-    Bytes, Engine, FileId, FromResponse, Input, IoDone, IoRequest, IoResult, IterId, IterStep,
-    OpId, Output, Request, Response, Snapshot, Time,
-};
+use leveldb::engine::{FromResponse, IterId, IterStep, Request, Snapshot};
 use leveldb::maintenance::{Maintenance, MaintenanceInput, MaintenanceOutput, Repair};
 use leveldb::{
-    Error, ErrorKind, FileNum, Options, ReadOptions, Result, WriteBatch,
+    FileNum, Options, ReadOptions, WriteBatch,
     compressor::{RawDeflateCompressor, SnappyCompressor, ZlibCompressor, ZstdCompressor},
 };
-use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
-use std::time::Instant;
-
-fn clock() -> Time {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    Time::from_duration(EPOCH.get_or_init(Instant::now).elapsed())
-}
-
-#[derive(Default)]
-pub struct Mem {
-    pub files: HashMap<FileId, Vec<u8>>,
-    open: HashSet<FileId>,
-    locked: bool,
-    pub ops: usize,
-    pub max_read: usize,
-}
-
-fn missing(file: FileId) -> Error {
-    Error::new(ErrorKind::NotFound, &format!("{file:?} does not exist"))
-}
-
-impl Mem {
-    pub fn execute(&mut self, request: IoRequest) -> IoResult {
-        self.ops += 1;
-        assert!(
-            self.ops < 2_000_000,
-            "io op budget exceeded: the engine does not settle"
-        );
-        match request {
-            IoRequest::Lock => {
-                assert!(!self.locked, "locked twice");
-                self.locked = true;
-                Ok(IoDone::Done)
-            }
-            IoRequest::Unlock => {
-                assert!(self.open.is_empty(), "handles open at unlock");
-                self.locked = false;
-                Ok(IoDone::Done)
-            }
-            IoRequest::List => Ok(IoDone::Listing(self.files.keys().copied().collect())),
-            IoRequest::Open(file) | IoRequest::OpenAppend(file) => {
-                if !self.files.contains_key(&file) {
-                    return Err(missing(file));
-                }
-                assert!(self.open.insert(file), "{file:?} is opened twice");
-                Ok(IoDone::Done)
-            }
-            IoRequest::Close(file) => {
-                if self.open.remove(&file) {
-                    Ok(IoDone::Done)
-                } else {
-                    Err(Error::new(ErrorKind::Internal, "close without handle"))
-                }
-            }
-            IoRequest::ReadAll(file) => self
-                .files
-                .get(&file)
-                .map(|d| IoDone::Data(Bytes::copy_from_slice(d)))
-                .ok_or_else(|| missing(file)),
-            IoRequest::Read { file, offset, len } => {
-                assert!(self.open.contains(&file), "read of unopened {file:?}");
-                self.max_read = self.max_read.max(len);
-                let data = self.files.get(&file).ok_or_else(|| missing(file))?;
-                let start = usize::try_from(offset)
-                    .unwrap_or(usize::MAX)
-                    .min(data.len());
-                let end = start.saturating_add(len).min(data.len());
-                Ok(IoDone::Data(Bytes::copy_from_slice(&data[start..end])))
-            }
-            IoRequest::Create(file) => {
-                assert!(self.open.insert(file), "{file:?} is opened twice");
-                self.files.insert(file, Vec::new());
-                Ok(IoDone::Done)
-            }
-            IoRequest::Append(file, data) => {
-                assert!(self.open.contains(&file), "append to unopened {file:?}");
-                self.files
-                    .get_mut(&file)
-                    .ok_or_else(|| missing(file))?
-                    .extend_from_slice(&data);
-                Ok(IoDone::Done)
-            }
-            IoRequest::Sync(file) => {
-                assert!(self.open.contains(&file), "sync of unopened {file:?}");
-                Ok(IoDone::Done)
-            }
-            IoRequest::SyncDir => Ok(IoDone::Done),
-            IoRequest::Rename { from, to } => {
-                assert!(
-                    !self.open.contains(&from) && !self.open.contains(&to),
-                    "rename while open"
-                );
-                let d = self.files.remove(&from).ok_or_else(|| missing(from))?;
-                self.files.insert(to, d);
-                Ok(IoDone::Done)
-            }
-            IoRequest::Remove(file) | IoRequest::Archive(file) => {
-                assert!(!self.open.contains(&file), "{file:?} removed while open");
-                self.files.remove(&file).ok_or_else(|| missing(file))?;
-                Ok(IoDone::Done)
-            }
-        }
-    }
-}
-
-pub struct Host {
-    pub mem: Mem,
-    pub engine: Engine,
-    next_op: u64,
-    answers: HashMap<OpId, Result<Response>>,
-    pub ready: Option<Result<()>>,
-}
-
-impl Host {
-    pub fn start(mem: Mem, options: Options) -> Option<Host> {
-        let engine = Engine::open(options, clock()).ok()?;
-        let mut h = Host {
-            mem,
-            engine,
-            next_op: 0,
-            answers: HashMap::new(),
-            ready: None,
-        };
-        h.pump();
-        Some(h)
-    }
-
-    pub fn pump(&mut self) {
-        let mut ticks = 0usize;
-        loop {
-            let mut batch = Vec::new();
-            let mut cont = false;
-            loop {
-                let Some(output) = self.engine.poll() else {
-                    match self.engine.deadline() {
-                        Some(at) => {
-                            ticks += 1;
-                            assert!(ticks < 100_000, "tick budget exceeded");
-                            self.engine.handle(at.max(clock()), Input::Tick);
-                            continue;
-                        }
-                        None => break,
-                    }
-                };
-                match output {
-                    Output::Io(id, request, _) => batch.push((id, request)),
-                    Output::Ready(r) => self.ready = Some(r),
-                    Output::Done(op, r) => {
-                        self.answers.insert(op, r);
-                    }
-                    Output::Abandon(_) => {}
-                    Output::Continue => cont = true,
-                    Output::Work(id, job) => {
-                        self.engine.handle(clock(), Input::Work(id, job.run()));
-                    }
-                }
-            }
-            if batch.is_empty() && !cont {
-                return;
-            }
-            if cont {
-                self.engine.handle(clock(), Input::Continue);
-            }
-            for (id, request) in batch {
-                let result = self.mem.execute(request);
-                self.engine.handle(clock(), Input::Completed(id, result));
-            }
-        }
-    }
-
-    pub fn call(&mut self, request: Request) -> Option<Result<Response>> {
-        let op = OpId(self.next_op);
-        self.next_op += 1;
-        self.engine.handle(clock(), Input::Request(op, request));
-        self.pump();
-        self.answers.remove(&op)
-    }
-}
+pub use leveldb_testkit::{Host, Mem, Order};
 
 pub fn scan_all(host: &mut Host, reverse: bool) -> usize {
     let mut scan = Scan::new(Bounds::all());
@@ -199,7 +18,7 @@ pub fn scan_all(host: &mut Host, reverse: bool) -> usize {
     loop {
         match scan.poll(std::mem::replace(&mut input, ScanInput::Next)) {
             Scanned::Open(request) => match host
-                .call(request)
+                .try_call(request)
                 .map(|r| r.and_then(IterId::from_response))
             {
                 Some(Ok(opened)) => {
@@ -210,7 +29,7 @@ pub fn scan_all(host: &mut Host, reverse: bool) -> usize {
                 None => return count,
             },
             Scanned::Send(step) => {
-                let reply = match host.call(Request::step(id.unwrap(), step)) {
+                let reply = match host.try_call(Request::step(id.unwrap(), step)) {
                     Some(r) => r.and_then(IterReply::from_response),
                     None => return count,
                 };
@@ -224,7 +43,7 @@ pub fn scan_all(host: &mut Host, reverse: bool) -> usize {
         }
     }
     if let Some(id) = id {
-        let _ = host.call(Request::CloseIterator(id));
+        let _ = host.try_call(Request::CloseIterator(id));
     }
     count
 }
@@ -263,7 +82,7 @@ fn point_reads(host: &mut Host, snapshot: Option<Snapshot>) {
     for key in [
         "key00000", "key00003", "key00017", "key00150", "key00299", "zzz-new",
     ] {
-        let _ = host.call(Request::get(
+        let _ = host.try_call(Request::get(
             key.as_bytes(),
             snapshot,
             ReadOptions::default(),
@@ -273,13 +92,13 @@ fn point_reads(host: &mut Host, snapshot: Option<Snapshot>) {
 
 fn seek_around(host: &mut Host, snapshot: Option<Snapshot>) {
     let Some(Ok(id)) = host
-        .call(Request::new_iterator(snapshot))
+        .try_call(Request::new_iterator(snapshot))
         .map(|r| r.and_then(IterId::from_response))
     else {
         return;
     };
     for key in ["", "key00017", "key00100", "key00299", "zzz"] {
-        let _ = host.call(Request::seek(id, key));
+        let _ = host.try_call(Request::seek(id, key));
         for step in [
             IterStep::Next1,
             IterStep::Next1,
@@ -293,13 +112,13 @@ fn seek_around(host: &mut Host, snapshot: Option<Snapshot>) {
                 max_bytes: 1 << 20,
             },
         ] {
-            let _ = host.call(Request::step(id, step));
+            let _ = host.try_call(Request::step(id, step));
         }
     }
-    let _ = host.call(Request::step(id, IterStep::SeekLast));
-    let _ = host.call(Request::step(id, IterStep::Prev1));
-    let _ = host.call(Request::step(id, IterStep::SeekFirst));
-    let _ = host.call(Request::CloseIterator(id));
+    let _ = host.try_call(Request::step(id, IterStep::SeekLast));
+    let _ = host.try_call(Request::step(id, IterStep::Prev1));
+    let _ = host.try_call(Request::step(id, IterStep::SeekFirst));
+    let _ = host.try_call(Request::CloseIterator(id));
 }
 
 fn write_round(host: &mut Host, round: usize) {
@@ -312,16 +131,16 @@ fn write_round(host: &mut Host, round: usize) {
         );
     }
     b.delete(format!("key{:05}", round * 40 + 3).as_bytes());
-    let _ = host.call(Request::Write {
+    let _ = host.try_call(Request::Write {
         batch: b,
         sync: false,
     });
-    let _ = host.call(Request::Flush);
+    let _ = host.try_call(Request::Flush);
 }
 
 fn exercise(host: &mut Host) {
     let snapshot = host
-        .call(Request::snapshot(ReadOptions::default()))
+        .try_call(Request::snapshot(ReadOptions::default()))
         .and_then(|r| r.and_then(Snapshot::from_response).ok());
     for round in 0..4 {
         write_round(host, round);
@@ -329,14 +148,14 @@ fn exercise(host: &mut Host) {
     seek_around(host, None);
     seek_around(host, snapshot);
     point_reads(host, snapshot);
-    let _ = host.call(Request::compact_range(None, None));
-    let _ = host.call(Request::compact_range(Some(b"key00010"), Some(b"key00100")));
-    let _ = host.call(Request::compact_range(Some(b"key00100"), None));
-    let _ = host.call(Request::compact_range(None, Some(b"key00005")));
+    let _ = host.try_call(Request::compact_range(None, None));
+    let _ = host.try_call(Request::compact_range(Some(b"key00010"), Some(b"key00100")));
+    let _ = host.try_call(Request::compact_range(Some(b"key00100"), None));
+    let _ = host.try_call(Request::compact_range(None, Some(b"key00005")));
     point_reads(host, None);
     point_reads(host, snapshot);
     seek_around(host, snapshot);
-    let _ = host.call(Request::approximate_sizes(&[
+    let _ = host.try_call(Request::approximate_sizes(&[
         (b"a", b"z"),
         (b"key00010", b"key00100"),
         (b"zzz", b"a"),
@@ -350,12 +169,12 @@ fn exercise(host: &mut Host) {
         "leveldb.approximate-memory-usage",
         "leveldb.unknown",
     ] {
-        let _ = host.call(Request::property_raw(name));
+        let _ = host.try_call(Request::property_raw(name));
     }
     if let Some(snapshot) = snapshot {
-        let _ = host.call(Request::ReleaseSnapshot(snapshot));
+        let _ = host.try_call(Request::ReleaseSnapshot(snapshot));
     }
-    let _ = host.call(Request::compact_range(None, None));
+    let _ = host.try_call(Request::compact_range(None, None));
     scan_all(host, false);
     scan_all(host, true);
 }
@@ -371,7 +190,7 @@ fn load(data: &[u8]) -> Option<(u8, Mem, &[u8])> {
         u64::from(data[3]).max(1),
     );
     let mut rest = &data[4..];
-    let mut mem = Mem::default();
+    let mut mem = Mem::strict();
     use leveldb::engine::FileId as F;
     let n = |x: u64| FileNum::new(x).unwrap();
     let mut put = |id: F, bytes: &[u8]| {
@@ -471,7 +290,7 @@ pub fn run_repair(data: &[u8]) {
             None => return,
         }
     }
-    let Some(mut host) = Host::start(mem, options(flags, extra)) else {
+    let Some(mut host) = Host::try_start(mem, options(flags, extra), Order::Forward).ok() else {
         return;
     };
     if !matches!(host.ready, Some(Ok(()))) {
@@ -480,9 +299,9 @@ pub fn run_repair(data: &[u8]) {
     point_reads(&mut host, None);
     scan_all(&mut host, false);
     scan_all(&mut host, true);
-    let _ = host.call(Request::compact_range(None, None));
+    let _ = host.try_call(Request::compact_range(None, None));
     scan_all(&mut host, false);
-    let _ = host.call(Request::Close { flush: false });
+    let _ = host.try_call(Request::Close { flush: false });
 }
 
 pub fn run_image(data: &[u8]) {
@@ -491,7 +310,7 @@ pub fn run_image(data: &[u8]) {
     };
     let extra = rest.first().copied().unwrap_or(0);
     let o = options(flags, extra);
-    let Some(mut host) = Host::start(mem, o) else {
+    let Some(mut host) = Host::try_start(mem, o, Order::Forward).ok() else {
         return;
     };
     if !matches!(host.ready, Some(Ok(()))) {
@@ -499,21 +318,21 @@ pub fn run_image(data: &[u8]) {
     }
     for i in [0usize, 1, 5, 17, 99, 255, 1000] {
         let key = format!("key{i:05}");
-        let _ = host.call(Request::get(key.as_bytes(), None, ReadOptions::default()));
+        let _ = host.try_call(Request::get(key.as_bytes(), None, ReadOptions::default()));
     }
-    let _ = host.call(Request::get(b"missing", None, ReadOptions::default()));
+    let _ = host.try_call(Request::get(b"missing", None, ReadOptions::default()));
     scan_all(&mut host, false);
     scan_all(&mut host, true);
     let mut b = WriteBatch::new();
     b.put(b"zzz-new", b"v");
-    let _ = host.call(Request::Write {
+    let _ = host.try_call(Request::Write {
         batch: b,
         sync: false,
     });
-    let _ = host.call(Request::Flush);
+    let _ = host.try_call(Request::Flush);
     scan_all(&mut host, false);
     if extra & 0x20 != 0 {
         exercise(&mut host);
     }
-    let _ = host.call(Request::Close { flush: false });
+    let _ = host.try_call(Request::Close { flush: false });
 }

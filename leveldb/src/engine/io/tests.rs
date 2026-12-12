@@ -30,7 +30,7 @@ fn classes(out: &mut VecDeque<Output>) -> Vec<IoClass> {
 }
 
 #[test]
-fn test_only_appends_closes_and_unlocks_are_inline_unless_reads_are_opted_in() {
+fn only_appends_closes_and_unlocks_are_inline_unless_reads_are_opted_in() {
     let read = || IoRequest::Read {
         file: log(1),
         offset: 0,
@@ -74,7 +74,7 @@ fn test_only_appends_closes_and_unlocks_are_inline_unless_reads_are_opted_in() {
 }
 
 #[test]
-fn test_engine_marks_reads_inline_when_the_options_ask() {
+fn engine_marks_reads_inline_when_the_options_ask() {
     for inline_reads in [false, true] {
         let opt = opts().inline_reads(inline_reads);
         let engine = Engine::open(opt, Time::ZERO).expect("open");
@@ -83,7 +83,7 @@ fn test_engine_marks_reads_inline_when_the_options_ask() {
 }
 
 #[test]
-fn test_gate_holds_conflicting_requests_in_order_and_overlaps_the_rest() {
+fn gate_holds_conflicting_requests_in_order_and_overlaps_the_rest() {
     let mut gate = IoGate::<()>::new(8, false);
     let mut out = VecDeque::new();
     gate.submit(
@@ -121,7 +121,7 @@ fn test_gate_holds_conflicting_requests_in_order_and_overlaps_the_rest() {
 }
 
 #[test]
-fn test_a_failed_open_cancels_only_what_was_queued_before_a_reopen() {
+fn a_failed_open_cancels_only_what_was_queued_before_a_reopen() {
     let mut gate = IoGate::<()>::new(8, false);
     let mut out = VecDeque::new();
     let read = |n| IoRequest::Read {
@@ -153,7 +153,7 @@ fn test_a_failed_open_cancels_only_what_was_queued_before_a_reopen() {
 }
 
 #[test]
-fn test_gate_releases_many_reads_queued_behind_one_open_in_order() {
+fn gate_releases_many_reads_queued_behind_one_open_in_order() {
     let mut gate = IoGate::<()>::new(8, false);
     let mut out = VecDeque::new();
     gate.submit(IoId(1), IoRequest::Open(log(1)), ());
@@ -181,7 +181,7 @@ fn test_gate_releases_many_reads_queued_behind_one_open_in_order() {
 }
 
 #[test]
-fn test_gate_runs_a_barrier_alone_and_in_order() {
+fn gate_runs_a_barrier_alone_and_in_order() {
     let mut gate = IoGate::<()>::new(8, false);
     let mut out = VecDeque::new();
     gate.submit(IoId(1), IoRequest::Append(log(1), vec![1]), ());
@@ -247,7 +247,7 @@ fn key(i: usize) -> Vec<u8> {
 }
 
 #[test]
-fn test_everything_works_when_the_host_completes_requests_in_reverse() {
+fn everything_works_when_the_host_completes_requests_in_reverse() {
     let mut opt = opts();
     opt.write_buffer_size = 4096;
     let mut host = MemHost::new();
@@ -311,7 +311,7 @@ fn test_everything_works_when_the_host_completes_requests_in_reverse() {
 }
 
 #[test]
-fn test_open_handles_stay_within_the_table_cache_and_are_balanced() {
+fn open_handles_stay_within_the_table_cache_and_are_balanced() {
     let mut opt = opts();
     opt.write_buffer_size = 4096;
     opt.max_file_size = 4096;
@@ -351,7 +351,7 @@ fn test_open_handles_stay_within_the_table_cache_and_are_balanced() {
 }
 
 #[test]
-fn test_every_open_create_and_open_append_is_matched_by_a_close() {
+fn every_open_create_and_open_append_is_matched_by_a_close() {
     let mut opt = opts();
     opt.write_buffer_size = 4096;
     opt.max_file_size = 4096;
@@ -385,7 +385,7 @@ fn test_every_open_create_and_open_append_is_matched_by_a_close() {
 }
 
 #[test]
-fn test_reused_logs_and_manifests_are_opened_for_appending_and_closed() {
+fn reused_logs_and_manifests_are_opened_for_appending_and_closed() {
     let mut opt = opts();
     opt.reuse_logs = true;
     opt.reuse_manifest = true;
@@ -403,7 +403,7 @@ fn test_reused_logs_and_manifests_are_opened_for_appending_and_closed() {
 }
 
 #[test]
-fn test_gate_counts_only_reading_handles_against_the_budget() {
+fn gate_counts_only_reading_handles_against_the_budget() {
     let mut gate = IoGate::<()>::new(1, false);
     let mut out = VecDeque::new();
     gate.submit(IoId(1), IoRequest::Create(log(1)), ());
@@ -428,7 +428,7 @@ fn test_gate_counts_only_reading_handles_against_the_budget() {
 }
 
 #[test]
-fn test_gate_work_stays_linear_for_many_held_requests_on_distinct_files() {
+fn gate_work_stays_linear_for_many_held_requests_on_distinct_files() {
     let count = 5000u64;
     let mut gate = IoGate::<()>::new(1, false);
     for n in 0..count {
@@ -482,7 +482,7 @@ fn chunks(sizes: &[usize]) -> Chunks {
 }
 
 #[test]
-fn test_chunk_sink_emits_owned_chunks_of_at_most_the_chunk_size() {
+fn chunk_sink_emits_owned_chunks_of_at_most_the_chunk_size() {
     use std::io::Write;
     let mut sink = ChunkSink::new(16);
     sink.write_all(&vec![1; IO_CHUNK / 2]).unwrap();
@@ -496,7 +496,7 @@ fn test_chunk_sink_emits_owned_chunks_of_at_most_the_chunk_size() {
 }
 
 #[test]
-fn test_file_script_syncs_once_at_the_end_and_closes_before_the_rename() {
+fn file_script_syncs_once_at_the_end_and_closes_before_the_rename() {
     let script = FileScript::new(log(1), vec![0; IO_CHUNK + 5])
         .creating()
         .syncing(Syncs::AtEnd)
@@ -516,7 +516,7 @@ fn test_file_script_syncs_once_at_the_end_and_closes_before_the_rename() {
 }
 
 #[test]
-fn test_file_script_syncs_after_every_chunk_when_asked() {
+fn file_script_syncs_after_every_chunk_when_asked() {
     let script = FileScript::new(log(1), chunks(&[IO_CHUNK, 5]))
         .syncing(Syncs::EachChunk)
         .closing();
@@ -531,7 +531,7 @@ fn test_file_script_syncs_after_every_chunk_when_asked() {
 }
 
 #[test]
-fn test_file_script_sends_each_chunk_as_its_own_append_without_syncs() {
+fn file_script_sends_each_chunk_as_its_own_append_without_syncs() {
     let script = FileScript::new(log(1), chunks(&[IO_CHUNK, IO_CHUNK, 3]))
         .appending()
         .syncing(Syncs::Never);
@@ -547,7 +547,7 @@ fn test_file_script_sends_each_chunk_as_its_own_append_without_syncs() {
 }
 
 #[test]
-fn test_file_script_never_syncs_without_durability_and_sends_data_whole() {
+fn file_script_never_syncs_without_durability_and_sends_data_whole() {
     let script = FileScript::new(log(1), vec![0; IO_CHUNK * 2])
         .appending()
         .syncing(Syncs::Never);

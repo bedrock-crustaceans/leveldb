@@ -127,7 +127,7 @@ mod tests {
     }
 
     #[test]
-    fn test_work_completes_through_the_sink() {
+    fn work_completes_through_the_sink() {
         let pool = IoPool::new(2).unwrap();
         let (sender, receiver) = mpsc::channel();
         pool.run(Arc::new(MemFiles::new()), work(IoRequest::List), move |c| {
@@ -137,7 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dropping_the_pool_finishes_everything_queued() {
+    fn dropping_the_pool_finishes_everything_queued() {
         let finished = Arc::new(AtomicUsize::new(0));
         let pool = IoPool::new(1).unwrap();
         for _ in 0..50 {
@@ -155,7 +155,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_panicking_sink_does_not_kill_the_thread() {
+    fn a_panicking_sink_does_not_kill_the_thread() {
         let pool = IoPool::new(1).unwrap();
         pool.run(Arc::new(MemFiles::new()), work(IoRequest::List), |_| {
             std::panic::resume_unwind(Box::new("sink"));

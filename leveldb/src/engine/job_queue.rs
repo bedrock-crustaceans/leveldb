@@ -133,14 +133,14 @@ mod tests {
     }
 
     #[test]
-    fn test_everything_runs_decodes_then_flushes_then_compactions() {
+    fn everything_runs_decodes_then_flushes_then_compactions() {
         let mut queue = queue();
         assert_eq!(drain(&mut queue, JobLane::Everything, false), [3, 4, 2, 1]);
         assert!(queue.is_empty());
     }
 
     #[test]
-    fn test_requests_lane_runs_the_flush_only_when_urgent_and_never_a_compaction() {
+    fn requests_lane_runs_the_flush_only_when_urgent_and_never_a_compaction() {
         let mut queue = queue();
         assert_eq!(drain(&mut queue, JobLane::Requests, false), [3, 4]);
         assert!(queue.has_next(JobLane::Requests, true));
@@ -150,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    fn test_background_lane_runs_flushes_then_compactions_and_never_a_decode() {
+    fn background_lane_runs_flushes_then_compactions_and_never_a_decode() {
         let mut queue = queue();
         assert_eq!(drain(&mut queue, JobLane::Background, false), [2, 1]);
         assert!(!queue.has_next(JobLane::Background, true));
@@ -158,7 +158,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_resumed_job_goes_ahead_of_its_kind() {
+    fn a_resumed_job_goes_ahead_of_its_kind() {
         let mut queue = queue();
         let (id, job) = queue.next(JobLane::Everything, false).expect("job");
         queue.resume(id, job);
@@ -166,7 +166,7 @@ mod tests {
     }
 
     #[test]
-    fn test_abandon_drops_only_the_named_job() {
+    fn abandon_drops_only_the_named_job() {
         let mut queue = queue();
         assert!(queue.abandon(WorkId(2)));
         assert!(!queue.abandon(WorkId(2)));

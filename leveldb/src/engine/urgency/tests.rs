@@ -36,7 +36,7 @@ fn fill_level_zero(host: &mut MemHost, engine: &mut Engine, files: usize) -> u64
 }
 
 #[test]
-fn test_an_idle_engine_needs_no_progress() {
+fn an_idle_engine_needs_no_progress() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     assert_eq!(engine.needs_progress(), None);
@@ -46,7 +46,7 @@ fn test_an_idle_engine_needs_no_progress() {
 }
 
 #[test]
-fn test_a_waiting_memtable_is_urgent_once_writers_stall_on_it() {
+fn a_waiting_memtable_is_urgent_once_writers_stall_on_it() {
     let mut host = MemHost::new();
     host.hold = Some(JobKind::Flush);
     let mut engine = open(&mut host, small_buffer());
@@ -70,7 +70,7 @@ fn test_a_waiting_memtable_is_urgent_once_writers_stall_on_it() {
 }
 
 #[test]
-fn test_level_zero_at_the_slowdown_trigger_is_urgent() {
+fn level_zero_at_the_slowdown_trigger_is_urgent() {
     let mut host = MemHost::new();
     host.hold = Some(JobKind::Compaction);
     let mut engine = open(&mut host, small_buffer());
@@ -83,7 +83,7 @@ fn test_level_zero_at_the_slowdown_trigger_is_urgent() {
 }
 
 #[test]
-fn test_level_zero_at_the_stop_trigger_is_urgent() {
+fn level_zero_at_the_stop_trigger_is_urgent() {
     let mut host = MemHost::new();
     host.hold = Some(JobKind::Compaction);
     let mut engine = open(&mut host, small_buffer());
@@ -103,7 +103,7 @@ fn compaction_jobs_held(host: &MemHost) -> usize {
 }
 
 #[test]
-fn test_a_lower_level_zero_compaction_trigger_compacts_earlier() {
+fn a_lower_level_zero_compaction_trigger_compacts_earlier() {
     let mut host = MemHost::new();
     host.hold = Some(JobKind::Compaction);
     let mut engine = open(&mut host, small_buffer());
@@ -124,7 +124,7 @@ fn test_a_lower_level_zero_compaction_trigger_compacts_earlier() {
 }
 
 #[test]
-fn test_writes_block_at_the_configured_stop_trigger() {
+fn writes_block_at_the_configured_stop_trigger() {
     let mut host = MemHost::new();
     host.hold = Some(JobKind::Compaction);
     let mut opt = small_buffer();
@@ -150,7 +150,7 @@ fn test_writes_block_at_the_configured_stop_trigger() {
 }
 
 #[test]
-fn test_delayed_writers_are_urgent_until_the_delay_elapses() {
+fn delayed_writers_are_urgent_until_the_delay_elapses() {
     let mut host = MemHost::new();
     host.hold = Some(JobKind::Compaction);
     let mut engine = open(&mut host, small_buffer());
@@ -202,7 +202,7 @@ fn delayed_engine() -> (MemHost, Engine, Time) {
 }
 
 #[test]
-fn test_early_and_stale_ticks_are_ignored() {
+fn early_and_stale_ticks_are_ignored() {
     let (mut host, mut engine, clock) = delayed_engine();
     let at = clock.saturating_add(std::time::Duration::from_millis(1));
     assert_eq!(engine.deadline(), Some(at));
@@ -226,7 +226,7 @@ fn test_early_and_stale_ticks_are_ignored() {
 }
 
 #[test]
-fn test_closing_clears_the_deadline() {
+fn closing_clears_the_deadline() {
     let (mut host, mut engine, clock) = delayed_engine();
     assert!(engine.deadline().is_some());
     engine.handle(
@@ -239,7 +239,7 @@ fn test_closing_clears_the_deadline() {
 }
 
 #[test]
-fn test_a_write_over_the_queue_bound_fails_with_busy_and_queued_ones_complete() {
+fn a_write_over_the_queue_bound_fails_with_busy_and_queued_ones_complete() {
     use crate::engine::core::Response;
     use crate::util::error::ErrorKind;
     let mut opt = opts();
@@ -276,7 +276,7 @@ fn test_a_write_over_the_queue_bound_fails_with_busy_and_queued_ones_complete() 
 }
 
 #[test]
-fn test_a_write_under_the_queue_bound_succeeds() {
+fn a_write_under_the_queue_bound_succeeds() {
     use crate::engine::core::Response;
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
@@ -286,7 +286,7 @@ fn test_a_write_under_the_queue_bound_succeeds() {
 }
 
 #[test]
-fn test_writes_queued_past_the_bound_are_urgent_until_applied() {
+fn writes_queued_past_the_bound_are_urgent_until_applied() {
     let mut opt = opts();
     opt.max_queued_write_bytes = 32;
     let mut host = MemHost::new();

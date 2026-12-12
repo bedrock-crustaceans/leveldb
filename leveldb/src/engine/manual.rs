@@ -163,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn test_compacting_an_empty_database_answers_at_once() {
+    fn compacting_an_empty_database_answers_at_once() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
         compact(&mut host, &mut engine, 1, None, None);
@@ -171,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_manual_compaction_flushes_the_memtable_first() {
+    fn a_manual_compaction_flushes_the_memtable_first() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
         put_many(&mut host, &mut engine, 1, 0..50);
@@ -182,7 +182,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_full_manual_compaction_empties_level_zero_and_keeps_every_key() {
+    fn a_full_manual_compaction_empties_level_zero_and_keeps_every_key() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, small_buffer());
         for round in 0..6 {
@@ -197,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_bounded_manual_compaction_leaves_tables_outside_the_range_alone() {
+    fn a_bounded_manual_compaction_leaves_tables_outside_the_range_alone() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
         for (round, keys) in [(0, 0..100), (1, 0..100), (2, 5000..5100)] {
@@ -216,7 +216,7 @@ mod tests {
     }
 
     #[test]
-    fn test_queued_manual_compactions_are_all_answered_in_order() {
+    fn queued_manual_compactions_are_all_answered_in_order() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
         put_many(&mut host, &mut engine, 1, 0..50);
@@ -239,7 +239,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_manual_compaction_over_a_range_with_no_data_does_nothing() {
+    fn a_manual_compaction_over_a_range_with_no_data_does_nothing() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
         put_many(&mut host, &mut engine, 1, 0..50);

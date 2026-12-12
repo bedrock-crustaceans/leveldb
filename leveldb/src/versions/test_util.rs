@@ -7,13 +7,13 @@
 use crate::options::{self, Options};
 use crate::table::table_builder::TableBuilder;
 use crate::table::table_reader::Table;
-use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::ErrorKind;
 use crate::util::error::{Error, Result};
 use crate::util::key_types::InternalKeyBuf;
 use crate::util::key_types::ValueType;
 use crate::util::key_types::{InternalKey, LookupKey};
-use crate::util::poll_cursor::{Need, PollCursor, Polled, Supplied};
+use crate::util::poll_cursor::{Need, Supplied};
+use crate::util::test_util as generic;
 use crate::util::types::FileNum;
 use crate::util::types::SequenceNumber;
 use crate::versions::files::FileMetaHandle;
@@ -139,73 +139,18 @@ impl TableStore {
     }
 }
 
-pub struct Driven<'a> {
-    pub iter: LevelIter,
-    pub store: &'a TableStore,
-    pub needs: usize,
-}
+pub type Resolver<'a> = Box<dyn Fn(&Need) -> Result<Supplied> + 'a>;
+
+pub type Driven<'a> = generic::Driven<LevelIter, Resolver<'a>>;
 
 impl<'a> Driven<'a> {
-    pub fn new(iter: LevelIter, store: &'a TableStore) -> Driven<'a> {
-        Driven {
-            iter,
-            store,
-            needs: 0,
-        }
+    pub fn over(iter: LevelIter, store: &'a TableStore) -> Driven<'a> {
+        generic::Driven::new(iter, Box::new(|need| store.resolve(need)))
     }
 
     pub fn level(version: &Version, store: &'a TableStore, level: Level) -> Driven<'a> {
         let iter = new_level_iter(version.files[level].clone(), version.user_cmp.clone());
-        Driven::new(iter, store)
-    }
-
-    fn settle(&mut self, mut poll: Polled) {
-        while let Err(need) = poll {
-            self.needs += 1;
-            poll = self.iter.supply(self.store.resolve(&need));
-        }
-    }
-}
-
-impl EntryCursor for Driven<'_> {
-    fn is_valid(&self) -> bool {
-        self.iter.is_valid()
-    }
-
-    fn entry(&self) -> Option<(&[u8], &[u8])> {
-        self.iter.entry()
-    }
-
-    fn rewind(&mut self) {
-        self.iter.rewind();
-    }
-
-    fn failure(&self) -> Result<()> {
-        self.iter.failure()
-    }
-}
-
-impl BlockingCursor for Driven<'_> {
-    fn step_forward(&mut self) -> bool {
-        let poll = self.iter.poll_step_forward();
-        self.settle(poll);
-        self.iter.is_valid()
-    }
-
-    fn seek_ge(&mut self, key: &[u8]) {
-        let poll = self.iter.poll_seek_ge(key);
-        self.settle(poll);
-    }
-
-    fn seek_last(&mut self) {
-        let poll = self.iter.poll_seek_last();
-        self.settle(poll);
-    }
-
-    fn step_back(&mut self) -> bool {
-        let poll = self.iter.poll_step_back();
-        self.settle(poll);
-        self.iter.is_valid()
+        Driven::over(iter, store)
     }
 }
 

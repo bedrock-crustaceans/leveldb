@@ -377,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_cancel_command_abandons_only_the_read_it_names() {
+    fn a_cancel_command_abandons_only_the_read_it_names() {
         let mut task = task();
         let mut first = read(&mut task, 1000);
         let mut second = read(&mut task, 1001);
@@ -389,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn test_an_answered_read_is_delivered_under_its_caller_assigned_id() {
+    fn an_answered_read_is_delivered_under_its_caller_assigned_id() {
         let mut task = task();
         let mut answer = read(&mut task, 1007);
         task.route(OpId(1007), Ok(Response::Value(None)));
@@ -399,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ids_the_task_picks_do_not_collide_with_the_handles() {
+    fn ids_the_task_picks_do_not_collide_with_the_handles() {
         let task = task();
         let first = task.next_op();
         let second = task.next_op();

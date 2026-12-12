@@ -521,7 +521,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_one_scratch_serves_many_blocks_and_compressors() {
+    fn one_scratch_serves_many_blocks_and_compressors() {
         let mut compressors: Vec<Box<dyn Compressor>> = vec![Box::new(SnappyCompressor)];
         #[cfg(feature = "zlib")]
         {
@@ -558,7 +558,7 @@ mod tests {
 
     #[cfg(feature = "zlib")]
     #[test]
-    fn test_zlib_decode_enforces_the_limit_and_rejects_truncation() {
+    fn zlib_decode_enforces_the_limit_and_rejects_truncation() {
         let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
         for compressor in [
             &ZlibCompressor::default() as &dyn Compressor,
@@ -583,7 +583,7 @@ mod tests {
 
     #[cfg(feature = "zlib")]
     #[test]
-    fn test_a_shared_scratch_encodes_each_block_as_a_fresh_stream_would() {
+    fn a_shared_scratch_encodes_each_block_as_a_fresh_stream_would() {
         let blocks = [
             b"first block first block first block".repeat(30),
             b"second".repeat(200),
@@ -610,7 +610,7 @@ mod tests {
 
     #[cfg(feature = "zlib")]
     #[test]
-    fn test_zlib_compressors_roundtrip_under_their_fork_ids() {
+    fn zlib_compressors_roundtrip_under_their_fork_ids() {
         let data = b"zlib zlib zlib zlib zlib zlib zlib zlib zlib zlib zlib".repeat(20);
         let zlib = ZlibCompressor::default();
         let raw = RawDeflateCompressor::new(9);
@@ -629,7 +629,7 @@ mod tests {
 
     #[cfg(feature = "zlib")]
     #[test]
-    fn test_zlib_decode_garbage_is_corruption() {
+    fn zlib_decode_garbage_is_corruption() {
         for compressor in [
             &ZlibCompressor::default() as &dyn Compressor,
             &RawDeflateCompressor::default(),
@@ -644,14 +644,14 @@ mod tests {
 
     #[cfg(feature = "zlib")]
     #[test]
-    fn test_zlib_compressors_are_not_registered_by_default() {
+    fn zlib_compressors_are_not_registered_by_default() {
         let list = crate::options::CompressorList::default();
         assert!(!list.contains(RawDeflateCompressor::ID));
         assert!(!list.contains(ZlibCompressor::ID));
     }
 
     #[test]
-    fn test_snappy_decode_rejects_huge_declared_length() {
+    fn snappy_decode_rejects_huge_declared_length() {
         let block = [0xff, 0xff, 0xff, 0xff, 0x0f, 0x00];
         let res = SnappyCompressor.decode(&block, DEFAULT_MAX_BLOCK_SIZE);
         assert_eq!(
@@ -661,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn test_snappy_decode_garbage_is_corruption() {
+    fn snappy_decode_garbage_is_corruption() {
         let res = SnappyCompressor.decode(&[0xff; 11], DEFAULT_MAX_BLOCK_SIZE);
         assert_eq!(
             res.err().map(|e| e.kind()),
@@ -671,13 +671,13 @@ mod tests {
 
     #[cfg(feature = "zstd")]
     #[test]
-    fn test_zstd_compressor_id() {
+    fn zstd_compressor_id() {
         assert_eq!(ZstdCompressor::ID.get(), 2);
     }
 
     #[cfg(feature = "zstd")]
     #[test]
-    fn test_zstd_compressor_roundtrip() {
+    fn zstd_compressor_roundtrip() {
         let compressor = ZstdCompressor;
         let data = b"Hello, zstd compression in LevelDB! \
                      This is a test of the round-trip encode/decode path."
@@ -690,7 +690,7 @@ mod tests {
 
     #[cfg(feature = "zstd")]
     #[test]
-    fn test_zstd_without_content_size_is_not_sized_to_the_limit() {
+    fn zstd_without_content_size_is_not_sized_to_the_limit() {
         let data = vec![7u8; 4096];
         let mut compressor = zstd::bulk::Compressor::new(3).unwrap();
         compressor.include_contentsize(false).unwrap();
@@ -709,7 +709,7 @@ mod tests {
 
     #[cfg(feature = "zstd")]
     #[test]
-    fn test_zstd_compressor_empty_input() {
+    fn zstd_compressor_empty_input() {
         let compressor = ZstdCompressor;
         let data = Vec::new();
         let encoded = compressor.encode(&data).unwrap();
@@ -719,7 +719,7 @@ mod tests {
 
     #[cfg(feature = "zstd")]
     #[test]
-    fn test_zstd_is_not_registered_by_default() {
+    fn zstd_is_not_registered_by_default() {
         let list = crate::options::CompressorList::default();
         assert!(list.contains(SnappyCompressor::ID));
         assert!(!list.contains(ZstdCompressor::ID));

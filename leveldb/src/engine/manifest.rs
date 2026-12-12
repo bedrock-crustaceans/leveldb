@@ -157,7 +157,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_durable_database_syncs_the_directory_before_naming_new_files() {
+    fn a_durable_database_syncs_the_directory_before_naming_new_files() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
         assert_eq!(kinds(&host), ["manifest", "dir", "current", "dir"]);
@@ -168,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn test_without_durability_the_directory_is_never_synced() {
+    fn without_durability_the_directory_is_never_synced() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts().durability(Durability::None));
         call(&mut host, &mut engine, 1, put(b"k", b"v")).unwrap();
@@ -177,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_failed_directory_sync_fails_the_open() {
+    fn a_failed_directory_sync_fails_the_open() {
         let mut host = MemHost::new();
         host.fail_dir_syncs = true;
         let mut engine = Engine::open(opts(), Time::ZERO).unwrap();
@@ -189,7 +189,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_failed_directory_sync_latches_the_engine() {
+    fn a_failed_directory_sync_latches_the_engine() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
         host.fail_dir_syncs = true;
@@ -205,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_failed_directory_sync_fails_the_first_sync_write_after_a_switch() {
+    fn a_failed_directory_sync_fails_the_first_sync_write_after_a_switch() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
         call(&mut host, &mut engine, 1, put(b"a", b"1")).unwrap();

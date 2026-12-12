@@ -175,7 +175,7 @@ fn level_iterator_stays_exhausted_until_reset() {
 #[test]
 fn level_iterator_over_no_files_is_inert() {
     let (v, store) = make_version();
-    let mut iter = Driven::new(new_level_iter(vec![], v.user_cmp.clone()), &store);
+    let mut iter = Driven::over(new_level_iter(vec![], v.user_cmp.clone()), &store);
     assert!(!iter.step_forward());
     iter.seek_last();
     assert!(!iter.is_valid());

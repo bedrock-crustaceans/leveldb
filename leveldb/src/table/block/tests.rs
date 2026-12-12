@@ -5,9 +5,9 @@ use crate::options::{self};
 use crate::table::block_builder::BlockBuilder as Builder;
 use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::ErrorKind;
-use crate::util::test_util::{CursorIter, test_iterator_matches_model, test_iterator_properties};
-
-type Pair = (Vec<u8>, Vec<u8>);
+use crate::util::test_util::{
+    CursorIter, Pair, pair, test_iterator_matches_model, test_iterator_properties,
+};
 
 const SAMPLE: [(&[u8], &[u8]); 6] = [
     (b"apple", b"red"),
@@ -17,10 +17,6 @@ const SAMPLE: [(&[u8], &[u8]); 6] = [
     (b"user/0002", b"x"),
     (b"user/0003", b"x"),
 ];
-
-fn pair(k: &[u8], v: &[u8]) -> Pair {
-    (k.to_vec(), v.to_vec())
-}
 
 fn comparator() -> KeyOrder {
     crate::options::for_test().cmp

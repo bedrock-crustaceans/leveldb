@@ -54,7 +54,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_names_are_the_leveldb_property_names() {
+    fn names_are_the_leveldb_property_names() {
         assert_eq!(
             Property::NumFilesAtLevel(3).name(),
             "leveldb.num-files-at-level3"

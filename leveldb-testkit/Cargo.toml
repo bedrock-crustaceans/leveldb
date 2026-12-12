@@ -1,0 +1,15 @@
+[package]
+name = "leveldb-testkit"
+description = "In-memory host and helpers shared by the leveldb tests and the fuzz targets"
+publish = false
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+
+[dependencies]
+bytes = "1.9"
+leveldb = { path = "../leveldb" }
+
+
+[lints]
+workspace = true

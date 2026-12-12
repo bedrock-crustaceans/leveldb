@@ -223,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn test_an_empty_database_and_no_ranges_have_no_sizes() {
+    fn an_empty_database_and_no_ranges_have_no_sizes() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
         assert_eq!(sizes(&mut host, &mut engine, &[]), Vec::<u64>::new());
@@ -231,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn test_memtable_contents_are_not_counted() {
+    fn memtable_contents_are_not_counted() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
         let mut batch = WriteBatch::new();
@@ -242,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_range_covering_a_table_counts_about_its_size_and_a_subrange_less() {
+    fn a_range_covering_a_table_counts_about_its_size_and_a_subrange_less() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
         fill(&mut host, &mut engine, 0..400);
@@ -259,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sizes_follow_the_order_of_the_ranges_and_a_reversed_range_is_empty() {
+    fn sizes_follow_the_order_of_the_ranges_and_a_reversed_range_is_empty() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
         fill(&mut host, &mut engine, 0..400);
@@ -271,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sizes_are_computed_from_tables_that_must_first_be_read_from_storage() {
+    fn sizes_are_computed_from_tables_that_must_first_be_read_from_storage() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
         fill(&mut host, &mut engine, 0..400);
@@ -285,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sizes_add_up_across_tables() {
+    fn sizes_add_up_across_tables() {
         let mut host = MemHost::new();
         let mut engine = open(&mut host, opts());
         fill(&mut host, &mut engine, 0..200);
@@ -296,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn test_too_many_ranges_are_refused() {
+    fn too_many_ranges_are_refused() {
         let mut host = crate::engine::test_host::MemHost::new();
         let mut engine =
             crate::engine::test_host::open(&mut host, crate::engine::test_host::opts());

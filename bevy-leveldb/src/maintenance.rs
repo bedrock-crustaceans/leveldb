@@ -110,7 +110,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_panicking_files_fails_destroy_and_repair_with_internal() {
+    fn a_panicking_files_fails_destroy_and_repair_with_internal() {
         let error = destroy_with(Panicking).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Internal);
         let error = repair_with(Panicking, Options::default()).unwrap_err();

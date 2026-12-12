@@ -44,7 +44,7 @@ mod tests {
     use leveldb::maintenance::Destroy;
 
     #[test]
-    fn test_destroy_removes_every_file() {
+    fn destroy_removes_every_file() {
         let files = MemFiles::new();
         let table = FileId::Table(FileNum::new(5).unwrap());
         let mut handles = Handles::new();
@@ -56,7 +56,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_panicking_files_fails_the_maintenance_instead_of_unwinding() {
+    fn a_panicking_files_fails_the_maintenance_instead_of_unwinding() {
         let error = run_maintenance(&Panicking, Destroy::new()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Internal);
     }

@@ -1,17 +1,15 @@
 use crate::util::crc::{self, mask_crc};
 use crate::util::error::Error;
-#[cfg(test)]
-use crate::util::error::Result;
 
 mod decoder;
 
 #[cfg(test)]
 mod golden;
 
-pub use decoder::{LogDecoder, Next};
-
 #[cfg(test)]
-use std::io::Read;
+mod test_util;
+
+pub use decoder::{LogDecoder, Next};
 
 const BLOCK_SIZE: usize = 32 * 1024;
 const CRC_SIZE: usize = 4;
@@ -155,74 +153,13 @@ impl LogWriter {
 }
 
 #[cfg(test)]
-pub struct LogReader<R: Read> {
-    src: R,
-    decoder: LogDecoder,
-    chunk: Vec<u8>,
-}
-
-#[cfg(test)]
-impl<R: Read> LogReader<R> {
-    pub fn new(src: R, chksum: bool) -> LogReader<R> {
-        LogReader {
-            src,
-            decoder: LogDecoder::new(chksum),
-            chunk: vec![0; BLOCK_SIZE],
-        }
-    }
-
-    pub fn take_dropped(&mut self) -> Vec<Dropped> {
-        self.decoder.take_dropped()
-    }
-
-    pub fn last_record_end(&self) -> usize {
-        self.decoder.last_record_end()
-    }
-
-    pub fn read(&mut self, dst: &mut Vec<u8>) -> Result<bool> {
-        dst.clear();
-        loop {
-            match self.decoder.next_record() {
-                Next::Record(record) => {
-                    dst.extend_from_slice(record);
-                    return Ok(true);
-                }
-                Next::Eof => return Ok(false),
-                Next::NeedMore => {
-                    let n = self.src.read(&mut self.chunk)?;
-                    if n == 0 {
-                        self.decoder.finish();
-                    } else {
-                        self.decoder.feed(&self.chunk[..n]);
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 mod proptests {
+    use super::test_util::read_records;
     use super::*;
     use proptest::prelude::*;
-
-    const READ_BUDGET: usize = 10_000;
-
-    fn drain(bytes: &[u8], checksums: bool) -> Vec<Vec<u8>> {
-        let mut reader = LogReader::new(bytes, checksums);
-        let mut record = Vec::new();
-        let mut records = Vec::new();
-        for _ in 0..READ_BUDGET {
-            match reader.read(&mut record) {
-                Ok(true) => records.push(record.clone()),
-                Ok(false) | Err(_) => return records,
-            }
-        }
-        panic!("the reader made no end within {READ_BUDGET} reads");
-    }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
@@ -232,7 +169,7 @@ mod proptests {
             noise in proptest::collection::vec(any::<u8>(), 0..2048),
             checksums in any::<bool>(),
         ) {
-            drain(&noise, checksums);
+            read_records(&noise, checksums);
         }
 
         #[test]
@@ -246,7 +183,7 @@ mod proptests {
             for record in &records {
                 writer.add_record(record);
             }
-            prop_assert_eq!(drain(&writer.take_buffered(), true), records);
+            prop_assert_eq!(read_records(&writer.take_buffered(), true), records);
         }
     }
 }

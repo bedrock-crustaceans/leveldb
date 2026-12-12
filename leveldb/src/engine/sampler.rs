@@ -46,7 +46,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_read_sampler_is_deterministic_and_samples_about_once_per_period() {
+    fn read_sampler_is_deterministic_and_samples_about_once_per_period() {
         let run = |seed| {
             let mut sampler = ReadSampler::new(seed);
             let mut hits = Vec::new();

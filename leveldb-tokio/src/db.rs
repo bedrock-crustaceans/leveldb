@@ -958,7 +958,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_reply_sent_after_the_answer_is_dropped_comes_back_to_the_task() {
+    fn a_reply_sent_after_the_answer_is_dropped_comes_back_to_the_task() {
         let (answer, reply, mut submitted) = unanswered(Some(OpId(1)));
         drop(answer);
         assert!(matches!(submitted.try_recv(), Ok(Command::Cancel(OpId(1)))));
@@ -967,7 +967,7 @@ mod tests {
     }
 
     #[test]
-    fn test_an_iterator_answered_before_the_drop_is_closed_by_the_answer() {
+    fn an_iterator_answered_before_the_drop_is_closed_by_the_answer() {
         let (answer, reply, mut submitted) = unanswered(Some(OpId(2)));
         let iterator = leveldb::engine::IterId(7);
         reply.send(Ok(Response::Iterator(iterator))).unwrap();

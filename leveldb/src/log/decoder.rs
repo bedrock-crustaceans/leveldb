@@ -315,20 +315,11 @@ fn check_integrity(typ: u8, data: &[u8], expected: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::LogWriter;
+    use super::super::test_util::frame as build;
     use super::*;
 
-    fn build(records: &[Vec<u8>], block_size: usize) -> Vec<u8> {
-        let mut writer = LogWriter::new();
-        writer.block_size = block_size;
-        for record in records {
-            writer.add_record(record);
-        }
-        writer.take_buffered()
-    }
-
     #[test]
-    fn test_full_record_is_borrowed_from_the_fed_bytes_without_a_second_copy() {
+    fn full_record_is_borrowed_from_the_fed_bytes_without_a_second_copy() {
         let bytes = build(&[b"alpha".to_vec(), b"beta".to_vec()], BLOCK_SIZE);
         let mut decoder = LogDecoder::new(true);
         decoder.feed(&bytes);
@@ -344,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fragmented_record_is_reassembled_once() {
+    fn fragmented_record_is_reassembled_once() {
         let big = vec![7_u8; 100];
         let bytes = build(std::slice::from_ref(&big), 40);
         let mut decoder = LogDecoder::new(true);
@@ -387,7 +378,7 @@ mod tests {
     }
 
     #[test]
-    fn test_decoder_output_is_independent_of_chunking() {
+    fn decoder_output_is_independent_of_chunking() {
         let block_size = HEADER_SIZE + 20;
         let log = build(&sample_records(), block_size);
         let whole = decode(&log, log.len(), block_size);
@@ -398,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn test_decoder_corruption_is_independent_of_chunking() {
+    fn decoder_corruption_is_independent_of_chunking() {
         let block_size = HEADER_SIZE + 20;
         let mut log = build(&sample_records(), block_size);
         for at in [9, 50, 140, 300] {

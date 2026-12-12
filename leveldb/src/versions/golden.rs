@@ -261,7 +261,7 @@ fn fnv(text: &str) -> u64 {
 }
 
 #[test]
-fn test_golden_picking_and_overlap_digest() {
+fn golden_picking_and_overlap_digest() {
     let mut digests = Vec::new();
     let (mut picks, mut trivial) = (0, 0);
     for seed in 0..300 {
@@ -279,7 +279,7 @@ fn test_golden_picking_and_overlap_digest() {
 const GOLDEN_DIGEST: u64 = 9_357_717_575_977_729_967;
 
 #[test]
-fn test_golden_file_names() {
+fn golden_file_names() {
     let cases: &[(FileId, &str)] = &[
         (FileId::Log(FileNum::of(7)), "000007.log"),
         (FileId::Table(FileNum::of(12)), "000012.ldb"),
@@ -308,7 +308,7 @@ fn test_golden_file_names() {
 }
 
 #[test]
-fn test_golden_edit_encodings() {
+fn golden_edit_encodings() {
     let mut edit = VersionEdit::new();
     edit.set_log_num(None);
     edit.set_prev_log_num(None);

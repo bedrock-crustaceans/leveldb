@@ -141,7 +141,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ops_deliver_to_waiters_and_number_in_order() {
+    fn ops_deliver_to_waiters_and_number_in_order() {
         let mut ops = Ops::new();
         let a = ops.track(&get(), "a");
         let b = ops.untracked();
@@ -158,7 +158,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ops_track_as_delivers_under_the_given_id() {
+    fn ops_track_as_delivers_under_the_given_id() {
         let mut ops = Ops::new();
         ops.track_as(OpId(40), &get(), "a");
         assert!(!ops.is_empty());
@@ -170,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ops_abandon_cancels_flush_and_wait_idle() {
+    fn ops_abandon_cancels_flush_and_wait_idle() {
         let mut ops = Ops::new();
         for request in [Request::Flush, Request::WaitIdle] {
             let op = ops.track(&request, ());
@@ -182,7 +182,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ops_abandon_cancels_once_and_releases_the_late_answer() {
+    fn ops_abandon_cancels_once_and_releases_the_late_answer() {
         let mut ops = Ops::new();
         let waiting = ReadOptions::default().wait_for_pending_writes(true);
         let read = ops.track(

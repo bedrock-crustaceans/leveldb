@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+leveldb-testkit = { path = "../leveldb-testkit" }
 leveldb = { path = "../leveldb", features = ["zstd", "zlib"] }
 
 [profile.release]

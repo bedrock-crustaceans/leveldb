@@ -2,7 +2,6 @@ use super::*;
 use crate::table::blockhandle::BlockHandle;
 use crate::util::error::ErrorKind as Kind;
 use crate::{options, util::compressor};
-use std::fmt::Write as _;
 use std::io;
 
 fn sample_footer() -> Footer {
@@ -187,11 +186,7 @@ fn golden_bytes_are_stable() {
     let total = builder.finish().unwrap();
     assert_eq!(total, out.len());
 
-    let mut rendered = String::with_capacity(out.len() * 2);
-    for byte in &out {
-        write!(rendered, "{byte:02x}").unwrap();
-    }
-    assert_eq!(rendered, GOLDEN_TABLE_HEX);
+    assert_eq!(hex::encode(&out), GOLDEN_TABLE_HEX);
 }
 
 const GOLDEN_TABLE_HEX: &str = concat!(

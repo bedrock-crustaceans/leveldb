@@ -2,6 +2,7 @@
 members = [
   "leveldb",
   "leveldb-files",
+  "leveldb-testkit",
   "leveldb-tokio",
   "bevy-leveldb",
   "examples/basic",
@@ -33,6 +34,7 @@ libc = "0.2"
 proptest = "1.11"
 rand = "0.10"
 rustc-hash = "2.1"
+tempfile = "3"
 tokio = "1.40"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }

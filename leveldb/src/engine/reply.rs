@@ -114,7 +114,7 @@ mod tests {
     use bytes::Bytes;
 
     #[test]
-    fn test_from_response_takes_matching_answers_and_rejects_others() {
+    fn from_response_takes_matching_answers_and_rejects_others() {
         assert_eq!(
             <Option<Vec<u8>>>::from_response(Response::Value(Some(b"v".to_vec()))).unwrap(),
             Some(b"v".to_vec())
@@ -138,7 +138,7 @@ mod tests {
     }
 
     #[test]
-    fn test_from_responses_keeps_order_and_returns_the_first_error() {
+    fn from_responses_keeps_order_and_returns_the_first_error() {
         let values = <Vec<Option<Vec<u8>>>>::from_responses(vec![
             Ok(Response::Value(None)),
             Ok(Response::Value(Some(b"b".to_vec()))),

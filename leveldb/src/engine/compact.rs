@@ -683,7 +683,7 @@ mod slowdown_tests {
     }
 
     #[test]
-    fn test_writes_are_delayed_once_level_zero_is_crowded() {
+    fn writes_are_delayed_once_level_zero_is_crowded() {
         let mut host = MemHost::new();
         let mut engine = Engine::open(opts(), Time::ZERO).unwrap();
         let _ = drain(&mut host, &mut engine);

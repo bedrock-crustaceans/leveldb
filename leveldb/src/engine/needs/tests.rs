@@ -55,7 +55,7 @@ fn ask(engine: &mut Engine, host: &mut MemHost, id: u64, i: usize) -> (Response,
 }
 
 #[test]
-fn test_a_table_used_through_its_parsed_form_keeps_its_handle_in_the_cache() {
+fn a_table_used_through_its_parsed_form_keeps_its_handle_in_the_cache() {
     let mut opt = small_buffer();
     opt.max_open_files = crate::options::NUM_NON_TABLE_CACHE_FILES + 2;
     opt.block_size = 256;
@@ -79,7 +79,7 @@ fn test_a_table_used_through_its_parsed_form_keeps_its_handle_in_the_cache() {
 }
 
 #[test]
-fn test_cold_gets_read_the_table_and_then_hit_the_caches() {
+fn cold_gets_read_the_table_and_then_hit_the_caches() {
     let mut host = MemHost::new();
     let mut engine = cold(&mut host, 200);
     let (value, first) = ask(&mut engine, &mut host, 1, 0);
@@ -107,7 +107,7 @@ fn is_cancelled(result: &Result<Response>) -> bool {
 }
 
 #[test]
-fn test_cancelling_a_get_in_flight_answers_it_once_and_drops_its_result() {
+fn cancelling_a_get_in_flight_answers_it_once_and_drops_its_result() {
     let mut host = MemHost::new();
     let mut engine = cold(&mut host, 200);
     host.defer = true;
@@ -136,7 +136,7 @@ fn test_cancelling_a_get_in_flight_answers_it_once_and_drops_its_result() {
 }
 
 #[test]
-fn test_cancelling_an_approximate_sizes_request_in_flight_answers_it_once() {
+fn cancelling_an_approximate_sizes_request_in_flight_answers_it_once() {
     let mut host = MemHost::new();
     let mut engine = cold(&mut host, 200);
     host.defer = true;
@@ -166,7 +166,7 @@ fn test_cancelling_an_approximate_sizes_request_in_flight_answers_it_once() {
 }
 
 #[test]
-fn test_cancelling_a_get_whose_read_then_fails_answers_it_once() {
+fn cancelling_a_get_whose_read_then_fails_answers_it_once() {
     let mut host = MemHost::new();
     let mut engine = cold(&mut host, 200);
     host.defer = true;
@@ -209,7 +209,7 @@ fn next_one(id: crate::engine::IterId) -> Request {
 }
 
 #[test]
-fn test_cancelling_an_iterator_step_leaves_the_step_and_the_iterator_alone() {
+fn cancelling_an_iterator_step_leaves_the_step_and_the_iterator_alone() {
     let mut host = MemHost::new();
     let mut engine = cold(&mut host, 200);
     let iter = iterator_of(&mut host, &mut engine);
@@ -235,7 +235,7 @@ fn test_cancelling_an_iterator_step_leaves_the_step_and_the_iterator_alone() {
 }
 
 #[test]
-fn test_steps_sent_while_one_is_in_flight_run_in_order() {
+fn steps_sent_while_one_is_in_flight_run_in_order() {
     let mut host = MemHost::new();
     let mut engine = cold(&mut host, 200);
     let iter = iterator_of(&mut host, &mut engine);
@@ -260,7 +260,7 @@ fn test_steps_sent_while_one_is_in_flight_run_in_order() {
 }
 
 #[test]
-fn test_cancelling_a_read_parked_behind_a_write_answers_it_once() {
+fn cancelling_a_read_parked_behind_a_write_answers_it_once() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     host.defer = true;
@@ -290,7 +290,7 @@ fn test_cancelling_a_read_parked_behind_a_write_answers_it_once() {
 }
 
 #[test]
-fn test_cancelling_an_unknown_or_finished_operation_only_acknowledges() {
+fn cancelling_an_unknown_or_finished_operation_only_acknowledges() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     call(&mut host, &mut engine, 1, put(b"k", b"v")).unwrap();
@@ -323,7 +323,7 @@ fn cache_usage(engine: &mut Engine, host: &mut MemHost) -> usize {
 }
 
 #[test]
-fn test_block_cache_property_counts_hits_and_misses() {
+fn block_cache_property_counts_hits_and_misses() {
     let mut host = MemHost::new();
     let mut engine = cold(&mut host, 200);
     let capacity = small_buffer().block_cache_capacity;
@@ -342,7 +342,7 @@ fn test_block_cache_property_counts_hits_and_misses() {
 }
 
 #[test]
-fn test_compaction_reads_do_not_fill_the_block_cache() {
+fn compaction_reads_do_not_fill_the_block_cache() {
     let mut host = MemHost::new();
     let mut engine = cold(&mut host, 400);
     assert_eq!(cache_usage(&mut engine, &mut host), 0);
@@ -357,7 +357,7 @@ fn test_compaction_reads_do_not_fill_the_block_cache() {
 }
 
 #[test]
-fn test_reads_without_fill_cache_leave_the_block_cache_empty() {
+fn reads_without_fill_cache_leave_the_block_cache_empty() {
     let mut host = MemHost::new();
     let mut engine = cold(&mut host, 200);
     let request = Request::Get {
@@ -378,7 +378,7 @@ fn test_reads_without_fill_cache_leave_the_block_cache_empty() {
 }
 
 #[test]
-fn test_concurrent_gets_for_the_same_block_share_one_read() {
+fn concurrent_gets_for_the_same_block_share_one_read() {
     let mut host = MemHost::new();
     let mut engine = cold(&mut host, 200);
     for id in 0..4_u64 {
@@ -411,7 +411,7 @@ fn test_concurrent_gets_for_the_same_block_share_one_read() {
 }
 
 #[test]
-fn test_a_failed_open_fails_the_waiting_reads_without_a_read_or_a_close() {
+fn a_failed_open_fails_the_waiting_reads_without_a_read_or_a_close() {
     let mut host = MemHost::new();
     let mut engine = cold(&mut host, 200);
     host.files
@@ -446,7 +446,7 @@ fn test_a_failed_open_fails_the_waiting_reads_without_a_read_or_a_close() {
 }
 
 #[test]
-fn test_newer_memtable_entries_shadow_older_table_entries() {
+fn newer_memtable_entries_shadow_older_table_entries() {
     let mut host = MemHost::new();
     let mut engine = cold(&mut host, 200);
     call(&mut host, &mut engine, 1, put(&key(0), b"new")).unwrap();
@@ -469,7 +469,7 @@ fn test_newer_memtable_entries_shadow_older_table_entries() {
 }
 
 #[test]
-fn test_a_failed_table_read_fails_the_get_and_a_later_get_succeeds() {
+fn a_failed_table_read_fails_the_get_and_a_later_get_succeeds() {
     let mut host = MemHost::new();
     let mut engine = cold(&mut host, 200);
     let tables: Vec<_> = host
@@ -552,7 +552,7 @@ fn run_jobs(engine: &mut Engine, host: &mut MemHost, pumped: &mut Pumped) {
 }
 
 #[test]
-fn test_a_get_on_a_compressed_block_above_the_limit_is_decoded_by_a_job() {
+fn a_get_on_a_compressed_block_above_the_limit_is_decoded_by_a_job() {
     let mut host = MemHost::new();
     let mut engine = cold_with(&mut host, &snappy(0), 200);
     let mut out = pumped();
@@ -572,7 +572,7 @@ fn test_a_get_on_a_compressed_block_above_the_limit_is_decoded_by_a_job() {
 }
 
 #[test]
-fn test_a_get_on_a_block_below_the_limit_is_decoded_inline() {
+fn a_get_on_a_block_below_the_limit_is_decoded_inline() {
     let mut host = MemHost::new();
     let mut engine = cold_with(&mut host, &snappy(1 << 20), 200);
     let mut out = pumped();
@@ -584,7 +584,7 @@ fn test_a_get_on_a_block_below_the_limit_is_decoded_inline() {
 }
 
 #[test]
-fn test_an_uncompressed_block_without_verification_is_decoded_inline() {
+fn an_uncompressed_block_without_verification_is_decoded_inline() {
     let mut host = MemHost::new();
     let mut opt = small_buffer();
     opt.inline_decode_limit = 0;
@@ -598,7 +598,7 @@ fn test_an_uncompressed_block_without_verification_is_decoded_inline() {
 }
 
 #[test]
-fn test_concurrent_gets_for_the_same_block_share_one_decode() {
+fn concurrent_gets_for_the_same_block_share_one_decode() {
     let mut host = MemHost::new();
     let mut engine = cold_with(&mut host, &snappy(0), 200);
     let mut out = pumped();
@@ -614,7 +614,7 @@ fn test_concurrent_gets_for_the_same_block_share_one_decode() {
 }
 
 #[test]
-fn test_a_checksum_failure_in_a_decode_job_reports_corruption_and_is_not_cached() {
+fn a_checksum_failure_in_a_decode_job_reports_corruption_and_is_not_cached() {
     let mut host = MemHost::new();
     let mut opt = small_buffer();
     opt.inline_decode_limit = 0;
@@ -648,7 +648,7 @@ fn test_a_checksum_failure_in_a_decode_job_reports_corruption_and_is_not_cached(
 }
 
 #[test]
-fn test_a_decode_job_without_fill_cache_leaves_the_block_cache_empty() {
+fn a_decode_job_without_fill_cache_leaves_the_block_cache_empty() {
     let mut host = MemHost::new();
     let mut engine = cold_with(&mut host, &snappy(0), 200);
     let mut out = pumped();
@@ -668,7 +668,7 @@ fn test_a_decode_job_without_fill_cache_leaves_the_block_cache_empty() {
 }
 
 #[test]
-fn test_closing_with_a_decode_in_flight_abandons_the_job_and_fails_the_get() {
+fn closing_with_a_decode_in_flight_abandons_the_job_and_fails_the_get() {
     let mut host = MemHost::new();
     let mut engine = cold_with(&mut host, &snappy(0), 200);
     let mut out = pumped();
@@ -690,7 +690,7 @@ fn test_closing_with_a_decode_in_flight_abandons_the_job_and_fails_the_get() {
 }
 
 #[test]
-fn test_a_verifying_get_joining_an_unverified_decode_gets_corruption_alone() {
+fn a_verifying_get_joining_an_unverified_decode_gets_corruption_alone() {
     let mut host = MemHost::new();
     let mut opt = snappy(0);
     opt.verify_checksums = false;

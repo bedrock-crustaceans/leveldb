@@ -379,7 +379,7 @@ mod tests {
     use bytes::Bytes;
 
     #[test]
-    fn test_scan_opens_its_iterator_with_its_bounds_first() {
+    fn scan_opens_its_iterator_with_its_bounds_first() {
         let snapshot = SnapshotList::new(1).new_snapshot(SequenceNumber::of(7));
         let options = ReadOptions {
             wait_for_pending_writes: true,
@@ -409,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_fails_with_the_error_of_opening_its_iterator() {
+    fn scan_fails_with_the_error_of_opening_its_iterator() {
         let mut scan = Scan::default();
         assert!(matches!(scan.poll(ScanInput::Next), Scanned::Open(_)));
         let failed = scan.poll(ScanInput::Reply(Err(Error::new(ErrorKind::Io, "open"))));
@@ -432,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pager_serves_a_page_in_place_and_seeks_back_on_a_direction_change() {
+    fn pager_serves_a_page_in_place_and_seeks_back_on_a_direction_change() {
         let mut pager = Pager::with_page(3, 1024);
         assert!(matches!(
             pager.start(Move::Next),

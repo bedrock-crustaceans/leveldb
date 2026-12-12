@@ -41,7 +41,7 @@ fn key(user: &[u8]) -> InternalKeyBuf {
 }
 
 #[test]
-fn test_nothing_is_picked_for_a_database_under_every_limit() {
+fn nothing_is_picked_for_a_database_under_every_limit() {
     let mut versions = database(
         &options::for_test(),
         &[
@@ -54,7 +54,7 @@ fn test_nothing_is_picked_for_a_database_under_every_limit() {
 }
 
 #[test]
-fn test_enough_level_zero_files_trigger_a_compaction_of_every_overlapping_one() {
+fn enough_level_zero_files_trigger_a_compaction_of_every_overlapping_one() {
     let mut files: Vec<(usize, NewFile)> = Vec::new();
     for (num, (low, high)) in [(b"a", b"c"), (b"b", b"e"), (b"d", b"g"), (b"f", b"h")]
         .iter()
@@ -76,7 +76,7 @@ fn test_enough_level_zero_files_trigger_a_compaction_of_every_overlapping_one() 
 }
 
 #[test]
-fn test_a_size_compaction_picks_the_file_after_the_previous_compact_pointer() {
+fn a_size_compaction_picks_the_file_after_the_previous_compact_pointer() {
     let mut versions = database(
         &options::for_test(),
         &[
@@ -93,7 +93,7 @@ fn test_a_size_compaction_picks_the_file_after_the_previous_compact_pointer() {
 }
 
 #[test]
-fn test_a_size_compaction_picks_the_level_with_the_highest_score() {
+fn a_size_compaction_picks_the_level_with_the_highest_score() {
     let mut versions = database(
         &options::for_test(),
         &[
@@ -106,7 +106,7 @@ fn test_a_size_compaction_picks_the_level_with_the_highest_score() {
 }
 
 #[test]
-fn test_a_size_compaction_pulls_in_the_overlapping_files_of_the_next_level() {
+fn a_size_compaction_pulls_in_the_overlapping_files_of_the_next_level() {
     let mut versions = database(
         &options::for_test(),
         &[
@@ -123,7 +123,7 @@ fn test_a_size_compaction_pulls_in_the_overlapping_files_of_the_next_level() {
 }
 
 #[test]
-fn test_a_seek_compaction_picks_the_charged_file_and_nothing_else() {
+fn a_seek_compaction_picks_the_charged_file_and_nothing_else() {
     let mut versions = database(
         &options::for_test(),
         &[
@@ -145,7 +145,7 @@ fn test_a_seek_compaction_picks_the_charged_file_and_nothing_else() {
 }
 
 #[test]
-fn test_a_size_compaction_wins_over_a_seek_candidate() {
+fn a_size_compaction_wins_over_a_seek_candidate() {
     let mut versions = database(
         &options::for_test(),
         &[
@@ -162,7 +162,7 @@ fn test_a_size_compaction_wins_over_a_seek_candidate() {
 }
 
 #[test]
-fn test_the_input_deletions_remove_both_levels_when_the_edit_is_installed() {
+fn the_input_deletions_remove_both_levels_when_the_edit_is_installed() {
     let mut versions = database(
         &options::for_test(),
         &[
@@ -180,7 +180,7 @@ fn test_the_input_deletions_remove_both_levels_when_the_edit_is_installed() {
 }
 
 #[test]
-fn test_a_single_file_without_overlap_is_a_trivial_move_unless_grandparents_are_large() {
+fn a_single_file_without_overlap_is_a_trivial_move_unless_grandparents_are_large() {
     let opt = small_files();
     let mut light = database(
         &opt,
@@ -203,14 +203,14 @@ fn test_a_single_file_without_overlap_is_a_trivial_move_unless_grandparents_are_
 }
 
 #[test]
-fn test_a_manual_compaction_is_never_a_trivial_move() {
+fn a_manual_compaction_is_never_a_trivial_move() {
     let mut versions = database(&options::for_test(), &[(1, sized(3, b"a", b"c", 100))]);
     let picked = versions.compact_range(Level::of(1), None, None).unwrap();
     assert!(!picked.is_trivial_move());
 }
 
 #[test]
-fn test_compacting_a_range_with_no_overlap_picks_nothing() {
+fn compacting_a_range_with_no_overlap_picks_nothing() {
     let mut versions = database(&options::for_test(), &[(1, sized(3, b"a", b"c", 100))]);
     let from = key(b"x");
     let to = key(b"z");
@@ -222,7 +222,7 @@ fn test_compacting_a_range_with_no_overlap_picks_nothing() {
 }
 
 #[test]
-fn test_compacting_a_range_below_level_zero_stops_at_one_output_file_of_input() {
+fn compacting_a_range_below_level_zero_stops_at_one_output_file_of_input() {
     let opt = small_files();
     let files = [
         sized(3, b"a", b"b", 600),
@@ -241,7 +241,7 @@ fn test_compacting_a_range_below_level_zero_stops_at_one_output_file_of_input() 
 }
 
 #[test]
-fn test_a_file_sharing_a_user_key_with_the_boundary_joins_the_inputs() {
+fn a_file_sharing_a_user_key_with_the_boundary_joins_the_inputs() {
     let mut newer = sized(3, b"a", b"m", 11 * MIB);
     newer.largest = InternalKeyBuf::new(b"m", SequenceNumber::of(9), ValueType::Value);
     let mut older = sized(4, b"m", b"z", 100);
@@ -252,7 +252,7 @@ fn test_a_file_sharing_a_user_key_with_the_boundary_joins_the_inputs() {
 }
 
 #[test]
-fn test_the_output_stops_before_a_key_once_the_grandparent_overlap_is_too_large() {
+fn the_output_stops_before_a_key_once_the_grandparent_overlap_is_too_large() {
     let mut versions = database(
         &small_files(),
         &[
@@ -272,7 +272,7 @@ fn test_the_output_stops_before_a_key_once_the_grandparent_overlap_is_too_large(
 }
 
 #[test]
-fn test_a_key_is_in_the_base_level_unless_a_deeper_file_may_hold_it() {
+fn a_key_is_in_the_base_level_unless_a_deeper_file_may_hold_it() {
     let mut versions = database(
         &options::for_test(),
         &[
@@ -292,7 +292,7 @@ fn test_a_key_is_in_the_base_level_unless_a_deeper_file_may_hold_it() {
 }
 
 #[test]
-fn test_a_compaction_into_the_last_level_has_no_grandparents_and_every_key_is_base() {
+fn a_compaction_into_the_last_level_has_no_grandparents_and_every_key_is_base() {
     let mut versions = database(
         &options::for_test(),
         &[(5, sized(3, b"a", b"z", 100_000 * MIB))],

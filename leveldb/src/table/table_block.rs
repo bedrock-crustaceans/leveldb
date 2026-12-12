@@ -242,7 +242,7 @@ mod tests {
     use crate::table::blockhandle::BlockHandle;
 
     #[test]
-    fn test_decoding_from_a_window_shares_the_window_and_matches_decoding_a_copy() {
+    fn decoding_from_a_window_shares_the_window_and_matches_decoding_a_copy() {
         use crate::table::block_builder::BlockBuilder;
         use crate::util::entry_cursor::BlockingCursor;
 
@@ -291,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inflated_blocks_do_not_keep_spare_capacity() {
+    fn inflated_blocks_do_not_keep_spare_capacity() {
         struct Padded;
         impl crate::Compressor for Padded {
             fn id(&self) -> std::num::NonZeroU8 {
@@ -330,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    fn test_read_table_block_huge_size_errors() {
+    fn read_table_block_huge_size_errors() {
         let backing = Bytes::from(vec![0u8; 64]);
         let opt = options::for_test();
         let handle = BlockHandle::new(0, u64::MAX - 2);
@@ -347,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn test_read_table_block_unknown_type_is_corruption() {
+    fn read_table_block_unknown_type_is_corruption() {
         let data = b"block contents";
         let block_type = 42;
         let mut digest = crc::digest();
@@ -371,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn test_read_table_block_oversize_non_overflowing_errors() {
+    fn read_table_block_oversize_non_overflowing_errors() {
         let backing = Bytes::from(vec![0u8; 64]);
         let opt = options::for_test();
         let handle = BlockHandle::new(0, 10_000_000_000);
@@ -394,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_compressed_block_counts_more_than_its_stored_size() {
+    fn a_compressed_block_counts_more_than_its_stored_size() {
         let limit = 8 * 1024;
         let list = CompressorList::default();
         let (request, small) = stored(2 * 1024, 4);
@@ -409,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn test_the_decode_weight_follows_the_compressor_and_its_override() {
+    fn the_decode_weight_follows_the_compressor_and_its_override() {
         let limit = 8 * 1024;
         let snappy = crate::util::compressor::SnappyCompressor::ID;
         let mut list = CompressorList::default();

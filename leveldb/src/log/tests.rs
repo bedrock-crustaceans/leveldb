@@ -1,5 +1,7 @@
+use super::test_util::{LogReader, frame as frame_with_block};
 use super::*;
 use integer_encoding::FixedInt;
+use std::io::Read;
 
 const SMALL_BLOCK: usize = HEADER_SIZE + 10;
 
@@ -9,17 +11,8 @@ struct Scan {
     reasons: String,
 }
 
-fn pattern(unit: &[u8], len: usize) -> Vec<u8> {
+fn repeat_unit(unit: &[u8], len: usize) -> Vec<u8> {
     unit.iter().copied().cycle().take(len).collect()
-}
-
-fn frame_with_block(records: &[&[u8]], block_size: usize) -> Vec<u8> {
-    let mut writer = LogWriter::new();
-    writer.block_size = block_size;
-    for record in records {
-        writer.add_record(record);
-    }
-    writer.dst
 }
 
 fn frame(records: &[&[u8]]) -> Vec<u8> {
@@ -208,8 +201,8 @@ fn many_small_records_span_many_blocks() {
 fn records_larger_than_a_block_are_reassembled() {
     let expected = vec![
         b"tiny".to_vec(),
-        pattern(b"mid", 50_000),
-        pattern(b"huge", 100_000),
+        repeat_unit(b"mid", 50_000),
+        repeat_unit(b"huge", 100_000),
     ];
     let borrowed: Vec<&[u8]> = expected.iter().map(Vec::as_slice).collect();
     assert_eq!(records_of(&frame(&borrowed)), expected);
@@ -319,7 +312,7 @@ fn block_end_layouts_decode_without_drops() {
         ("log ends inside padding", 2 * HEADER_SIZE, 4, nothing),
     ];
     for (name, reserve, extra, rest) in cases {
-        let head = pattern(b"foo", BLOCK_SIZE - reserve + extra);
+        let head = repeat_unit(b"foo", BLOCK_SIZE - reserve + extra);
         let mut writer = LogWriter::new();
         writer.add_record(&head);
         assert_eq!(
@@ -385,7 +378,7 @@ fn header_corruption_cases() -> Vec<Corruption> {
         reason: None,
     });
 
-    let mut log = frame(&[&pattern(b"bar", BLOCK_SIZE - HEADER_SIZE), b"foo"]);
+    let mut log = frame(&[&repeat_unit(b"bar", BLOCK_SIZE - HEADER_SIZE), b"foo"]);
     log[4] = log[4].wrapping_add(1);
     cases.push(Corruption {
         name: "length field off by one in a full block",
@@ -456,7 +449,7 @@ fn fragment_corruption_cases() -> Vec<Corruption> {
         reason: Some("partial record without end"),
     });
 
-    let spanning = pattern(b"bar", 100_000);
+    let spanning = repeat_unit(b"bar", 100_000);
     let mut log = frame(&[b"foo", &spanning]);
     set_type(&mut log, RecordType::First);
     cases.push(Corruption {
@@ -468,7 +461,7 @@ fn fragment_corruption_cases() -> Vec<Corruption> {
     });
 
     for (name, cut) in [("last fragment missing", 14), ("last fragment partial", 1)] {
-        let mut log = frame(&[&pattern(b"bar", BLOCK_SIZE)]);
+        let mut log = frame(&[&repeat_unit(b"bar", BLOCK_SIZE)]);
         log.truncate(log.len() - cut);
         cases.push(Corruption {
             name,
@@ -506,8 +499,8 @@ fn corruption_is_reported_with_exact_drop_accounting() {
 #[test]
 fn wiping_two_whole_blocks_loses_only_what_they_held() {
     let mut log = frame(&[
-        &pattern(b"foo", BLOCK_SIZE),
-        &pattern(b"bar", BLOCK_SIZE),
+        &repeat_unit(b"foo", BLOCK_SIZE),
+        &repeat_unit(b"bar", BLOCK_SIZE),
         b"correct",
     ]);
     log[BLOCK_SIZE..2 * BLOCK_SIZE].fill(b'x');
@@ -541,7 +534,7 @@ fn log_damaged_in_first_block() -> Vec<u8> {
     writer.add_record(b"corrupt");
     writer.add_record(b"same-block");
     let overflow = BLOCK_SIZE - writer.current_block_offset - HEADER_SIZE + 5;
-    writer.add_record(&pattern(b"p", overflow));
+    writer.add_record(&repeat_unit(b"p", overflow));
     writer.add_record(b"survivor");
     let mut log = writer.dst;
     log[0] ^= 0xff;

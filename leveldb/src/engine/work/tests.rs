@@ -58,7 +58,7 @@ fn contents(table: &Arc<Table>) -> Vec<(Vec<u8>, Vec<u8>)> {
 }
 
 #[test]
-fn test_a_flush_built_in_parts_reads_back_as_one_built_whole() {
+fn a_flush_built_in_parts_reads_back_as_one_built_whole() {
     let opt = Options::default()
         .bloom_filter(10)
         .block_size(4096)
@@ -98,7 +98,7 @@ fn test_a_flush_built_in_parts_reads_back_as_one_built_whole() {
 }
 
 #[test]
-fn test_flush_parts_cover_an_empty_or_tiny_memtable() {
+fn flush_parts_cover_an_empty_or_tiny_memtable() {
     let opt = Options::default();
     let empty = Arc::new(MemTable::new(opt.cmp.clone()));
     let runs: Vec<Run> = Job::flush_parts(&opt, &empty, 4)
@@ -141,7 +141,7 @@ fn flush_of_large_values(count: usize) -> Job {
 }
 
 #[test]
-fn test_a_step_stops_after_a_bounded_amount_of_bytes() {
+fn a_step_stops_after_a_bounded_amount_of_bytes() {
     let mut job = flush_of_large_values(120);
     let mut steps = 0;
     while !matches!(job.step(), JobStep::Report(JobReport::Done(_))) {
@@ -152,14 +152,14 @@ fn test_a_step_stops_after_a_bounded_amount_of_bytes() {
 }
 
 #[test]
-fn test_jobs_and_their_outputs_can_cross_threads() {
+fn jobs_and_their_outputs_can_cross_threads() {
     fn assert_send<T: Send + 'static>() {}
     assert_send::<Job>();
     assert_send::<JobOutput>();
 }
 
 #[test]
-fn test_stepping_a_spent_job_fails_with_its_own_kind() {
+fn stepping_a_spent_job_fails_with_its_own_kind() {
     let opt = Options::default();
     let mem = Arc::new(MemTable::new(opt.cmp.clone()));
     let mut job = Job::flush(opt, mem);
