@@ -8,3 +8,6 @@ pub(crate) mod table_block;
 pub(crate) mod table_builder;
 pub(crate) mod table_open;
 pub(crate) mod table_reader;
+
+#[cfg(test)]
+mod golden_tests;

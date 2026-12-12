@@ -1,221 +1,132 @@
+mod support;
+
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use leveldb_tokio::files::MemFiles;
 use leveldb_tokio::{Db, Options, WriteBatch};
+use support::scratch::{ScratchDir, SplitMix};
 
-struct Dir(PathBuf);
-
-impl Dir {
-    fn new(name: &str) -> Dir {
-        let path = std::env::temp_dir().join(format!(
-            "leveldb-tokio-regress-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        Dir(path)
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-struct Random {
-    seed: u32,
-}
-
-impl Random {
-    fn new(s: u32) -> Self {
-        let mut seed = s & 0x7fff_ffff;
-        if seed == 0 || seed == 2_147_483_647 {
-            seed = 1;
-        }
-        Random { seed }
-    }
-
-    fn next(&mut self) -> u32 {
-        const M: u32 = 2_147_483_647;
-        let product = u64::from(self.seed) * 16807;
-        let mut seed = u32::try_from((product >> 31) + (product & u64::from(M))).unwrap();
-        if seed > M {
-            seed -= M;
-        }
-        self.seed = seed;
-        seed
-    }
-
-    fn uniform(&mut self, n: u32) -> u32 {
-        self.next() % n
-    }
-}
-
-#[tokio::test]
-async fn overwrite_with_compactions_interleaved_with_flushes() {
-    let dir = Dir::new("pending-outputs");
-    let num = 12_000usize;
-    let value = vec![b'x'; 100];
-    let key_for = |k: usize| format!("{k:016}").into_bytes();
-
-    let options = Options::default()
+fn on_disk_opts(buffer: usize) -> Options {
+    Options::default()
         .create_if_missing(true)
-        .write_buffer_size(64 * 1024);
-    let store = Db::open(&dir.0, options).await.expect("open store");
-
-    let mut rnd = Random::new(11);
-    let mut i = 0usize;
-    while i < num {
-        let end = (i + 1000).min(num);
-        let mut batch = WriteBatch::default();
-        for _ in i..end {
-            let k = rnd.uniform(u32::try_from(num).unwrap()) as usize;
-            batch.put(&key_for(k), &value);
-        }
-        store.write(batch).await.expect("fill write");
-        i = end;
-    }
-
-    let mut rnd = Random::new(9);
-    for _ in 0..num {
-        let k = rnd.uniform(u32::try_from(num).unwrap()) as usize;
-        store.put(key_for(k), &value).await.expect("overwrite put");
-    }
-
-    store.flush().await.expect("flush");
-    store.wait_idle().await.expect("background work");
-    store.close().await.unwrap();
+        .write_buffer_size(buffer)
 }
 
 #[tokio::test]
-async fn memtable_flush_below_older_l0_version() {
-    let io = MemFiles::new();
-    let options = || {
-        Options::default()
-            .create_if_missing(true)
-            .write_buffer_size(1024)
-    };
+async fn random_overwrites_survive_background_compactions() {
+    const KEYSPACE: usize = 12_000;
+    const FILL_BATCH: usize = 1000;
+    let dir = ScratchDir::new("overwrite-compactions");
+    let payload = [b'x'; 100];
+    let name = |n: usize| format!("{n:016}").into_bytes();
+    let db = Db::open(dir.path(), on_disk_opts(64 * 1024)).await.unwrap();
 
-    let store = Db::open_with(io.clone(), options()).await.unwrap();
-    store.put(b"a", b"").await.unwrap();
-    store.put(b"j", b"").await.unwrap();
-    store.flush().await.unwrap();
-    store.close().await.unwrap();
+    let mut rng = SplitMix::new(11);
+    for _ in 0..KEYSPACE / FILL_BATCH {
+        let mut wb = WriteBatch::default();
+        for _ in 0..FILL_BATCH {
+            wb.put(&name(rng.below(KEYSPACE)), &payload);
+        }
+        db.write(wb).await.unwrap();
+    }
 
-    let store = Db::open_with(io.clone(), options()).await.unwrap();
-    store.delete(b"k").await.unwrap();
-    store.flush().await.unwrap();
-    store.close().await.unwrap();
+    let mut rng = SplitMix::new(9);
+    for _ in 0..KEYSPACE {
+        db.put(name(rng.below(KEYSPACE)), payload).await.unwrap();
+    }
 
-    let store = Db::open_with(io, options()).await.unwrap();
-    store.delete(b"b").await.unwrap();
-    store.put(b"b", b"").await.unwrap();
-    store.put(b"b", b"").await.unwrap();
-    store.put(b"b", [0u8; 16]).await.unwrap();
-    store.put(b"b", [0u8; 31]).await.unwrap();
-    store.put(b"f", [1u8; 23]).await.unwrap();
-    store.put(b"j", [2u8; 30]).await.unwrap();
+    db.flush().await.unwrap();
+    db.wait_idle().await.unwrap();
+    db.close().await.unwrap();
+}
 
-    assert_eq!(
-        store.get(b"j").await.unwrap().as_deref(),
-        Some(&[2u8; 30][..]),
-        "pre-compaction get(j) must see the newest value"
-    );
+#[tokio::test]
+async fn flushed_memtable_overlapping_older_level0_file_reads_newest() {
+    let files = MemFiles::new();
+    let reopen = || Db::open_with(files.clone(), on_disk_opts(1024));
+    let newest = [2u8; 30];
 
-    store
-        .compact_range(Some(&b"\x00"[..]), Some(&b"\xff"[..]))
+    let db = reopen().await.unwrap();
+    db.put(b"a", b"").await.unwrap();
+    db.put(b"j", b"").await.unwrap();
+    db.flush().await.unwrap();
+    db.close().await.unwrap();
+
+    let db = reopen().await.unwrap();
+    db.delete(b"k").await.unwrap();
+    db.flush().await.unwrap();
+    db.close().await.unwrap();
+
+    let db = reopen().await.unwrap();
+    db.delete(b"b").await.unwrap();
+    db.put(b"b", b"").await.unwrap();
+    db.put(b"b", b"").await.unwrap();
+    db.put(b"b", [0u8; 16]).await.unwrap();
+    db.put(b"b", [0u8; 31]).await.unwrap();
+    db.put(b"f", [1u8; 23]).await.unwrap();
+    db.put(b"j", newest).await.unwrap();
+    assert_eq!(db.get(b"j").await.unwrap().as_deref(), Some(&newest[..]));
+
+    db.compact_range(Some(b"\x00"), Some(b"\xff"))
         .await
         .unwrap();
+    assert_eq!(db.get(b"j").await.unwrap().as_deref(), Some(&newest[..]));
 
-    assert_eq!(
-        store.get(b"j").await.unwrap().as_deref(),
-        Some(&[2u8; 30][..]),
-        "post-compaction get(j) must still see the newest value"
-    );
-
-    let iter = store.cursor().await.unwrap();
-    let mut found = false;
-    let mut entry = iter.seek_to_first().await.unwrap();
-    while let Some((k, v)) = entry {
+    let cursor = db.cursor().await.unwrap();
+    let mut seen_j = 0;
+    let mut at = cursor.seek_to_first().await.unwrap();
+    while let Some((k, v)) = at {
         if k == b"j"[..] {
-            assert_eq!(v, &[2u8; 30][..], "iterator sees a stale version of j");
-            found = true;
+            assert_eq!(v, &newest[..], "cursor returned a stale version of j");
+            seen_j += 1;
         }
-        entry = iter.advance().await.unwrap();
+        at = cursor.advance().await.unwrap();
     }
-    assert!(found, "iterator must find key j");
+    assert_eq!(seen_j, 1);
 }
 
 #[tokio::test]
-async fn iterator_pinned_version_survives_compaction() {
-    let dir = Dir::new("reader-pinned");
-    let num = 4_000usize;
-    let v1 = vec![b'a'; 100];
-    let key_for = |k: usize| format!("key{k:012}").into_bytes();
+async fn open_cursor_keeps_its_snapshot_through_repeated_compaction() {
+    const COUNT: usize = 4_000;
+    let dir = ScratchDir::new("cursor-pinned-version");
+    let name = |n: usize| format!("key{n:012}").into_bytes();
+    let opts = on_disk_opts(32 * 1024).max_file_size(16 * 1024);
+    let db = Db::open(dir.path(), opts).await.unwrap();
 
-    let options = Options::default()
-        .create_if_missing(true)
-        .write_buffer_size(32 * 1024)
-        .max_file_size(16 * 1024);
-    let store = Db::open(&dir.0, options).await.expect("open store");
-
-    for i in 0..num {
-        store.put(key_for(i), &v1).await.expect("put v1");
+    let original = [b'a'; 100];
+    for n in 0..COUNT {
+        db.put(name(n), original).await.unwrap();
     }
-    store
-        .compact_range(Some(&key_for(0)), Some(&key_for(num)))
-        .await
-        .expect("initial compact");
+    let (first, last) = (name(0), name(COUNT));
+    db.compact_range(Some(&first), Some(&last)).await.unwrap();
 
-    let mut expected: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-    for i in 0..num {
-        expected.insert(key_for(i), v1.clone());
+    let expected: BTreeMap<Vec<u8>, Vec<u8>> =
+        (0..COUNT).map(|n| (name(n), original.to_vec())).collect();
+
+    let cursor = db.cursor().await.unwrap();
+    let mut got = BTreeMap::new();
+    let mut at = cursor.seek_to_first().await.unwrap();
+    while got.len() < COUNT / 4 {
+        let Some((k, v)) = at else { break };
+        got.insert(k.to_vec(), v.to_vec());
+        at = cursor.advance().await.unwrap();
     }
+    assert!(!got.is_empty());
 
-    let iter = store.cursor().await.expect("new_iter");
-    let mut collected: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-    let mut entry = iter.seek_to_first().await.unwrap();
-    for _ in 0..(num / 4) {
-        let Some((k, v)) = entry else { break };
-        collected.insert(k.to_vec(), v.to_vec());
-        entry = iter.advance().await.unwrap();
-    }
-    assert!(
-        !collected.is_empty(),
-        "iterator should have yielded entries"
-    );
-
-    let v2 = vec![b'b'; 100];
+    let replacement = [b'b'; 100];
     for round in 0..3 {
-        for i in 0..num {
-            store.put(key_for(i), &v2).await.expect("put v2");
+        for n in 0..COUNT {
+            db.put(name(n), replacement).await.unwrap();
         }
-        store
-            .compact_range(Some(&key_for(0)), Some(&key_for(num)))
+        db.compact_range(Some(&first), Some(&last))
             .await
-            .unwrap_or_else(|e| panic!("compact round {round} failed: {e}"));
+            .unwrap_or_else(|e| panic!("compaction round {round}: {e}"));
     }
 
-    while let Some((k, v)) = entry {
-        collected.insert(k.to_vec(), v.to_vec());
-        entry = iter
-            .advance()
-            .await
-            .expect("iterator read after compaction");
+    while let Some((k, v)) = at {
+        got.insert(k.to_vec(), v.to_vec());
+        at = cursor.advance().await.unwrap();
     }
-
-    assert_eq!(
-        collected.len(),
-        expected.len(),
-        "iterator lost entries after its pinned version's files were compacted away"
-    );
-    assert_eq!(
-        collected, expected,
-        "iterator returned wrong values after compaction of its pinned version"
-    );
+    assert_eq!(got.len(), expected.len(), "cursor lost entries");
+    assert_eq!(got, expected, "cursor saw values from after its snapshot");
 }

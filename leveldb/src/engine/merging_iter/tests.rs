@@ -6,374 +6,456 @@ use crate::util::iterator::LdbIterator;
 use crate::util::test_util::{LdbIteratorIter, TestLdbIter, test_iterator_properties};
 use crate::util::types::FileNum;
 
-fn abc_entries() -> TestLdbIter<'static> {
-    let keys = [
-        "aba", "abb", "abc", "abd", "abe", "abf", "abg", "abh", "abi", "abj", "abk", "abl", "abm",
-        "abn", "abo", "abp", "abq", "abr", "abs", "abt", "abu", "abv", "abw", "abx", "aby", "abz",
-    ];
-    TestLdbIter::new(keys.iter().map(|k| (k.as_bytes(), &b"def"[..])).collect())
+type Child = Box<dyn PollIterator + Send + Sync>;
+type Keys = &'static [&'static str];
+
+const PAYLOAD: &[u8] = b"payload";
+
+fn memory_child(keys: Keys) -> Child {
+    let entries = keys.iter().map(|k| (k.as_bytes(), PAYLOAD)).collect();
+    Box::new(TestLdbIter::new(entries))
 }
 
-#[test]
-fn test_merging_one() {
-    let iter = abc_entries();
-    let mut iter2 = abc_entries();
-
-    let mut miter = MergingIter::new(Comparator::Bytewise, vec![Box::new(iter)]);
-
-    while let Some((k, v)) = miter.next() {
-        if let Some((k2, v2)) = iter2.next() {
-            assert_eq!(k, k2);
-            assert_eq!(v, v2);
-        } else {
-            panic!("Expected element from iter2");
-        }
-    }
+fn merge_memory(groups: &[Keys]) -> MergingIter {
+    let children = groups.iter().map(|keys| memory_child(keys)).collect();
+    MergingIter::new(Comparator::Bytewise, children)
 }
 
-#[test]
-fn test_merging_two() {
-    let iter = abc_entries();
-    let iter2 = abc_entries();
-
-    let mut miter = MergingIter::new(Comparator::Bytewise, vec![Box::new(iter), Box::new(iter2)]);
-
-    while let Some((k, v)) = miter.next() {
-        if let Some((k2, v2)) = miter.next() {
-            assert_eq!(k, k2);
-            assert_eq!(v, v2);
-        } else {
-            panic!("Odd number of elements");
-        }
-    }
+fn expected_order(groups: &[Keys]) -> Vec<Vec<u8>> {
+    let mut all: Vec<Vec<u8>> = groups
+        .iter()
+        .flat_map(|keys| keys.iter().map(|k| k.as_bytes().to_vec()))
+        .collect();
+    all.sort();
+    all
 }
 
-#[test]
-fn test_merging_zero() {
-    let mut miter = MergingIter::new(Comparator::Bytewise, vec![]);
-    assert_eq!(0, LdbIteratorIter::wrap(&mut miter).count());
+fn drain_keys(iter: &mut MergingIter) -> Vec<Vec<u8>> {
+    LdbIteratorIter::wrap(iter).map(|(k, _)| k).collect()
 }
 
-#[test]
-fn test_merging_behavior() {
-    let val = b"def";
-    let iter = TestLdbIter::new(vec![(b("aba"), val), (b("abc"), val)]);
-    let iter2 = TestLdbIter::new(vec![(b("abb"), val), (b("abd"), val)]);
-    let miter = MergingIter::new(Comparator::Bytewise, vec![Box::new(iter), Box::new(iter2)]);
-    test_iterator_properties(miter);
-}
-
-#[test]
-fn test_merging_forward_backward() {
-    let val = b"def";
-    let iter = TestLdbIter::new(vec![(b("aba"), val), (b("abc"), val), (b("abe"), val)]);
-    let iter2 = TestLdbIter::new(vec![(b("abb"), val), (b("abd"), val)]);
-
-    let mut miter = MergingIter::new(Comparator::Bytewise, vec![Box::new(iter), Box::new(iter2)]);
-
-    let first = miter.next();
-    let second = miter.next();
-    let third = miter.next();
-
-    assert_ne!(first, third);
-    assert!(miter.prev());
-    assert_eq!(second, miter.current());
-    assert!(miter.prev());
-    assert_eq!(first, miter.current());
-    assert!(miter.advance());
-    assert_eq!(second, miter.current());
-    assert!(miter.advance());
-    assert_eq!(third, miter.current());
-    assert!(miter.advance());
-    assert_eq!(Some((b("abd").to_vec(), val.to_vec())), miter.current());
-}
-
-fn b(s: &'static str) -> &'static [u8] {
-    s.as_bytes()
-}
-
-#[test]
-fn test_merging_real() {
-    let val = b"def";
-
-    let it1 = TestLdbIter::new(vec![(b("aba"), val), (b("abc"), val), (b("abe"), val)]);
-    let it2 = TestLdbIter::new(vec![(b("abb"), val), (b("abd"), val)]);
-    let expected = [b("aba"), b("abb"), b("abc"), b("abd"), b("abe")];
-
-    let mut iter = MergingIter::new(Comparator::Bytewise, vec![Box::new(it1), Box::new(it2)]);
-
-    for (i, (k, _)) in LdbIteratorIter::wrap(&mut iter).enumerate() {
-        assert_eq!(k, expected[i]);
-    }
-}
-
-#[test]
-fn test_merging_seek_reset() {
-    let val = b"def";
-
-    let it1 = TestLdbIter::new(vec![(b("aba"), val), (b("abc"), val), (b("abe"), val)]);
-    let it2 = TestLdbIter::new(vec![(b("abb"), val), (b("abd"), val)]);
-
-    let mut iter = MergingIter::new(Comparator::Bytewise, vec![Box::new(it1), Box::new(it2)]);
-
-    assert!(!iter.valid());
-    iter.advance();
-    assert!(iter.valid());
-    assert!(iter.current().is_some());
-
-    iter.seek(b"abc");
-    assert_eq!(iter.current(), Some((b("abc").to_vec(), val.to_vec())));
-    iter.seek(b"ab0");
-    assert_eq!(iter.current(), Some((b("aba").to_vec(), val.to_vec())));
-    iter.seek(b"abx");
-    assert_eq!(iter.current(), None);
-
-    iter.reset();
-    assert!(!iter.valid());
-    iter.next();
-    assert_eq!(iter.current(), Some((b("aba").to_vec(), val.to_vec())));
-}
-
-fn a_c_and_b() -> MergingIter {
-    let val = b"def";
-    let it1 = TestLdbIter::new(vec![(b("a"), val), (b("c"), val)]);
-    let it2 = TestLdbIter::new(vec![(b("b"), val)]);
-    MergingIter::new(Comparator::Bytewise, vec![Box::new(it1), Box::new(it2)])
-}
-
-fn current_key(iter: &MergingIter) -> Option<Vec<u8>> {
+fn key_here(iter: &MergingIter) -> Option<Vec<u8>> {
     iter.current().map(|(k, _)| k)
 }
 
-#[test]
-fn test_merging_seek_to_last_then_seek_then_prev() {
-    let mut iter = a_c_and_b();
-    iter.seek_to_last();
-    assert_eq!(current_key(&iter), Some(b"c".to_vec()));
-    iter.seek(b"c");
-    assert_eq!(current_key(&iter), Some(b"c".to_vec()));
-    assert!(iter.prev());
-    assert_eq!(current_key(&iter), Some(b"b".to_vec()));
+fn key_of(s: &str) -> Vec<u8> {
+    s.as_bytes().to_vec()
 }
+
+const SCENARIOS: &[(&str, &[Keys])] = &[
+    ("no children", &[]),
+    (
+        "single child",
+        &[&["aba", "abb", "abc", "abd", "abe", "abf"]],
+    ),
+    (
+        "two identical children",
+        &[&["aba", "abb", "abc", "abd"], &["aba", "abb", "abc", "abd"]],
+    ),
+    (
+        "interleaved pair",
+        &[&["aba", "abc", "abe"], &["abb", "abd"]],
+    ),
+    (
+        "three way",
+        &[
+            &["a", "d", "g", "j"],
+            &["b", "e", "h"],
+            &["c", "f", "i", "k", "l"],
+        ],
+    ),
+    (
+        "empty children mixed in",
+        &[&[], &["m", "n"], &[], &["a"], &[]],
+    ),
+    ("only empty children", &[&[], &[]]),
+    ("disjoint ranges", &[&["x", "y", "z"], &["a", "b", "c"]]),
+    ("shared keys", &[&["a", "b", "c"], &["b", "c", "d"], &["c"]]),
+];
 
 #[test]
-fn test_merging_prev_then_seek_then_prev() {
-    let mut iter = a_c_and_b();
-    iter.seek(b"c");
-    assert!(iter.prev());
-    assert_eq!(current_key(&iter), Some(b"b".to_vec()));
-    iter.seek(b"c");
-    assert!(iter.prev());
-    assert_eq!(current_key(&iter), Some(b"b".to_vec()));
-}
-
-#[test]
-fn test_merging_seek_to_last_then_seek_to_first_then_prev() {
-    let val = b"def";
-    let it1 = TestLdbIter::new(vec![(b("a"), val), (b("c"), val)]);
-    let it2 = TestLdbIter::new(vec![(b("b"), val), (b("d"), val)]);
-    let mut iter = MergingIter::new(Comparator::Bytewise, vec![Box::new(it1), Box::new(it2)]);
-    iter.seek_to_last();
-    iter.seek_to_first();
-    assert_eq!(current_key(&iter), Some(b"a".to_vec()));
-    assert!(!iter.prev());
-    assert!(!iter.valid());
-}
-
-fn b_d_and_a_c() -> MergingIter {
-    let val = b"def";
-    let it1 = TestLdbIter::new(vec![(b("b"), val), (b("d"), val)]);
-    let it2 = TestLdbIter::new(vec![(b("a"), val), (b("c"), val)]);
-    MergingIter::new(Comparator::Bytewise, vec![Box::new(it1), Box::new(it2)])
-}
-
-fn all_keys() -> Vec<Vec<u8>> {
-    vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]
+fn forward_scan_matches_sorted_union() {
+    for (name, groups) in SCENARIOS {
+        let mut iter = merge_memory(groups);
+        assert_eq!(drain_keys(&mut iter), expected_order(groups), "{name}");
+        assert!(healthy(&iter), "{name}");
+    }
 }
 
 #[test]
-fn test_merging_prev_off_the_front_is_fused() {
-    let mut iter = b_d_and_a_c();
-    iter.seek_to_first();
-    assert!(!iter.prev());
-    assert!(!iter.valid());
-    assert!(!iter.advance());
-    assert!(!iter.prev());
-    iter.seek_to_first();
-    assert_eq!(current_key(&iter), Some(b"a".to_vec()));
-    iter.seek_to_first();
-    assert!(!iter.prev());
-    iter.reset();
-    let keys: Vec<_> = LdbIteratorIter::wrap(&mut iter).map(|(k, _)| k).collect();
-    assert_eq!(keys, all_keys());
+fn forward_scan_yields_values_of_children() {
+    let mut iter = merge_memory(&[&["k1", "k3"], &["k2"]]);
+    let all: Vec<_> = LdbIteratorIter::wrap(&mut iter).collect();
+    assert_eq!(all.len(), 3);
+    assert!(all.iter().all(|(_, v)| v == PAYLOAD));
 }
 
 #[test]
-fn test_merging_running_off_the_end_is_fused() {
-    let mut iter = b_d_and_a_c();
-    assert_eq!(LdbIteratorIter::wrap(&mut iter).count(), 4);
-    assert!(!iter.valid());
-    assert!(!iter.advance());
-    assert!(!iter.prev());
-    assert_eq!(LdbIteratorIter::wrap(&mut iter).count(), 0);
-    iter.reset();
-    let keys: Vec<_> = LdbIteratorIter::wrap(&mut iter).map(|(k, _)| k).collect();
-    assert_eq!(keys, all_keys());
+fn backward_scan_matches_reversed_union() {
+    for (name, groups) in SCENARIOS {
+        let mut iter = merge_memory(groups);
+        let mut seen = Vec::new();
+        to_end(&mut iter);
+        while let Some(key) = key_here(&iter) {
+            seen.push(key);
+            back(&mut iter);
+        }
+        let mut want = expected_order(groups);
+        want.reverse();
+        assert_eq!(seen, want, "{name}");
+    }
 }
 
-struct FailingIter {
-    entries: Vec<Vec<u8>>,
-    ix: Option<usize>,
-    exhausted: bool,
-    fail_at: Vec<u8>,
-    failed: bool,
-}
-
-impl FailingIter {
-    fn new(entries: &[&[u8]], fail_at: &[u8]) -> FailingIter {
-        FailingIter {
-            entries: entries.iter().map(|e| e.to_vec()).collect(),
-            ix: None,
-            exhausted: false,
-            fail_at: fail_at.to_vec(),
-            failed: false,
+#[test]
+fn seek_lands_on_first_key_not_below_target() {
+    let targets = [
+        "", "0", "a", "aa", "aba", "abaa", "abc", "abd0", "b", "bb", "c", "cc", "e", "k", "l", "m",
+        "n", "o", "x", "z", "zz",
+    ];
+    for (name, groups) in SCENARIOS {
+        let model = expected_order(groups);
+        for target in targets {
+            let mut iter = merge_memory(groups);
+            iter.seek(target.as_bytes());
+            let want = model.iter().find(|k| k.as_slice() >= target.as_bytes());
+            assert_eq!(key_here(&iter).as_ref(), want, "{name} seek {target:?}");
+            assert_eq!(iter.valid(), want.is_some(), "{name} seek {target:?}");
         }
     }
+}
 
-    fn go_to(&mut self, ix: Option<usize>) -> bool {
-        self.failed |= ix.is_some_and(|i| self.entries[i] >= self.fail_at);
-        self.ix = ix.filter(|_| !self.failed);
-        self.exhausted = self.ix.is_none();
-        self.ix.is_some()
+#[test]
+fn seek_then_scan_continues_in_order() {
+    for (name, groups) in SCENARIOS {
+        let model = expected_order(groups);
+        for from in 0..model.len() {
+            let mut iter = merge_memory(groups);
+            iter.seek(&model[from]);
+            let first_equal = model.iter().position(|k| *k == model[from]).unwrap();
+            let mut got = vec![key_here(&iter).unwrap()];
+            got.extend(drain_keys(&mut iter));
+            assert_eq!(got, model[first_equal..], "{name} from {from}");
+        }
     }
 }
 
-impl PollIterator for FailingIter {
+#[test]
+fn seek_to_first_and_last_hit_extremes() {
+    for (name, groups) in SCENARIOS {
+        let model = expected_order(groups);
+        let mut iter = merge_memory(groups);
+        to_start(&mut iter);
+        assert_eq!(key_here(&iter).as_ref(), model.first(), "{name} first");
+        to_end(&mut iter);
+        assert_eq!(key_here(&iter).as_ref(), model.last(), "{name} last");
+    }
+}
+
+#[test]
+fn reset_returns_to_before_first_entry() {
+    for (name, groups) in SCENARIOS {
+        let model = expected_order(groups);
+        let mut iter = merge_memory(groups);
+        assert!(!alive(&iter), "{name}");
+        drain_keys(&mut iter);
+        rewind_all(&mut iter);
+        assert!(!alive(&iter), "{name}");
+        assert_eq!(drain_keys(&mut iter), model, "{name}");
+    }
+}
+
+#[test]
+fn reset_after_seek_restarts_from_the_beginning() {
+    let mut iter = merge_memory(&[&["aba", "abc", "abe"], &["abb", "abd"]]);
+    assert!(fwd(&mut iter));
+    assert_eq!(key_here(&iter), Some(key_of("aba")));
+    hop(&mut iter, b"abd");
+    assert_eq!(key_here(&iter), Some(key_of("abd")));
+    hop(&mut iter, b"zzz");
+    assert_eq!(key_here(&iter), None);
+    rewind_all(&mut iter);
+    assert!(!alive(&iter));
+    assert!(fwd(&mut iter));
+    assert_eq!(key_here(&iter), Some(key_of("aba")));
+}
+
+#[test]
+fn iterator_contract_holds_for_two_children() {
+    test_iterator_properties(merge_memory(&[&["aba", "abc"], &["abb", "abd"]]));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Next,
+    Prev,
+}
+
+#[test]
+fn direction_changes_follow_a_cursor_model() {
+    let scripts: &[&[Step]] = &[
+        &[
+            Step::Next,
+            Step::Next,
+            Step::Next,
+            Step::Prev,
+            Step::Prev,
+            Step::Next,
+            Step::Next,
+        ],
+        &[Step::Next, Step::Prev],
+        &[
+            Step::Next,
+            Step::Next,
+            Step::Prev,
+            Step::Next,
+            Step::Prev,
+            Step::Next,
+        ],
+        &[
+            Step::Next,
+            Step::Next,
+            Step::Next,
+            Step::Next,
+            Step::Prev,
+            Step::Prev,
+            Step::Prev,
+            Step::Next,
+            Step::Next,
+        ],
+    ];
+    for (name, groups) in SCENARIOS {
+        let model = expected_order(groups);
+        let distinct = model.windows(2).all(|w| w[0] != w[1]);
+        if !distinct || model.len() < 6 {
+            continue;
+        }
+        for script in scripts {
+            let mut iter = merge_memory(groups);
+            let mut at: usize = 0;
+            fwd(&mut iter);
+            assert_eq!(key_here(&iter).as_ref(), model.first(), "{name}");
+            for step in *script {
+                match step {
+                    Step::Next => {
+                        at += 1;
+                        fwd(&mut iter);
+                    }
+                    Step::Prev => {
+                        at -= 1;
+                        back(&mut iter);
+                    }
+                }
+                assert_eq!(key_here(&iter).as_ref(), model.get(at), "{name} {script:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn prev_after_seek_steps_to_predecessor() {
+    let groups: &[Keys] = &[&["a", "c", "e"], &["b", "d"]];
+    let model = expected_order(groups);
+    for at in 1..model.len() {
+        let mut iter = merge_memory(groups);
+        iter.seek(&model[at]);
+        assert!(back(&mut iter));
+        assert_eq!(key_here(&iter).as_ref(), Some(&model[at - 1]));
+        iter.seek(&model[at]);
+        assert!(back(&mut iter));
+        assert_eq!(key_here(&iter).as_ref(), Some(&model[at - 1]));
+    }
+}
+
+#[test]
+fn seek_after_seek_to_last_keeps_reverse_working() {
+    let mut iter = merge_memory(&[&["a", "c"], &["b"]]);
+    to_end(&mut iter);
+    assert_eq!(key_here(&iter), Some(key_of("c")));
+    hop(&mut iter, b"c");
+    assert_eq!(key_here(&iter), Some(key_of("c")));
+    assert!(back(&mut iter));
+    assert_eq!(key_here(&iter), Some(key_of("b")));
+}
+
+#[test]
+fn walking_back_from_the_front_invalidates_and_stays_invalid() {
+    let mut iter = merge_memory(&[&["a", "c"], &["b", "d"]]);
+    to_end(&mut iter);
+    to_start(&mut iter);
+    assert_eq!(key_here(&iter), Some(key_of("a")));
+    assert!(!back(&mut iter));
+    assert!(!alive(&iter));
+    assert!(!fwd(&mut iter));
+    assert!(!back(&mut iter));
+    to_start(&mut iter);
+    assert_eq!(key_here(&iter), Some(key_of("a")));
+    rewind_all(&mut iter);
+    assert_eq!(drain_keys(&mut iter).len(), 4);
+}
+
+#[test]
+fn running_past_the_end_invalidates_and_stays_invalid() {
+    let mut iter = merge_memory(&[&["b", "d"], &["a", "c"]]);
+    assert_eq!(drain_keys(&mut iter).len(), 4);
+    assert!(!alive(&iter));
+    assert!(!fwd(&mut iter));
+    assert!(!back(&mut iter));
+    assert_eq!(drain_keys(&mut iter), Vec::<Vec<u8>>::new());
+    rewind_all(&mut iter);
+    assert_eq!(drain_keys(&mut iter).len(), 4);
+}
+
+struct FaultyChild {
+    keys: Vec<Vec<u8>>,
+    pos: Option<usize>,
+    spent: bool,
+    poison_from: Vec<u8>,
+    poisoned: bool,
+}
+
+impl FaultyChild {
+    fn boxed(keys: &[&str], poison_from: &str) -> Child {
+        Box::new(FaultyChild {
+            keys: keys.iter().map(|k| k.as_bytes().to_vec()).collect(),
+            pos: None,
+            spent: false,
+            poison_from: poison_from.as_bytes().to_vec(),
+            poisoned: false,
+        })
+    }
+
+    fn land(&mut self, pos: Option<usize>) {
+        self.poisoned |= pos.is_some_and(|p| self.keys[p] >= self.poison_from);
+        self.pos = pos.filter(|_| !self.poisoned);
+        self.spent = self.pos.is_none();
+    }
+}
+
+impl PollIterator for FaultyChild {
     fn poll_advance(&mut self) -> Poll {
-        if !self.exhausted {
-            let next = self.ix.map_or(0, |i| i + 1);
-            self.go_to(Some(next).filter(|&i| i < self.entries.len()));
+        if !self.spent {
+            let next = self.pos.map_or(0, |p| p + 1);
+            self.land(Some(next).filter(|&p| p < self.keys.len()));
         }
         Ok(())
     }
     fn poll_seek(&mut self, key: &[u8]) -> Poll {
-        let ix = self.entries.iter().position(|e| e.as_slice() >= key);
-        self.go_to(ix);
+        let pos = self.keys.iter().position(|k| k.as_slice() >= key);
+        self.land(pos);
         Ok(())
     }
     fn poll_prev(&mut self) -> Poll {
-        if let Some(i) = self.ix {
-            self.go_to(i.checked_sub(1));
+        if let Some(p) = self.pos {
+            self.land(p.checked_sub(1));
         }
         Ok(())
     }
     fn poll_seek_to_last(&mut self) -> Poll {
-        self.go_to(self.entries.len().checked_sub(1));
+        self.land(self.keys.len().checked_sub(1));
         Ok(())
     }
     fn supply(&mut self, _supplied: Result<Supplied>) -> Poll {
         Ok(())
     }
     fn entry(&self) -> Option<(&[u8], &[u8])> {
-        self.ix.map(|i| (self.entries[i].as_slice(), &[][..]))
+        self.pos.map(|p| (self.keys[p].as_slice(), &[][..]))
     }
     fn rewind(&mut self) {
-        self.ix = None;
-        self.exhausted = false;
+        self.pos = None;
+        self.spent = false;
     }
     fn is_valid(&self) -> bool {
-        self.ix.is_some()
+        self.pos.is_some()
     }
     fn failure(&self) -> crate::util::error::Result<()> {
-        if self.failed {
-            crate::util::error::err(ErrorKind::Corruption, "injected")
+        if self.poisoned {
+            crate::util::error::err(ErrorKind::Corruption, "injected fault")
         } else {
             Ok(())
         }
     }
 }
 
-fn a_c_e_and_failing_b_d_f() -> MergingIter {
-    let val = b"v";
-    let healthy = TestLdbIter::new(vec![(b("a"), val), (b("c"), val), (b("e"), val)]);
-    let failing = FailingIter::new(&[b"b", b"d", b"f"], b"d");
+fn healthy_plus_faulty() -> MergingIter {
     MergingIter::new(
         Comparator::Bytewise,
-        vec![Box::new(healthy), Box::new(failing)],
+        vec![
+            memory_child(&["a", "c", "e"]),
+            FaultyChild::boxed(&["b", "d", "f"], "d"),
+        ],
     )
 }
 
-fn assert_stopped(iter: &MergingIter) {
-    assert!(!iter.valid());
+fn assert_halted_with_corruption(iter: &MergingIter) {
+    assert!(!alive(iter));
     assert_eq!(iter.status().unwrap_err().kind(), ErrorKind::Corruption);
 }
 
 #[test]
-fn test_merging_stops_at_child_error() {
-    let mut iter = a_c_e_and_failing_b_d_f();
-    let keys: Vec<_> = LdbIteratorIter::wrap(&mut iter).map(|(k, _)| k).collect();
-    assert_eq!(keys, vec![b"a".to_vec(), b"b".to_vec()]);
-    assert_stopped(&iter);
+fn child_fault_ends_forward_scan_and_sticks() {
+    let mut iter = healthy_plus_faulty();
+    assert_eq!(drain_keys(&mut iter), vec![b"a".to_vec(), b"b".to_vec()]);
+    assert_halted_with_corruption(&iter);
 
-    iter.reset();
-    assert_stopped(&iter);
-    iter.seek_to_first();
-    assert_stopped(&iter);
-    iter.seek(b"a");
-    assert_stopped(&iter);
-    assert!(!iter.advance());
-    assert_stopped(&iter);
+    rewind_all(&mut iter);
+    assert_halted_with_corruption(&iter);
+    to_start(&mut iter);
+    assert_halted_with_corruption(&iter);
+    hop(&mut iter, b"a");
+    assert_halted_with_corruption(&iter);
+    assert!(!fwd(&mut iter));
+    assert_halted_with_corruption(&iter);
 }
 
 #[test]
-fn test_merging_seek_stops_at_child_error() {
-    let mut iter = a_c_e_and_failing_b_d_f();
-    iter.seek(b"c");
-    assert_stopped(&iter);
+fn child_fault_is_reported_by_seeks() {
+    let mut by_key = healthy_plus_faulty();
+    by_key.seek(b"c");
+    assert_halted_with_corruption(&by_key);
 
-    let mut iter = a_c_e_and_failing_b_d_f();
-    iter.seek_to_last();
-    assert_stopped(&iter);
+    let mut by_last = healthy_plus_faulty();
+    by_last.seek_to_last();
+    assert_halted_with_corruption(&by_last);
 }
 
 #[test]
-fn test_merging_reverse_stops_at_child_error() {
-    let val = b"v";
-    let healthy = TestLdbIter::new(vec![(b("a"), val), (b("c"), val), (b("e"), val)]);
-    let failing = FailingIter::new(&[b"b", b"d"], b"b");
+fn child_fault_ends_backward_step() {
     let mut iter = MergingIter::new(
         Comparator::Bytewise,
-        vec![Box::new(healthy), Box::new(failing)],
+        vec![
+            memory_child(&["a", "c", "e"]),
+            FaultyChild::boxed(&["b", "d"], "b"),
+        ],
     );
-    iter.seek(b"e");
-    assert_eq!(current_key(&iter), Some(b"e".to_vec()));
-    assert!(iter.status().is_ok());
-    assert!(!iter.prev());
-    assert_stopped(&iter);
+    hop(&mut iter, b"e");
+    assert_eq!(key_here(&iter), Some(key_of("e")));
+    assert!(healthy(&iter));
+    assert!(!back(&mut iter));
+    assert_halted_with_corruption(&iter);
 }
 
-enum Op {
+enum Pending {
     Advance,
     Seek(Vec<u8>),
     Prev,
     Last,
 }
 
-struct Deferred {
+struct BlockingChild {
     inner: TestLdbIter<'static>,
-    pending: Option<Op>,
+    pending: Option<Pending>,
 }
 
-impl Deferred {
-    fn new(keys: &[&'static [u8]]) -> Deferred {
-        let entries = keys.iter().map(|k| (*k, &b"v"[..])).collect();
-        Deferred {
+impl BlockingChild {
+    fn boxed(keys: Keys) -> Child {
+        let entries = keys.iter().map(|k| (k.as_bytes(), PAYLOAD)).collect();
+        Box::new(BlockingChild {
             inner: TestLdbIter::new(entries),
             pending: None,
-        }
+        })
     }
 
-    fn defer(&mut self, op: Op) -> Poll {
+    fn park(&mut self, op: Pending) -> Poll {
         self.pending = Some(op);
         Err(Need::Block {
             file: FileNum::of(1),
@@ -383,29 +465,29 @@ impl Deferred {
     }
 }
 
-impl PollIterator for Deferred {
+impl PollIterator for BlockingChild {
     fn poll_advance(&mut self) -> Poll {
-        self.defer(Op::Advance)
+        self.park(Pending::Advance)
     }
     fn poll_seek(&mut self, key: &[u8]) -> Poll {
-        self.defer(Op::Seek(key.to_vec()))
+        self.park(Pending::Seek(key.to_vec()))
     }
     fn poll_prev(&mut self) -> Poll {
-        self.defer(Op::Prev)
+        self.park(Pending::Prev)
     }
     fn poll_seek_to_last(&mut self) -> Poll {
-        self.defer(Op::Last)
+        self.park(Pending::Last)
     }
     fn supply(&mut self, _supplied: Result<Supplied>) -> Poll {
         match self.pending.take().expect("a read was requested") {
-            Op::Advance => {
+            Pending::Advance => {
                 self.inner.advance();
             }
-            Op::Seek(key) => self.inner.seek(&key),
-            Op::Prev => {
+            Pending::Seek(key) => self.inner.seek(&key),
+            Pending::Prev => {
                 self.inner.prev();
             }
-            Op::Last => self.inner.seek_to_last(),
+            Pending::Last => self.inner.seek_to_last(),
         }
         Ok(())
     }
@@ -420,71 +502,107 @@ impl PollIterator for Deferred {
     }
 }
 
-const CHILD_KEYS: [&[&[u8]]; 3] = [
-    &[b"a", b"d", b"g", b"j"],
-    &[b"b", b"e", b"h"],
-    &[b"c", b"f", b"i", b"k", b"l"],
+const BLOCKING_GROUPS: &[Keys] = &[
+    &["a", "d", "g", "j"],
+    &["b", "e", "h"],
+    &["c", "f", "i", "k", "l"],
 ];
 
-fn plain_merge() -> MergingIter {
-    let children = CHILD_KEYS
-        .iter()
-        .map(|keys| {
-            let entries = keys.iter().map(|k| (*k, &b"v"[..])).collect();
-            Box::new(TestLdbIter::new(entries)) as Box<dyn PollIterator + Send + Sync>
-        })
-        .collect();
-    MergingIter::new(Comparator::Bytewise, children)
+fn xorshift(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
 }
 
-fn deferred_merge() -> MergingIter {
-    let children = CHILD_KEYS
-        .iter()
-        .map(|keys| Box::new(Deferred::new(keys)) as Box<dyn PollIterator + Send + Sync>)
-        .collect();
-    MergingIter::new(Comparator::Bytewise, children)
+fn drive_to_completion(iter: &mut MergingIter, mut poll: Poll) -> usize {
+    let mut reads = 0;
+    while poll.is_err() {
+        reads += 1;
+        poll = iter.supply(Err(crate::engine::sansio::mismatch()));
+    }
+    reads
 }
 
 #[test]
-fn test_merging_poll_with_reads_matches_blocking() {
-    let mut plain = plain_merge();
-    let mut deferred = deferred_merge();
-    let mut state = 7_u32;
-    let mut needs = 0;
-    for step in 0..400 {
-        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-        let pick = (state >> 16) % 8;
-        let key = [b'a' + u8::try_from((state >> 8) % 13).unwrap()];
-        let poll = match pick {
-            0..=2 => {
-                plain.advance();
-                deferred.poll_advance()
-            }
-            3 | 4 => {
-                plain.prev();
-                deferred.poll_prev()
-            }
-            5 => {
-                plain.seek(&key);
-                deferred.poll_seek(&key)
-            }
-            6 => {
-                plain.seek_to_last();
-                deferred.poll_seek_to_last()
-            }
-            _ => {
-                plain.reset();
-                deferred.reset();
-                Ok(())
-            }
-        };
-        let mut poll = poll;
-        while poll.is_err() {
-            needs += 1;
-            poll = deferred.supply(Err(crate::engine::sansio::mismatch()));
+fn blocking_children_behave_like_in_memory_children() {
+    for seed in [1_u64, 99, 0xdead_beef, 2024] {
+        let mut direct = merge_memory(BLOCKING_GROUPS);
+        let mut polled = MergingIter::new(
+            Comparator::Bytewise,
+            BLOCKING_GROUPS
+                .iter()
+                .map(|k| BlockingChild::boxed(k))
+                .collect(),
+        );
+        let mut rng = seed;
+        let mut reads = 0;
+        for step in 0..300 {
+            let roll = xorshift(&mut rng);
+            let target = [b'a' + u8::try_from((roll >> 20) % 13).unwrap()];
+            let poll = match roll % 9 {
+                0..=2 => {
+                    direct.advance();
+                    polled.poll_advance()
+                }
+                3 | 4 => {
+                    direct.prev();
+                    polled.poll_prev()
+                }
+                5 | 6 => {
+                    direct.seek(&target);
+                    polled.poll_seek(&target)
+                }
+                7 => {
+                    direct.seek_to_last();
+                    polled.poll_seek_to_last()
+                }
+                _ => {
+                    direct.reset();
+                    polled.reset();
+                    Ok(())
+                }
+            };
+            reads += drive_to_completion(&mut polled, poll);
+            assert_eq!(direct.valid(), polled.valid(), "seed {seed} step {step}");
+            assert_eq!(
+                direct.current(),
+                polled.current(),
+                "seed {seed} step {step}"
+            );
         }
-        assert_eq!(plain.valid(), deferred.valid(), "step {step}");
-        assert_eq!(plain.current(), deferred.current(), "step {step}");
+        assert!(reads > 0);
     }
-    assert!(needs > 0);
+}
+
+fn fwd(iter: &mut MergingIter) -> bool {
+    iter.advance()
+}
+
+fn back(iter: &mut MergingIter) -> bool {
+    iter.prev()
+}
+
+fn to_end(iter: &mut MergingIter) {
+    iter.seek_to_last();
+}
+
+fn to_start(iter: &mut MergingIter) {
+    iter.seek_to_first();
+}
+
+fn rewind_all(iter: &mut MergingIter) {
+    iter.reset();
+}
+
+fn hop(iter: &mut MergingIter, target: &[u8]) {
+    iter.seek(target);
+}
+
+fn alive(iter: &MergingIter) -> bool {
+    iter.valid()
+}
+
+fn healthy(iter: &MergingIter) -> bool {
+    iter.status().is_ok()
 }

@@ -1,6 +1,6 @@
-use crate::util::key_types::{self, InternalKey, LookupKey, UserKey};
-use crate::util::types;
+use crate::util::key_types::{self, InternalKey, UserKey, with_max_tag};
 
+use std::any::TypeId;
 use std::cmp::Ordering;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -45,50 +45,42 @@ impl Cmp for DefaultCmp {
     }
 
     fn prefix_upper(&self, prefix: &[u8]) -> Option<Bound<Vec<u8>>> {
-        let mut end = prefix.to_vec();
-        while let Some(last) = end.pop() {
-            if last != 0xff {
-                end.push(last + 1);
-                return Some(Bound::Excluded(end));
-            }
-        }
-        Some(Bound::Unbounded)
+        Some(match prefix.iter().rposition(|&b| b != 0xff) {
+            Some(i) => Bound::Excluded(increment_last(prefix, i.saturating_add(1))),
+            None => Bound::Unbounded,
+        })
     }
 
     #[inline]
-    fn find_shortest_sep(&self, a: &[u8], b: &[u8]) -> Vec<u8> {
-        if a == b {
-            return a.to_vec();
-        }
-
-        let diff_at = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-
-        if let (Some(&diff), Some(&next), Some(prefix)) =
-            (a.get(diff_at), b.get(diff_at), a.get(..=diff_at))
-            && diff < 0xff
-            && diff + 1 < next
+    fn find_shortest_sep(&self, from: &[u8], to: &[u8]) -> Vec<u8> {
+        let common = from.iter().zip(to).take_while(|(x, y)| x == y).count();
+        if let (Some(&f), Some(&t)) = (from.get(common), to.get(common))
+            && f < 0xff
+            && f.saturating_add(1) < t
         {
-            let mut sep = prefix.to_vec();
-            if let Some(last) = sep.last_mut() {
-                *last += 1;
-            }
-            return sep;
+            return increment_last(from, common.saturating_add(1));
         }
-        a.to_vec()
+        from.to_vec()
     }
 
     #[inline]
-    fn find_short_succ(&self, a: &[u8]) -> Vec<u8> {
-        let Some(i) = a.iter().position(|&byte| byte != 0xff) else {
-            return a.to_vec();
-        };
-        let mut result = a.get(..=i).unwrap_or(a).to_vec();
-        if let Some(last) = result.last_mut() {
-            *last += 1;
+    fn find_short_succ(&self, key: &[u8]) -> Vec<u8> {
+        match key.iter().position(|&b| b != 0xff) {
+            Some(i) => increment_last(key, i.saturating_add(1)),
+            None => key.to_vec(),
         }
-        result
     }
 }
+
+fn increment_last(key: &[u8], len: usize) -> Vec<u8> {
+    let mut out = key.get(..len).unwrap_or(key).to_vec();
+    if let Some(last) = out.last_mut() {
+        *last = last.saturating_add(1);
+    }
+    out
+}
+
+static INTERNAL_BYTEWISE: InternalKeyCmp = InternalKeyCmp(Comparator::Bytewise);
 
 #[derive(Clone)]
 pub(crate) enum Comparator {
@@ -100,7 +92,7 @@ pub(crate) enum Comparator {
 
 impl Comparator {
     pub(crate) fn new<C: Cmp + 'static>(cmp: C) -> Comparator {
-        if std::any::TypeId::of::<C>() == std::any::TypeId::of::<DefaultCmp>() {
+        if TypeId::of::<C>() == TypeId::of::<DefaultCmp>() {
             Comparator::Bytewise
         } else {
             Comparator::Custom(Arc::new(cmp))
@@ -114,59 +106,44 @@ impl Comparator {
         }
     }
 
+    fn as_dyn(&self) -> &dyn Cmp {
+        match self {
+            Comparator::Bytewise => &DefaultCmp,
+            Comparator::Custom(cmp) => cmp.as_ref(),
+            Comparator::InternalBytewise => &INTERNAL_BYTEWISE,
+            Comparator::Internal(cmp) => cmp.as_ref(),
+        }
+    }
+
     #[inline]
     pub(crate) fn cmp(&self, a: &[u8], b: &[u8]) -> Ordering {
         match self {
             Comparator::Bytewise => a.cmp(b),
             Comparator::Custom(cmp) => cmp.cmp(a, b),
-            Comparator::InternalBytewise => InternalKeyCmp(Comparator::Bytewise).cmp(a, b),
+            Comparator::InternalBytewise => INTERNAL_BYTEWISE.cmp(a, b),
             Comparator::Internal(cmp) => cmp.cmp(a, b),
         }
     }
 
-    #[inline]
     pub(crate) fn find_shortest_sep(&self, from: &[u8], to: &[u8]) -> Vec<u8> {
-        match self {
-            Comparator::Bytewise => DefaultCmp.find_shortest_sep(from, to),
-            Comparator::Custom(cmp) => cmp.find_shortest_sep(from, to),
-            Comparator::InternalBytewise => {
-                InternalKeyCmp(Comparator::Bytewise).find_shortest_sep(from, to)
-            }
-            Comparator::Internal(cmp) => cmp.find_shortest_sep(from, to),
-        }
+        self.as_dyn().find_shortest_sep(from, to)
     }
 
-    #[inline]
     pub(crate) fn find_short_succ(&self, key: &[u8]) -> Vec<u8> {
-        match self {
-            Comparator::Bytewise => DefaultCmp.find_short_succ(key),
-            Comparator::Custom(cmp) => cmp.find_short_succ(key),
-            Comparator::InternalBytewise => {
-                InternalKeyCmp(Comparator::Bytewise).find_short_succ(key)
-            }
-            Comparator::Internal(cmp) => cmp.find_short_succ(key),
-        }
+        self.as_dyn().find_short_succ(key)
     }
 
     pub(crate) fn id(&self) -> &'static str {
-        match self {
-            Comparator::Bytewise => DefaultCmp.id(),
-            Comparator::Custom(cmp) => cmp.id(),
-            Comparator::InternalBytewise => InternalKeyCmp(Comparator::Bytewise).id(),
-            Comparator::Internal(cmp) => cmp.id(),
-        }
+        self.as_dyn().id()
     }
 
     pub(crate) fn prefix_upper(&self, prefix: &[u8]) -> Option<Bound<Vec<u8>>> {
-        match self {
-            Comparator::Bytewise => DefaultCmp.prefix_upper(prefix),
-            Comparator::Custom(cmp) => cmp.prefix_upper(prefix),
-            Comparator::InternalBytewise | Comparator::Internal(_) => None,
-        }
+        self.as_dyn().prefix_upper(prefix)
     }
 }
 
 impl Cmp for Comparator {
+    #[inline]
     fn cmp(&self, a: &[u8], b: &[u8]) -> Ordering {
         Comparator::cmp(self, a, b)
     }
@@ -194,6 +171,7 @@ impl Cmp for Comparator {
 pub struct InternalKeyCmp(pub(crate) Comparator);
 
 impl Cmp for InternalKeyCmp {
+    #[inline]
     fn cmp(&self, a: &[u8], b: &[u8]) -> Ordering {
         self.compare(InternalKey::from_bytes(a), InternalKey::from_bytes(b))
     }
@@ -203,34 +181,30 @@ impl Cmp for InternalKeyCmp {
     }
 
     fn find_shortest_sep(&self, a: &[u8], b: &[u8]) -> Vec<u8> {
-        let start_ukey = InternalKey::from_bytes(a).user_key().as_bytes();
-        let limit_ukey = InternalKey::from_bytes(b).user_key().as_bytes();
-        let sep: Vec<u8> = self.0.find_shortest_sep(start_ukey, limit_ukey);
-
-        if sep.len() < start_ukey.len() && self.0.cmp(start_ukey, &sep) == Ordering::Less {
-            return LookupKey::new(&sep, types::SequenceNumber::MAX)
-                .internal_key()
-                .as_bytes()
-                .to_vec();
+        let from = InternalKey::from_bytes(a).user_key().as_bytes();
+        let to = InternalKey::from_bytes(b).user_key().as_bytes();
+        let sep = self.0.find_shortest_sep(from, to);
+        if sep.len() < from.len() && self.0.cmp(from, &sep) == Ordering::Less {
+            with_max_tag(sep)
+        } else {
+            a.to_vec()
         }
-        a.to_vec()
     }
 
     fn find_short_succ(&self, a: &[u8]) -> Vec<u8> {
-        let key = InternalKey::from_bytes(a).user_key().as_bytes();
-        let succ: Vec<u8> = self.0.find_short_succ(key);
-        if succ.len() < key.len() && self.0.cmp(key, &succ) == Ordering::Less {
-            return LookupKey::new(&succ, types::SequenceNumber::MAX)
-                .internal_key()
-                .as_bytes()
-                .to_vec();
+        let user = InternalKey::from_bytes(a).user_key().as_bytes();
+        let succ = self.0.find_short_succ(user);
+        if succ.len() < user.len() && self.0.cmp(user, &succ) == Ordering::Less {
+            with_max_tag(succ)
+        } else {
+            a.to_vec()
         }
-        a.to_vec()
     }
 }
 
 impl InternalKeyCmp {
     /// Compares two internal keys.
+    #[inline]
     pub fn compare(&self, a: InternalKey<'_>, b: InternalKey<'_>) -> Ordering {
         key_types::cmp_internal_key(&self.0, a, b)
     }

@@ -1,35 +1,33 @@
-#[cfg(test)]
-pub(crate) fn crc32(data: impl AsRef<[u8]>) -> u32 {
-    crc32c::crc32c(data.as_ref())
-}
+const MASK_OFFSET: u32 = 0xa282_ead8;
 
-pub(crate) struct Digest {
-    crc: u32,
-}
+/// A running CRC-32C.
+#[derive(Default)]
+pub(crate) struct Digest(u32);
 
 impl Digest {
     pub fn update(&mut self, data: &[u8]) {
-        self.crc = crc32c::crc32c_append(self.crc, data);
+        self.0 = crc32c::crc32c_append(self.0, data);
     }
 
     pub fn finalize(self) -> u32 {
-        self.crc
+        self.0
     }
 }
 
 pub(crate) fn digest() -> Digest {
-    Digest { crc: 0 }
+    Digest::default()
 }
 
-const MASK_DELTA: u32 = 0xa282_ead8;
-
-pub(crate) fn mask_crc(c: u32) -> u32 {
-    (c.wrapping_shr(15) | c.wrapping_shl(17)).wrapping_add(MASK_DELTA)
+pub(crate) fn crc32(data: impl AsRef<[u8]>) -> u32 {
+    crc32c::crc32c(data.as_ref())
 }
 
-pub(crate) fn unmask_crc(mc: u32) -> u32 {
-    let rot = mc.wrapping_sub(MASK_DELTA);
-    rot.wrapping_shr(17) | rot.wrapping_shl(15)
+pub(crate) fn mask_crc(crc: u32) -> u32 {
+    crc.rotate_right(15).wrapping_add(MASK_OFFSET)
+}
+
+pub(crate) fn unmask_crc(masked: u32) -> u32 {
+    masked.wrapping_sub(MASK_OFFSET).rotate_left(15)
 }
 
 #[cfg(test)]
@@ -37,53 +35,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_cpp_port_standard_results() {
-        let buf = [0u8; 32];
-        assert_eq!(0x8a91_36aa, crc32(buf));
-
-        let buf = [0xffu8; 32];
-        assert_eq!(0x62a8_ab43, crc32(buf));
-
-        let mut buf = [0u8; 32];
-        for (b, i) in buf.iter_mut().zip(0u8..) {
-            *b = i;
-        }
-        assert_eq!(0x46dd_794e, crc32(buf));
-
-        let mut buf = [0u8; 32];
-        for (b, i) in buf.iter_mut().zip((0..32u8).rev()) {
-            *b = i;
-        }
-        assert_eq!(0x113f_db5c, crc32(buf));
-
-        let data: [u8; 48] = [
-            0x01, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x14,
-            0x00, 0x00, 0x00, 0x18, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    fn crc32c_reference_values() {
+        let ascending: Vec<u8> = (0..32).collect();
+        let descending: Vec<u8> = (0..32).rev().collect();
+        let cases: [(&[u8], u32); 4] = [
+            (&[0; 32], 0x8a91_36aa),
+            (&[0xff; 32], 0x62a8_ab43),
+            (&ascending, 0x46dd_794e),
+            (&descending, 0x113f_db5c),
         ];
-        assert_eq!(0xd996_3a56, crc32(data));
+        for (data, expected) in cases {
+            assert_eq!(crc32(data), expected);
+        }
+        assert_eq!(crc32(b"123456789"), 0xe306_9283);
+        assert_eq!(crc32(b""), 0);
     }
 
     #[test]
-    fn test_cpp_port_values() {
+    fn digest_matches_one_shot() {
+        let mut d = digest();
+        d.update(b"hello ");
+        d.update(b"world");
+        assert_eq!(d.finalize(), crc32(b"hello world"));
         assert_ne!(crc32(b"a"), crc32(b"foo"));
     }
 
     #[test]
-    fn test_cpp_port_extend() {
+    fn mask_fixed_vectors() {
+        assert_eq!(mask_crc(0), MASK_OFFSET);
         assert_eq!(
-            crc32(b"hello world"),
-            crc32c::crc32c_append(crc32(b"hello "), b"world")
+            mask_crc(0x8000_0000),
+            0x0001_0000_u32.wrapping_add(MASK_OFFSET)
         );
+        assert_eq!(mask_crc(1), 0x0002_0000_u32.wrapping_add(MASK_OFFSET));
+        assert_eq!(mask_crc(0xe306_9283), 0xc78a_b0e5);
     }
 
     #[test]
-    fn test_crc_mask_crc() {
-        let mut digest = digest();
-        digest.update("abcde".as_bytes());
-        let sum = digest.finalize();
-        assert_eq!(sum, unmask_crc(mask_crc(sum)));
-        assert_ne!(sum, mask_crc(sum));
+    fn mask_round_trips() {
+        for crc in [0, 1, 0xdead_beef, u32::MAX, crc32(b"abcde")] {
+            assert_eq!(unmask_crc(mask_crc(crc)), crc);
+            assert_ne!(mask_crc(crc), crc);
+        }
     }
 }

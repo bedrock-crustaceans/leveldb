@@ -1,165 +1,142 @@
 use leveldb_tokio::files::MemFiles;
-use leveldb_tokio::{Db, Options, Snapshot, WriteBatch};
+use leveldb_tokio::{Db, Entry, Options, Snapshot, WriteBatch};
 
-async fn open() -> Db {
-    let options = Options::default()
+async fn small_buffer_db() -> Db {
+    let opts = Options::default()
         .write_buffer_size(10 * 1024)
         .create_if_missing(true);
-    Db::open_with(MemFiles::new(), options).await.unwrap()
+    Db::open_with(MemFiles::new(), opts).await.unwrap()
 }
 
-fn key1(i: usize) -> Vec<u8> {
-    format!("my_key_{i}").into_bytes()
+fn primary_key(n: usize) -> Vec<u8> {
+    format!("my_key_{n}").into_bytes()
 }
 
-fn key2(i: usize) -> Vec<u8> {
-    let mut k = key1(i);
-    k.extend_from_slice(b"_xxx");
-    k
+fn shadow_key(n: usize) -> Vec<u8> {
+    [primary_key(n).as_slice(), b"_xxx"].concat()
 }
 
-#[tokio::test]
-async fn issue178_manual_compaction_keeps_deletes() {
-    const NUM_KEYS: usize = 6000;
-
-    let store = open().await;
-
-    let mut batch = WriteBatch::default();
-    for i in 0..NUM_KEYS {
-        batch.put(&key1(i), b"value for range 1 key");
-    }
-    store.write(batch).await.unwrap();
-
-    let mut batch = WriteBatch::default();
-    for i in 0..NUM_KEYS {
-        batch.put(&key2(i), b"value for range 2 key");
-    }
-    store.write(batch).await.unwrap();
-
-    let mut batch = WriteBatch::default();
-    for i in 0..NUM_KEYS {
-        batch.delete(&key2(i));
-    }
-    store.write(batch).await.unwrap();
-
-    let start_key = key1(0);
-    let end_key = key1(NUM_KEYS - 1);
-    store
-        .compact_range(Some(&start_key), Some(&end_key))
-        .await
-        .unwrap();
-
-    let mut num_keys = 0;
-    let iter = store.cursor().await.unwrap();
-    let mut entry = iter.seek_to_first().await.unwrap();
-    while entry.is_some() {
-        num_keys += 1;
-        entry = iter.advance().await.unwrap();
-    }
-    assert_eq!(NUM_KEYS, num_keys, "Bad number of keys");
-}
-
-#[tokio::test]
-async fn issue200_iterator_direction_switch() {
-    let store = open().await;
-
-    store.put(b"1", b"b").await.unwrap();
-    store.put(b"2", b"c").await.unwrap();
-    store.put(b"3", b"d").await.unwrap();
-    store.put(b"4", b"e").await.unwrap();
-    store.put(b"5", b"f").await.unwrap();
-
-    let iter = store.cursor().await.unwrap();
-
-    store.put(b"25", b"cd").await.unwrap();
-
-    let key = |entry: Option<leveldb_tokio::Entry>| entry.unwrap().0.to_vec();
-
-    assert_eq!(key(iter.seek(b"5").await.unwrap()), b"5");
-    assert_eq!(key(iter.prev().await.unwrap()), b"4");
-    assert_eq!(key(iter.prev().await.unwrap()), b"3");
-    assert_eq!(key(iter.advance().await.unwrap()), b"4");
-    assert_eq!(key(iter.advance().await.unwrap()), b"5");
-}
-
-struct Lcg(u64);
-
-impl Lcg {
-    fn next_u32(&mut self) -> u32 {
-        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        u32::try_from((self.0 >> 16) & 0xffff_ffff).unwrap()
-    }
-
-    fn below(&mut self, max: u32) -> u32 {
-        self.next_u32() % max
-    }
-}
-
-fn create_random_string(index: u32, rng: &mut Lcg) -> Vec<u8> {
-    const LEN: usize = 200;
-    let mut bytes = vec![0u8; LEN];
-    for (i, b) in bytes.iter_mut().enumerate() {
-        if i < 8 {
-            *b = b'a' + u8::try_from((index >> (4 * i)) & 0xf).unwrap();
-        } else {
-            *b = b'a' + u8::try_from(rng.below(26)).unwrap();
+async fn write_range(db: &Db, count: usize, keys: fn(usize) -> Vec<u8>, value: Option<&[u8]>) {
+    let mut wb = WriteBatch::default();
+    for n in 0..count {
+        match value {
+            Some(v) => wb.put(&keys(n), v),
+            None => wb.delete(&keys(n)),
         }
     }
-    bytes
+    db.write(wb).await.unwrap();
+}
+
+async fn count_entries(db: &Db) -> usize {
+    let cursor = db.cursor().await.unwrap();
+    let mut seen = 0;
+    let mut at = cursor.seek_to_first().await.unwrap();
+    while at.is_some() {
+        seen += 1;
+        at = cursor.advance().await.unwrap();
+    }
+    seen
 }
 
 #[tokio::test]
-async fn issue320_random_churn_with_snapshots() {
-    const MAP_SIZE: usize = 800;
-    const ITERS: u32 = 5000;
-    const TARGET_SIZE: u32 = 800;
-    const NUM_SNAPSHOTS: usize = 100;
+async fn manual_compaction_does_not_resurrect_or_drop_keys() {
+    const TOTAL: usize = 6000;
+    let db = small_buffer_db().await;
 
-    let mut rng = Lcg(0);
-    let mut test_map: Vec<Option<(Vec<u8>, Vec<u8>)>> = vec![None; MAP_SIZE];
-    let mut snapshots: Vec<Option<Snapshot>> = (0..NUM_SNAPSHOTS).map(|_| None).collect();
+    write_range(&db, TOTAL, primary_key, Some(b"value for range 1 key")).await;
+    write_range(&db, TOTAL, shadow_key, Some(b"value for range 2 key")).await;
+    write_range(&db, TOTAL, shadow_key, None).await;
 
-    let store = open().await;
+    let lo = primary_key(0);
+    let hi = primary_key(TOTAL - 1);
+    db.compact_range(Some(&lo), Some(&hi)).await.unwrap();
 
-    let mut num_items: u32 = 0;
-    let mut count: u32 = 0;
+    assert_eq!(count_entries(&db).await, TOTAL, "wrong live key count");
+}
 
-    while count < ITERS {
-        count += 1;
-        let index = rng.below(u32::try_from(MAP_SIZE).unwrap()) as usize;
-        let mut batch = WriteBatch::default();
+fn key_of(entry: Option<Entry>) -> Vec<u8> {
+    entry.expect("cursor should be positioned").0.to_vec()
+}
 
-        if test_map[index].is_none() {
-            num_items += 1;
-            let key = create_random_string(u32::try_from(index).unwrap(), &mut rng);
-            let value = create_random_string(u32::try_from(index).unwrap(), &mut rng);
-            batch.put(&key, &value);
-            test_map[index] = Some((key, value));
-        } else {
-            let (key, expected) = test_map[index].clone().unwrap();
-            let got = store.get(&key).await.unwrap();
-            assert_eq!(
-                got.as_deref(),
-                Some(expected.as_slice()),
-                "incorrect value returned by Get at count={count} index={index}"
-            );
+#[tokio::test]
+async fn cursor_reverses_direction_without_skipping() {
+    let db = small_buffer_db().await;
+    for (k, v) in [("1", "b"), ("2", "c"), ("3", "d"), ("4", "e"), ("5", "f")] {
+        db.put(k.as_bytes(), v.as_bytes()).await.unwrap();
+    }
+    let cursor = db.cursor().await.unwrap();
+    db.put(b"25", b"cd").await.unwrap();
 
-            if num_items >= TARGET_SIZE && rng.below(100) > 30 {
-                batch.delete(&key);
-                test_map[index] = None;
-                num_items -= 1;
-            } else {
-                let new_value = create_random_string(u32::try_from(index).unwrap(), &mut rng);
-                batch.put(&key, &new_value);
-                test_map[index] = Some((key, new_value));
+    assert_eq!(key_of(cursor.seek(b"5").await.unwrap()), b"5");
+    assert_eq!(key_of(cursor.prev().await.unwrap()), b"4");
+    assert_eq!(key_of(cursor.prev().await.unwrap()), b"3");
+    assert_eq!(key_of(cursor.advance().await.unwrap()), b"4");
+    assert_eq!(key_of(cursor.advance().await.unwrap()), b"5");
+}
+
+struct Churn(u64);
+
+impl Churn {
+    fn roll(&mut self, bound: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(self.0 >> 33).unwrap() % bound
+    }
+
+    fn payload(&mut self, slot: usize) -> Vec<u8> {
+        let mut out = format!("{slot:08x}").into_bytes();
+        out.extend((0..192).map(|_| b'a' + u8::try_from(self.roll(26)).unwrap()));
+        out
+    }
+}
+
+#[tokio::test]
+async fn random_churn_with_live_snapshots_stays_consistent() {
+    const SLOTS: usize = 800;
+    const ROUNDS: usize = 5000;
+    const SNAPSHOT_RING: usize = 100;
+
+    let db = small_buffer_db().await;
+    let mut rng = Churn(0);
+    let mut model: Vec<Option<(Vec<u8>, Vec<u8>)>> = vec![None; SLOTS];
+    let mut pinned: Vec<Option<Snapshot>> = (0..SNAPSHOT_RING).map(|_| None).collect();
+    let mut live = 0usize;
+
+    for round in 0..ROUNDS {
+        let slot = rng.roll(SLOTS);
+        let mut wb = WriteBatch::default();
+
+        match model[slot].take() {
+            None => {
+                let (k, v) = (rng.payload(slot), rng.payload(slot));
+                wb.put(&k, &v);
+                model[slot] = Some((k, v));
+                live += 1;
+            }
+            Some((k, v)) => {
+                let got = db.get(&k).await.unwrap();
+                assert_eq!(
+                    got.as_deref(),
+                    Some(v.as_slice()),
+                    "round {round} slot {slot}"
+                );
+                if live >= SLOTS && rng.roll(100) > 30 {
+                    wb.delete(&k);
+                    live -= 1;
+                } else {
+                    let fresh = rng.payload(slot);
+                    wb.put(&k, &fresh);
+                    model[slot] = Some((k, fresh));
+                }
             }
         }
+        db.write(wb).await.unwrap();
 
-        store.write(batch).await.unwrap();
-
-        if rng.below(10) == 0 {
-            let i = rng.below(u32::try_from(NUM_SNAPSHOTS).unwrap()) as usize;
-            snapshots[i] = Some(store.snapshot().await.unwrap());
+        if rng.roll(10) == 0 {
+            let at = rng.roll(SNAPSHOT_RING);
+            pinned[at] = Some(db.snapshot().await.unwrap());
         }
     }
 }

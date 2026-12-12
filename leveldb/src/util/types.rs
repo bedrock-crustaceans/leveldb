@@ -9,6 +9,22 @@ use std::num::NonZeroU64;
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SequenceNumber(u64);
 
+macro_rules! forward_fmt {
+    ($ty:ty) => {
+        impl std::fmt::Display for $ty {
+            fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                std::fmt::Display::fmt(&self.get(), out)
+            }
+        }
+
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                std::fmt::Display::fmt(&self.get(), out)
+            }
+        }
+    };
+}
+
 impl SequenceNumber {
     /// The sequence number 0, before any write.
     pub const ZERO: SequenceNumber = SequenceNumber(0);
@@ -18,10 +34,9 @@ impl SequenceNumber {
     /// Returns `n` as a sequence number, or `None` if it is greater than [`SequenceNumber::MAX`].
     #[must_use]
     pub const fn new(n: u64) -> Option<SequenceNumber> {
-        if n <= SequenceNumber::MAX.0 {
-            Some(SequenceNumber(n))
-        } else {
-            None
+        match n {
+            0..=0x00ff_ffff_ffff_ffff => Some(SequenceNumber(n)),
+            _ => None,
         }
     }
 
@@ -33,7 +48,7 @@ impl SequenceNumber {
     #[cfg(test)]
     #[must_use]
     pub fn of(n: u64) -> SequenceNumber {
-        SequenceNumber::new(n).expect("sequence number out of range")
+        SequenceNumber::new(n).unwrap_or_else(|| panic!("sequence number {n} out of range"))
     }
 
     /// The number.
@@ -45,24 +60,14 @@ impl SequenceNumber {
     /// Returns `self + n`, or `None` if that is greater than [`SequenceNumber::MAX`].
     #[must_use]
     pub const fn checked_add(self, n: u64) -> Option<SequenceNumber> {
-        match self.0.checked_add(n) {
-            Some(sum) => SequenceNumber::new(sum),
-            None => None,
+        if let Some(sum) = self.0.checked_add(n) {
+            return SequenceNumber::new(sum);
         }
+        None
     }
 }
 
-impl std::fmt::Display for SequenceNumber {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::fmt::Debug for SequenceNumber {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
+forward_fmt!(SequenceNumber);
 
 impl From<SequenceNumber> for u64 {
     fn from(seq: SequenceNumber) -> u64 {
@@ -81,10 +86,10 @@ impl FileNum {
     /// `n` as a file number, unless it is 0.
     #[must_use]
     pub const fn new(n: u64) -> Option<FileNum> {
-        match NonZeroU64::new(n) {
-            Some(n) => Some(FileNum(n)),
-            None => None,
+        if let Some(nz) = NonZeroU64::new(n) {
+            return Some(FileNum(nz));
         }
+        None
     }
 
     /// Unwraps `FileNum::new(n)`.
@@ -95,7 +100,7 @@ impl FileNum {
     #[cfg(test)]
     #[must_use]
     pub fn of(n: u64) -> FileNum {
-        FileNum::new(n).expect("file number 0")
+        FileNum::new(n).unwrap_or_else(|| panic!("file number 0"))
     }
 
     /// The number as the MANIFEST and file names spell it.
@@ -110,21 +115,11 @@ impl FileNum {
     ///
     /// Fails with `Corruption` after `u64::MAX`.
     pub fn next(self) -> Result<FileNum> {
-        match self.0.checked_add(1) {
-            Some(n) => Ok(FileNum(n)),
-            None => err(ErrorKind::Corruption, "file numbers exhausted"),
-        }
+        self.0
+            .checked_add(1)
+            .map(FileNum)
+            .map_or_else(|| err(ErrorKind::Corruption, "file numbers exhausted"), Ok)
     }
 }
 
-impl std::fmt::Display for FileNum {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::fmt::Debug for FileNum {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
+forward_fmt!(FileNum);

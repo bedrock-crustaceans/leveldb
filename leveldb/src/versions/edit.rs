@@ -1,7 +1,7 @@
 #![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
 
 use crate::util::coding::put_varint;
-use crate::util::error::{ErrorKind, Result, err};
+use crate::util::error::{Error, ErrorKind, Result};
 use crate::util::key_types::{InternalKey, InternalKeyBuf};
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::files::NewFile;
@@ -18,7 +18,8 @@ pub struct CompactionPointer {
     pub key: InternalKeyBuf,
 }
 
-enum EditTag {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tag {
     Comparator = 1,
     LogNumber = 2,
     NextFileNumber = 3,
@@ -29,69 +30,89 @@ enum EditTag {
     PrevLogNumber = 9,
 }
 
-fn tag_to_enum(t: u32) -> Option<EditTag> {
-    match t {
-        1 => Some(EditTag::Comparator),
-        2 => Some(EditTag::LogNumber),
-        3 => Some(EditTag::NextFileNumber),
-        4 => Some(EditTag::LastSequence),
-        5 => Some(EditTag::CompactPointer),
-        6 => Some(EditTag::DeletedFile),
-        7 => Some(EditTag::NewFile),
-        9 => Some(EditTag::PrevLogNumber),
-        _ => None,
+impl Tag {
+    const ALL: [Tag; 8] = [
+        Tag::Comparator,
+        Tag::LogNumber,
+        Tag::NextFileNumber,
+        Tag::LastSequence,
+        Tag::CompactPointer,
+        Tag::DeletedFile,
+        Tag::NewFile,
+        Tag::PrevLogNumber,
+    ];
+
+    fn from_code(code: u32) -> Option<Tag> {
+        Tag::ALL.into_iter().find(|tag| *tag as u32 == code)
     }
 }
 
-fn corruption<T>(msg: &str) -> Result<T> {
-    err(ErrorKind::Corruption, &format!("VersionEdit: {msg}"))
+fn corrupt(detail: impl std::fmt::Display) -> Error {
+    Error::new(ErrorKind::Corruption, &format!("VersionEdit: {detail}"))
 }
 
-fn read_varint<VI: VarInt>(reader: &mut &[u8], field: &str) -> Result<VI> {
-    reader
-        .read_varint()
-        .or_else(|_| corruption(&format!("Couldn't read {field}")))
+fn put_tag(out: &mut Vec<u8>, tag: Tag) {
+    put_varint(out, tag as u32);
 }
 
-fn read_file_num(reader: &mut &[u8], field: &str) -> Result<FileNum> {
-    match FileNum::new(read_varint(reader, field)?) {
-        Some(num) => Ok(num),
-        None => corruption(&format!("{field} is 0")),
+fn put_blob(out: &mut Vec<u8>, blob: &[u8]) {
+    put_varint(out, blob.len());
+    out.extend_from_slice(blob);
+}
+
+fn put_level(out: &mut Vec<u8>, level: Level) {
+    put_varint(out, level.as_usize());
+}
+
+fn put_key(out: &mut Vec<u8>, key: &InternalKeyBuf) {
+    put_blob(out, key.as_key().as_bytes());
+}
+
+struct Fields<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Fields<'a> {
+    fn varint<T: VarInt>(&mut self, what: &str) -> Result<T> {
+        self.rest
+            .read_varint()
+            .map_err(|_| corrupt(format_args!("Couldn't read {what}")))
     }
-}
 
-fn read_log_num(reader: &mut &[u8], field: &str) -> Result<Option<FileNum>> {
-    Ok(FileNum::new(read_varint(reader, field)?))
-}
-
-fn read_length_prefixed(reader: &mut &[u8], field: &str) -> Result<Vec<u8>> {
-    let len: usize = read_varint(reader, field)?;
-    let Some((data, rest)) = reader.split_at_checked(len) else {
-        return corruption(&format!("Length of {field} exceeds input"));
-    };
-    *reader = rest;
-    Ok(data.to_vec())
-}
-
-fn read_internal_key(reader: &mut &[u8], field: &str) -> Result<InternalKeyBuf> {
-    let key = read_length_prefixed(reader, field)?;
-    if key.len() < 8 {
-        return corruption(&format!("Internal key {field} too short"));
+    fn blob(&mut self, what: &str) -> Result<&'a [u8]> {
+        let len: usize = self.varint(what)?;
+        let (blob, rest) = self
+            .rest
+            .split_at_checked(len)
+            .ok_or_else(|| corrupt(format_args!("Length of {what} exceeds input")))?;
+        self.rest = rest;
+        Ok(blob)
     }
-    Ok(InternalKeyBuf::from_vec(key))
-}
 
-impl Level {
-    fn decode(reader: &mut &[u8]) -> Result<Level> {
-        let level = read_varint(reader, "level")?;
-        match Level::new(level) {
-            Some(level) => Ok(level),
-            None => corruption(&format!("Level {level} out of range")),
+    fn file_num(&mut self, what: &str) -> Result<FileNum> {
+        FileNum::new(self.varint(what)?).ok_or_else(|| corrupt(format_args!("{what} is 0")))
+    }
+
+    fn optional_file_num(&mut self, what: &str) -> Result<Option<FileNum>> {
+        Ok(FileNum::new(self.varint(what)?))
+    }
+
+    fn level(&mut self) -> Result<Level> {
+        let raw: usize = self.varint("level")?;
+        Level::new(raw).ok_or_else(|| corrupt(format_args!("Level {raw} out of range")))
+    }
+
+    fn internal_key(&mut self, what: &str) -> Result<InternalKeyBuf> {
+        let bytes = self.blob(what)?;
+        if bytes.len() < 8 {
+            return Err(corrupt(format_args!("Internal key {what} too short")));
         }
+        Ok(InternalKeyBuf::from_vec(bytes.to_vec()))
     }
 }
 
 /// A change to the set of table files, log numbers and counters, stored as one MANIFEST record.
+#[derive(Default)]
 pub struct VersionEdit {
     comparator: Option<String>,
     #[allow(clippy::option_option)]
@@ -109,16 +130,7 @@ pub struct VersionEdit {
 
 impl VersionEdit {
     pub fn new() -> VersionEdit {
-        VersionEdit {
-            comparator: None,
-            log_number: None,
-            prev_log_number: None,
-            next_file_number: None,
-            last_seq: None,
-            compaction_ptrs: Vec::with_capacity(8),
-            deleted: BTreeSet::new(),
-            new_files: Vec::with_capacity(8),
-        }
+        VersionEdit::default()
     }
 
     pub fn add_file(&mut self, level: Level, file: NewFile) {
@@ -130,7 +142,7 @@ impl VersionEdit {
     }
 
     pub fn set_comparator_name(&mut self, name: &str) {
-        self.comparator = Some(name.to_string());
+        self.comparator = Some(name.to_owned());
     }
 
     /// The comparator name recorded in this edit, if any.
@@ -163,131 +175,113 @@ impl VersionEdit {
 
     /// Encodes this edit into a buffer.
     pub fn encode(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(256);
+        let mut out = Vec::with_capacity(256);
 
-        if let Some(ref cmp) = self.comparator {
-            put_varint(&mut buf, EditTag::Comparator as u32);
-            put_varint(&mut buf, cmp.len());
-            buf.extend_from_slice(cmp.as_bytes());
+        if let Some(name) = &self.comparator {
+            put_tag(&mut out, Tag::Comparator);
+            put_blob(&mut out, name.as_bytes());
         }
-
-        if let Some(lognum) = self.log_number {
-            put_varint(&mut buf, EditTag::LogNumber as u32);
-            put_varint(&mut buf, lognum.map_or(0, FileNum::get));
-        }
-
-        if let Some(prevlognum) = self.prev_log_number {
-            put_varint(&mut buf, EditTag::PrevLogNumber as u32);
-            put_varint(&mut buf, prevlognum.map_or(0, FileNum::get));
-        }
-
-        if let Some(nfn) = self.next_file_number {
-            put_varint(&mut buf, EditTag::NextFileNumber as u32);
-            put_varint(&mut buf, nfn.get());
-        }
-
-        if let Some(ls) = self.last_seq {
-            put_varint(&mut buf, EditTag::LastSequence as u32);
-            put_varint(&mut buf, ls.get());
-        }
-
-        for cptr in &self.compaction_ptrs {
-            put_varint(&mut buf, EditTag::CompactPointer as u32);
-            put_varint(&mut buf, cptr.level.as_usize());
-            put_varint(&mut buf, cptr.key.as_key().len());
-            buf.extend_from_slice(cptr.key.as_key().as_bytes());
-        }
-
-        for df in &self.deleted {
-            put_varint(&mut buf, EditTag::DeletedFile as u32);
-            put_varint(&mut buf, df.0.as_usize());
-            put_varint(&mut buf, df.1.get());
-        }
-
-        for nf in &self.new_files {
-            put_varint(&mut buf, EditTag::NewFile as u32);
-            put_varint(&mut buf, nf.0.as_usize());
-            put_varint(&mut buf, nf.1.num.get());
-            put_varint(&mut buf, nf.1.size);
-
-            put_varint(&mut buf, nf.1.smallest.as_key().len());
-            buf.extend_from_slice(nf.1.smallest.as_key().as_bytes());
-            put_varint(&mut buf, nf.1.largest.as_key().len());
-            buf.extend_from_slice(nf.1.largest.as_key().as_bytes());
-        }
-
-        buf
-    }
-
-    pub fn decode_from(src: &[u8]) -> Result<VersionEdit> {
-        let mut reader = src;
-        let mut ve = VersionEdit::new();
-
-        while !reader.is_empty() {
-            let tag = read_varint(&mut reader, "tag")?;
-            let Some(tag) = tag_to_enum(tag) else {
-                return corruption(&format!("Invalid tag number {tag}"));
-            };
-            match tag {
-                EditTag::Comparator => {
-                    let buf = read_length_prefixed(&mut reader, "comparator")?;
-                    let Ok(c) = String::from_utf8(buf) else {
-                        return corruption("Bad comparator encoding");
-                    };
-                    ve.comparator = Some(c);
-                }
-                EditTag::LogNumber => {
-                    ve.log_number = Some(read_log_num(&mut reader, "log number")?);
-                }
-                EditTag::PrevLogNumber => {
-                    ve.prev_log_number = Some(read_log_num(&mut reader, "prev log number")?);
-                }
-                EditTag::NextFileNumber => {
-                    ve.next_file_number = Some(read_file_num(&mut reader, "next file number")?);
-                }
-                EditTag::LastSequence => {
-                    let ls = read_varint(&mut reader, "last sequence")?;
-                    let Some(ls) = SequenceNumber::new(ls) else {
-                        return corruption(&format!("Last sequence {ls} out of range"));
-                    };
-                    ve.last_seq = Some(ls);
-                }
-                EditTag::CompactPointer => {
-                    let level = Level::decode(&mut reader)?;
-                    let key = read_internal_key(&mut reader, "compaction pointer")?;
-                    ve.compaction_ptrs.push(CompactionPointer { level, key });
-                }
-                EditTag::DeletedFile => {
-                    let level = Level::decode(&mut reader)?;
-                    let num = read_file_num(&mut reader, "deleted file number")?;
-                    ve.deleted.insert((level, num));
-                }
-                EditTag::NewFile => {
-                    let level = Level::decode(&mut reader)?;
-                    let num = read_file_num(&mut reader, "new file number")?;
-                    let size = read_varint(&mut reader, "new file size")?;
-                    let smallest = read_internal_key(&mut reader, "smallest")?;
-                    let largest = read_internal_key(&mut reader, "largest")?;
-                    ve.new_files.push((
-                        level,
-                        NewFile {
-                            num,
-                            size,
-                            smallest,
-                            largest,
-                        },
-                    ));
-                }
+        let numbers = [
+            (Tag::LogNumber, self.log_number),
+            (Tag::PrevLogNumber, self.prev_log_number),
+        ];
+        for (tag, number) in numbers {
+            if let Some(number) = number {
+                put_tag(&mut out, tag);
+                put_varint(&mut out, number.map_or(0, FileNum::get));
             }
         }
-
-        Ok(ve)
+        if let Some(next) = self.next_file_number {
+            put_tag(&mut out, Tag::NextFileNumber);
+            put_varint(&mut out, next.get());
+        }
+        if let Some(seq) = self.last_seq {
+            put_tag(&mut out, Tag::LastSequence);
+            put_varint(&mut out, seq.get());
+        }
+        for pointer in &self.compaction_ptrs {
+            put_tag(&mut out, Tag::CompactPointer);
+            put_level(&mut out, pointer.level);
+            put_key(&mut out, &pointer.key);
+        }
+        for &(level, num) in &self.deleted {
+            put_tag(&mut out, Tag::DeletedFile);
+            put_level(&mut out, level);
+            put_varint(&mut out, num.get());
+        }
+        for (level, file) in &self.new_files {
+            put_tag(&mut out, Tag::NewFile);
+            put_level(&mut out, *level);
+            put_varint(&mut out, file.num.get());
+            put_varint(&mut out, file.size);
+            put_key(&mut out, &file.smallest);
+            put_key(&mut out, &file.largest);
+        }
+        out
     }
-}
 
-impl Default for VersionEdit {
-    fn default() -> Self {
-        Self::new()
+    /// Decodes a MANIFEST record.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `Corruption` if the record is truncated, names an unknown tag, or holds an
+    /// out-of-range value.
+    pub fn decode_from(record: &[u8]) -> Result<VersionEdit> {
+        let mut fields = Fields { rest: record };
+        let mut edit = VersionEdit::new();
+        while !fields.rest.is_empty() {
+            let code: u32 = fields.varint("tag")?;
+            let tag = Tag::from_code(code)
+                .ok_or_else(|| corrupt(format_args!("Invalid tag number {code}")))?;
+            edit.read_field(tag, &mut fields)?;
+        }
+        Ok(edit)
+    }
+
+    fn read_field(&mut self, tag: Tag, fields: &mut Fields<'_>) -> Result<()> {
+        match tag {
+            Tag::Comparator => {
+                let name = std::str::from_utf8(fields.blob("comparator")?)
+                    .map_err(|_| corrupt("Bad comparator encoding"))?;
+                self.comparator = Some(name.to_owned());
+            }
+            Tag::LogNumber => {
+                self.log_number = Some(fields.optional_file_num("log number")?);
+            }
+            Tag::PrevLogNumber => {
+                self.prev_log_number = Some(fields.optional_file_num("prev log number")?);
+            }
+            Tag::NextFileNumber => {
+                self.next_file_number = Some(fields.file_num("next file number")?);
+            }
+            Tag::LastSequence => {
+                let raw = fields.varint("last sequence")?;
+                let seq = SequenceNumber::new(raw)
+                    .ok_or_else(|| corrupt(format_args!("Last sequence {raw} out of range")))?;
+                self.last_seq = Some(seq);
+            }
+            Tag::CompactPointer => {
+                let level = fields.level()?;
+                let key = fields.internal_key("compaction pointer")?;
+                self.compaction_ptrs.push(CompactionPointer { level, key });
+            }
+            Tag::DeletedFile => {
+                let level = fields.level()?;
+                let num = fields.file_num("deleted file number")?;
+                self.deleted.insert((level, num));
+            }
+            Tag::NewFile => {
+                let level = fields.level()?;
+                let file = NewFile {
+                    num: fields.file_num("new file number")?,
+                    size: fields.varint("new file size")?,
+                    smallest: fields.internal_key("smallest")?,
+                    largest: fields.internal_key("largest")?,
+                };
+                self.new_files.push((level, file));
+            }
+        }
+        Ok(())
     }
 }
 

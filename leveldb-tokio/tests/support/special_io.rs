@@ -11,26 +11,26 @@ use leveldb_tokio::{Error, ErrorKind, Result};
 /// The faults a [`SpecialIo`] injects. Flags can be flipped while a store is open.
 pub struct Faults {
     /// Syncing a table or log file fails.
-    pub data_sync_error: AtomicBool,
+    pub fail_data_sync: AtomicBool,
     /// Appends to table and log files succeed but are silently dropped.
-    pub no_space: AtomicBool,
+    pub swallow_appends: AtomicBool,
     /// Creating any file fails.
-    pub non_writable: AtomicBool,
+    pub read_only_fs: AtomicBool,
     /// Appends to a MANIFEST fail.
-    pub manifest_write_error: AtomicBool,
+    pub fail_manifest_append: AtomicBool,
     /// Syncing a MANIFEST fails.
-    pub manifest_sync_error: AtomicBool,
-    /// Creating a file fails, and `num_writable_file_errors` counts the failures.
-    pub writable_file_error: AtomicBool,
-    pub num_writable_file_errors: AtomicUsize,
-    /// Count `Read` requests in `random_reads`.
-    pub count_random_reads: AtomicBool,
-    pub random_reads: AtomicUsize,
+    pub fail_manifest_sync: AtomicBool,
+    /// Creating a file fails, and `create_failures` counts the failures.
+    pub fail_create: AtomicBool,
+    pub create_failures: AtomicUsize,
+    /// Count `Read` requests in `read_tally`.
+    pub tally_reads: AtomicBool,
+    pub read_tally: AtomicUsize,
     /// Reading a whole `.log` file fails if it is longer than this many bytes (`usize::MAX`:
     /// never).
-    pub log_read_limit: AtomicUsize,
+    pub log_read_cap: AtomicUsize,
     /// `List` returns the files in reverse order.
-    pub reverse_children: AtomicBool,
+    pub reverse_listing: AtomicBool,
     /// Appends to a table file fail.
     pub table_write_error: AtomicBool,
     /// Appends to a log file fail.
@@ -42,17 +42,17 @@ pub struct Faults {
 impl Default for Faults {
     fn default() -> Faults {
         Faults {
-            data_sync_error: AtomicBool::new(false),
-            no_space: AtomicBool::new(false),
-            non_writable: AtomicBool::new(false),
-            manifest_write_error: AtomicBool::new(false),
-            manifest_sync_error: AtomicBool::new(false),
-            writable_file_error: AtomicBool::new(false),
-            num_writable_file_errors: AtomicUsize::new(0),
-            count_random_reads: AtomicBool::new(false),
-            random_reads: AtomicUsize::new(0),
-            log_read_limit: AtomicUsize::new(usize::MAX),
-            reverse_children: AtomicBool::new(false),
+            fail_data_sync: AtomicBool::new(false),
+            swallow_appends: AtomicBool::new(false),
+            read_only_fs: AtomicBool::new(false),
+            fail_manifest_append: AtomicBool::new(false),
+            fail_manifest_sync: AtomicBool::new(false),
+            fail_create: AtomicBool::new(false),
+            create_failures: AtomicUsize::new(0),
+            tally_reads: AtomicBool::new(false),
+            read_tally: AtomicUsize::new(0),
+            log_read_cap: AtomicUsize::new(usize::MAX),
+            reverse_listing: AtomicBool::new(false),
             table_write_error: AtomicBool::new(false),
             log_write_error: AtomicBool::new(false),
             table_read_error: AtomicBool::new(false),
@@ -61,7 +61,7 @@ impl Default for Faults {
 }
 
 impl Faults {
-    fn is_set(flag: &AtomicBool) -> bool {
+    fn raised(flag: &AtomicBool) -> bool {
         flag.load(Ordering::SeqCst)
     }
 }
@@ -97,20 +97,18 @@ impl SpecialIo {
     }
 
     fn check_create(&self) -> Result<()> {
-        if Faults::is_set(&self.faults.non_writable) {
+        if Faults::raised(&self.faults.read_only_fs) {
             return Err(io_error("injected: the file system is not writable"));
         }
-        if Faults::is_set(&self.faults.writable_file_error) {
-            self.faults
-                .num_writable_file_errors
-                .fetch_add(1, Ordering::SeqCst);
+        if Faults::raised(&self.faults.fail_create) {
+            self.faults.create_failures.fetch_add(1, Ordering::SeqCst);
             return Err(io_error("injected: cannot create a file"));
         }
         Ok(())
     }
 
     fn check_log_read(&self, end: usize) -> Result<()> {
-        if end > self.faults.log_read_limit.load(Ordering::SeqCst) {
+        if end > self.faults.log_read_cap.load(Ordering::SeqCst) {
             return Err(io_error("injected: log read error"));
         }
         Ok(())
@@ -136,7 +134,7 @@ impl Files for SpecialIo {
 
     fn list(&self) -> Result<Vec<FileId>> {
         let mut files = self.base.list()?;
-        if Faults::is_set(&self.faults.reverse_children) {
+        if Faults::raised(&self.faults.reverse_listing) {
             files.reverse();
         }
         Ok(files)
@@ -175,13 +173,13 @@ impl Files for SpecialIo {
                 )?;
                 return Ok(data);
             }
-            Some(FileId::Table(_)) if Faults::is_set(&faults.table_read_error) => {
+            Some(FileId::Table(_)) if Faults::raised(&faults.table_read_error) => {
                 return Err(io_error("injected: table read error"));
             }
             _ => {}
         }
-        if Faults::is_set(&faults.count_random_reads) {
-            faults.random_reads.fetch_add(1, Ordering::SeqCst);
+        if Faults::raised(&faults.tally_reads) {
+            faults.read_tally.fetch_add(1, Ordering::SeqCst);
         }
         self.base.read(&handle.inner, offset, len)
     }
@@ -189,17 +187,17 @@ impl Files for SpecialIo {
     fn append(&self, handle: &SpecialHandle, data: Vec<u8>) -> Result<Option<Vec<u8>>> {
         let faults = &self.faults;
         if let Some(file) = handle.file {
-            if Faults::is_set(&faults.manifest_write_error) && matches!(file, FileId::Descriptor(_))
+            if Faults::raised(&faults.fail_manifest_append) && matches!(file, FileId::Descriptor(_))
             {
                 return Err(io_error("injected: MANIFEST write error"));
             }
-            if Faults::is_set(&faults.table_write_error) && matches!(file, FileId::Table(_)) {
+            if Faults::raised(&faults.table_write_error) && matches!(file, FileId::Table(_)) {
                 return Err(io_error("injected: table write error"));
             }
-            if Faults::is_set(&faults.log_write_error) && matches!(file, FileId::Log(_)) {
+            if Faults::raised(&faults.log_write_error) && matches!(file, FileId::Log(_)) {
                 return Err(io_error("injected: log write error"));
             }
-            if Faults::is_set(&faults.no_space) && is_data(file) {
+            if Faults::raised(&faults.swallow_appends) && is_data(file) {
                 return Ok(None);
             }
         }
@@ -209,11 +207,10 @@ impl Files for SpecialIo {
     fn sync(&self, handle: &SpecialHandle) -> Result<()> {
         let faults = &self.faults;
         if let Some(file) = handle.file {
-            if Faults::is_set(&faults.data_sync_error) && is_data(file) {
+            if Faults::raised(&faults.fail_data_sync) && is_data(file) {
                 return Err(io_error("injected: data sync error"));
             }
-            if Faults::is_set(&faults.manifest_sync_error) && matches!(file, FileId::Descriptor(_))
-            {
+            if Faults::raised(&faults.fail_manifest_sync) && matches!(file, FileId::Descriptor(_)) {
                 return Err(io_error("injected: MANIFEST sync error"));
             }
         }

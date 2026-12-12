@@ -6,139 +6,120 @@ use leveldb_tokio::files::MemFiles;
 use leveldb_tokio::{Cursor, Db, ErrorKind, Options};
 use proptest::prelude::*;
 
-const KEY_POOL: &[&[u8]] = &[
-    b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h", b"i", b"j", b"k", b"l", b"m", b"n", b"o", b"p",
-];
+const POOL_SIZE: usize = 16;
+
+fn pool(slot: usize) -> Vec<u8> {
+    vec![b'a' + u8::try_from(slot).unwrap()]
+}
+
+const FULL_RANGE: (Option<&[u8]>, Option<&[u8]>) = (Some(b"\x00"), Some(b"\xff"));
+
+type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
 #[derive(Debug, Clone)]
-enum Op {
+enum Step {
     Put(usize, Vec<u8>),
     Delete(usize),
     Get(usize),
     Flush,
-    CompactRange,
+    CompactAll,
     Reopen,
 }
 
-fn op_strategy() -> impl Strategy<Value = Op> {
+fn payload(max_len: usize) -> impl Strategy<Value = Vec<u8>> {
+    prop::collection::vec(any::<u8>(), 0..max_len)
+}
+
+fn steps() -> impl Strategy<Value = Step> {
+    let slot = 0..POOL_SIZE;
     prop_oneof![
-        40 => (0..KEY_POOL.len(), prop::collection::vec(any::<u8>(), 0..32))
-            .prop_map(|(k, v)| Op::Put(k, v)),
-        20 => (0..KEY_POOL.len()).prop_map(Op::Delete),
-        20 => (0..KEY_POOL.len()).prop_map(Op::Get),
-        8 => Just(Op::Flush),
-        8 => Just(Op::CompactRange),
-        4 => Just(Op::Reopen),
+        40 => (slot.clone(), payload(32)).prop_map(|(k, v)| Step::Put(k, v)),
+        20 => slot.clone().prop_map(Step::Delete),
+        20 => slot.prop_map(Step::Get),
+        8 => Just(Step::Flush),
+        8 => Just(Step::CompactAll),
+        4 => Just(Step::Reopen),
     ]
 }
 
-fn options() -> Options {
+fn tiny_buffer() -> Options {
     Options::default()
         .create_if_missing(true)
         .write_buffer_size(1024)
 }
 
-fn block_on<F: Future>(future: F) -> F::Output {
+fn run<F: Future>(fut: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(future)
+        .block_on(fut)
 }
 
-async fn reopen(io: &MemFiles) -> Db {
+async fn open_waiting_for_lock(files: &MemFiles) -> Db {
     loop {
-        match Db::open_with(io.clone(), options()).await {
+        match Db::open_with(files.clone(), tiny_buffer()).await {
             Err(e) if e.kind() == ErrorKind::Locked => {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            other => return other.unwrap(),
+            res => return res.unwrap(),
         }
     }
 }
 
-async fn scan(iter: &Cursor) -> BTreeMap<Vec<u8>, Vec<u8>> {
-    let mut out = BTreeMap::new();
-    let mut entry = iter.seek_to_first().await.unwrap();
-    while let Some((k, v)) = entry {
-        out.insert(k.to_vec(), v.to_vec());
-        entry = iter.advance().await.unwrap();
+async fn dump(cursor: &Cursor) -> Model {
+    let mut all = Model::new();
+    let mut at = cursor.seek_to_first().await.unwrap();
+    while let Some((k, v)) = at {
+        all.insert(k.to_vec(), v.to_vec());
+        at = cursor.advance().await.unwrap();
     }
-    out
+    all
 }
 
-async fn run_model(ops: &[Op]) -> Result<(), TestCaseError> {
-    let io = MemFiles::new();
-    let mut oracle: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-    let mut store = Db::open_with(io.clone(), options()).await.unwrap();
+async fn compact_everything(db: &Db) {
+    db.compact_range(FULL_RANGE.0, FULL_RANGE.1).await.unwrap();
+}
 
-    for (i, op) in ops.iter().enumerate() {
-        match op {
-            Op::Put(ki, val) => {
-                let key = KEY_POOL[*ki];
-                store.put(key, val).await.unwrap();
-                oracle.insert(key.to_vec(), val.clone());
+async fn replay_against_model(script: &[Step]) -> Result<(), TestCaseError> {
+    let files = MemFiles::new();
+    let mut model = Model::new();
+    let mut db = Db::open_with(files.clone(), tiny_buffer()).await.unwrap();
+
+    for (pos, step) in script.iter().enumerate() {
+        match step {
+            Step::Put(slot, value) => {
+                db.put(pool(*slot), value).await.unwrap();
+                model.insert(pool(*slot), value.clone());
             }
-            Op::Delete(ki) => {
-                let key = KEY_POOL[*ki];
-                store.delete(key).await.unwrap();
-                oracle.remove(key);
+            Step::Delete(slot) => {
+                db.delete(pool(*slot)).await.unwrap();
+                model.remove(&pool(*slot));
             }
-            Op::Get(ki) => {
-                let key = KEY_POOL[*ki];
-                let got = store.get(key).await.unwrap();
-                let expected = oracle.get(key).cloned();
-                prop_assert_eq!(
-                    &got,
-                    &expected,
-                    "GET mismatch at op #{} for key {:?}: store={:?}, oracle={:?}",
-                    i,
-                    key,
-                    got,
-                    expected
-                );
+            Step::Get(slot) => {
+                let actual = db.get(pool(*slot)).await.unwrap();
+                let wanted = model.get(&pool(*slot)).cloned();
+                prop_assert_eq!(actual, wanted, "step {} get {:?}", pos, &pool(*slot));
             }
-            Op::Flush => {
-                store.flush().await.unwrap();
-                store
-                    .compact_range(Some(&b"\x00"[..]), Some(&b"\xff"[..]))
-                    .await
-                    .unwrap();
+            Step::Flush => {
+                db.flush().await.expect("flush");
+                compact_everything(&db).await;
             }
-            Op::CompactRange => {
-                store
-                    .compact_range(Some(&b"\x00"[..]), Some(&b"\xff"[..]))
-                    .await
-                    .unwrap();
-            }
-            Op::Reopen => {
-                store.close().await.unwrap();
-                drop(store);
-                store = reopen(&io).await;
+            Step::CompactAll => compact_everything(&db).await,
+            Step::Reopen => {
+                db.close().await.expect("close");
+                drop(db);
+                db = open_waiting_for_lock(&files).await;
             }
         }
     }
 
-    for (key, expected) in &oracle {
-        let actual = store.get(key).await.unwrap();
-        prop_assert_eq!(
-            actual.as_ref(),
-            Some(expected),
-            "FINAL GET mismatch for key {:?}: store={:?}, oracle={:?}",
-            key,
-            actual,
-            Some(expected)
-        );
+    for (k, wanted) in &model {
+        let actual = db.get(k).await.unwrap();
+        prop_assert_eq!(actual.as_ref(), Some(wanted), "final get {:?}", k);
     }
-
-    let scanned = scan(&store.cursor().await.unwrap()).await;
-    prop_assert_eq!(
-        &scanned,
-        &oracle,
-        "FULL SCAN mismatch: store has {} entries, oracle has {}",
-        scanned.len(),
-        oracle.len()
-    );
+    let everything = dump(&db.cursor().await.unwrap()).await;
+    prop_assert_eq!(&everything, &model, "full scan diverged from the model");
     Ok(())
 }
 
@@ -146,45 +127,39 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
     #[test]
-    fn store_model_oracle(ops in prop::collection::vec(op_strategy(), 1..100)) {
-        block_on(run_model(&ops))?;
+    fn random_operations_match_btreemap_model(script in prop::collection::vec(steps(), 1..100)) {
+        run(replay_against_model(&script))?;
     }
 }
 
-async fn run_snapshot_visibility(
-    pre_ops: &[(usize, Vec<u8>)],
-    post_ops: &[(usize, Option<Vec<u8>>)],
+async fn check_snapshot_isolation(
+    before: &[(usize, Vec<u8>)],
+    after: &[(usize, Option<Vec<u8>>)],
 ) -> Result<(), TestCaseError> {
-    let store = Db::open_with(MemFiles::new(), options()).await.unwrap();
-    let mut oracle_at_snapshot: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-
-    for (ki, val) in pre_ops {
-        let key = KEY_POOL[*ki];
-        store.put(key, val).await.unwrap();
-        oracle_at_snapshot.insert(key.to_vec(), val.clone());
+    let db = Db::open_with(MemFiles::new(), tiny_buffer()).await.unwrap();
+    let mut frozen = Model::new();
+    for (slot, value) in before {
+        db.put(pool(*slot), value).await.unwrap();
+        frozen.insert(pool(*slot), value.clone());
     }
 
-    let snap = store.snapshot().await.unwrap();
+    let view = db.snapshot().await.unwrap();
 
-    for (ki, maybe_val) in post_ops {
-        let key = KEY_POOL[*ki];
-        match maybe_val {
-            Some(val) => store.put(key, val).await.unwrap(),
-            None => store.delete(key).await.unwrap(),
+    for (slot, change) in after {
+        match change {
+            Some(value) => db.put(pool(*slot), value).await.unwrap(),
+            None => db.delete(pool(*slot)).await.unwrap(),
         }
     }
 
-    for key_bytes in KEY_POOL {
-        let key = key_bytes.to_vec();
-        let snap_val = snap.get(&key).await.unwrap();
-        let oracle_val = oracle_at_snapshot.get(&key).cloned();
+    for slot in 0..POOL_SIZE {
+        let key = pool(slot);
+        let seen = view.get(&key).await.unwrap();
         prop_assert_eq!(
-            &snap_val,
-            &oracle_val,
-            "SNAPSHOT mismatch for key {:?}: store_at_snap={:?}, oracle_at_snap={:?}",
-            key,
-            snap_val,
-            oracle_val
+            seen,
+            frozen.get(&key).cloned(),
+            "snapshot read of {:?}",
+            key
         );
     }
     Ok(())
@@ -194,52 +169,43 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
     #[test]
-    fn store_snapshot_visibility(
-        pre_ops in prop::collection::vec(
-            (0..KEY_POOL.len(), prop::collection::vec(any::<u8>(), 0..16)),
-            1..30
-        ),
-        post_ops in prop::collection::vec(
+    fn snapshots_ignore_later_writes(
+        before in prop::collection::vec((0..POOL_SIZE, payload(16)), 1..30),
+        after in prop::collection::vec(
             prop_oneof![
-                70 => (0..KEY_POOL.len(), prop::collection::vec(any::<u8>(), 0..16))
-                        .prop_map(|x| (x.0, Some(x.1))),
-                30 => (0..KEY_POOL.len()).prop_map(|k| (k, None)),
+                70 => (0..POOL_SIZE, payload(16)).prop_map(|(k, v)| (k, Some(v))),
+                30 => (0..POOL_SIZE).prop_map(|k| (k, None)),
             ],
             1..30
         ),
     ) {
-        block_on(run_snapshot_visibility(&pre_ops, &post_ops))?;
+        run(check_snapshot_isolation(&before, &after))?;
     }
 }
 
 #[tokio::test]
-async fn regression_get_deletion_key_mismatch() {
-    let store = Db::open_with(MemFiles::new(), options()).await.unwrap();
+async fn unrelated_tombstones_do_not_shadow_compacted_key() {
+    let db = Db::open_with(MemFiles::new(), tiny_buffer()).await.unwrap();
 
-    let keys = KEY_POOL;
-    store.put(keys[11], b"val").await.unwrap();
-    store.flush().await.unwrap();
-    store
-        .compact_range(Some(&b"\x00"[..]), Some(&b"\xff"[..]))
-        .await
-        .unwrap();
-    store.put(keys[0], b"").await.unwrap();
-    store.put(keys[5], b"").await.unwrap();
-    store.put(keys[0], [0u8; 27]).await.unwrap();
-    store.put(keys[0], b"").await.unwrap();
-    store.put(keys[0], [0u8; 11]).await.unwrap();
-    store.delete(keys[12]).await.unwrap();
-    store.delete(keys[13]).await.unwrap();
+    db.put(pool(11), b"val").await.unwrap();
+    db.flush().await.expect("flush");
+    compact_everything(&db).await;
+
+    db.put(pool(0), b"").await.unwrap();
+    db.put(pool(5), b"").await.unwrap();
+    db.put(pool(0), [0u8; 27]).await.unwrap();
+    db.put(pool(0), b"").await.unwrap();
+    db.put(pool(0), [0u8; 11]).await.unwrap();
+    db.delete(pool(12)).await.unwrap();
+    db.delete(pool(13)).await.unwrap();
 
     assert_eq!(
-        store.get(keys[11]).await.unwrap().as_deref(),
-        Some(b"val".as_ref()),
-        "get('l') must find the value; a deletion of a different key must not shadow it"
+        db.get(pool(11)).await.unwrap().as_deref(),
+        Some(&b"val"[..])
     );
-
-    let scanned = scan(&store.cursor().await.unwrap()).await;
-    assert!(
-        scanned.contains_key(&b"l"[..]),
-        "iterator must find key 'l'"
+    let everything = dump(&db.cursor().await.unwrap()).await;
+    assert_eq!(
+        everything.get(&b"l"[..]).map(Vec::as_slice),
+        Some(&b"val"[..])
     );
 }

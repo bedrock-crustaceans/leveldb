@@ -233,66 +233,68 @@ impl Table {
     /// Returns an iterator over the table that reads data blocks as `read_opts` says.
     pub fn iter_with(self: &Arc<Self>, read_opts: TableReadOptions) -> TableIterator {
         TableIterator {
-            current_block: None,
-            current_handle: None,
-            index_block: self.indexblock.iter(),
             table: self.clone(),
             read_opts,
+            index_block: self.indexblock.iter(),
+            current_block: None,
+            current_handle: None,
+            seek_key: Vec::new(),
             err: None,
             awaiting: None,
         }
     }
 
+    fn iter_checking(
+        self: &Arc<Self>,
+        verify_checksums: bool,
+        skip_unreadable_blocks: bool,
+    ) -> TableIterator {
+        self.iter_with(TableReadOptions {
+            verify_checksums,
+            skip_unreadable_blocks,
+        })
+    }
+
     /// An iterator that verifies checksums as `Options::verify_checksums` says.
     pub fn iter(self: &Arc<Self>) -> TableIterator {
-        self.iter_with(TableReadOptions {
-            verify_checksums: self.opt.verify_checksums,
-            skip_unreadable_blocks: false,
-        })
+        self.iter_checking(self.opt.verify_checksums, false)
     }
 
     /// Like `iter`, but always verifies checksums.
     pub fn verifying_iter(self: &Arc<Self>) -> TableIterator {
-        self.iter_with(TableReadOptions {
-            verify_checksums: true,
-            skip_unreadable_blocks: false,
-        })
+        self.iter_checking(true, false)
     }
 
     /// Like `iter`, but steps over data blocks that cannot be read (see
     /// [`TableReadOptions::skip_unreadable_blocks`]).
     pub fn salvage_iter(self: &Arc<Self>) -> TableIterator {
-        self.iter_with(TableReadOptions {
-            verify_checksums: self.opt.verify_checksums,
-            skip_unreadable_blocks: true,
-        })
+        self.iter_checking(self.opt.verify_checksums, true)
     }
 
     /// Finds the data block that may hold `key`, or `None` if the index places `key` after every
     /// block or the filter rules it out.
     pub fn locate_block(&self, key: &[u8]) -> Result<Option<BlockHandle>> {
-        let located = self.indexblock.seek_with(key, |last_in_block, h| {
-            if self.opt.cmp.cmp(key, last_in_block) == Ordering::Greater {
+        let in_index = self.indexblock.seek_with(key, |separator, encoded| {
+            if self.opt.cmp.cmp(key, separator) == Ordering::Greater {
                 return Ok(None);
             }
-            match BlockHandle::decode(h) {
-                Some((handle, _)) => Ok(Some(handle)),
-                None => err(
-                    error::ErrorKind::Corruption,
-                    &format!("Couldn't decode corrupt blockhandle {h:?}"),
-                ),
-            }
+            BlockHandle::decode(encoded)
+                .map(|(handle, _)| Some(handle))
+                .ok_or_else(|| {
+                    Error::new(
+                        error::ErrorKind::Corruption,
+                        &format!("Couldn't decode corrupt blockhandle {encoded:?}"),
+                    )
+                })
         })?;
-        let Some(handle) = located.transpose()?.flatten() else {
+        let Some(handle) = in_index.transpose()?.flatten() else {
             return Ok(None);
         };
-
-        if let Some(filters) = &self.filters
-            && !filters.key_may_match(handle.offset(), key)
-        {
-            return Ok(None);
-        }
-        Ok(Some(handle))
+        let excluded = self
+            .filters
+            .as_ref()
+            .is_some_and(|filters| !filters.key_may_match(handle.offset(), key));
+        Ok((!excluded).then_some(handle))
     }
 
     /// Returns what `saver` makes of the first entry at or after `key` in `block`, or `None` if
@@ -303,10 +305,13 @@ impl Table {
         key: &[u8],
         saver: impl FnOnce(&[u8], &[u8]) -> Option<R>,
     ) -> Result<Option<R>> {
+        let cmp = &self.opt.cmp;
         let found = block.seek_with(key, |k, v| {
-            (self.opt.cmp.cmp(k, key) >= Ordering::Equal)
-                .then(|| saver(k, v))
-                .flatten()
+            if cmp.cmp(k, key) == Ordering::Less {
+                None
+            } else {
+                saver(k, v)
+            }
         })?;
         Ok(found.flatten())
     }
@@ -331,47 +336,58 @@ impl Table {
 pub struct TableIterator {
     table: Arc<Table>,
     read_opts: TableReadOptions,
+    index_block: BlockIter,
     current_block: Option<BlockIter>,
     current_handle: Option<BlockHandle>,
-    index_block: BlockIter,
+    seek_key: Vec<u8>,
     err: Option<Error>,
     awaiting: Option<Awaiting>,
 }
 
-enum Then {
-    Seek(Vec<u8>),
-    Advance,
+#[derive(Clone, Copy)]
+enum Landing {
+    Seek,
+    First,
     Last,
 }
 
 #[derive(Clone, Copy)]
-enum Direction {
+enum Heading {
     Forward,
     Backward,
 }
 
+impl Heading {
+    fn landing(self) -> Landing {
+        match self {
+            Heading::Forward => Landing::First,
+            Heading::Backward => Landing::Last,
+        }
+    }
+}
+
 struct Awaiting {
     handle: BlockHandle,
-    then: Then,
-    resume: Direction,
+    landing: Landing,
+    heading: Heading,
 }
 
 impl TableIterator {
-    fn load(&mut self, then: Then, resume: Direction) -> Poll {
+    fn load(&mut self, landing: Landing, heading: Heading) -> Poll {
         let Some((handle, _)) = self.index_block.value().and_then(BlockHandle::decode) else {
-            let e = Error::new(
+            let corrupt = Error::new(
                 error::ErrorKind::Corruption,
                 "Couldn't decode corrupt block handle",
             );
-            self.apply(None, Err(e), then);
+            self.apply(None, Err(corrupt), landing);
             return Ok(());
         };
         match self.table.plan_block(&handle) {
             Ok(request) => {
                 self.awaiting = Some(Awaiting {
                     handle,
-                    then,
-                    resume,
+                    landing,
+                    heading,
                 });
                 Err(Need::Block {
                     file: self.table.file_num,
@@ -380,33 +396,30 @@ impl TableIterator {
                 })
             }
             Err(e) => {
-                self.apply(Some(handle), Err(e), then);
+                self.apply(Some(handle), Err(e), landing);
                 Ok(())
             }
         }
     }
 
-    fn apply(&mut self, handle: Option<BlockHandle>, block: Result<Block>, then: Then) {
-        match block {
-            Ok(block) => {
-                let mut iter = block.iter();
-                match then {
-                    Then::Seek(to) => iter.seek(&to),
-                    Then::Advance => {
-                        iter.advance();
-                    }
-                    Then::Last => iter.seek_to_last(),
-                }
-                self.current_block = Some(iter);
-                if let Some(handle) = handle {
-                    self.current_handle = Some(handle);
-                }
+    fn apply(&mut self, handle: Option<BlockHandle>, block: Result<Block>, landing: Landing) {
+        let block = match block {
+            Ok(block) => block,
+            Err(e) => return self.note_error(e),
+        };
+        let mut iter = block.iter();
+        match landing {
+            Landing::Seek => iter.seek(&self.seek_key),
+            Landing::First => {
+                iter.advance();
             }
-            Err(e) => self.save_error(e),
+            Landing::Last => iter.seek_to_last(),
         }
+        self.current_block = Some(iter);
+        self.current_handle = handle.or(self.current_handle);
     }
 
-    fn save_error(&mut self, e: Error) {
+    fn note_error(&mut self, e: Error) {
         self.err.get_or_insert(e);
     }
 
@@ -415,29 +428,26 @@ impl TableIterator {
     }
 
     fn release_block(&mut self) {
-        if let Some(Err(e)) = self.current_block.take().as_ref().map(LdbIterator::status) {
-            self.save_error(e);
+        let status = self.current_block.take().map(|block| block.status());
+        if let Some(Err(e)) = status {
+            self.note_error(e);
         }
     }
 
-    fn skip_empty_blocks_forward(&mut self) -> Poll {
-        while !self.valid() {
-            self.release_block();
-            if self.stopped() || !self.index_block.advance() {
-                return Ok(());
-            }
-            self.load(Then::Advance, Direction::Forward)?;
+    fn step_index(&mut self, heading: Heading) -> bool {
+        match heading {
+            Heading::Forward => self.index_block.advance(),
+            Heading::Backward => self.index_block.prev(),
         }
-        Ok(())
     }
 
-    fn skip_empty_blocks_backward(&mut self) -> Poll {
-        while !self.valid() {
+    fn skip_empty(&mut self, heading: Heading) -> Poll {
+        while !self.is_valid() {
             self.release_block();
-            if self.stopped() || !self.index_block.prev() {
+            if self.stopped() || !self.step_index(heading) {
                 return Ok(());
             }
-            self.load(Then::Last, Direction::Backward)?;
+            self.load(heading.landing(), heading)?;
         }
         Ok(())
     }
@@ -446,12 +456,14 @@ impl TableIterator {
 impl PollIterator for TableIterator {
     fn poll_advance(&mut self) -> Poll {
         self.awaiting = None;
-        if let Some(ref mut cb) = self.current_block
-            && cb.advance()
+        if self
+            .current_block
+            .as_mut()
+            .is_some_and(LdbIterator::advance)
         {
             return Ok(());
         }
-        self.skip_empty_blocks_forward()
+        self.skip_empty(Heading::Forward)
     }
 
     fn poll_seek(&mut self, to: &[u8]) -> Poll {
@@ -461,24 +473,24 @@ impl PollIterator for TableIterator {
         }
         self.release_block();
         self.index_block.seek(to);
-
         if !self.index_block.valid() {
             return Ok(());
         }
-
-        self.load(Then::Seek(to.to_vec()), Direction::Forward)?;
-        self.skip_empty_blocks_forward()
+        self.seek_key.clear();
+        self.seek_key.extend_from_slice(to);
+        self.load(Landing::Seek, Heading::Forward)?;
+        self.skip_empty(Heading::Forward)
     }
 
     fn poll_prev(&mut self) -> Poll {
         self.awaiting = None;
-        let Some(cb) = self.current_block.as_mut().filter(|cb| cb.valid()) else {
+        let Some(block) = self.current_block.as_mut().filter(|block| block.valid()) else {
             return Ok(());
         };
-        if cb.prev() {
+        if block.prev() {
             return Ok(());
         }
-        self.skip_empty_blocks_backward()
+        self.skip_empty(Heading::Backward)
     }
 
     fn poll_seek_to_last(&mut self) -> Poll {
@@ -491,15 +503,15 @@ impl PollIterator for TableIterator {
         if !self.index_block.valid() {
             return Ok(());
         }
-        self.load(Then::Last, Direction::Backward)?;
-        self.skip_empty_blocks_backward()
+        self.load(Landing::Last, Heading::Backward)?;
+        self.skip_empty(Heading::Backward)
     }
 
     fn supply(&mut self, supplied: Result<Supplied>) -> Poll {
         let Some(Awaiting {
             handle,
-            then,
-            resume,
+            landing,
+            heading,
         }) = self.awaiting.take()
         else {
             return Ok(());
@@ -508,11 +520,8 @@ impl PollIterator for TableIterator {
             Supplied::Block(block) => Ok(block),
             Supplied::Table(_) => Err(mismatch()),
         });
-        self.apply(Some(handle), block, then);
-        match resume {
-            Direction::Forward => self.skip_empty_blocks_forward(),
-            Direction::Backward => self.skip_empty_blocks_backward(),
-        }
+        self.apply(Some(handle), block, landing);
+        self.skip_empty(heading)
     }
 
     fn resolve(&self, need: &Need) -> Result<Supplied> {

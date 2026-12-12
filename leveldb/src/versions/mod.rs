@@ -4,6 +4,8 @@ pub(crate) mod edit;
 pub(crate) mod filename;
 pub(crate) mod files;
 pub(crate) mod get;
+#[cfg(test)]
+mod golden;
 pub(crate) mod level;
 pub(crate) mod level_iter;
 #[cfg(test)]
@@ -15,7 +17,7 @@ use crate::util::cmp::InternalKeyCmp;
 use crate::util::error::{Error, ErrorKind, Result, err};
 use crate::util::key_types::{InternalKey, InternalKeyBuf};
 use crate::util::types::{FileNum, SequenceNumber};
-use crate::versions::builder::{Builder, FIRST_MANIFEST, finalize};
+use crate::versions::builder::{Builder, FIRST_MANIFEST};
 use crate::versions::compaction::{Compaction, compact_range_in, pick_compaction_in};
 use crate::versions::edit::VersionEdit;
 use crate::versions::files::FileMetaHandle;
@@ -238,18 +240,19 @@ impl Versions {
         edit.set_next_file(self.next_file);
         edit.set_last_seq(self.last_seq);
 
-        let mut version = Version::new(&self.opt);
+        let record = edit.encode();
+        let (log_number, prev_log_number) =
+            (edit.log_number.flatten(), edit.prev_log_number.flatten());
         let mut builder = Builder::new();
-        builder.apply(&edit, &mut self.compaction_ptrs);
-        builder
-            .save_to(&self.cmp, &self.current, &mut version)
+        builder.apply(edit, &mut self.compaction_ptrs);
+        let version = builder
+            .build(&self.opt, &self.cmp, &self.current)
             .map_err(|e| Error::new(ErrorKind::Internal, e.message()).annotate("a version edit"))?;
-        finalize(&mut version, &self.opt);
         Ok(Staged {
             version,
-            record: edit.encode(),
-            log_number: edit.log_number.flatten(),
-            prev_log_number: edit.prev_log_number.flatten(),
+            record,
+            log_number,
+            prev_log_number,
         })
     }
 
@@ -319,7 +322,6 @@ impl Recovery {
                 ),
             );
         }
-        self.builder.apply(&edit, &mut self.compaction_ptrs);
         if let Some(n) = edit.log_number {
             self.log_number = Recorded::Value(n);
         }
@@ -332,10 +334,11 @@ impl Recovery {
         if let Some(n) = edit.prev_log_number {
             self.prev_log_number = Recorded::Value(n);
         }
+        self.builder.apply(edit, &mut self.compaction_ptrs);
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<Versions> {
+    pub fn finish(self) -> Result<Versions> {
         let Recorded::Value(log_number) = self.log_number else {
             return err(
                 ErrorKind::Corruption,
@@ -370,11 +373,10 @@ impl Recovery {
             versions.mark_file_number_used(n)?;
         }
 
-        let mut version = Version::new(&self.opt);
-        self.builder
-            .save_to(&versions.cmp, &versions.current, &mut version)
+        let version = self
+            .builder
+            .build(&self.opt, &versions.cmp, &versions.current)
             .map_err(|e| e.annotate("corrupt MANIFEST"))?;
-        finalize(&mut version, &self.opt);
         versions.current = Arc::new(version);
         versions.live = vec![Arc::downgrade(&versions.current)];
         let Some(manifest_number) = FileNum::new(versions.next_file.get() - 1) else {

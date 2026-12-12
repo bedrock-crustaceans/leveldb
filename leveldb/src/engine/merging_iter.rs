@@ -102,6 +102,8 @@ pub struct MergingIter {
     cmp: Comparator,
     motion: Option<Motion>,
     waiting: Option<usize>,
+    heap: Vec<usize>,
+    heap_forward: bool,
 }
 
 enum Kind {
@@ -162,41 +164,94 @@ impl MergingIter {
             cmp,
             motion: None,
             waiting: None,
+            heap: Vec::new(),
+            heap_forward: true,
         }
     }
 
-    fn settle(&mut self, forward: bool) -> bool {
-        let failed = self
-            .iters
-            .iter()
-            .filter(|it| !it.valid())
-            .find_map(|it| it.status().err());
-        self.pos = match failed {
-            Some(e) => Position::Failed(e),
-            None => match self.find(forward) {
-                Some(ix) if forward => Position::Fwd(ix),
-                Some(ix) => Position::Rev(ix),
-                None => Position::Exhausted,
-            },
+    fn settle(&mut self, forward: bool, stepped: Option<usize>) -> bool {
+        let reuse = stepped
+            .is_some_and(|ix| self.heap_forward == forward && self.heap.first() == Some(&ix));
+        let failed = match stepped {
+            Some(ix) if reuse => self.iters.get(ix).and_then(|it| it.status().err()),
+            _ => self
+                .iters
+                .iter()
+                .filter(|it| !it.valid())
+                .find_map(|it| it.status().err()),
+        };
+        if failed.is_none() {
+            if reuse {
+                self.replace_top(forward);
+            } else {
+                self.rebuild_heap(forward);
+            }
+        }
+        self.pos = match (failed, self.heap.first()) {
+            (Some(e), _) => Position::Failed(e),
+            (None, Some(&ix)) if forward => Position::Fwd(ix),
+            (None, Some(&ix)) => Position::Rev(ix),
+            (None, None) => Position::Exhausted,
         };
         self.valid()
     }
 
-    fn find(&self, smallest: bool) -> Option<usize> {
-        let ord = if smallest {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        };
-        let mut found: Option<(usize, &[u8])> = None;
-        for (i, it) in self.iters.iter().enumerate() {
-            if let Some(key) = it.key()
-                && found.is_none_or(|(_, best)| self.cmp.cmp(key, best) == ord)
-            {
-                found = Some((i, key));
-            }
+    fn comes_first(&self, a: usize, b: usize, forward: bool) -> bool {
+        let keys = self
+            .iters
+            .get(a)
+            .and_then(Child::key)
+            .zip(self.iters.get(b).and_then(Child::key));
+        match keys.map(|(ka, kb)| self.cmp.cmp(ka, kb)) {
+            Some(Ordering::Less) => forward,
+            Some(Ordering::Greater) => !forward,
+            _ => a < b,
         }
-        found.map(|(i, _)| i)
+    }
+
+    fn rebuild_heap(&mut self, forward: bool) {
+        self.heap.clear();
+        let with_keys = self
+            .iters
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| it.key().is_some())
+            .map(|(i, _)| i);
+        self.heap.extend(with_keys);
+        self.heap_forward = forward;
+        for at in (0..self.heap.len() / 2).rev() {
+            self.sift_down(at, forward);
+        }
+    }
+
+    fn replace_top(&mut self, forward: bool) {
+        let top_has_key = self
+            .heap
+            .first()
+            .and_then(|&ix| self.iters.get(ix))
+            .is_some_and(|it| it.key().is_some());
+        if !top_has_key {
+            self.heap.swap_remove(0);
+        }
+        self.sift_down(0, forward);
+    }
+
+    fn sift_down(&mut self, mut at: usize, forward: bool) {
+        loop {
+            let mut best = at;
+            for child in [at * 2 + 1, at * 2 + 2] {
+                if let (Some(&c), Some(&b)) = (self.heap.get(child), self.heap.get(best))
+                    && self.comes_first(c, b, forward)
+                {
+                    best = child;
+                }
+            }
+            if best == at {
+                return;
+            }
+            self.heap.swap(at, best);
+            at = best;
+        }
     }
 
     fn next_call(&mut self) -> Option<(usize, Call)> {
@@ -288,7 +343,11 @@ impl MergingIter {
         }
         match self.motion.take() {
             Some(motion) => {
-                self.settle(motion.settle_forward);
+                let stepped = match motion.kind {
+                    Kind::Step { ix, .. } => Some(ix),
+                    _ => None,
+                };
+                self.settle(motion.settle_forward, stepped);
             }
             None => self.pos = Position::Failed(internal("a merge finished without a job")),
         }

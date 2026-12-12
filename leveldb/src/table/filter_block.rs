@@ -4,13 +4,18 @@ use crate::table::block::BlockContents;
 use crate::table::filter::SharedFilterPolicy;
 use crate::util::error::{ErrorKind, Result, err};
 
-use integer_encoding::FixedInt;
-
 const FILTER_BASE_LOG2: u8 = 11;
+const OFFSET_WIDTH: usize = 4;
+const TRAILER_LEN: usize = OFFSET_WIDTH + 1;
 
-#[inline]
-fn get_filter_index(offset: u64, base_lg2: u8) -> u64 {
-    offset >> base_lg2
+fn encode_offset(value: usize) -> Result<[u8; OFFSET_WIDTH]> {
+    match u32::try_from(value) {
+        Ok(word) => Ok(word.to_le_bytes()),
+        Err(_) => err(
+            ErrorKind::InvalidArgument,
+            "filter block too large: its filters must take less than 4 GiB",
+        ),
+    }
 }
 
 /// Builds a filter block:
@@ -22,28 +27,27 @@ fn get_filter_index(offset: u64, base_lg2: u8) -> u64 {
 pub struct FilterBlockBuilder {
     policy: SharedFilterPolicy,
     filters: Vec<u8>,
-    filter_offsets: Vec<usize>,
-
-    keys: Vec<u8>,
-    key_starts: Vec<usize>,
+    filter_starts: Vec<usize>,
+    pending_keys: Vec<u8>,
+    pending_ends: Vec<usize>,
 }
 
 impl FilterBlockBuilder {
-    pub fn new(fp: SharedFilterPolicy) -> FilterBlockBuilder {
+    pub fn new(policy: SharedFilterPolicy) -> FilterBlockBuilder {
         FilterBlockBuilder {
-            policy: fp,
-            filters: Vec::with_capacity(1024),
-            filter_offsets: Vec::with_capacity(1024),
-            key_starts: Vec::with_capacity(1024),
-            keys: Vec::with_capacity(1024),
+            policy,
+            filters: Vec::new(),
+            filter_starts: Vec::new(),
+            pending_keys: Vec::new(),
+            pending_ends: Vec::new(),
         }
     }
 
     pub fn size_estimate(&self) -> usize {
         self.filters
             .len()
-            .saturating_add(self.filter_offsets.len().saturating_mul(4))
-            .saturating_add(5)
+            .saturating_add(self.filter_starts.len().saturating_mul(OFFSET_WIDTH))
+            .saturating_add(TRAILER_LEN)
     }
 
     pub fn filter_name(&self) -> &'static str {
@@ -51,47 +55,38 @@ impl FilterBlockBuilder {
     }
 
     pub fn add_key(&mut self, key: &[u8]) {
-        self.key_starts.push(self.keys.len());
-        self.keys.extend_from_slice(key);
+        self.pending_keys.extend_from_slice(key);
+        self.pending_ends.push(self.pending_keys.len());
     }
 
     pub fn start_block(&mut self, offset: usize) -> Result<()> {
-        let filter_ix = get_filter_index(offset as u64, FILTER_BASE_LOG2);
-        if filter_ix < self.filter_offsets.len() as u64 {
+        let wanted = offset >> FILTER_BASE_LOG2;
+        if wanted < self.filter_starts.len() {
             return err(ErrorKind::Internal, "filter block offsets went backwards");
         }
-
-        while filter_ix > self.filter_offsets.len() as u64 {
-            self.generate_filter()?;
+        while self.filter_starts.len() < wanted {
+            self.seal_filter()?;
         }
         Ok(())
     }
 
-    fn generate_filter(&mut self) -> Result<()> {
-        self.filter_offsets.push(self.filters.len());
-        if self.key_starts.is_empty() {
+    fn seal_filter(&mut self) -> Result<()> {
+        self.filter_starts.push(self.filters.len());
+        if self.pending_ends.is_empty() {
             return Ok(());
         }
-
-        let ends = self
-            .key_starts
-            .iter()
-            .skip(1)
-            .copied()
-            .chain([self.keys.len()]);
-        let keys: Option<Vec<&[u8]>> = self
-            .key_starts
-            .iter()
-            .zip(ends)
-            .map(|(&start, end)| self.keys.get(start..end))
-            .collect();
-        let Some(keys) = keys else {
-            return err(ErrorKind::Internal, "filter block key offsets out of range");
-        };
+        let mut begin = 0;
+        let mut keys = Vec::with_capacity(self.pending_ends.len());
+        for &end in &self.pending_ends {
+            let Some(key) = self.pending_keys.get(begin..end) else {
+                return err(ErrorKind::Internal, "filter block key offsets out of range");
+            };
+            keys.push(key);
+            begin = end;
+        }
         self.policy.create_filter(&keys, &mut self.filters);
-
-        self.keys.clear();
-        self.key_starts.clear();
+        self.pending_keys.clear();
+        self.pending_ends.clear();
         Ok(())
     }
 
@@ -101,38 +96,23 @@ impl FilterBlockBuilder {
     ///
     /// Fails with `InvalidArgument` if the filters take 4 GiB or more.
     pub fn finish(mut self) -> Result<Vec<u8>> {
-        if !self.key_starts.is_empty() {
-            self.generate_filter()?;
+        if !self.pending_ends.is_empty() {
+            self.seal_filter()?;
         }
-
-        let too_large = || {
-            err(
-                ErrorKind::InvalidArgument,
-                "filter block too large: its filters must take less than 4 GiB",
-            )
-        };
-        let mut result = self.filters;
-        let Ok(offsets_offset) = u32::try_from(result.len()) else {
-            return too_large();
-        };
-        result.reserve(
-            self.filter_offsets
+        let array_start = encode_offset(self.filters.len())?;
+        let mut block = self.filters;
+        block.reserve(
+            self.filter_starts
                 .len()
-                .saturating_mul(4)
-                .saturating_add(5),
+                .saturating_mul(OFFSET_WIDTH)
+                .saturating_add(TRAILER_LEN),
         );
-
-        for offset in self.filter_offsets {
-            let Ok(offset) = u32::try_from(offset) else {
-                return too_large();
-            };
-            result.extend_from_slice(&offset.to_le_bytes());
+        for start in self.filter_starts {
+            block.extend_from_slice(&encode_offset(start)?);
         }
-
-        result.extend_from_slice(&offsets_offset.to_le_bytes());
-        result.push(FILTER_BASE_LOG2);
-
-        Ok(result)
+        block.extend_from_slice(&array_start);
+        block.push(FILTER_BASE_LOG2);
+        Ok(block)
     }
 }
 
@@ -141,82 +121,71 @@ impl FilterBlockBuilder {
 pub struct FilterBlockReader {
     policy: SharedFilterPolicy,
     block: BlockContents,
-
-    offsets_offset: usize,
-    num: usize,
-    filter_base_lg2: u8,
+    array_start: usize,
+    count: usize,
+    base_log2: u8,
 }
 
 impl FilterBlockReader {
     #[cfg(test)]
-    pub fn new_owned(pol: SharedFilterPolicy, data: Vec<u8>) -> FilterBlockReader {
-        FilterBlockReader::new(pol, BlockContents::new(data))
+    pub fn new_owned(policy: SharedFilterPolicy, data: Vec<u8>) -> FilterBlockReader {
+        FilterBlockReader::new(policy, BlockContents::new(data))
     }
 
-    pub fn new(pol: SharedFilterPolicy, data: BlockContents) -> FilterBlockReader {
-        let (filter_base_lg2, offsets_offset, num) = Self::parse_trailer(&data).unwrap_or_default();
+    pub fn new(policy: SharedFilterPolicy, block: BlockContents) -> FilterBlockReader {
+        let (base_log2, array_start, count) = Self::read_trailer(&block).unwrap_or_default();
         FilterBlockReader {
-            policy: pol,
-            block: data,
-            offsets_offset,
-            num,
-            filter_base_lg2,
+            policy,
+            block,
+            array_start,
+            count,
+            base_log2,
         }
     }
 
-    fn parse_trailer(data: &[u8]) -> Option<(u8, usize, usize)> {
-        let filters_len = data.len().checked_sub(5)?;
-        let (&base_lg2, rest) = data.split_last()?;
-        let offsets_offset = u32::decode_fixed(rest.get(filters_len..)?)? as usize;
-        if offsets_offset > filters_len || u32::from(base_lg2) >= u64::BITS {
+    fn read_trailer(block: &[u8]) -> Option<(u8, usize, usize)> {
+        let (&base_log2, body) = block.split_last()?;
+        let (rest, start_word) = body.split_last_chunk::<OFFSET_WIDTH>()?;
+        let array_start = u32::from_le_bytes(*start_word) as usize;
+        if u32::from(base_log2) >= u64::BITS {
             return None;
         }
-        Some((
-            base_lg2,
-            offsets_offset,
-            filters_len.saturating_sub(offsets_offset) / 4,
-        ))
+        let array_len = rest.len().checked_sub(array_start)?;
+        Some((base_log2, array_start, array_len / OFFSET_WIDTH))
     }
 
     /// The number of filters.
     #[cfg(test)]
     pub fn num(&self) -> usize {
-        self.num
+        self.count
     }
 
-    fn offset_of(&self, i: usize) -> Option<usize> {
-        let offset_offset = i.checked_mul(4)?.checked_add(self.offsets_offset)?;
-        let bytes = self
-            .block
-            .get(offset_offset..offset_offset.checked_add(4)?)?;
-        u32::decode_fixed(bytes).map(|offset| offset as usize)
+    fn filter_start(&self, index: usize) -> Option<usize> {
+        let at = index
+            .checked_mul(OFFSET_WIDTH)?
+            .checked_add(self.array_start)?;
+        let (word, _) = self.block.get(at..)?.split_first_chunk::<OFFSET_WIDTH>()?;
+        Some(u32::from_le_bytes(*word) as usize)
+    }
+
+    fn filter_for(&self, block_offset: u64) -> Option<&[u8]> {
+        let index = usize::try_from(block_offset >> self.base_log2).ok()?;
+        if index >= self.count {
+            return None;
+        }
+        let begin = self.filter_start(index)?;
+        let end = self.filter_start(index.checked_add(1)?)?;
+        if end > self.array_start {
+            return None;
+        }
+        self.block.get(begin..end)
     }
 
     /// Whether `key` may be in the data block at `blk_offset`. Corruption or inconsistency
     /// counts as a possible match.
     pub fn key_may_match(&self, blk_offset: u64, key: &[u8]) -> bool {
-        if self.num == 0 {
-            return true;
-        }
-
-        let index = usize::try_from(get_filter_index(blk_offset, self.filter_base_lg2));
-        if let Some(index) = index.ok().filter(|&index| index < self.num) {
-            let (Some(filter_begin), Some(filter_end)) = (
-                self.offset_of(index),
-                self.offset_of(index.saturating_add(1)),
-            ) else {
-                return true;
-            };
-
-            if filter_begin <= filter_end
-                && filter_end <= self.offsets_offset
-                && let Some(filter) = self.block.get(filter_begin..filter_end)
-            {
-                return self.policy.key_may_match(key, filter);
-            }
-        }
-
-        true
+        self.filter_for(blk_offset)
+            .is_none_or(|filter| self.policy.key_may_match(key, filter))
     }
 }
 

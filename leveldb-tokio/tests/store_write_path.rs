@@ -142,23 +142,23 @@ fn tear_files() -> (MemFiles, TearFiles, Arc<AtomicBool>) {
 
 #[tokio::test]
 async fn test_appended_batch_writes_both_batches_in_order() {
-    let mut a = WriteBatch::new();
-    a.put(b"k", b"from a");
-    a.put(b"only_a", b"1");
-    let mut b = WriteBatch::new();
-    b.put(b"k", b"from b");
-    b.delete(b"only_a");
-    b.put(b"only_b", b"2");
+    let mut head = WriteBatch::new();
+    head.put(b"k", b"from a");
+    head.put(b"only_a", b"1");
+    let mut tail = WriteBatch::new();
+    tail.put(b"k", b"from b");
+    tail.delete(b"only_a");
+    tail.put(b"only_b", b"2");
 
-    let expected_size =
-        a.approximate_size() + b.approximate_size() - WriteBatch::new().approximate_size();
-    a.append(&b);
-    assert_eq!(a.count(), 5);
-    assert_eq!(a.approximate_size(), expected_size);
-    assert_eq!(b.count(), 3, "the appended batch is left unchanged");
+    let header_only = WriteBatch::new().approximate_size();
+    let merged_size = head.approximate_size() + tail.approximate_size() - header_only;
+    head.append(&tail);
+    assert_eq!(head.count(), 5);
+    assert_eq!(head.approximate_size(), merged_size);
+    assert_eq!(tail.count(), 3, "append must not consume its argument");
 
     let store = Db::open_with(MemFiles::new(), options()).await.unwrap();
-    store.write(a).await.unwrap();
+    store.write(head).await.unwrap();
     assert_eq!(store.get(b"k").await.unwrap(), Some(b"from b".to_vec()));
     assert_eq!(store.get(b"only_a").await.unwrap(), None);
     assert_eq!(store.get(b"only_b").await.unwrap(), Some(b"2".to_vec()));
@@ -178,7 +178,7 @@ async fn test_failed_sync_write_latches_and_drop_releases_the_lock() {
     let (mem, io, faults) = special();
     let store = Db::open_with(io, options()).await.unwrap();
     store.put(b"a", b"1").await.unwrap();
-    faults.data_sync_error.store(true, Ordering::SeqCst);
+    faults.fail_data_sync.store(true, Ordering::SeqCst);
     let mut batch = WriteBatch::default();
     batch.put(b"b", b"2");
     assert!(
@@ -277,7 +277,7 @@ async fn test_failed_write_still_consumes_its_sequence_numbers() {
     let mut batch = WriteBatch::default();
     batch.put(b"big", &vec![b'v'; 20_000]);
     batch.put(b"b", b"2");
-    faults.data_sync_error.store(true, Ordering::SeqCst);
+    faults.fail_data_sync.store(true, Ordering::SeqCst);
     assert!(
         store
             .write_with(batch, WriteOptions::synced())

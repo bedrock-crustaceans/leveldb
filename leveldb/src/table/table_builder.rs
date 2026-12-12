@@ -5,21 +5,18 @@ use crate::table::blockhandle::BlockHandle;
 use crate::table::filter::{InternalFilterPolicy, SharedFilterPolicy};
 use crate::table::filter_block::FilterBlockBuilder;
 use crate::table::format::{
-    BLOCK_TRAILER_LEN, FULL_FOOTER_LENGTH, Footer, TABLE_BLOCK_CKSUM_LEN, TABLE_BLOCK_COMPRESS_LEN,
+    BLOCK_TRAILER_LEN, FULL_FOOTER_LENGTH, Footer, TABLE_BLOCK_COMPRESS_LEN,
 };
 use crate::util::cmp::Comparator;
 use crate::util::compressor::{Compressor, NO_COMPRESSION, Scratch};
-use crate::util::crc;
-use crate::util::crc::mask_crc;
+use crate::util::crc::{self, mask_crc};
 use crate::util::error::{Error, ErrorKind, Result, err};
 
 use std::cmp::Ordering;
 use std::io::Write;
-use std::mem;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use integer_encoding::FixedIntWriter;
 
 /// Builds a table: data blocks, meta blocks, a metaindex block, an index block and a footer.
 ///
@@ -27,7 +24,7 @@ use integer_encoding::FixedIntWriter;
 /// to 40 bytes, and the 8-byte magic number `0xdb4775248b80fb57`.
 pub struct TableBuilder<Dst: Write> {
     opt: Options,
-    file: BlockWriter<Dst>,
+    sink: Sink<Dst>,
 
     num_entries: usize,
     prev_block_last_key: Vec<u8>,
@@ -40,57 +37,59 @@ pub struct TableBuilder<Dst: Write> {
     failed: Option<Error>,
 }
 
-struct BlockWriter<Dst: Write> {
+struct Sink<Dst: Write> {
     dst: Dst,
     offset: usize,
     max_block_size: usize,
     scratch: Scratch,
 }
 
-impl<Dst: Write> BlockWriter<Dst> {
-    fn write_block(
-        &mut self,
-        block: &[u8],
-        compressor: Option<&dyn Compressor>,
-    ) -> Result<BlockHandle> {
-        let compressed = match compressor {
-            None => None,
-            Some(_) if block.len() > self.max_block_size => None,
-            Some(compressor) => Some((
-                compressor.id().get(),
-                compressor.encode_with(block, &mut self.scratch)?,
-            ))
-            .filter(|(_, compressed)| compressed.len() < block.len() - block.len() / 8),
+impl<Dst: Write> Sink<Dst> {
+    fn new(dst: Dst, opt: &Options) -> Sink<Dst> {
+        Sink {
+            dst,
+            offset: 0,
+            max_block_size: opt.compressor_list.max_block_size(),
+            scratch: Scratch::default(),
+        }
+    }
+
+    fn put(&mut self, block: &[u8], compressor: Option<&dyn Compressor>) -> Result<BlockHandle> {
+        let packed = match compressor {
+            Some(compressor) if block.len() <= self.max_block_size => {
+                let encoded = compressor.encode_with(block, &mut self.scratch)?;
+                let worthwhile = encoded.len() < block.len() - block.len() / 8;
+                worthwhile.then(|| (compressor.id().get(), encoded))
+            }
+            _ => None,
         };
-        let (ctype, data) = match &compressed {
-            Some((ctype, compressed)) => (*ctype, compressed.as_slice()),
+        let (kind, payload) = match &packed {
+            Some((kind, encoded)) => (*kind, encoded.as_slice()),
             None => (NO_COMPRESSION, block),
         };
 
         let mut digest = crc::digest();
+        digest.update(payload);
+        digest.update(&[kind; TABLE_BLOCK_COMPRESS_LEN]);
+        let [c0, c1, c2, c3] = mask_crc(digest.finalize()).to_le_bytes();
 
-        digest.update(data);
-        digest.update(&[ctype; TABLE_BLOCK_COMPRESS_LEN]);
+        self.dst.write_all(payload)?;
+        self.dst.write_all(&[kind, c0, c1, c2, c3])?;
 
-        self.dst.write_all(data)?;
-        self.dst.write_all(&[ctype; TABLE_BLOCK_COMPRESS_LEN])?;
-        self.dst.write_fixedint(mask_crc(digest.finalize()))?;
-
-        let handle = BlockHandle::new(self.offset as u64, data.len() as u64);
-        self.offset += data.len() + TABLE_BLOCK_COMPRESS_LEN + TABLE_BLOCK_CKSUM_LEN;
-
+        let handle = BlockHandle::new(self.offset as u64, payload.len() as u64);
+        self.offset += payload.len() + BLOCK_TRAILER_LEN;
         Ok(handle)
     }
 
-    fn write_stored(&mut self, stored: &[u8]) -> Result<BlockHandle> {
-        let Some(size) = stored.len().checked_sub(BLOCK_TRAILER_LEN) else {
+    fn put_stored(&mut self, stored: &[u8]) -> Result<BlockHandle> {
+        let Some(payload_len) = stored.len().checked_sub(BLOCK_TRAILER_LEN) else {
             return err(
                 ErrorKind::Internal,
                 "a stored block is shorter than its trailer",
             );
         };
         self.dst.write_all(stored)?;
-        let handle = BlockHandle::new(self.offset as u64, size as u64);
+        let handle = BlockHandle::new(self.offset as u64, payload_len as u64);
         self.offset += stored.len();
         Ok(handle)
     }
@@ -101,6 +100,66 @@ impl<Dst: Write> BlockWriter<Dst> {
 pub(crate) struct StoredBlock {
     pub(crate) contents: BlockContents,
     pub(crate) stored: Bytes,
+}
+
+fn require_increasing(
+    cmp: &Comparator,
+    last: Option<&[u8]>,
+    key: &[u8],
+    message: &str,
+) -> Result<()> {
+    match last {
+        Some(last) if cmp.cmp(last, key) != Ordering::Less => {
+            err(ErrorKind::InvalidArgument, message)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn add_handle_entry(block: &mut BlockBuilder, key: &[u8], handle: BlockHandle) {
+    let mut scratch = [0_u8; BlockHandle::MAX_ENCODED_LEN];
+    block.add(key, handle.encode_to(&mut scratch));
+}
+
+fn block_compressor(opt: &Options) -> Result<Option<&dyn Compressor>> {
+    opt.compressor
+        .map(|id| opt.compressor_list.get(id.get()))
+        .transpose()
+}
+
+fn flush_block<Dst: Write>(
+    block: &mut BlockBuilder,
+    last_key: &mut Vec<u8>,
+    sink: &mut Sink<Dst>,
+    opt: &Options,
+) -> Result<BlockHandle> {
+    last_key.clear();
+    last_key.extend_from_slice(block.last_key());
+    let handle = sink.put(block.finish_in_place()?, block_compressor(opt)?)?;
+    block.reset();
+    Ok(handle)
+}
+
+fn check_separator(
+    opt: &Options,
+    last: &[u8],
+    sep: &[u8],
+    next: &[u8],
+    context: &str,
+) -> Result<()> {
+    if opt.cmp.cmp(sep, next) != Ordering::Less {
+        return err(
+            ErrorKind::InvalidArgument,
+            &format!("{context}: the index separator does not sort before the next block"),
+        );
+    }
+    if opt.cmp.cmp(last, sep) == Ordering::Greater {
+        return err(
+            ErrorKind::InvalidArgument,
+            &format!("{context}: the index separator sorts before the block's last key"),
+        );
+    }
+    Ok(())
 }
 
 impl<Dst: Write> TableBuilder<Dst> {
@@ -120,22 +179,14 @@ impl<Dst: Write> TableBuilder<Dst> {
             block_restart_interval: 1,
             ..opt.clone()
         };
-        let data_block = BlockBuilder::new(opt.clone());
-        let filter_block = opt.filter_policy.clone().map(FilterBlockBuilder::new);
-        let max_block_size = opt.compressor_list.max_block_size();
         TableBuilder {
+            sink: Sink::new(dst, &opt),
+            data_block: BlockBuilder::new(&opt),
+            index_block: BlockBuilder::new(&index_opt),
+            filter_block: opt.filter_policy.clone().map(FilterBlockBuilder::new),
             opt,
-            file: BlockWriter {
-                dst,
-                offset: 0,
-                max_block_size,
-                scratch: Scratch::default(),
-            },
-            prev_block_last_key: vec![],
+            prev_block_last_key: Vec::new(),
             num_entries: 0,
-            data_block,
-            filter_block,
-            index_block: BlockBuilder::new(index_opt),
             pending: None,
             failed: None,
         }
@@ -148,51 +199,45 @@ impl<Dst: Write> TableBuilder<Dst> {
 
     /// The size the table would have if finished now.
     pub fn size_estimate(&self) -> usize {
+        let filter = self
+            .filter_block
+            .as_ref()
+            .map_or(0, FilterBlockBuilder::size_estimate);
         self.data_block.size_estimate()
             + self.index_block.size_estimate()
-            + self
-                .filter_block
-                .as_ref()
-                .map_or(0, FilterBlockBuilder::size_estimate)
-            + self.file.offset
+            + filter
+            + self.sink.offset
             + FULL_FOOTER_LENGTH
+    }
+
+    fn ensure_healthy(&self) -> Result<()> {
+        self.failed.as_ref().map_or(Ok(()), |e| Err(e.clone()))
+    }
+
+    fn record<T>(&mut self, outcome: Result<T>) -> Result<T> {
+        if let Err(e) = &outcome {
+            self.failed = Some(e.clone());
+        }
+        outcome
     }
 
     /// Adds an entry. The key must sort strictly after the last one added.
     pub fn add(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
-        if let Some(ref e) = self.failed {
-            return Err(e.clone());
-        }
-
-        let last_key = if self.data_block.entries() > 0 {
+        self.ensure_healthy()?;
+        let last = if self.data_block.entries() > 0 {
             Some(self.data_block.last_key())
-        } else if !self.prev_block_last_key.is_empty() {
-            Some(self.prev_block_last_key.as_slice())
         } else {
-            None
+            Some(self.prev_block_last_key.as_slice()).filter(|prev| !prev.is_empty())
         };
-        if let Some(last_key) = last_key
-            && self.opt.cmp.cmp(last_key, key) != Ordering::Less
-        {
-            return err(
-                ErrorKind::InvalidArgument,
-                "TableBuilder::add: keys must be added in strictly increasing order",
-            );
-        }
+        require_increasing(
+            &self.opt.cmp,
+            last,
+            key,
+            "TableBuilder::add: keys must be added in strictly increasing order",
+        )?;
 
-        if self.data_block.entries() > 0
-            && self.data_block.size_estimate() >= self.opt.block_size
-            && let Err(e) = self.write_data_block_before(key)
-        {
-            self.failed = Some(e.clone());
-            return Err(e);
-        }
-
-        if let Err(e) = self.settle_pending(key) {
-            self.failed = Some(e.clone());
-            return Err(e);
-        }
-
+        let prepared = self.prepare_for(key);
+        self.record(prepared)?;
         if let Some(filter_block) = &mut self.filter_block {
             filter_block.add_key(key);
         }
@@ -201,41 +246,39 @@ impl<Dst: Write> TableBuilder<Dst> {
         Ok(())
     }
 
+    fn prepare_for(&mut self, key: &[u8]) -> Result<()> {
+        let full =
+            self.data_block.entries() > 0 && self.data_block.size_estimate() >= self.opt.block_size;
+        if full {
+            self.write_data_block_before(key)?;
+        }
+        self.settle_pending(key)
+    }
+
     fn settle_pending(&mut self, next_key: &[u8]) -> Result<()> {
         let Some((last, handle)) = self.pending.take() else {
             return Ok(());
         };
         let sep = self.opt.cmp.find_shortest_sep(&last, next_key);
-        if self.opt.cmp.cmp(&sep, next_key) != Ordering::Less
-            || self.opt.cmp.cmp(&last, &sep) == Ordering::Greater
-        {
-            return err(
-                ErrorKind::InvalidArgument,
-                "TableBuilder: the index separator does not sort between its blocks",
-            );
-        }
-        self.add_index_entry(&sep, handle);
+        check_separator(&self.opt, &last, &sep, next_key, "TableBuilder")?;
+        add_handle_entry(&mut self.index_block, &sep, handle);
         Ok(())
     }
 
     /// Ends the data block being built before `next_key`, as reaching the block size would.
     pub(crate) fn cut_before(&mut self, next_key: &[u8]) -> Result<()> {
-        if let Some(ref e) = self.failed {
-            return Err(e.clone());
-        }
+        self.ensure_healthy()?;
         if self.data_block.entries() == 0 {
             return Ok(());
         }
-        self.write_data_block_before(next_key)
-            .inspect_err(|e| self.failed = Some(e.clone()))
+        let cut = self.write_data_block_before(next_key);
+        self.record(cut)
     }
 
     /// Ends the data block being built. If it holds exactly the entries of `block`, the block's
     /// stored bytes are written as they are instead of being compressed again.
     pub(crate) fn cut_reusing(&mut self, block: &StoredBlock) -> Result<()> {
-        if let Some(ref e) = self.failed {
-            return Err(e.clone());
-        }
+        self.ensure_healthy()?;
         if self.data_block.entries() == 0 {
             return Ok(());
         }
@@ -245,26 +288,30 @@ impl<Dst: Write> TableBuilder<Dst> {
                 "TableBuilder: a block index entry is pending",
             );
         }
-        let built = mem::replace(&mut self.data_block, BlockBuilder::new(self.opt.clone()));
+        let cut = self.reuse_or_write(block);
+        self.record(cut)
+    }
+
+    fn reuse_or_write(&mut self, block: &StoredBlock) -> Result<()> {
         self.prev_block_last_key.clear();
-        self.prev_block_last_key.extend_from_slice(built.last_key());
-        let contents = built
-            .finish()
-            .inspect_err(|e| self.failed = Some(e.clone()))?;
-        let written = if *contents == *block.contents {
-            self.file.write_stored(&block.stored)
+        self.prev_block_last_key
+            .extend_from_slice(self.data_block.last_key());
+        let contents = self.data_block.finish_in_place()?;
+        let handle = if contents == &*block.contents {
+            self.sink.put_stored(&block.stored)?
         } else {
-            block_compressor(&self.opt)
-                .and_then(|compressor| self.file.write_block(&contents, compressor))
+            self.sink.put(contents, block_compressor(&self.opt)?)?
         };
-        let handle = written.inspect_err(|e| self.failed = Some(e.clone()))?;
+        self.data_block.reset();
         self.pending = Some((self.prev_block_last_key.clone(), handle));
-        if let Some(filter_block) = &mut self.filter_block {
-            filter_block
-                .start_block(self.file.offset)
-                .inspect_err(|e| self.failed = Some(e.clone()))?;
+        self.start_filter_block()
+    }
+
+    fn start_filter_block(&mut self) -> Result<()> {
+        match &mut self.filter_block {
+            Some(filter_block) => filter_block.start_block(self.sink.offset),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     fn write_data_block_before(&mut self, next_key: &[u8]) -> Result<()> {
@@ -288,37 +335,22 @@ impl<Dst: Write> TableBuilder<Dst> {
                 "TableBuilder: the index separator sorts before the block's last key",
             );
         }
-        let block = mem::replace(&mut self.data_block, BlockBuilder::new(self.opt.clone()));
-        self.prev_block_last_key.clear();
-        self.prev_block_last_key.extend_from_slice(block.last_key());
-        let contents = block.finish()?;
-
-        let handle = self
-            .file
-            .write_block(&contents, block_compressor(&self.opt)?)?;
-
-        self.add_index_entry(sep, handle);
-        if let Some(filter_block) = &mut self.filter_block {
-            filter_block.start_block(self.file.offset)?;
-        }
-
-        Ok(())
-    }
-
-    fn add_index_entry(&mut self, sep: &[u8], handle: BlockHandle) {
-        let mut handle_enc = [0_u8; BlockHandle::MAX_ENCODED_LEN];
-        let encoded = handle.encode_to(&mut handle_enc);
-        self.index_block.add(sep, encoded);
+        let handle = flush_block(
+            &mut self.data_block,
+            &mut self.prev_block_last_key,
+            &mut self.sink,
+            &self.opt,
+        )?;
+        add_handle_entry(&mut self.index_block, sep, handle);
+        self.start_filter_block()
     }
 
     /// Appends the data blocks of a run built by [`BlockRun`], whose keys sort after everything
     /// in the table so far. A table built from runs takes no entries through `add`.
     pub(crate) fn append_run(&mut self, run: Run) -> Result<()> {
-        if let Some(ref e) = self.failed {
-            return Err(e.clone());
-        }
-        self.write_run(run)
-            .inspect_err(|e| self.failed = Some(e.clone()))
+        self.ensure_healthy()?;
+        let appended = self.write_run(run);
+        self.record(appended)
     }
 
     fn write_run(&mut self, run: Run) -> Result<()> {
@@ -331,42 +363,36 @@ impl<Dst: Write> TableBuilder<Dst> {
         if run.entries == 0 {
             return Ok(());
         }
-        if let Some((last, _)) = &self.pending
-            && self.opt.cmp.cmp(last, &run.first_key) != Ordering::Less
-        {
-            return err(
-                ErrorKind::InvalidArgument,
-                "TableBuilder: runs must be appended in strictly increasing key order",
-            );
-        }
+        let last_pending = self.pending.as_ref().map(|(last, _)| last.as_slice());
+        require_increasing(
+            &self.opt.cmp,
+            last_pending,
+            &run.first_key,
+            "TableBuilder: runs must be appended in strictly increasing key order",
+        )?;
         self.settle_pending(&run.first_key)?;
-        let base = self.file.offset;
-        self.file.dst.write_all(&run.bytes)?;
-        let mut key = 0;
+        let base = self.sink.offset;
+        self.sink.dst.write_all(&run.bytes)?;
+        let mut next_key = 0;
         for block in &run.blocks {
             let start = base + usize::try_from(block.handle.offset()).unwrap_or(usize::MAX);
             let handle = BlockHandle::new(start as u64, block.handle.size());
             if let Some(filter_block) = &mut self.filter_block {
                 filter_block.start_block(start)?;
-                while key < block.keys_end {
-                    let from = match key.checked_sub(1) {
-                        Some(prev) => run.key_ends.get(prev).copied(),
-                        None => Some(0),
-                    };
-                    let range = from.zip(run.key_ends.get(key).copied());
-                    let Some(stored) = range.and_then(|(from, to)| run.keys.get(from..to)) else {
+                for index in next_key..block.keys_end {
+                    let Some(key) = run.key(index) else {
                         return err(ErrorKind::Internal, "TableBuilder: a run lost its keys");
                     };
-                    filter_block.add_key(stored);
-                    key += 1;
+                    filter_block.add_key(key);
                 }
+                next_key = block.keys_end.max(next_key);
             }
             match &block.sep {
-                Some(sep) => self.add_index_entry(sep, handle),
+                Some(sep) => add_handle_entry(&mut self.index_block, sep, handle),
                 None => self.pending = Some((run.last_key.clone(), handle)),
             }
         }
-        self.file.offset += run.bytes.len();
+        self.sink.offset += run.bytes.len();
         self.num_entries += run.entries;
         self.prev_block_last_key = run.last_key;
         Ok(())
@@ -384,18 +410,13 @@ impl<Dst: Write> TableBuilder<Dst> {
     }
 
     fn write_tail(mut self) -> Result<(usize, Dst)> {
-        if let Some(e) = self.failed {
-            return Err(e);
-        }
+        self.ensure_healthy()?;
 
         if let Some((last, handle)) = self.pending.take() {
             let sep = self.opt.cmp.find_short_succ(&last);
-            self.add_index_entry(&sep, handle);
-            if let Some(filter_block) = &mut self.filter_block {
-                filter_block.start_block(self.file.offset)?;
-            }
+            add_handle_entry(&mut self.index_block, &sep, handle);
+            self.start_filter_block()?;
         }
-
         if self.data_block.entries() > 0 {
             let sep = self.opt.cmp.find_short_succ(self.data_block.last_key());
             self.write_data_block(&sep)?;
@@ -403,34 +424,27 @@ impl<Dst: Write> TableBuilder<Dst> {
 
         let TableBuilder {
             opt,
-            mut file,
-            index_block,
+            mut sink,
+            mut index_block,
             filter_block,
             ..
         } = self;
-        let compressor_id_pair = block_compressor(&opt)?;
+        let compressor = block_compressor(&opt)?;
 
-        let mut meta_ix_block = BlockBuilder::new(opt.clone());
+        let mut meta_index = BlockBuilder::new(&opt);
         if let Some(filter_block) = filter_block {
-            let filter_key = format!("filter.{}", filter_block.filter_name());
-            let fblock_handle = file.write_block(&filter_block.finish()?, None)?;
-
-            let mut handle_enc = [0_u8; BlockHandle::MAX_ENCODED_LEN];
-            let encoded = fblock_handle.encode_to(&mut handle_enc);
-            meta_ix_block.add(filter_key.as_bytes(), encoded);
+            let name = format!("filter.{}", filter_block.filter_name());
+            let handle = sink.put(&filter_block.finish()?, None)?;
+            add_handle_entry(&mut meta_index, name.as_bytes(), handle);
         }
+        let meta_index_handle = sink.put(meta_index.finish_in_place()?, compressor)?;
+        let index_handle = sink.put(index_block.finish_in_place()?, compressor)?;
 
-        let meta_ix_handle = file.write_block(&meta_ix_block.finish()?, compressor_id_pair)?;
-
-        let ix_handle = file.write_block(&index_block.finish()?, compressor_id_pair)?;
-
-        let footer = Footer::new(meta_ix_handle, ix_handle);
-        let buf = footer.encode();
-
-        file.dst.write_all(&buf)?;
-        file.offset += buf.len();
-        file.dst.flush()?;
-        Ok((file.offset, file.dst))
+        let footer = Footer::new(meta_index_handle, index_handle).encode();
+        sink.dst.write_all(&footer)?;
+        sink.offset += footer.len();
+        sink.dst.flush()?;
+        Ok((sink.offset, sink.dst))
     }
 }
 
@@ -462,6 +476,15 @@ impl Run {
     pub(crate) fn size(&self) -> usize {
         self.bytes.len()
     }
+
+    fn key(&self, index: usize) -> Option<&[u8]> {
+        let end = *self.key_ends.get(index)?;
+        let start = match index.checked_sub(1) {
+            Some(before) => *self.key_ends.get(before)?,
+            None => 0,
+        };
+        self.keys.get(start..end)
+    }
 }
 
 struct RunBlock {
@@ -474,7 +497,7 @@ struct RunBlock {
 /// between its blocks.
 pub(crate) struct BlockRun {
     opt: Options,
-    file: BlockWriter<Vec<u8>>,
+    sink: Sink<Vec<u8>>,
     data_block: BlockBuilder,
     blocks: Vec<RunBlock>,
     keys: Option<(Vec<u8>, Vec<usize>)>,
@@ -486,20 +509,14 @@ pub(crate) struct BlockRun {
 impl BlockRun {
     pub(crate) fn new(mut opt: Options, hint: usize) -> BlockRun {
         opt.cmp = Comparator::internal(opt.cmp.clone());
-        let max_block_size = opt.compressor_list.max_block_size();
         BlockRun {
             keys: opt
                 .filter_policy
                 .is_some()
                 .then(|| (Vec::new(), Vec::new())),
-            data_block: BlockBuilder::new(opt.clone()),
+            data_block: BlockBuilder::new(&opt),
+            sink: Sink::new(Vec::with_capacity(hint), &opt),
             opt,
-            file: BlockWriter {
-                dst: Vec::with_capacity(hint),
-                offset: 0,
-                max_block_size,
-                scratch: Scratch::default(),
-            },
             blocks: Vec::new(),
             first_key: Vec::new(),
             prev_block_last_key: Vec::new(),
@@ -508,22 +525,20 @@ impl BlockRun {
     }
 
     pub(crate) fn add(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
-        let last_key = if self.data_block.entries() > 0 {
+        let last = if self.data_block.entries() > 0 {
             Some(self.data_block.last_key())
-        } else if self.entries > 0 {
-            Some(self.prev_block_last_key.as_slice())
         } else {
-            None
+            (self.entries > 0).then_some(self.prev_block_last_key.as_slice())
         };
-        if let Some(last_key) = last_key
-            && self.opt.cmp.cmp(last_key, key) != Ordering::Less
-        {
-            return err(
-                ErrorKind::InvalidArgument,
-                "BlockRun::add: keys must be added in strictly increasing order",
-            );
-        }
-        if self.data_block.entries() > 0 && self.data_block.size_estimate() >= self.opt.block_size {
+        require_increasing(
+            &self.opt.cmp,
+            last,
+            key,
+            "BlockRun::add: keys must be added in strictly increasing order",
+        )?;
+        let full =
+            self.data_block.entries() > 0 && self.data_block.size_estimate() >= self.opt.block_size;
+        if full {
             let sep = self
                 .opt
                 .cmp
@@ -549,18 +564,16 @@ impl BlockRun {
     }
 
     fn write_block(&mut self, sep: Option<Vec<u8>>) -> Result<()> {
-        let block = mem::replace(&mut self.data_block, BlockBuilder::new(self.opt.clone()));
-        self.prev_block_last_key.clear();
-        self.prev_block_last_key.extend_from_slice(block.last_key());
-        let contents = block.finish()?;
-        let handle = self
-            .file
-            .write_block(&contents, block_compressor(&self.opt)?)?;
-        let keys_end = self.keys.as_ref().map_or(0, |(_, ends)| ends.len());
+        let handle = flush_block(
+            &mut self.data_block,
+            &mut self.prev_block_last_key,
+            &mut self.sink,
+            &self.opt,
+        )?;
         self.blocks.push(RunBlock {
             handle,
             sep,
-            keys_end,
+            keys_end: self.keys.as_ref().map_or(0, |(_, ends)| ends.len()),
         });
         Ok(())
     }
@@ -571,7 +584,7 @@ impl BlockRun {
         }
         let (keys, key_ends) = self.keys.unwrap_or_default();
         Ok(Run {
-            bytes: self.file.dst,
+            bytes: self.sink.dst,
             blocks: self.blocks,
             keys,
             key_ends,
@@ -580,12 +593,6 @@ impl BlockRun {
             entries: self.entries,
         })
     }
-}
-
-fn block_compressor(opt: &Options) -> Result<Option<&dyn Compressor>> {
-    opt.compressor
-        .map(|id| opt.compressor_list.get(id.get()))
-        .transpose()
 }
 
 #[cfg(test)]
@@ -600,28 +607,27 @@ mod proptests {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
         #[test]
-        fn footer_arbitrary_bytes_no_panic(data in proptest::collection::vec(any::<u8>(), 0..128)) {
-            let _ = Footer::decode(&data);
+        fn footer_decode_tolerates_any_bytes(bytes in proptest::collection::vec(any::<u8>(), 0..128)) {
+            let _ = Footer::decode(&bytes);
         }
 
         #[test]
-        fn footer_roundtrip(
-            meta_off in any::<u64>(),
-            meta_sz in any::<u64>(),
-            ix_off in any::<u64>(),
-            ix_sz in any::<u64>(),
-        ) {
-            let f = Footer::new(
-                BlockHandle::new(meta_off, meta_sz),
-                BlockHandle::new(ix_off, ix_sz),
+        fn footer_survives_a_roundtrip(handles in proptest::array::uniform4(any::<u64>())) {
+            let [meta_offset, meta_size, index_offset, index_size] = handles;
+            let footer = Footer::new(
+                BlockHandle::new(meta_offset, meta_size),
+                BlockHandle::new(index_offset, index_size),
             );
-            let buf = f.encode();
-
-            let f2 = Footer::decode(&buf).expect("round-trip decode must succeed");
-            assert_eq!(f2.meta_index.offset(), meta_off);
-            assert_eq!(f2.meta_index.size(), meta_sz);
-            assert_eq!(f2.index.offset(), ix_off);
-            assert_eq!(f2.index.size(), ix_sz);
+            let decoded = Footer::decode(&footer.encode()).unwrap();
+            assert_eq!(
+                [
+                    decoded.meta_index.offset(),
+                    decoded.meta_index.size(),
+                    decoded.index.offset(),
+                    decoded.index.size()
+                ],
+                handles
+            );
         }
     }
 }

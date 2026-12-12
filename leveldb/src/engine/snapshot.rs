@@ -1,6 +1,5 @@
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 
 use crate::util::error::{ErrorKind, Result, err};
 use crate::util::types::SequenceNumber;
@@ -28,15 +27,15 @@ impl Snapshot {
 impl std::fmt::Debug for Snapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Snapshot")
-            .field("sequence", &self.sequence())
-            .finish()
+            .field("sequence", &self.seq)
+            .finish_non_exhaustive()
     }
 }
 
-/// The live snapshots of one database, by id, with a count per sequence number.
+/// The live snapshots of one database, by id, with a pin count per sequence number.
 pub struct SnapshotList {
-    live: FxHashMap<u64, SequenceNumber>,
-    snapshots: BTreeMap<SequenceNumber, usize>,
+    held: FxHashMap<u64, SequenceNumber>,
+    pins: BTreeMap<SequenceNumber, usize>,
     next_id: u64,
     owner: u64,
 }
@@ -44,8 +43,8 @@ pub struct SnapshotList {
 impl SnapshotList {
     pub fn new(owner: u64) -> SnapshotList {
         SnapshotList {
-            live: FxHashMap::default(),
-            snapshots: BTreeMap::new(),
+            held: FxHashMap::default(),
+            pins: BTreeMap::new(),
             next_id: 0,
             owner,
         }
@@ -53,9 +52,10 @@ impl SnapshotList {
 
     pub fn new_snapshot(&mut self, seq: SequenceNumber) -> Snapshot {
         let id = self.next_id;
-        self.next_id += 1;
-        self.live.insert(id, seq);
-        *self.snapshots.entry(seq).or_insert(0) += 1;
+        self.next_id = self.next_id.saturating_add(1);
+        self.held.insert(id, seq);
+        let pinned = self.pins.entry(seq).or_default();
+        *pinned = pinned.saturating_add(1);
         Snapshot {
             id,
             seq,
@@ -64,46 +64,40 @@ impl SnapshotList {
     }
 
     pub fn release(&mut self, snapshot: Snapshot) {
-        if self.check_live(&snapshot).is_ok() {
-            self.live.remove(&snapshot.id);
-            self.delete(snapshot.seq);
+        if self.check_live(&snapshot).is_err() {
+            return;
         }
-    }
-
-    fn delete(&mut self, seq: SequenceNumber) {
-        if let Entry::Occupied(mut e) = self.snapshots.entry(seq) {
-            *e.get_mut() -= 1;
-            if *e.get() == 0 {
-                e.remove();
-            }
+        self.held.remove(&snapshot.id);
+        let Some(pinned) = self.pins.get_mut(&snapshot.seq) else {
+            return;
+        };
+        *pinned = pinned.saturating_sub(1);
+        if *pinned == 0 {
+            self.pins.remove(&snapshot.seq);
         }
     }
 
     /// The lowest sequence number of all snapshots, or 0 if there are none.
     pub fn oldest(&self) -> SequenceNumber {
-        self.snapshots
-            .keys()
-            .next()
-            .copied()
-            .unwrap_or(SequenceNumber::ZERO)
+        self.pins
+            .first_key_value()
+            .map_or(SequenceNumber::ZERO, |(&seq, _)| seq)
     }
 
     /// The highest sequence number of all snapshots, or 0 if there are none.
     #[cfg(test)]
     pub fn newest(&self) -> SequenceNumber {
-        self.snapshots
-            .keys()
-            .next_back()
-            .copied()
-            .unwrap_or(SequenceNumber::ZERO)
+        self.pins
+            .last_key_value()
+            .map_or(SequenceNumber::ZERO, |(&seq, _)| seq)
     }
 
     pub fn len(&self) -> usize {
-        self.live.len()
+        self.held.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.snapshots.is_empty()
+        self.held.is_empty()
     }
 
     /// Fails with `InvalidArgument` unless `snapshot` was taken from this list and is not released.
@@ -115,10 +109,10 @@ impl SnapshotList {
                 "snapshot belongs to a different database",
             );
         }
-        if self.live.get(&snapshot.id) != Some(&snapshot.seq) {
-            return err(ErrorKind::InvalidArgument, "snapshot was released");
+        match self.held.get(&snapshot.id) {
+            Some(seq) if *seq == snapshot.seq => Ok(()),
+            _ => err(ErrorKind::InvalidArgument, "snapshot was released"),
         }
-        Ok(())
     }
 }
 
@@ -126,129 +120,72 @@ impl SnapshotList {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_snapshot_list() {
-        let mut l = SnapshotList::new(1);
-        assert!(l.is_empty());
-        let a = l.new_snapshot(SequenceNumber::of(1));
-        let b = l.new_snapshot(SequenceNumber::of(2));
-        let c = l.new_snapshot(SequenceNumber::of(3));
-        assert!(!l.is_empty());
-        assert_eq!(l.oldest(), SequenceNumber::of(1));
-        assert_eq!(l.newest(), SequenceNumber::of(3));
-        l.release(c);
-        assert_eq!(l.newest(), SequenceNumber::of(2));
-        assert_eq!(l.oldest(), SequenceNumber::of(1));
-        l.release(b);
-        assert_eq!(l.oldest(), SequenceNumber::of(1));
-        l.release(a);
-        assert_eq!(l.oldest(), SequenceNumber::of(0));
+    fn seq(n: u64) -> SequenceNumber {
+        SequenceNumber::of(n)
     }
 
     #[test]
-    fn test_oldest_uses_sequence_not_handle_order() {
-        let mut l = SnapshotList::new(1);
-        let _high = l.new_snapshot(SequenceNumber::of(100));
-        let low = l.new_snapshot(SequenceNumber::of(5));
-        assert_eq!(l.oldest(), SequenceNumber::of(5));
-        assert_eq!(l.newest(), SequenceNumber::of(100));
-        l.release(low);
-        assert_eq!(l.oldest(), SequenceNumber::of(100));
-        assert_eq!(l.newest(), SequenceNumber::of(100));
+    fn extremes_follow_releases() {
+        let mut list = SnapshotList::new(1);
+        let low = list.new_snapshot(seq(10));
+        let mid = list.new_snapshot(seq(20));
+        let high = list.new_snapshot(seq(30));
+        assert_eq!((list.oldest(), list.newest()), (seq(10), seq(30)));
+        list.release(high);
+        assert_eq!((list.oldest(), list.newest()), (seq(10), seq(20)));
+        list.release(low);
+        assert_eq!((list.oldest(), list.newest()), (seq(20), seq(20)));
+        list.release(mid);
+        assert_eq!((list.oldest(), list.newest()), (seq(0), seq(0)));
+        assert!(list.is_empty());
     }
 
     #[test]
-    fn test_empty_resets_after_all_released() {
-        let mut l = SnapshotList::new(1);
-        assert!(l.is_empty());
-        let a = l.new_snapshot(SequenceNumber::of(7));
-        assert!(!l.is_empty());
-        l.release(a);
-        assert!(l.is_empty());
-        assert_eq!(l.oldest(), SequenceNumber::of(0));
-        assert_eq!(l.newest(), SequenceNumber::of(0));
+    fn oldest_orders_by_sequence_not_by_taking_order() {
+        let mut list = SnapshotList::new(1);
+        let _late = list.new_snapshot(seq(100));
+        let early = list.new_snapshot(seq(5));
+        assert_eq!(list.oldest(), seq(5));
+        list.release(early);
+        assert_eq!(list.oldest(), seq(100));
     }
 
     #[test]
-    fn test_shared_sequence_refcount() {
-        let mut l = SnapshotList::new(1);
-        let a = l.new_snapshot(SequenceNumber::of(42));
-        let b = l.new_snapshot(SequenceNumber::of(42));
-        assert_eq!(l.oldest(), SequenceNumber::of(42));
-        l.release(a);
-        assert!(!l.is_empty());
-        assert_eq!(l.oldest(), SequenceNumber::of(42));
-        l.release(b);
-        assert!(l.is_empty());
+    fn snapshots_at_one_sequence_pin_it_until_all_are_released() {
+        let mut list = SnapshotList::new(1);
+        let a = list.new_snapshot(seq(42));
+        let b = list.new_snapshot(seq(42));
+        assert_eq!(list.len(), 2);
+        list.release(a);
+        list.release(a);
+        assert_eq!(list.oldest(), seq(42));
+        assert!(list.check_live(&b).is_ok());
+        list.release(b);
+        assert!(list.is_empty());
+        assert_eq!(list.oldest(), seq(0));
     }
 
     #[test]
-    fn test_releasing_more_than_taken_changes_nothing() {
-        let mut l = SnapshotList::new(1);
-        let a = l.new_snapshot(SequenceNumber::of(3));
-        l.release(a);
-        l.release(a);
-        assert!(l.is_empty());
+    fn released_snapshots_are_not_live() {
+        let mut list = SnapshotList::new(1);
+        let a = list.new_snapshot(seq(9));
+        let b = list.new_snapshot(seq(9));
+        list.release(a);
+        let refused = list.check_live(&a).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::InvalidArgument);
+        assert!(list.check_live(&b).is_ok());
     }
 
     #[test]
-    fn test_a_double_release_does_not_unpin_another_snapshot_at_the_same_sequence() {
-        let mut l = SnapshotList::new(1);
-        let a = l.new_snapshot(SequenceNumber::of(42));
-        let b = l.new_snapshot(SequenceNumber::of(42));
-        l.release(a);
-        l.release(a);
-        assert_eq!(l.oldest(), SequenceNumber::of(42));
-        assert!(l.check_live(&b).is_ok());
-        l.release(b);
-        assert!(l.is_empty());
-    }
-
-    #[test]
-    fn test_check_live_rejects_a_released_snapshot() {
-        let mut l = SnapshotList::new(1);
-        let a = l.new_snapshot(SequenceNumber::of(9));
-        let b = l.new_snapshot(SequenceNumber::of(9));
-        l.release(a);
-        assert_eq!(
-            l.check_live(&a).unwrap_err().kind(),
-            ErrorKind::InvalidArgument
-        );
-        assert!(l.check_live(&b).is_ok());
-    }
-
-    #[test]
-    fn test_check_live_rejects_foreign_snapshots() {
-        let mut l = SnapshotList::new(1);
+    fn foreign_snapshots_are_rejected_and_cannot_release() {
+        let mut list = SnapshotList::new(1);
         let mut other = SnapshotList::new(2);
-        let a = l.new_snapshot(SequenceNumber::of(1));
-        let b = other.new_snapshot(SequenceNumber::of(1));
-        assert!(l.check_live(&a).is_ok());
-        assert_eq!(
-            l.check_live(&b).unwrap_err().kind(),
-            ErrorKind::InvalidArgument
-        );
-        assert!(other.check_live(&b).is_ok());
-    }
-
-    #[test]
-    fn test_releasing_a_foreign_snapshot_changes_nothing() {
-        let mut l = SnapshotList::new(1);
-        let mut other = SnapshotList::new(2);
-        let _a = l.new_snapshot(SequenceNumber::of(1));
-        let b = other.new_snapshot(SequenceNumber::of(1));
-        l.release(b);
-        assert!(!l.is_empty());
-    }
-
-    #[test]
-    fn test_the_instance_tag_rejects_a_foreign_snapshot_that_matches_a_live_one() {
-        let mut l = SnapshotList::new(1);
-        let mut other = SnapshotList::new(2);
-        let _a = l.new_snapshot(SequenceNumber::of(5));
-        let b = other.new_snapshot(SequenceNumber::of(5));
-        assert!(l.check_live(&b).is_err());
-        l.release(b);
-        assert!(!l.is_empty());
+        let _mine = list.new_snapshot(seq(5));
+        let theirs = other.new_snapshot(seq(5));
+        let refused = list.check_live(&theirs).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::InvalidArgument);
+        list.release(theirs);
+        assert_eq!(list.len(), 1);
+        assert!(other.check_live(&theirs).is_ok());
     }
 }

@@ -5,13 +5,18 @@ use crate::util::error::Result;
 
 mod decoder;
 
+#[cfg(test)]
+mod golden;
+
 pub use decoder::{LogDecoder, Next};
 
 #[cfg(test)]
 use std::io::Read;
 
 const BLOCK_SIZE: usize = 32 * 1024;
-const HEADER_SIZE: usize = 4 + 2 + 1;
+const CRC_SIZE: usize = 4;
+const LENGTH_SIZE: usize = 2;
+const HEADER_SIZE: usize = CRC_SIZE + LENGTH_SIZE + 1;
 
 #[derive(Clone, Copy)]
 pub enum RecordType {
@@ -25,13 +30,15 @@ impl TryFrom<u8> for RecordType {
     type Error = u8;
 
     fn try_from(typ: u8) -> std::result::Result<RecordType, u8> {
-        match typ {
-            1 => Ok(RecordType::Full),
-            2 => Ok(RecordType::First),
-            3 => Ok(RecordType::Middle),
-            4 => Ok(RecordType::Last),
-            _ => Err(typ),
-        }
+        [
+            RecordType::Full,
+            RecordType::First,
+            RecordType::Middle,
+            RecordType::Last,
+        ]
+        .into_iter()
+        .find(|kind| *kind as u8 == typ)
+        .ok_or(typ)
     }
 }
 
@@ -76,58 +83,63 @@ impl LogWriter {
     }
 
     /// Appends `record`, fragmenting it across block boundaries.
-    pub fn add_record(&mut self, mut record: &[u8]) {
-        let mut first_frag = true;
+    pub fn add_record(&mut self, record: &[u8]) {
+        let blocks = record.len() / self.block_size.max(1) + 1;
+        self.dst.reserve(record.len() + blocks * HEADER_SIZE);
+        let mut rest = record;
+        let mut leading = true;
         loop {
-            let space_left = self.block_size.saturating_sub(self.current_block_offset);
-
-            if space_left < HEADER_SIZE {
-                self.dst.resize(self.dst.len() + space_left, 0);
-                self.current_block_offset = 0;
-            }
-
-            let avail_for_data = self
+            self.pad_block_tail();
+            let room = self
                 .block_size
-                .saturating_sub(self.current_block_offset + HEADER_SIZE);
-
-            let encoded_len = u16::try_from(record.len().min(avail_for_data)).unwrap_or(u16::MAX);
-            let data_frag_len = usize::from(encoded_len);
-            let Some((fragment, remaining)) = record.split_at_checked(data_frag_len) else {
-                break;
+                .saturating_sub(self.current_block_offset + HEADER_SIZE)
+                .min(usize::from(u16::MAX));
+            let Some((fragment, tail)) = rest.split_at_checked(rest.len().min(room)) else {
+                return;
             };
-
-            let recordtype = if first_frag && data_frag_len == record.len() {
-                RecordType::Full
-            } else if first_frag {
-                RecordType::First
-            } else if data_frag_len == record.len() {
-                RecordType::Last
-            } else {
-                RecordType::Middle
+            let kind = match (leading, tail.is_empty()) {
+                (true, true) => RecordType::Full,
+                (true, false) => RecordType::First,
+                (false, true) => RecordType::Last,
+                (false, false) => RecordType::Middle,
             };
-
-            self.emit_record(recordtype, fragment, encoded_len);
-            record = remaining;
-            first_frag = false;
-            if record.is_empty() {
-                break;
+            self.emit(kind, fragment);
+            if tail.is_empty() {
+                return;
             }
+            rest = tail;
+            leading = false;
         }
     }
 
-    fn emit_record(&mut self, t: RecordType, data: &[u8], encoded_len: u16) {
-        let mut digest = crc::digest();
-        digest.update(&[t as u8]);
-        digest.update(data);
+    fn pad_block_tail(&mut self) {
+        let left = self.block_size.saturating_sub(self.current_block_offset);
+        if left < HEADER_SIZE {
+            self.dst.resize(self.dst.len() + left, 0);
+            self.current_block_offset = 0;
+        }
+    }
 
-        let chksum = mask_crc(digest.finalize());
-
-        self.dst.extend_from_slice(&chksum.to_le_bytes());
-        self.dst.extend_from_slice(&encoded_len.to_le_bytes());
-        self.dst.push(t as u8);
-        self.dst.extend_from_slice(data);
-
-        self.current_block_offset += HEADER_SIZE + data.len();
+    fn emit(&mut self, kind: RecordType, fragment: &[u8]) {
+        let start = self.dst.len();
+        let length = u16::try_from(fragment.len()).unwrap_or(u16::MAX);
+        self.dst.extend_from_slice(&[0; 4]);
+        self.dst.extend_from_slice(&length.to_le_bytes());
+        self.dst.push(kind as u8);
+        self.dst.extend_from_slice(fragment);
+        let covered = self
+            .dst
+            .get(start + CRC_SIZE + LENGTH_SIZE..)
+            .unwrap_or_default();
+        let checksum = mask_crc(crc::crc32(covered));
+        if let Some(slot) = self
+            .dst
+            .get_mut(start..start + CRC_SIZE)
+            .and_then(|field| <&mut [u8; CRC_SIZE]>::try_from(field).ok())
+        {
+            *slot = checksum.to_le_bytes();
+        }
+        self.current_block_offset += HEADER_SIZE + fragment.len();
     }
 
     /// Takes the buffered bytes, leaving `spare` as the empty buffer.
@@ -137,8 +149,8 @@ impl LogWriter {
 
     /// Takes the buffered bytes, leaving an empty buffer of the same capacity.
     pub fn take_buffered(&mut self) -> Vec<u8> {
-        let capacity = self.dst.len();
-        std::mem::replace(&mut self.dst, Vec::with_capacity(capacity))
+        let spare = Vec::with_capacity(self.dst.len());
+        self.swap_buffer(spare)
     }
 }
 
@@ -196,69 +208,45 @@ mod tests;
 mod proptests {
     use super::*;
     use proptest::prelude::*;
-    use std::io::Cursor;
 
-    const MAX_READ_CALLS: usize = 10_000;
+    const READ_BUDGET: usize = 10_000;
+
+    fn drain(bytes: &[u8], checksums: bool) -> Vec<Vec<u8>> {
+        let mut reader = LogReader::new(bytes, checksums);
+        let mut record = Vec::new();
+        let mut records = Vec::new();
+        for _ in 0..READ_BUDGET {
+            match reader.read(&mut record) {
+                Ok(true) => records.push(record.clone()),
+                Ok(false) | Err(_) => return records,
+            }
+        }
+        panic!("the reader made no end within {READ_BUDGET} reads");
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
         #[test]
-        fn log_reader_arbitrary_bytes_no_panic(
-            data in proptest::collection::vec(any::<u8>(), 0..2048),
+        fn arbitrary_bytes_always_terminate(
+            noise in proptest::collection::vec(any::<u8>(), 0..2048),
+            checksums in any::<bool>(),
         ) {
-            let mut lr = LogReader::new(Cursor::new(&data), true);
-            let mut dst = Vec::with_capacity(256);
-            for i in 0..MAX_READ_CALLS {
-                match lr.read(&mut dst) {
-                    Ok(false) | Err(_) => break,
-                    Ok(true) => {}
-                }
-                assert!(i < MAX_READ_CALLS - 1,
-                    "LogReader did not terminate within {MAX_READ_CALLS} read() calls");
-            }
+            drain(&noise, checksums);
         }
 
         #[test]
-        fn log_reader_arbitrary_bytes_no_checksum(
-            data in proptest::collection::vec(any::<u8>(), 0..2048),
-        ) {
-            let mut lr = LogReader::new(Cursor::new(&data), false);
-            let mut dst = Vec::with_capacity(256);
-            for i in 0..MAX_READ_CALLS {
-                match lr.read(&mut dst) {
-                    Ok(false) | Err(_) => break,
-                    Ok(true) => {}
-                }
-                assert!(i < MAX_READ_CALLS - 1,
-                    "LogReader did not terminate within {MAX_READ_CALLS} read() calls");
-            }
-        }
-
-        #[test]
-        fn log_roundtrip(
+        fn written_records_read_back(
             records in proptest::collection::vec(
                 proptest::collection::vec(any::<u8>(), 0..256),
-                0..20
+                0..20,
             ),
         ) {
-            let mut lw = LogWriter::new();
-            for r in &records {
-                lw.add_record(r);
+            let mut writer = LogWriter::new();
+            for record in &records {
+                writer.add_record(record);
             }
-            let buf = lw.dst;
-
-            let mut lr = LogReader::new(Cursor::new(&buf), true);
-            let mut dst = Vec::new();
-            let mut recovered = Vec::new();
-            loop {
-                match lr.read(&mut dst) {
-                    Ok(false) => break,
-                    Ok(true) => recovered.push(dst.clone()),
-                    Err(e) => panic!("roundtrip read error: {e}"),
-                }
-            }
-            assert_eq!(recovered, records);
+            prop_assert_eq!(drain(&writer.take_buffered(), true), records);
         }
     }
 }

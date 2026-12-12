@@ -1,351 +1,303 @@
-use crate::table::block;
-use crate::table::filter::BloomPolicy;
+use crate::table::format::{FULL_FOOTER_LENGTH, TABLE_BLOCK_CKSUM_LEN, TABLE_BLOCK_COMPRESS_LEN};
 use crate::table::table_builder::TableBuilder;
-use crate::util::iterator::LdbIterator;
+use crate::table::{block, block_builder::BlockBuilder, filter::BloomPolicy};
 use crate::util::key_types::LookupKey;
-use crate::util::test_util::{LdbIteratorIter, test_iterator_properties};
+use crate::util::test_util::{
+    LdbIteratorIter, test_iterator_matches_model, test_iterator_properties,
+};
 use crate::util::types::SequenceNumber;
+use crate::util::{error::ErrorKind, iterator::LdbIterator};
 use crate::{compressor, options};
 
 use super::*;
 
-fn build_data() -> Vec<(&'static str, &'static str)> {
-    vec![
-        ("abc", "def"),
-        ("abd", "dee"),
-        ("bcd", "asa"),
-        ("bsr", "a00"),
-        ("xyz", "xxx"),
-        ("xzz", "yyy"),
-        ("zzz", "111"),
-    ]
+type Pair = (Vec<u8>, Vec<u8>);
+
+const ZOO: [(&str, &str); 7] = [
+    ("ant", "red"),
+    ("ape", "tan"),
+    ("bee", "blu"),
+    ("bug", "grn"),
+    ("cow", "pnk"),
+    ("cub", "gry"),
+    ("yak", "wht"),
+];
+
+fn assert_unfiltered(table: &Table) {
+    assert!(table.filters.is_none(), "no filter expected");
 }
 
-fn build_table(data: &[(&'static str, &'static str)]) -> (Vec<u8>, usize) {
-    let mut d = Vec::with_capacity(512);
-    let mut opt = options::for_test();
-    opt.block_restart_interval = 2;
-    opt.block_size = 32;
-    opt.compressor = Some(compressor::SnappyCompressor::ID);
+fn pair(k: &[u8], v: &[u8]) -> Pair {
+    (k.to_vec(), v.to_vec())
+}
 
-    {
-        let mut b = TableBuilder::new_raw(opt, &mut d);
+fn zoo_pairs() -> Vec<Pair> {
+    ZOO.iter()
+        .map(|(k, v)| pair(k.as_bytes(), v.as_bytes()))
+        .collect()
+}
 
-        for &(k, v) in data {
-            b.add(k.as_bytes(), v.as_bytes()).unwrap();
-        }
+fn small_blocks() -> Options {
+    let mut cfg = options::for_test();
+    cfg.block_restart_interval = 2;
+    cfg.block_size = 32;
+    cfg.compressor = Some(compressor::SnappyCompressor::ID);
+    cfg
+}
 
-        b.finish().unwrap();
+fn encode<K: AsRef<[u8]>, V: AsRef<[u8]>>(
+    cfg: Options,
+    entries: impl IntoIterator<Item = (K, V)>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut builder = TableBuilder::new_raw(cfg, &mut out);
+    for (k, v) in entries {
+        builder.add(k.as_ref(), v.as_ref()).unwrap();
     }
-
-    let size = d.len();
-    (d, size)
+    builder.finish().unwrap();
+    out
 }
 
-fn build_internal_table() -> (Vec<u8>, usize) {
-    let mut d = Vec::with_capacity(512);
-    let mut opt = options::for_test();
-    opt.block_restart_interval = 1;
-    opt.block_size = 32;
-    opt.filter_policy = Some(Arc::new(BloomPolicy::new(4)));
+fn encode_zoo() -> Vec<u8> {
+    encode(small_blocks(), ZOO)
+}
 
-    let mut i = 1_u64;
-    let data: Vec<(Vec<u8>, &'static str)> = build_data()
-        .into_iter()
-        .map(|(k, v)| {
-            i += 1;
-            (
-                LookupKey::new(k.as_bytes(), SequenceNumber::of(i))
-                    .internal_key()
-                    .as_bytes()
-                    .to_vec(),
-                v,
-            )
-        })
-        .collect();
+fn open_with(bytes: Vec<u8>, cfg: Options) -> Arc<Table> {
+    let len = bytes.len();
+    Table::new_raw(FileNum::of(7), cfg, Bytes::from(bytes), len).unwrap()
+}
 
-    {
-        let mut b = TableBuilder::new(opt, &mut d);
+fn open(bytes: Vec<u8>) -> Arc<Table> {
+    open_with(bytes, options::for_test())
+}
 
-        for (k, v) in &data {
-            b.add(k.as_slice(), v.as_bytes()).unwrap();
-        }
+fn fetch(table: &Table, key: &[u8]) -> Result<Option<Pair>> {
+    table.get_with(key, |k, v| Some(pair(k, v)))
+}
 
-        b.finish().unwrap();
+fn expect_all_present(table: &Table, expected: &[Pair]) {
+    for (k, v) in expected {
+        assert_eq!(
+            fetch(table, k).unwrap().as_ref(),
+            Some(&(k.clone(), v.clone()))
+        );
     }
-
-    let size = d.len();
-
-    (d, size)
 }
 
-fn next_entry(table: &Table, key: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
-    table.get_with(key, |k, v| Some((k.to_vec(), v.to_vec())))
+fn offset_of(handle: &BlockHandle) -> usize {
+    usize::try_from(handle.offset()).unwrap()
 }
 
-fn wrap_buffer(src: Vec<u8>) -> Bytes {
-    Bytes::from(src)
-}
-
-fn ix(n: u64) -> usize {
-    usize::try_from(n).unwrap()
-}
-
-fn build_table_with_corrupt_block(n: usize) -> (Vec<u8>, usize) {
-    let (mut src, size) = build_table(&build_data());
-    let table = Table::new_raw(
-        FileNum::of(1),
-        options::for_test(),
-        wrap_buffer(src.clone()),
-        size,
-    )
-    .unwrap();
+fn data_handle(table: &Table, n: usize) -> BlockHandle {
     let mut index = table.indexblock.iter();
     for _ in 0..=n {
         assert!(index.advance());
     }
-    let (handle, _) = BlockHandle::decode(&index.current().unwrap().1).unwrap();
-    src[ix(handle.offset())] ^= 0xff;
-    (src, size)
+    BlockHandle::decode(&index.current().unwrap().1).unwrap().0
+}
+
+fn poison_restart_count(bytes: &mut [u8], block: &BlockHandle) {
+    let end = offset_of(block) + usize::try_from(block.size()).unwrap();
+    bytes[end - 4..end].copy_from_slice(&u32::MAX.to_le_bytes());
+}
+
+fn zoo_with_flipped_block(n: usize) -> Vec<u8> {
+    let mut bytes = encode_zoo();
+    let at = offset_of(&data_handle(&open(bytes.clone()), n));
+    bytes[at] ^= 0xff;
+    bytes
+}
+
+fn replace_index_with_bogus(table: &mut Arc<Table>) {
+    let mut cfg = options::for_test();
+    cfg.block_size = 32;
+    let mut bb = BlockBuilder::new(cfg.clone());
+    bb.add(b"zzz", &[0xff]);
+    let bogus = block::Block::new(cfg.cmp, bb.finish().unwrap()).unwrap();
+    Arc::get_mut(table).unwrap().indexblock = bogus;
+}
+
+fn halted_error(cur: &TableIterator) -> Error {
+    assert!(!cur.valid());
+    cur.status()
+        .expect_err("a broken block must surface an error")
+}
+
+fn assert_halted_on_corruption(cur: &TableIterator) {
+    let e = halted_error(cur);
+    assert_eq!(e.kind(), ErrorKind::Corruption, "{e}");
+}
+
+fn keys_of(cur: &mut TableIterator) -> Vec<Vec<u8>> {
+    LdbIteratorIter::wrap(cur).map(|(k, _)| k).collect()
+}
+
+fn byte_keys(keys: &[&str]) -> Vec<Vec<u8>> {
+    keys.iter().map(|k| k.as_bytes().to_vec()).collect()
 }
 
 #[test]
-fn test_cpp_port_table_approximate_offset_of_plain() {
-    fn between(off: usize, low: usize, high: usize) {
+fn approx_offset_on_large_values() {
+    let mut cfg = options::for_test();
+    cfg.block_size = 1024;
+    cfg.compressor = None;
+
+    let entries: [(&[u8], usize); 7] = [
+        (b"m01", 5),
+        (b"m02", 9),
+        (b"m03", 8_000),
+        (b"m04", 120_000),
+        (b"m05", 250_000),
+        (b"m06", 3),
+        (b"m07", 90_000),
+    ];
+    let bytes = encode(
+        cfg.clone(),
+        entries.iter().map(|&(k, n)| (k, vec![b'q'; n])),
+    );
+    let table = open_with(bytes, cfg);
+
+    let probes: [(&[u8], usize, usize); 11] = [
+        (b"a", 0, 0),
+        (b"m01", 0, 0),
+        (b"m01z", 0, 0),
+        (b"m02", 0, 0),
+        (b"m03", 0, 0),
+        (b"m04", 8_000, 9_000),
+        (b"m04z", 128_000, 129_000),
+        (b"m05", 128_000, 129_000),
+        (b"m06", 378_000, 379_000),
+        (b"m07", 378_000, 379_000),
+        (b"zzz", 468_000, 470_000),
+    ];
+    for (key, low, high) in probes {
+        let got = table.approx_offset_of(key);
         assert!(
-            off >= low && off <= high,
-            "offset {off} not in [{low}, {high}]"
+            (low..=high).contains(&got),
+            "{:?} mapped to {got}, wanted {low}..={high}",
+            String::from_utf8_lossy(key)
         );
     }
-
-    let mut d = Vec::new();
-    let mut opt = options::for_test();
-    opt.block_size = 1024;
-    opt.compressor = None;
-
-    let data: Vec<(&[u8], Vec<u8>)> = vec![
-        (&b"k01"[..], b"hello".to_vec()),
-        (&b"k02"[..], b"hello2".to_vec()),
-        (&b"k03"[..], vec![b'x'; 10000]),
-        (&b"k04"[..], vec![b'x'; 200_000]),
-        (&b"k05"[..], vec![b'x'; 300_000]),
-        (&b"k06"[..], b"hello3".to_vec()),
-        (&b"k07"[..], vec![b'x'; 100_000]),
-    ];
-    {
-        let mut b = TableBuilder::new_raw(opt.clone(), &mut d);
-        for (k, v) in &data {
-            b.add(k, v).unwrap();
-        }
-        b.finish().unwrap();
-    }
-    let size = d.len();
-    let table = Table::new_raw(FileNum::of(1), opt, wrap_buffer(d), size).unwrap();
-
-    between(table.approx_offset_of(b"abc"), 0, 0);
-    between(table.approx_offset_of(b"k01"), 0, 0);
-    between(table.approx_offset_of(b"k01a"), 0, 0);
-    between(table.approx_offset_of(b"k02"), 0, 0);
-    between(table.approx_offset_of(b"k03"), 0, 0);
-    between(table.approx_offset_of(b"k04"), 10000, 11000);
-    between(table.approx_offset_of(b"k04a"), 210_000, 211_000);
-    between(table.approx_offset_of(b"k05"), 210_000, 211_000);
-    between(table.approx_offset_of(b"k06"), 510_000, 511_000);
-    between(table.approx_offset_of(b"k07"), 510_000, 511_000);
-    between(table.approx_offset_of(b"xyz"), 610_000, 612_000);
 }
 
 #[test]
-fn test_table_approximate_offset() {
-    let (src, size) = build_table(&build_data());
-    let mut opt = options::for_test();
-    opt.block_size = 32;
-    let table = Table::new_raw(FileNum::of(1), opt, wrap_buffer(src), size).unwrap();
-    let mut iter = table.iter();
+fn approx_offset_follows_block_boundaries() {
+    let table = open(encode_zoo());
+    let mut cur = table.iter();
+    let per_key = [0, 0, 0, 43, 43, 43, 87];
 
-    let expected_offsets = [0, 0, 0, 42, 42, 42, 86];
-    for (i, (k, _)) in LdbIteratorIter::wrap(&mut iter).enumerate() {
-        assert_eq!(expected_offsets[i], table.approx_offset_of(&k));
-    }
-
-    assert_eq!(132, table.approx_offset_of("{aa".as_bytes()));
+    let seen: Vec<usize> = LdbIteratorIter::wrap(&mut cur)
+        .map(|(k, _)| table.approx_offset_of(&k))
+        .collect();
+    assert_eq!(seen, per_key);
+    assert_eq!(table.approx_offset_of(b"zzzz"), 133);
 }
 
 #[test]
-fn test_table_approx_offset_corrupt_index() {
-    use crate::table::block_builder::BlockBuilder;
+fn approx_offset_and_get_cope_with_a_damaged_index() {
+    let mut table = open(encode_zoo());
+    replace_index_with_bogus(&mut table);
 
-    let (src, size) = build_table(&build_data());
-    let mut opt = options::for_test();
-    opt.block_size = 32;
-    let mut table = Table::new_raw(FileNum::of(1), opt.clone(), wrap_buffer(src), size).unwrap();
-
-    let mut bb = BlockBuilder::new(opt.clone());
-    bb.add(b"zzz", &[0xff]);
-    let corrupt_index = block::Block::new(opt.cmp, bb.finish().unwrap()).unwrap();
-    Arc::get_mut(&mut table).unwrap().indexblock = corrupt_index;
-
-    let fallback = ix(table.footer.meta_index.offset());
-    assert_eq!(table.approx_offset_of(b"abc"), fallback);
+    assert_eq!(
+        table.approx_offset_of(b"ant"),
+        offset_of(&table.footer.meta_index)
+    );
+    assert!(fetch(&table, b"ant").is_err());
 }
 
 #[test]
-fn test_table_get_corrupt_index_errors() {
-    use crate::table::block_builder::BlockBuilder;
-
-    let (src, size) = build_table(&build_data());
-    let mut opt = options::for_test();
-    opt.block_size = 32;
-    let mut table = Table::new_raw(FileNum::of(1), opt.clone(), wrap_buffer(src), size).unwrap();
-
-    let mut bb = BlockBuilder::new(opt.clone());
-    bb.add(b"zzz", &[0xff]);
-    let corrupt_index = block::Block::new(opt.cmp, bb.finish().unwrap()).unwrap();
-    Arc::get_mut(&mut table).unwrap().indexblock = corrupt_index;
-
-    assert!(next_entry(&table, b"abc").is_err());
-}
-
-#[test]
-fn test_table_open_file_shorter_than_footer() {
-    use crate::util::error::ErrorKind;
-
-    for len in [0, 1, 10, crate::table::format::FULL_FOOTER_LENGTH - 1] {
-        match Table::new_raw(
+fn open_rejects_buffers_shorter_than_a_footer() {
+    for len in [0, 1, 10, FULL_FOOTER_LENGTH - 1] {
+        let kind = Table::new_raw(
             FileNum::of(1),
             options::for_test(),
-            wrap_buffer(vec![0; len]),
+            Bytes::from(vec![0u8; len]),
             len,
-        ) {
-            Err(e) => assert_eq!(e.kind(), ErrorKind::Corruption, "len {len}"),
-            Ok(_) => panic!("opened a {len}-byte table"),
-        }
+        )
+        .err()
+        .map(|e| e.kind());
+        assert_eq!(kind, Some(ErrorKind::Corruption), "buffer of {len} bytes");
     }
 }
 
 #[test]
-fn test_table_iterator_fwd_bwd() {
-    let (src, size) = build_table(&build_data());
-    let data = build_data();
+fn iterator_walks_forward_then_backward() {
+    let expected = zoo_pairs();
+    let table = open(encode_zoo());
+    let mut cur = table.iter();
 
-    let table =
-        Table::new_raw(FileNum::of(1), options::for_test(), wrap_buffer(src), size).unwrap();
-    let mut iter = table.iter();
-    let mut i = 0;
-
-    while let Some((k, v)) = iter.next() {
-        assert_eq!(
-            (data[i].0.as_bytes(), data[i].1.as_bytes()),
-            (k.as_ref(), v.as_ref())
-        );
-        i += 1;
+    let mut forward = Vec::new();
+    while let Some(entry) = cur.next() {
+        forward.push(entry);
     }
+    assert_eq!(forward, expected);
+    assert!(!cur.valid());
+    assert!(cur.next().is_none());
 
-    assert_eq!(i, data.len());
-    assert!(!iter.valid());
+    cur.reset();
+    while cur.next().is_some_and(|(k, _)| k != b"yak") {}
+    assert!(cur.valid());
 
-    assert!(iter.next().is_none());
-    iter.reset();
-
-    while let Some((key, _)) = iter.next() {
-        if key.as_slice() == b"zzz" {
-            break;
-        }
+    let mut backward = Vec::new();
+    while cur.prev() {
+        backward.push(cur.current().unwrap());
     }
-
-    assert!(iter.valid());
-    let mut j = 0;
-
-    while iter.prev() {
-        if let Some((k, v)) = iter.current() {
-            j += 1;
-            assert_eq!(
-                (
-                    data[data.len() - 1 - j].0.as_bytes(),
-                    data[data.len() - 1 - j].1.as_bytes()
-                ),
-                (k.as_ref(), v.as_ref())
-            );
-        } else {
-            break;
-        }
-    }
-
-    assert_eq!(j, 6);
+    backward.reverse();
+    assert_eq!(backward, expected[..6]);
 }
 
 #[test]
-fn test_table_without_filter_policy() {
-    let mut opt = options::for_test();
-    opt.filter_policy = None;
-    let mut src = Vec::new();
-    {
-        let mut b = TableBuilder::new_raw(opt.clone(), &mut src);
-        for (k, v) in build_data() {
-            b.add(k.as_bytes(), v.as_bytes()).unwrap();
-        }
-        b.finish().unwrap();
-    }
-    let size = src.len();
-    let footer = read_footer(&src, size).unwrap();
-    let metaindex = table_block::read_table_block(
+fn table_without_filter_block_and_filterless_reader() {
+    let mut no_filter = options::for_test();
+    no_filter.filter_policy = None;
+    let bytes = encode(no_filter.clone(), ZOO);
+    let footer = read_footer(&bytes, bytes.len()).unwrap();
+    let meta = table_block::read_table_block(
         Comparator::Bytewise,
-        &opt.compressor_list,
+        &no_filter.compressor_list,
         true,
-        &src,
+        &bytes,
         &footer.meta_index,
-        size,
+        bytes.len(),
     )
     .unwrap();
-    assert!(metaindex.iter().next().is_none());
+    assert_eq!(LdbIteratorIter::wrap(&mut meta.iter()).count(), 0);
 
-    let table =
-        Table::new_raw(FileNum::of(1), options::for_test(), wrap_buffer(src), size).unwrap();
-    assert!(table.filters.is_none());
-    for (k, v) in build_data() {
-        let got = next_entry(&table, k.as_bytes()).unwrap();
-        assert_eq!(got, Some((k.as_bytes().to_vec(), v.as_bytes().to_vec())));
-    }
+    let table = open(bytes);
+    assert_unfiltered(&table);
+    expect_all_present(&table, &zoo_pairs());
 
-    let (src, size) = build_table(&build_data());
-    let table = Table::new_raw(FileNum::of(1), opt, wrap_buffer(src), size).unwrap();
-    assert!(table.filters.is_none());
-    assert!(next_entry(&table, b"abc").unwrap().is_some());
+    let filtered_file = encode_zoo();
+    let table = open_with(filtered_file, no_filter);
+    assert_unfiltered(&table);
+    assert!(fetch(&table, b"ant").unwrap().is_some());
 }
 
 #[test]
-fn test_table_iterators_share_the_table() {
-    let (src, size) = build_table(&build_data());
-    let opt = options::for_test();
-    let table = Table::new_raw(FileNum::of(1), opt.clone(), wrap_buffer(src), size).unwrap();
-    let iters = [table.iter(), table.verifying_iter(), table.salvage_iter()];
-    assert_eq!(Arc::strong_count(&table), 1 + iters.len());
+fn every_iterator_flavour_holds_a_table_reference() {
+    let table = open(encode_zoo());
+    let held = [table.iter(), table.verifying_iter(), table.salvage_iter()];
+    assert_eq!(Arc::strong_count(&table), held.len() + 1);
 }
 
 #[test]
-fn test_table_iterator_filter() {
-    let (src, size) = build_table(&build_data());
-
-    let table =
-        Table::new_raw(FileNum::of(1), options::for_test(), wrap_buffer(src), size).unwrap();
-    assert!(table.filters.is_some());
-    let filter_reader = table.filters.clone().unwrap();
-    let mut iter = table.iter();
-    while let Some((k, _)) = iter.next() {
-        assert!(filter_reader.key_may_match(iter.current_handle.as_ref().unwrap().offset(), &k));
-        assert!(!filter_reader.key_may_match(
-            iter.current_handle.as_ref().unwrap().offset(),
-            b"somerandomkey"
-        ));
+fn filter_matches_stored_keys_only() {
+    let table = open(encode_zoo());
+    let filter = table.filters.clone().expect("filters should load");
+    let mut cur = table.iter();
+    while let Some((k, _)) = cur.next() {
+        let at = cur.current_handle.as_ref().unwrap().offset();
+        assert!(filter.key_may_match(at, &k));
+        assert!(!filter.key_may_match(at, b"not-in-the-table"));
     }
 }
 
 #[test]
-fn test_table_ignores_filter_of_other_policy() {
-    struct RejectAll;
-    impl filter::FilterPolicy for RejectAll {
+fn filter_from_a_different_policy_is_not_used() {
+    struct Never;
+    impl filter::FilterPolicy for Never {
         fn name(&self) -> &'static str {
-            "aaa.reject-all"
+            "zzz.never"
         }
         fn create_filter(&self, _: &[&[u8]], _: &mut Vec<u8>) {}
         fn key_may_match(&self, _: &[u8], _: &[u8]) -> bool {
@@ -353,841 +305,663 @@ fn test_table_ignores_filter_of_other_policy() {
         }
     }
 
-    let (src, size) = build_table(&build_data());
-    let mut opt = options::for_test();
-    opt.filter_policy = Some(Arc::new(RejectAll));
-    let table = Table::new_raw(FileNum::of(1), opt, wrap_buffer(src), size).unwrap();
+    let mut cfg = options::for_test();
+    cfg.filter_policy = Some(Arc::new(Never));
+    let table = open_with(encode_zoo(), cfg);
 
-    assert!(table.filters.is_none());
-    assert_eq!(
-        next_entry(&table, b"abc").unwrap(),
-        Some((b"abc".to_vec(), b"def".to_vec()))
-    );
+    assert_unfiltered(&table);
+    assert_eq!(fetch(&table, b"ant").unwrap(), Some(pair(b"ant", b"red")));
 }
 
 #[test]
-fn test_table_iterator_state_behavior() {
-    let (src, size) = build_table(&build_data());
+fn iterator_state_transitions() {
+    let table = open(encode_zoo());
+    let mut cur = table.iter();
 
-    let table =
-        Table::new_raw(FileNum::of(1), options::for_test(), wrap_buffer(src), size).unwrap();
-    let mut iter = table.iter();
+    assert!(!cur.valid() && cur.current().is_none());
+    assert!(!cur.prev());
 
-    assert!(!iter.valid());
-    assert!(iter.current().is_none());
-    assert!(!iter.prev());
+    assert!(cur.advance());
+    let head = cur.current();
+    assert!(head.is_some() && cur.valid());
 
-    assert!(iter.advance());
-    let first = iter.current();
-    assert!(iter.valid());
-    assert!(iter.current().is_some());
+    assert!(cur.advance());
+    assert!(cur.prev());
+    assert!(cur.valid());
 
-    assert!(iter.advance());
-    assert!(iter.prev());
-    assert!(iter.valid());
-
-    iter.reset();
-    assert!(!iter.valid());
-    assert!(iter.current().is_none());
-    assert_eq!(first, iter.next());
+    cur.reset();
+    assert!(!cur.valid() && cur.current().is_none());
+    assert_eq!(cur.next(), head);
 }
 
 #[test]
-fn test_table_iterator_behavior_standard() {
-    let mut data = build_data();
-    data.truncate(4);
-    let (src, size) = build_table(&data);
-    let table =
-        Table::new_raw(FileNum::of(1), options::for_test(), wrap_buffer(src), size).unwrap();
+fn iterator_satisfies_generic_properties() {
+    let four: Vec<_> = ZOO[..4].to_vec();
+    let table = open(encode(small_blocks(), four));
     test_iterator_properties(table.iter());
 }
 
 #[test]
-fn test_table_iterator_values() {
-    let (src, size) = build_table(&build_data());
-    let data = build_data();
+fn prev_after_two_advances_returns_the_earlier_entry() {
+    let expected = zoo_pairs();
+    let table = open(encode_zoo());
+    let mut cur = table.iter();
 
-    let table =
-        Table::new_raw(FileNum::of(1), options::for_test(), wrap_buffer(src), size).unwrap();
-    let mut iter = table.iter();
-    let mut i = 0;
-
-    iter.next();
-    iter.next();
-
-    loop {
-        iter.prev();
-
-        if let Some((k, v)) = iter.current() {
-            assert_eq!(
-                (data[i].0.as_bytes(), data[i].1.as_bytes()),
-                (k.as_ref(), v.as_ref())
-            );
-        } else {
-            break;
+    for (i, want) in expected[..expected.len() - 1].iter().enumerate() {
+        cur.reset();
+        for _ in 0..i + 2 {
+            assert!(cur.advance());
         }
-
-        i += 1;
-        if iter.next().is_none() || iter.next().is_none() {
-            break;
-        }
+        assert!(cur.prev());
+        assert_eq!(
+            cur.current().as_ref(),
+            Some(want),
+            "after stepping back to {i}"
+        );
     }
-
-    assert_eq!(i, 6);
 }
 
 #[test]
-fn test_table_iterator_seek() {
-    let (src, size) = build_table(&build_data());
+fn seek_lands_on_first_key_at_or_after_target() {
+    let table = open(encode_zoo());
+    let mut cur = table.iter();
 
-    let table =
-        Table::new_raw(FileNum::of(1), options::for_test(), wrap_buffer(src), size).unwrap();
-    let mut iter = table.iter();
-
-    iter.seek(b"bcd");
-    assert!(iter.valid());
-    assert_eq!(iter.current(), Some((b"bcd".to_vec(), b"asa".to_vec())));
-    iter.seek(b"abc");
-    assert!(iter.valid());
-    assert_eq!(iter.current(), Some((b"abc".to_vec(), b"def".to_vec())));
-
-    iter.seek("{{{".as_bytes());
-    assert!(!iter.valid());
-    iter.seek(b"bbb");
-    assert!(iter.valid());
+    let cases: [(&[u8], Option<&[u8]>); 6] = [
+        (b"bee", Some(b"bee")),
+        (b"ant", Some(b"ant")),
+        (b"bbb", Some(b"bee")),
+        (b"beef", Some(b"bug")),
+        (b"cubs", Some(b"yak")),
+        (b"zzz", None),
+    ];
+    for (target, landed) in cases {
+        cur.seek(target);
+        assert_eq!(
+            cur.current().map(|(k, _)| k),
+            landed.map(<[u8]>::to_vec),
+            "seek {:?}",
+            String::from_utf8_lossy(target)
+        );
+        assert_eq!(cur.valid(), landed.is_some());
+    }
 }
 
 #[test]
-fn test_table_iterator_seek_past_block_end() {
-    let (src, size) = build_table(&build_data());
-    let table =
-        Table::new_raw(FileNum::of(1), options::for_test(), wrap_buffer(src), size).unwrap();
-    let mut iter = table.iter();
+fn forward_scan_halts_at_flipped_block() {
+    let table = open(zoo_with_flipped_block(1));
+    let mut cur = table.iter();
 
-    iter.seek(b"bcde");
-    assert_eq!(iter.current().map(|(k, _)| k), Some(b"bsr".to_vec()));
-    iter.seek(b"xzzz");
-    assert_eq!(iter.current().map(|(k, _)| k), Some(b"zzz".to_vec()));
-}
+    assert_eq!(keys_of(&mut cur), byte_keys(&["ant", "ape", "bee"]));
+    assert_halted_on_corruption(&cur);
 
-fn assert_stopped(iter: &TableIterator) {
-    assert!(!iter.valid());
-    assert_corruption(iter);
-}
+    cur.seek_to_first();
+    assert_halted_on_corruption(&cur);
+    cur.seek(b"yak");
+    assert_halted_on_corruption(&cur);
+    cur.seek_to_last();
+    assert_halted_on_corruption(&cur);
 
-fn assert_corruption(iter: &TableIterator) {
-    let e = iter
-        .status()
-        .expect_err("an unreadable block must be reported");
-    assert_eq!(e.kind(), error::ErrorKind::Corruption, "{e}");
-}
+    let mut inside = table.iter();
+    inside.seek(b"bug");
+    assert_halted_on_corruption(&inside);
 
-#[test]
-fn test_table_iterator_stops_at_unreadable_block() {
-    let (src, size) = build_table_with_corrupt_block(1);
-    let table =
-        Table::new_raw(FileNum::of(1), options::for_test(), wrap_buffer(src), size).unwrap();
-
-    let mut iter = table.iter();
-    let keys: Vec<_> = LdbIteratorIter::wrap(&mut iter).map(|(k, _)| k).collect();
-    assert_eq!(keys, vec![&b"abc"[..], b"abd", b"bcd"]);
-    assert_stopped(&iter);
-
-    iter.seek_to_first();
-    assert_stopped(&iter);
-    iter.seek(b"zzz");
-    assert_stopped(&iter);
-    iter.seek_to_last();
-    assert_stopped(&iter);
-
-    let mut iter = table.iter();
-    iter.seek(b"bsr");
-    assert_stopped(&iter);
-
-    let mut iter = table.iter();
-    iter.seek(b"abd");
-    assert_eq!(iter.current().unwrap().0, b"abd");
-    assert!(iter.status().is_ok());
+    let mut before = table.iter();
+    before.seek(b"ape");
+    assert_eq!(before.current().unwrap().0, b"ape");
+    assert!(before.status().is_ok());
 }
 
 #[test]
-fn test_table_iterator_backward_stops_at_unreadable_block() {
-    let (src, size) = build_table_with_corrupt_block(1);
-    let table =
-        Table::new_raw(FileNum::of(1), options::for_test(), wrap_buffer(src), size).unwrap();
+fn backward_scan_halts_at_flipped_block() {
+    let table = open(zoo_with_flipped_block(1));
+    let mut cur = table.iter();
+    cur.seek_to_last();
+    assert_eq!(cur.current().unwrap().0, b"yak");
+    assert!(!cur.prev());
+    assert_halted_on_corruption(&cur);
 
-    let mut iter = table.iter();
-    iter.seek_to_last();
-    assert_eq!(iter.current().unwrap().0, b"zzz");
-    assert!(!iter.prev());
-    assert_stopped(&iter);
-
-    let (src, size) = build_table_with_corrupt_block(2);
-    let table =
-        Table::new_raw(FileNum::of(1), options::for_test(), wrap_buffer(src), size).unwrap();
-
-    let mut iter = table.iter();
-    iter.seek_to_last();
-    assert_stopped(&iter);
+    let table = open(zoo_with_flipped_block(2));
+    let mut cur = table.iter();
+    cur.seek_to_last();
+    assert_halted_on_corruption(&cur);
 }
 
 #[test]
-fn test_table_verifying_iter_checks_checksums() {
-    let (src, size) = build_table_with_corrupt_block(1);
-    let mut opt = options::for_test();
-    opt.verify_checksums = false;
-    let table = Table::new_raw(FileNum::of(1), opt, wrap_buffer(src), size).unwrap();
+fn verifying_iterator_reports_checksum_mismatch_even_when_table_does_not_verify() {
+    let mut lax = options::for_test();
+    lax.verify_checksums = false;
+    let table = open_with(zoo_with_flipped_block(1), lax);
 
-    let mut iter = table.verifying_iter();
-    while iter.advance() {}
-    let e = iter.status().unwrap_err();
+    let mut cur = table.verifying_iter();
+    while cur.advance() {}
+    let e = cur.status().unwrap_err();
     assert!(e.message().contains("checksum"), "{e}");
 }
 
 #[test]
-fn test_table_salvage_iter_skips_unreadable_block() {
-    let (src, size) = build_table_with_corrupt_block(1);
-    let table =
-        Table::new_raw(FileNum::of(1), options::for_test(), wrap_buffer(src), size).unwrap();
+fn salvage_iterator_steps_over_flipped_block() {
+    let table = open(zoo_with_flipped_block(1));
 
-    let mut iter = table.salvage_iter();
-    let keys: Vec<_> = LdbIteratorIter::wrap(&mut iter).map(|(k, _)| k).collect();
-    assert_eq!(keys, vec![&b"abc"[..], b"abd", b"bcd", b"zzz"]);
-    assert_corruption(&iter);
+    let mut cur = table.salvage_iter();
+    assert_eq!(keys_of(&mut cur), byte_keys(&["ant", "ape", "bee", "yak"]));
+    assert_halted_on_corruption(&cur);
 
-    let mut iter = table.salvage_iter();
-    iter.seek_to_last();
-    let mut keys = vec![iter.current().unwrap().0];
-    while iter.prev() {
-        keys.push(iter.current().unwrap().0);
+    let mut cur = table.salvage_iter();
+    cur.seek_to_last();
+    let mut seen = vec![cur.current().unwrap().0];
+    while cur.prev() {
+        seen.push(cur.current().unwrap().0);
     }
-    assert_eq!(keys, vec![&b"zzz"[..], b"bcd", b"abd", b"abc"]);
-    assert_corruption(&iter);
+    assert_eq!(seen, byte_keys(&["yak", "bee", "ape", "ant"]));
+    assert_halted_on_corruption(&cur);
 }
 
 #[test]
-fn test_table_iterator_stops_at_bad_entry() {
-    let mut opt = options::for_test();
-    opt.block_restart_interval = 2;
-    opt.block_size = 32;
-    opt.compressor = None;
-    opt.verify_checksums = false;
-    let mut src = Vec::new();
-    {
-        let mut b = TableBuilder::new_raw(opt.clone(), &mut src);
-        for (k, v) in build_data() {
-            b.add(k.as_bytes(), v.as_bytes()).unwrap();
-        }
-        b.finish().unwrap();
-    }
-    let size = src.len();
-    let table =
-        Table::new_raw(FileNum::of(1), opt.clone(), wrap_buffer(src.clone()), size).unwrap();
-    let (handle, _) = BlockHandle::decode(&table.indexblock.iter().next().unwrap().1).unwrap();
-    src[ix(handle.offset()) + 1] = 0x7f;
+fn iterator_reports_a_malformed_entry() {
+    let mut cfg = small_blocks();
+    cfg.compressor = None;
+    cfg.verify_checksums = false;
+    let mut bytes = encode(cfg.clone(), ZOO);
+    let first = offset_of(&data_handle(&open_with(bytes.clone(), cfg.clone()), 0));
+    bytes[first + 1] = 0x7f;
 
-    let table = Table::new_raw(FileNum::of(1), opt, wrap_buffer(src), size).unwrap();
-    let mut iter = table.iter();
-    assert!(!iter.advance());
-    let e = iter.status().unwrap_err();
+    let table = open_with(bytes, cfg);
+    let mut cur = table.iter();
+    assert!(!cur.advance());
+    let e = cur.status().unwrap_err();
     assert!(e.message().contains("bad entry in block"), "{e}");
-    assert!(next_entry(&table, b"abc").is_err());
+    assert!(fetch(&table, b"ant").is_err());
 }
 
 #[test]
-fn test_table_with_unreadable_metaindex() {
-    let (mut src, size) = build_table(&build_data());
-    let meta = read_footer(&src, size).unwrap().meta_index;
-    src[ix(meta.offset())] ^= 0x01;
+fn damaged_metaindex_disables_filters_but_not_reads() {
+    let mut bytes = encode_zoo();
+    let meta = read_footer(&bytes, bytes.len()).unwrap().meta_index;
+    bytes[offset_of(&meta)] ^= 0x01;
 
-    for filter_policy in [None, options::for_test().filter_policy] {
-        let opt = Options {
-            filter_policy,
+    for policy in [None, options::for_test().filter_policy] {
+        let cfg = Options {
+            filter_policy: policy,
             ..options::for_test()
         };
-        assert!(opt.verify_checksums);
-        let table = Table::new_raw(FileNum::of(1), opt, wrap_buffer(src.clone()), size).unwrap();
-        assert!(table.filters.is_none());
-        for (k, v) in build_data() {
-            let got = next_entry(&table, k.as_bytes()).unwrap();
-            assert_eq!(got, Some((k.as_bytes().to_vec(), v.as_bytes().to_vec())));
-        }
+        assert!(cfg.verify_checksums);
+        let table = open_with(bytes.clone(), cfg);
+        assert_unfiltered(&table);
+        expect_all_present(&table, &zoo_pairs());
     }
 }
 
 #[test]
-fn test_table_with_unparsable_metaindex_has_no_filter() {
-    let mut opt = options::for_test();
-    opt.compressor = None;
-    opt.verify_checksums = false;
-    let mut src = Vec::new();
-    {
-        let mut b = TableBuilder::new_raw(opt.clone(), &mut src);
-        for (k, v) in build_data() {
-            b.add(k.as_bytes(), v.as_bytes()).unwrap();
-        }
-        b.finish().unwrap();
-    }
-    let size = src.len();
-    let meta = read_footer(&src, size).unwrap().meta_index;
-    let count_off = ix(meta.offset() + meta.size()) - 4;
-    src[count_off..count_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+fn metaindex_with_absurd_restart_count_disables_filters() {
+    let mut cfg = options::for_test();
+    cfg.compressor = None;
+    cfg.verify_checksums = false;
+    let mut bytes = encode(cfg.clone(), ZOO);
+    let meta = read_footer(&bytes, bytes.len()).unwrap().meta_index;
+    poison_restart_count(&mut bytes, &meta);
 
-    let table = Table::new_raw(FileNum::of(1), opt, wrap_buffer(src), size).unwrap();
-    assert!(table.filters.is_none());
-    for (k, v) in build_data() {
-        let got = next_entry(&table, k.as_bytes()).unwrap();
-        assert_eq!(got, Some((k.as_bytes().to_vec(), v.as_bytes().to_vec())));
-    }
+    let table = open_with(bytes, cfg);
+    assert_unfiltered(&table);
+    expect_all_present(&table, &zoo_pairs());
 }
 
 #[test]
-fn test_table_rejects_block_with_bad_restarts() {
-    let mut opt = options::for_test();
-    opt.block_size = 32;
-    opt.verify_checksums = false;
-    let (mut src, size) = build_table(&build_data());
-    let table =
-        Table::new_raw(FileNum::of(1), opt.clone(), wrap_buffer(src.clone()), size).unwrap();
-    let (handle, _) = BlockHandle::decode(&table.indexblock.iter().next().unwrap().1).unwrap();
-    let count_off = ix(handle.offset() + handle.size()) - 4;
-    src[count_off..count_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+fn data_block_with_absurd_restart_count_is_corruption() {
+    let mut cfg = options::for_test();
+    cfg.block_size = 32;
+    cfg.verify_checksums = false;
+    let mut bytes = encode_zoo();
+    let handle = data_handle(&open_with(bytes.clone(), cfg.clone()), 0);
+    poison_restart_count(&mut bytes, &handle);
 
-    let table = Table::new_raw(FileNum::of(1), opt, wrap_buffer(src), size).unwrap();
-    let mut iter = table.iter();
-    assert!(!iter.advance());
-    let e = iter.status().unwrap_err();
-    assert_eq!(e.kind(), error::ErrorKind::Corruption);
+    let table = open_with(bytes, cfg);
+    let mut cur = table.iter();
+    assert!(!cur.advance());
+    let e = cur.status().unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Corruption);
     assert!(e.message().contains("bad block contents"), "{e}");
-    assert!(next_entry(&table, b"abc").is_err());
+    assert!(fetch(&table, b"ant").is_err());
 }
 
 #[test]
-fn test_table_get() {
-    let (src, size) = build_table(&build_data());
+fn point_lookups_hit_and_miss() {
+    let table = open(encode_zoo());
+    let twin = table.clone();
 
-    let table =
-        Table::new_raw(FileNum::of(1), options::for_test(), wrap_buffer(src), size).unwrap();
-    let table2 = table.clone();
-
-    let mut iter = table.iter();
-    for (k, v) in LdbIteratorIter::wrap(&mut iter) {
-        let r = next_entry(&table2, &k);
-        assert_eq!(Ok(Some((k, v))), r);
+    let mut cur = table.iter();
+    for (k, v) in LdbIteratorIter::wrap(&mut cur) {
+        assert_eq!(fetch(&twin, &k), Ok(Some((k, v))));
     }
 
-    assert!(next_entry(&table, b"aaa").unwrap().is_none());
-    assert!(next_entry(&table, b"aaaa").unwrap().is_none());
-    assert!(next_entry(&table, b"aa").unwrap().is_none());
-    assert!(next_entry(&table, b"abcd").unwrap().is_none());
-    assert!(next_entry(&table, b"abb").unwrap().is_none());
-    assert!(next_entry(&table, b"zzy").unwrap().is_none());
-    assert!(next_entry(&table, b"zz1").unwrap().is_none());
-    assert!(next_entry(&table, "zz{".as_bytes()).unwrap().is_none());
-}
-
-#[test]
-fn test_table_internal_keys() {
-    use crate::util::key_types::LookupKey;
-
-    let (src, size) = build_internal_table();
-
-    let table = Table::new(FileNum::of(1), options::for_test(), wrap_buffer(src), size).unwrap();
-    let filter_reader = table.filters.clone().unwrap();
-
-    let mut iter = table.iter();
-    for (k, v) in LdbIteratorIter::wrap(&mut iter) {
-        assert_eq!(k.len(), 3 + 8);
-        assert_eq!(next_entry(&table, &k).unwrap(), Some((k, v)));
-    }
-
-    assert!(
-        next_entry(
-            &table,
-            LookupKey::new(b"abc", SequenceNumber::of(1000))
-                .internal_key()
-                .as_bytes()
-        )
-        .unwrap()
-        .is_some()
-    );
-
-    let mut iter = table.iter();
-
-    while let Some((k, _)) = iter.next() {
-        let lk = LookupKey::new(&k, SequenceNumber::of(123));
-        let userkey = lk.user_key();
-
-        assert!(filter_reader.key_may_match(
-            iter.current_handle.as_ref().unwrap().offset(),
-            userkey.as_bytes()
-        ));
-        assert!(!filter_reader.key_may_match(
-            iter.current_handle.as_ref().unwrap().offset(),
-            b"somerandomkey"
-        ));
+    for absent in [
+        &b"a"[..],
+        b"anta",
+        b"an",
+        b"antx",
+        b"apd",
+        b"yaj",
+        b"yaa",
+        b"yb",
+    ] {
+        assert_eq!(fetch(&table, absent), Ok(None), "{absent:?}");
     }
 }
 
 #[test]
-fn test_table_reader_checksum() {
-    let (mut src, size) = build_table(&build_data());
+fn internal_key_tables_lookup_and_filter_on_user_keys() {
+    let mut cfg = options::for_test();
+    cfg.block_restart_interval = 1;
+    cfg.block_size = 32;
+    cfg.filter_policy = Some(Arc::new(BloomPolicy::new(4)));
 
-    src[10] += 1;
-
-    let table =
-        Table::new_raw(FileNum::of(1), options::for_test(), wrap_buffer(src), size).unwrap();
-
-    assert!(table.filters.is_some());
-    assert_eq!(table.filters.as_ref().unwrap().num(), 1);
-
-    let mut iter = table.iter();
-    assert_eq!(LdbIteratorIter::wrap(&mut iter).count(), 0);
-    assert_stopped(&iter);
-}
-
-#[test]
-fn test_read_table_block_verify_checksums_gate() {
-    use crate::util::error::ErrorKind;
-
-    let (mut src, size) = build_table(&build_data());
-
-    let footer = read_footer(&src, size).unwrap();
-    let index_handle = footer.index;
-
-    let cksum_off = ix(index_handle.offset() + index_handle.size())
-        + crate::table::format::TABLE_BLOCK_COMPRESS_LEN;
-    src[cksum_off] = src[cksum_off].wrapping_add(1);
-
-    let mut opt_verify = options::for_test();
-    assert!(opt_verify.verify_checksums);
-    opt_verify.compressor = Some(compressor::SnappyCompressor::ID);
-    let res = table_block::read_table_block(
-        opt_verify.cmp,
-        &opt_verify.compressor_list,
-        true,
-        &src,
-        &index_handle,
-        size,
-    );
-    match res {
-        Err(s) => assert_eq!(s.kind(), ErrorKind::Corruption),
-        Ok(_) => panic!("expected Corruption with verify_checksums enabled"),
-    }
-
-    let mut opt_noverify = options::for_test();
-    opt_noverify.verify_checksums = false;
-    opt_noverify.compressor = Some(compressor::SnappyCompressor::ID);
-    let res = table_block::read_table_block(
-        opt_noverify.cmp,
-        &opt_noverify.compressor_list,
-        false,
-        &src,
-        &index_handle,
-        size,
-    );
-    assert!(
-        res.is_ok(),
-        "with verify_checksums disabled the corrupted block must still be read: {:?}",
-        res.err()
-    );
-}
-
-#[test]
-fn test_table_filter_block_checksum_verified() {
-    let (mut src, size) = build_table(&build_data());
-    let footer = read_footer(&src, size).unwrap();
-    let base_lg_off = ix(footer.meta_index.offset())
-        - crate::table::format::TABLE_BLOCK_COMPRESS_LEN
-        - crate::table::format::TABLE_BLOCK_CKSUM_LEN
-        - 1;
-    src[base_lg_off] = 0xff;
-
-    let opt = options::for_test();
-    assert!(opt.verify_checksums);
-    let table = Table::new_raw(FileNum::of(1), opt, wrap_buffer(src.clone()), size).unwrap();
-    assert!(table.filters.is_none());
-    assert!(next_entry(&table, b"abc").unwrap().is_some());
-
-    let mut opt = options::for_test();
-    opt.verify_checksums = false;
-    let table = Table::new_raw(FileNum::of(1), opt, wrap_buffer(src), size).unwrap();
-    assert!(next_entry(&table, b"abc").unwrap().is_some());
-}
-
-#[test]
-fn test_table_index_block_restart_interval() {
-    use integer_encoding::FixedInt;
-
-    let mut opt = options::for_test();
-    opt.block_size = 100;
-    opt.block_restart_interval = 16;
-    opt.compressor = None;
-    let mut d = Vec::new();
+    let keyed: Vec<(Vec<u8>, &str)> = ZOO
+        .iter()
+        .enumerate()
+        .map(|(i, (k, v))| {
+            let seq = SequenceNumber::of(i as u64 + 2);
+            (
+                LookupKey::new(k.as_bytes(), seq)
+                    .internal_key()
+                    .as_bytes()
+                    .to_vec(),
+                *v,
+            )
+        })
+        .collect();
+    let mut bytes = Vec::new();
     {
-        let mut b = TableBuilder::new_raw(opt.clone(), &mut d);
-        for i in 0..40 {
-            b.add(format!("key{i:04}").as_bytes(), &[b'v'; 50]).unwrap();
+        let mut builder = TableBuilder::new(cfg, &mut bytes);
+        for (k, v) in &keyed {
+            builder.add(k, v.as_bytes()).unwrap();
         }
-        b.finish().unwrap();
+        builder.finish().unwrap();
     }
-    let size = d.len();
-    let table = Table::new_raw(FileNum::of(1), opt, wrap_buffer(d), size).unwrap();
+    let len = bytes.len();
+    let table = Table::new(FileNum::of(1), options::for_test(), Bytes::from(bytes), len).unwrap();
+    let filter = table.filters.clone().unwrap();
 
-    let index = table.indexblock.contents();
-    let num_restarts = u32::decode_fixed(&index[index.len() - 4..]).unwrap() as usize;
-    let mut iter = table.indexblock.iter();
-    let mut num_entries = 0;
-    while iter.advance() {
-        num_entries += 1;
+    let mut cur = table.iter();
+    for (k, v) in LdbIteratorIter::wrap(&mut cur) {
+        assert_eq!(k.len(), 3 + 8);
+        assert_eq!(fetch(&table, &k).unwrap(), Some((k, v)));
     }
-    assert!(num_entries > 16);
-    assert_eq!(num_restarts, num_entries);
+
+    let newer = LookupKey::new(b"ant", SequenceNumber::of(5000));
+    assert!(
+        fetch(&table, newer.internal_key().as_bytes())
+            .unwrap()
+            .is_some()
+    );
+
+    let mut cur = table.iter();
+    while let Some((k, _)) = cur.next() {
+        let probe = LookupKey::new(&k, SequenceNumber::of(99));
+        let at = cur.current_handle.as_ref().unwrap().offset();
+        assert!(filter.key_may_match(at, probe.user_key().as_bytes()));
+        assert!(!filter.key_may_match(at, b"not-in-the-table"));
+    }
 }
 
-fn first_data_block_type(src: &[u8]) -> u8 {
-    let footer = read_footer(src, src.len()).unwrap();
-    let opt = options::for_test();
-    let ix_block = table_block::read_table_block(
-        opt.cmp,
-        &opt.compressor_list,
+#[test]
+fn flipped_first_block_yields_nothing_and_keeps_filters() {
+    let mut bytes = encode_zoo();
+    bytes[10] ^= 0x01;
+    let table = open(bytes);
+
+    assert_eq!(table.filters.as_ref().map(FilterBlockReader::num), Some(1));
+
+    let mut cur = table.iter();
+    assert_eq!(keys_of(&mut cur).len(), 0);
+    assert_halted_on_corruption(&cur);
+}
+
+#[test]
+fn read_table_block_honours_the_verify_flag() {
+    let mut bytes = encode_zoo();
+    let index = read_footer(&bytes, bytes.len()).unwrap().index;
+    let crc_at =
+        offset_of(&index) + usize::try_from(index.size()).unwrap() + TABLE_BLOCK_COMPRESS_LEN;
+    bytes[crc_at] = bytes[crc_at].wrapping_add(1);
+
+    for verify in [true, false] {
+        let mut cfg = options::for_test();
+        cfg.verify_checksums = verify;
+        cfg.compressor = Some(compressor::SnappyCompressor::ID);
+        let outcome = table_block::read_table_block(
+            cfg.cmp,
+            &cfg.compressor_list,
+            verify,
+            &bytes,
+            &index,
+            bytes.len(),
+        );
+        match (verify, outcome) {
+            (true, Err(e)) => assert_eq!(e.kind(), ErrorKind::Corruption),
+            (true, Ok(_)) => panic!("checksum mismatch went unnoticed"),
+            (false, outcome) => assert!(outcome.is_ok(), "{:?}", outcome.err()),
+        }
+    }
+}
+
+#[test]
+fn damaged_filter_block_is_dropped_when_verifying() {
+    let mut bytes = encode_zoo();
+    let meta = read_footer(&bytes, bytes.len()).unwrap().meta_index;
+    let base_lg = offset_of(&meta) - TABLE_BLOCK_COMPRESS_LEN - TABLE_BLOCK_CKSUM_LEN - 1;
+    bytes[base_lg] = 0xff;
+
+    for verify in [true, false] {
+        let mut cfg = options::for_test();
+        cfg.verify_checksums = verify;
+        let table = open_with(bytes.clone(), cfg);
+        if verify {
+            assert_unfiltered(&table);
+        }
+        assert!(fetch(&table, b"ant").unwrap().is_some());
+    }
+}
+
+#[test]
+fn index_block_keeps_every_entry_as_a_restart_point() {
+    let mut cfg = options::for_test();
+    cfg.block_size = 100;
+    cfg.block_restart_interval = 16;
+    cfg.compressor = None;
+    let bytes = encode(
+        cfg.clone(),
+        (0..40).map(|i| (format!("row{i:04}"), [b'z'; 50])),
+    );
+    let table = open_with(bytes, cfg);
+
+    let raw = table.indexblock.contents();
+    let tail: [u8; 4] = raw[raw.len() - 4..].try_into().unwrap();
+    let restarts = u32::from_le_bytes(tail) as usize;
+    let entries = LdbIteratorIter::wrap(&mut table.indexblock.iter()).count();
+    assert!(entries > 16);
+    assert_eq!(restarts, entries);
+}
+
+fn leading_block_compression(bytes: &[u8]) -> u8 {
+    let footer = read_footer(bytes, bytes.len()).unwrap();
+    let cfg = options::for_test();
+    let index = table_block::read_table_block(
+        cfg.cmp,
+        &cfg.compressor_list,
         true,
-        src,
+        bytes,
         &footer.index,
-        src.len(),
+        bytes.len(),
     )
     .unwrap();
-    let mut it = ix_block.iter();
-    it.advance();
-    let (_, val) = it.current().unwrap();
-    let (data_handle, _) = BlockHandle::decode(&val).unwrap();
-    src[ix(data_handle.offset() + data_handle.size())]
+    let first = index.iter().next().unwrap().1;
+    let (handle, _) = BlockHandle::decode(&first).unwrap();
+    bytes[offset_of(&handle) + usize::try_from(handle.size()).unwrap()]
 }
 
-#[test]
-fn test_incompressible_block_falls_back_to_nocompression() {
-    let mut state: u32 = 0x1234_5678;
-    let mut next_byte = move || {
-        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        (state >> 24) as u8
+fn noisy_entries() -> Vec<Pair> {
+    let mut seed: u32 = 0x00c0_ffee;
+    let mut draw = move || {
+        seed = seed.wrapping_mul(22_695_477).wrapping_add(1);
+        (seed >> 23).to_le_bytes()[0]
     };
+    let mut out: Vec<Pair> = (0..300)
+        .map(|_| {
+            (
+                (0..10).map(|_| draw()).collect(),
+                (0..48).map(|_| draw()).collect(),
+            )
+        })
+        .collect();
+    out.sort();
+    out.dedup_by(|a, b| a.0 == b.0);
+    out
+}
 
-    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    for _ in 0..256 {
-        let key: Vec<u8> = (0..12).map(|_| next_byte()).collect();
-        let val: Vec<u8> = (0..64).map(|_| next_byte()).collect();
-        entries.push((key, val));
-    }
-    entries.sort();
-    entries.dedup_by(|a, b| a.0 == b.0);
+fn repetitive_entries() -> Vec<Pair> {
+    (0..300u32)
+        .map(|i| (format!("id{i:07}").into_bytes(), vec![b'm'; 160]))
+        .collect()
+}
 
-    let mut d = Vec::new();
-    let mut opt = options::for_test();
-    opt.compressor = Some(compressor::SnappyCompressor::ID);
-    opt.block_size = 1 << 20;
-    {
-        let mut b = TableBuilder::new_raw(opt.clone(), &mut d);
+#[test]
+fn block_compression_choice_depends_on_payload() {
+    let cases: [(&str, Vec<Pair>, u8); 2] = [
+        (
+            "random payload",
+            noisy_entries(),
+            crate::util::compressor::NO_COMPRESSION,
+        ),
+        (
+            "repetitive payload",
+            repetitive_entries(),
+            compressor::SnappyCompressor::ID.get(),
+        ),
+    ];
+
+    for (label, entries, expected_tag) in cases {
+        let mut cfg = options::for_test();
+        cfg.compressor = Some(compressor::SnappyCompressor::ID);
+        cfg.block_size = 1 << 20;
+        let bytes = encode(cfg.clone(), entries.iter().map(|(k, v)| (k, v)));
+        assert_eq!(leading_block_compression(&bytes), expected_tag, "{label}");
+
+        let table = open_with(bytes, cfg);
         for (k, v) in &entries {
-            b.add(k, v).unwrap();
+            let found = fetch(&table, k).unwrap().map(|(_, found)| found);
+            assert_eq!(found.as_ref(), Some(v), "{label}");
         }
-        b.finish().unwrap();
-    }
-
-    assert_eq!(
-        first_data_block_type(&d),
-        crate::util::compressor::NO_COMPRESSION,
-        "incompressible block should be stored uncompressed"
-    );
-
-    let size = d.len();
-    let table = Table::new_raw(FileNum::of(1), opt, wrap_buffer(d), size).unwrap();
-    for (k, v) in &entries {
-        let got = next_entry(&table, k).unwrap();
-        assert_eq!(got.map(|(_, val)| val), Some(v.clone()));
     }
 }
 
 #[test]
-fn test_compressible_block_stays_compressed() {
-    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    let val = vec![b'a'; 200];
-    for i in 0..256u32 {
-        entries.push((format!("key{i:08}").into_bytes(), val.clone()));
-    }
-
-    let mut d = Vec::new();
-    let mut opt = options::for_test();
-    opt.compressor = Some(compressor::SnappyCompressor::ID);
-    opt.block_size = 1 << 20;
-    {
-        let mut b = TableBuilder::new_raw(opt.clone(), &mut d);
-        for (k, v) in &entries {
-            b.add(k, v).unwrap();
-        }
-        b.finish().unwrap();
-    }
-
-    let ty = first_data_block_type(&d);
-    assert_eq!(
-        ty,
-        compressor::SnappyCompressor::ID.get(),
-        "compressible block should stay snappy-compressed"
-    );
-    assert_ne!(ty, crate::util::compressor::NO_COMPRESSION);
-
-    let size = d.len();
-    let table = Table::new_raw(FileNum::of(1), opt, wrap_buffer(d), size).unwrap();
-    for (k, v) in &entries {
-        let got = next_entry(&table, k).unwrap();
-        assert_eq!(got.map(|(_, val)| val), Some(v.clone()));
-    }
-}
-
-#[test]
-fn test_cpp_port_table_randomized_model() {
+fn iterator_agrees_with_a_btreemap_model() {
     use crate::rand::rngs::StdRng;
     use crate::rand::{Rng, SeedableRng};
-    use crate::util::test_util::test_iterator_matches_model;
     use std::collections::BTreeMap;
 
-    let mut rnd = StdRng::seed_from_u64(0x0007_ab1e_2b1e);
+    let mut rng = StdRng::seed_from_u64(0x5eed_f00d);
 
-    for &block_size in &[32usize, 256] {
-        for &num_entries in &[0usize, 1, 3, 10, 50, 200] {
+    for block_size in [48usize, 300] {
+        for count in [0usize, 1, 4, 12, 60, 150] {
             let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-            for _ in 0..num_entries {
-                let klen = 1 + (rnd.next_u32() % 8) as usize;
-                let vlen = (rnd.next_u32() % 20) as usize;
-                let key: Vec<u8> = (0..klen)
-                    .map(|_| b'a' + (rnd.next_u32() % 4) as u8)
+            for _ in 0..count {
+                let key_len = 1 + (rng.next_u32() % 7) as usize;
+                let val_len = (rng.next_u32() % 24) as usize;
+                let key = (0..key_len)
+                    .map(|_| b'p' + (rng.next_u32() % 5) as u8)
                     .collect();
-                let val: Vec<u8> = (0..vlen).map(|_| rnd.next_u32().to_le_bytes()[0]).collect();
+                let val = (0..val_len)
+                    .map(|_| rng.next_u32().to_le_bytes()[1])
+                    .collect();
                 model.insert(key, val);
             }
 
-            let mut opt = options::for_test();
-            opt.block_size = block_size;
-            opt.compressor = None;
+            let mut cfg = options::for_test();
+            cfg.block_size = block_size;
+            cfg.compressor = None;
+            let table = open_with(encode(cfg.clone(), &model), cfg);
 
-            let mut d = Vec::new();
-            {
-                let mut b = TableBuilder::new_raw(opt.clone(), &mut d);
-                for (k, v) in &model {
-                    b.add(k, v).unwrap();
-                }
-                b.finish().unwrap();
-            }
-            let size = d.len();
-            let table = Table::new_raw(FileNum::of(1), opt, wrap_buffer(d), size).unwrap();
-
-            test_iterator_matches_model(&model, || table.iter(), &mut rnd);
+            test_iterator_matches_model(&model, || table.iter(), &mut rng);
         }
     }
 }
 
-fn drive_open(
-    src: &[u8],
-    mut open: TableOpen,
-    fail_read: Option<usize>,
-) -> (
-    Vec<crate::table::table_block::ReadRequest>,
-    Result<TableMeta>,
-) {
-    let mut requests = Vec::new();
+fn run_open(
+    file: &[u8],
+    mut state: TableOpen,
+    inject_failure_at: Option<usize>,
+) -> (Vec<table_block::ReadRequest>, Result<TableMeta>) {
+    let mut asked = Vec::new();
     loop {
-        let request = open.request();
-        let data = if fail_read == Some(requests.len()) {
-            Err(Error::new(error::ErrorKind::Io, "injected"))
+        let req = state.request();
+        let reply = if inject_failure_at == Some(asked.len()) {
+            Err(Error::new(ErrorKind::Io, "disk went away"))
         } else {
-            let start = usize::try_from(request.offset).unwrap();
-            Ok(Bytes::copy_from_slice(&src[start..start + request.len]))
+            let from = usize::try_from(req.offset).unwrap();
+            Ok(Bytes::copy_from_slice(&file[from..from + req.len]))
         };
-        requests.push(request);
-        match open.supply(data) {
-            Ok(Opening::Pending(next)) => open = next,
-            Ok(Opening::Done(meta)) => return (requests, Ok(meta)),
-            Err(e) => return (requests, Err(e)),
+        asked.push(req);
+        match state.supply(reply) {
+            Ok(Opening::Pending(next)) => state = next,
+            Ok(Opening::Done(meta)) => return (asked, Ok(meta)),
+            Err(e) => return (asked, Err(e)),
         }
     }
 }
 
-fn filtered_options() -> Options {
-    let mut opt = options::for_test();
-    opt.filter_policy = Some(Arc::new(BloomPolicy::new(10)));
-    opt
+fn bloom_options() -> Options {
+    let mut cfg = options::for_test();
+    cfg.filter_policy = Some(Arc::new(BloomPolicy::new(10)));
+    cfg
+}
+
+fn staged_open(
+    file: &[u8],
+    tail: usize,
+    fail_at: Option<usize>,
+) -> (Vec<table_block::ReadRequest>, Result<TableMeta>) {
+    let state = TableOpen::start_with_tail(bloom_options().into(), file.len(), tail).unwrap();
+    run_open(file, state, fail_at)
 }
 
 #[test]
-fn test_table_open_reads_the_tail_once_when_every_block_lies_inside_it() {
-    let (src, size) = build_table(&build_data());
-    let open = TableOpen::start(filtered_options(), size).unwrap();
-    let (requests, meta) = drive_open(&src, open, None);
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].offset, 0);
-    assert_eq!(requests[0].len, size);
+fn open_with_whole_file_as_tail_needs_one_read() {
+    let bytes = encode_zoo();
+    let state = TableOpen::start(bloom_options(), bytes.len()).unwrap();
+    let (asked, meta) = run_open(&bytes, state, None);
+    assert_eq!(asked.len(), 1);
+    assert_eq!((asked[0].offset, asked[0].len), (0, bytes.len()));
     assert!(meta.unwrap().filters.is_some());
 }
 
 #[test]
-fn test_table_open_falls_back_to_staged_reads_for_blocks_outside_the_tail() {
-    let (src, size) = build_table(&build_data());
-    let footer_len = crate::table::format::FULL_FOOTER_LENGTH;
-    let open = TableOpen::start_with_tail(filtered_options().into(), size, footer_len).unwrap();
-    let (requests, meta) = drive_open(&src, open, None);
-    assert_eq!(requests.len(), 4);
-    assert_eq!(requests[0].offset, (size - footer_len) as u64);
+fn open_with_footer_only_tail_reads_each_block_separately() {
+    let bytes = encode_zoo();
+    let (asked, meta) = staged_open(&bytes, FULL_FOOTER_LENGTH, None);
+    assert_eq!(asked.len(), 4);
+    assert_eq!(asked[0].offset, (bytes.len() - FULL_FOOTER_LENGTH) as u64);
     assert!(meta.unwrap().filters.is_some());
 }
 
 #[test]
-fn test_table_open_with_a_partial_tail_reads_only_the_blocks_outside_it() {
-    let (src, size) = build_table(&build_data());
-    let footer_len = crate::table::format::FULL_FOOTER_LENGTH;
-    let full = drive_open(
-        &src,
-        TableOpen::start_with_tail(filtered_options().into(), size, footer_len).unwrap(),
-        None,
-    )
-    .0;
-    let tail_len = size - usize::try_from(full[1].offset).unwrap();
-    let open = TableOpen::start_with_tail(filtered_options().into(), size, tail_len).unwrap();
-    let (requests, meta) = drive_open(&src, open, None);
-    assert!(requests.len() < 4);
+fn open_with_mid_sized_tail_skips_blocks_already_covered() {
+    let bytes = encode_zoo();
+    let baseline = staged_open(&bytes, FULL_FOOTER_LENGTH, None).0;
+    let covered = bytes.len() - usize::try_from(baseline[1].offset).unwrap();
+    let (asked, meta) = staged_open(&bytes, covered, None);
+    assert!(asked.len() < baseline.len());
     assert!(meta.unwrap().filters.is_some());
 }
 
 #[test]
-fn test_table_open_with_a_corrupt_footer_is_corruption() {
-    let (mut src, size) = build_table(&build_data());
-    let last = src.len() - 1;
-    src[last] ^= 0xff;
-    let open = TableOpen::start(filtered_options(), size).unwrap();
-    let (_, result) = drive_open(&src, open, None);
-    assert_eq!(
-        result.err().map(|e| e.kind()),
-        Some(error::ErrorKind::Corruption)
-    );
+fn open_reports_corruption_for_a_mangled_footer() {
+    let mut bytes = encode_zoo();
+    *bytes.last_mut().unwrap() ^= 0xff;
+    let state = TableOpen::start(bloom_options(), bytes.len()).unwrap();
+    let (_, outcome) = run_open(&bytes, state, None);
+    assert_eq!(outcome.err().map(|e| e.kind()), Some(ErrorKind::Corruption));
 }
 
 #[test]
-fn test_table_open_index_failure_is_fatal_but_filter_failure_is_not() {
-    let (src, size) = build_table(&build_data());
-    let footer_len = crate::table::format::FULL_FOOTER_LENGTH;
-    let run = |fail_read: usize| {
-        let open = TableOpen::start_with_tail(filtered_options().into(), size, footer_len).unwrap();
-        drive_open(&src, open, Some(fail_read)).1
-    };
-    assert!(run(0).is_err());
-    assert!(run(1).is_err());
-    assert!(run(2).unwrap().filters.is_none());
-    assert!(run(3).unwrap().filters.is_none());
-}
+fn open_treats_index_read_failure_as_fatal_and_filter_failure_as_benign() {
+    let bytes = encode_zoo();
+    let outcomes: Vec<_> = (0..4)
+        .map(|n| staged_open(&bytes, FULL_FOOTER_LENGTH, Some(n)).1)
+        .collect();
 
-#[test]
-fn test_lookup_by_plan_and_decode_matches_get_with() {
-    let data = build_data();
-    let (src, size) = build_table(&data);
-    let opt = options::for_test();
-    let table = Table::new_raw(FileNum::of(1), opt, wrap_buffer(src.clone()), size).unwrap();
-
-    let keys = data.iter().map(|(k, _)| k.as_bytes().to_vec()).chain([
-        b"zzz".to_vec(),
-        b"".to_vec(),
-        b"abd".to_vec(),
-    ]);
-    for key in keys {
-        let expected = table
-            .get_with(&key, |k, v| Some((k.to_vec(), v.to_vec())))
-            .unwrap();
-
-        let actual = match table.locate_block(&key).unwrap() {
-            None => None,
-            Some(handle) => {
-                let request = table.plan_block(&handle).unwrap();
-                let start = usize::try_from(request.offset).unwrap();
-                let bytes = Bytes::copy_from_slice(&src[start..start + request.len]);
-                let block = table
-                    .decode_block(request, bytes, true, &mut Scratch::default())
-                    .unwrap();
-                table
-                    .get_in_block(&block, &key, |k, v| Some((k.to_vec(), v.to_vec())))
-                    .unwrap()
-            }
-        };
-        assert_eq!(actual, expected, "key {key:?}");
+    assert!(outcomes[0].is_err());
+    assert!(outcomes[1].is_err());
+    for degraded in &outcomes[2..] {
+        assert!(degraded.as_ref().unwrap().filters.is_none());
     }
 }
 
-fn settle(it: &mut TableIterator, mut poll: Poll) -> usize {
-    let mut needs = 0;
+#[test]
+fn planned_block_reads_match_get_with() {
+    let bytes = encode_zoo();
+    let table = open(bytes.clone());
+
+    let mut probes: Vec<Vec<u8>> = ZOO.iter().map(|(k, _)| k.as_bytes().to_vec()).collect();
+    probes.extend([b"yak".to_vec(), Vec::new(), b"ape".to_vec()]);
+
+    for probe in probes {
+        let direct = fetch(&table, &probe).unwrap();
+
+        let staged = table.locate_block(&probe).unwrap().and_then(|handle| {
+            let req = table.plan_block(&handle).unwrap();
+            let from = usize::try_from(req.offset).unwrap();
+            let raw = Bytes::copy_from_slice(&bytes[from..from + req.len]);
+            let decoded = table
+                .decode_block(req, raw, true, &mut Scratch::default())
+                .unwrap();
+            table
+                .get_in_block(&decoded, &probe, |k, v| Some(pair(k, v)))
+                .unwrap()
+        });
+        assert_eq!(staged, direct, "probe {probe:?}");
+    }
+}
+
+fn pump(it: &mut TableIterator, mut poll: Poll) -> usize {
+    let mut rounds = 0;
     while let Err(need) = poll {
-        needs += 1;
-        let supplied = it.resolve(&need);
-        poll = it.supply(supplied);
+        rounds += 1;
+        let reply = it.resolve(&need);
+        poll = it.supply(reply);
     }
-    needs
+    rounds
 }
 
-type Entries = Vec<(Vec<u8>, Vec<u8>)>;
-
-fn collect_entries(it: &mut TableIterator, backward: bool) -> (Entries, usize) {
-    let mut out = Vec::new();
-    let mut needs = 0;
-    let poll = if backward {
+fn drain(it: &mut TableIterator, reverse: bool) -> (Vec<Pair>, usize) {
+    let step = |it: &mut TableIterator| {
+        if reverse {
+            it.poll_prev()
+        } else {
+            it.poll_advance()
+        }
+    };
+    let mut collected = Vec::new();
+    let first = if reverse {
         it.poll_seek_to_last()
     } else {
         it.poll_advance()
     };
-    needs += settle(it, poll);
+    let mut rounds = pump(it, first);
     while let Some(entry) = it.current() {
-        out.push(entry);
-        let poll = if backward {
-            it.poll_prev()
-        } else {
-            it.poll_advance()
-        };
-        needs += settle(it, poll);
+        collected.push(entry);
+        let next = step(it);
+        rounds += pump(it, next);
     }
-    (out, needs)
+    (collected, rounds)
 }
 
 #[test]
-fn test_table_iterator_polling_matches_blocking() {
-    let data = build_data();
-    let (src, size) = build_table(&data);
-    let new_table = || {
-        Table::new_raw(
-            FileNum::of(1),
-            options::for_test(),
-            wrap_buffer(src.clone()),
-            size,
-        )
-        .unwrap()
-    };
+fn polled_iteration_equals_blocking_iteration() {
+    let bytes = encode_zoo();
+    let fresh = || open(bytes.clone());
 
-    let blocking = new_table();
-    let mut expected = Vec::new();
-    let mut it = blocking.iter();
-    while it.advance() {
-        expected.push(it.current().unwrap());
+    let reference_table = fresh();
+    let mut reference = Vec::new();
+    let mut blocking = reference_table.iter();
+    while blocking.advance() {
+        reference.push(blocking.current().unwrap());
     }
-    assert_ne!(expected, Entries::new());
+    assert_ne!(reference.len(), 0);
 
-    let polled = new_table();
-    let (forward, needs) = collect_entries(&mut polled.iter(), false);
-    assert_eq!(forward, expected);
-    assert!(needs > 0);
+    let (forward, rounds) = drain(&mut fresh().iter(), false);
+    assert_eq!(forward, reference);
+    assert!(rounds > 0);
 
-    let (mut backward, _) = collect_entries(&mut new_table().iter(), true);
-    backward.reverse();
-    assert_eq!(backward, expected);
+    let (mut reversed, _) = drain(&mut fresh().iter(), true);
+    reversed.reverse();
+    assert_eq!(reversed, reference);
 
-    for (key, _) in &expected {
-        let mut a = blocking.iter();
-        a.seek(key);
-        let mut b = new_table().iter();
-        let poll = b.poll_seek(key);
-        settle(&mut b, poll);
-        assert_eq!(a.current(), b.current(), "seek {key:?}");
+    for (key, _) in &reference {
+        let mut sync_iter = reference_table.iter();
+        sync_iter.seek(key);
+        let mut async_iter = fresh().iter();
+        let poll = async_iter.poll_seek(key);
+        pump(&mut async_iter, poll);
+        assert_eq!(sync_iter.current(), async_iter.current(), "seek {key:?}");
     }
 }

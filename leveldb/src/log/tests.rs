@@ -1,658 +1,598 @@
 use super::*;
 use integer_encoding::FixedInt;
 
-#[test]
-fn test_crc_sanity() {
-    assert_eq!(0x8a91_36aa, crc::crc32([0_u8; 32]));
-    assert_eq!(0x62a8_ab43, crc::crc32([0xff_u8; 32]));
+const SMALL_BLOCK: usize = HEADER_SIZE + 10;
+
+struct Scan {
+    records: Vec<Vec<u8>>,
+    dropped: usize,
+    reasons: String,
+}
+
+fn pattern(unit: &[u8], len: usize) -> Vec<u8> {
+    unit.iter().copied().cycle().take(len).collect()
+}
+
+fn frame_with_block(records: &[&[u8]], block_size: usize) -> Vec<u8> {
+    let mut writer = LogWriter::new();
+    writer.block_size = block_size;
+    for record in records {
+        writer.add_record(record);
+    }
+    writer.dst
+}
+
+fn frame(records: &[&[u8]]) -> Vec<u8> {
+    frame_with_block(records, BLOCK_SIZE)
+}
+
+fn scan_with_block(bytes: &[u8], block_size: usize) -> Scan {
+    let mut reader = LogReader::new(bytes, true);
+    reader.decoder.block_size = block_size;
+    let mut scratch = Vec::new();
+    let mut records = Vec::new();
+    let mut budget = bytes.len() + 16;
+    while reader
+        .read(&mut scratch)
+        .expect("in-memory read cannot fail")
+    {
+        records.push(scratch.clone());
+        budget = budget.checked_sub(1).expect("reader failed to terminate");
+    }
+    let dropped = reader.take_dropped();
+    Scan {
+        records,
+        dropped: dropped.iter().map(|d| d.bytes).sum(),
+        reasons: dropped.iter().map(|d| d.reason.to_string()).collect(),
+    }
+}
+
+fn scan(bytes: &[u8]) -> Scan {
+    scan_with_block(bytes, BLOCK_SIZE)
+}
+
+fn records_of(bytes: &[u8]) -> Vec<Vec<u8>> {
+    scan(bytes).records
+}
+
+fn restamp(bytes: &mut [u8], header_at: usize, payload_len: usize) {
+    let mut digest = crc::digest();
+    digest.update(&bytes[header_at + 6..header_at + HEADER_SIZE + payload_len]);
+    let checksum = mask_crc(digest.finalize());
+    bytes[header_at..header_at + 4].copy_from_slice(&checksum.encode_fixed_vec());
+}
+
+fn set_type(bytes: &mut [u8], kind: RecordType) {
+    bytes[6] = kind as u8;
+    restamp(bytes, 0, 3);
+}
+
+fn owned(records: &[&[u8]]) -> Vec<Vec<u8>> {
+    records.iter().map(|r| r.to_vec()).collect()
+}
+
+fn last_end_after_draining(bytes: &[u8]) -> usize {
+    let mut reader = LogReader::new(bytes, true);
+    let mut scratch = Vec::new();
+    while reader.read(&mut scratch).unwrap() {}
+    reader.last_record_end()
 }
 
 #[test]
-fn test_writer() {
-    let data = &[
-        "hello world. My first log entry.",
-        "and my second",
-        "and my third",
-    ];
-    let mut lw = LogWriter::new();
-    let total_len = data.iter().fold(0, |l, d| l + d.len());
-
-    for d in data {
-        lw.add_record(d.as_bytes());
-    }
-
-    assert_eq!(lw.current_block_offset, total_len + 3 * super::HEADER_SIZE);
+fn crc_of_constant_buffers() {
+    assert_eq!(crc::crc32([0_u8; 32]), 0x8a91_36aa);
+    assert_eq!(crc::crc32([0xff_u8; 32]), 0x62a8_ab43);
 }
 
 #[test]
-fn test_writer_append() {
-    let data = &[
-        "hello world. My first log entry.",
-        "and my second",
-        "and my third",
-    ];
-
-    let mut lw = LogWriter::new();
-    for d in data {
-        lw.add_record(d.as_bytes());
+fn writer_offset_accounts_for_every_header() {
+    let payloads: [&[u8]; 3] = [b"alpha record, a bit longer", b"beta", b"gamma!"];
+    let mut writer = LogWriter::new();
+    for p in payloads {
+        writer.add_record(p);
     }
-    let old = lw.dst;
-
-    let offset = data[0].len() + super::HEADER_SIZE;
-    let mut lw = LogWriter::new_with_off(offset);
-    for d in &data[1..] {
-        lw.add_record(d.as_bytes());
-    }
-    assert_eq!(old[offset..], lw.dst);
+    let payload_total: usize = payloads.iter().map(|p| p.len()).sum();
+    assert_eq!(
+        writer.current_block_offset,
+        payload_total + payloads.len() * HEADER_SIZE
+    );
 }
 
 #[test]
-fn test_reader_last_record_end() {
-    let mut lw = LogWriter::new();
-    lw.add_record(b"first");
-    lw.add_record(&vec![b'x'; BLOCK_SIZE + 100]);
-    let log = lw.dst;
-    let end_of_first = HEADER_SIZE + 5;
+fn writer_resumed_at_offset_emits_the_remaining_suffix() {
+    let payloads: [&[u8]; 4] = [b"one one one", b"two", b"three three", b"four"];
+    let mut full = LogWriter::new();
+    for p in payloads {
+        full.add_record(p);
+    }
+    let resume_at = payloads[0].len() + payloads[1].len() + 2 * HEADER_SIZE;
 
-    let read_to_end = |bytes: &[u8]| {
-        let mut lr = LogReader::new(bytes, true);
-        let mut dst = vec![];
-        while lr.read(&mut dst).unwrap() {}
-        lr.last_record_end()
-    };
-    assert_eq!(read_to_end(&log), log.len());
-    assert_eq!(read_to_end(&log[..log.len() - 1]), end_of_first);
-    assert_eq!(read_to_end(&log[..end_of_first + 3]), end_of_first);
+    let mut resumed = LogWriter::new_with_off(resume_at);
+    for p in &payloads[2..] {
+        resumed.add_record(p);
+    }
+    assert_eq!(full.dst[resume_at..], resumed.dst);
+}
 
-    let mut corrupt = log.clone();
-    let last = corrupt.len() - 1;
-    corrupt[last] ^= 0xff;
-    assert_eq!(read_to_end(&corrupt), end_of_first);
+#[test]
+fn appended_bytes_extend_an_existing_log() {
+    let mut first = LogWriter::new();
+    first.add_record(b"before");
+    let mut log = first.dst.clone();
 
-    let mut lw = LogWriter::new();
-    lw.add_record(&vec![b'y'; BLOCK_SIZE - HEADER_SIZE - 3]);
-    let near_boundary = lw.dst;
-    assert_eq!(near_boundary.len(), BLOCK_SIZE - 3);
-    assert_eq!(read_to_end(&near_boundary), near_boundary.len());
+    let mut second = LogWriter::new_with_off(first.current_block_offset);
+    second.add_record(b"after");
+    log.extend_from_slice(&second.dst);
 
-    let mut padded = near_boundary.clone();
+    assert_eq!(records_of(&log), owned(&[b"before", b"after"]));
+}
+
+#[test]
+fn take_buffered_hands_over_bytes_and_resets_buffer() {
+    let mut writer = LogWriter::new();
+    writer.add_record(b"payload");
+    let expected = frame(&[b"payload"]);
+    let taken = writer.take_buffered();
+    assert_eq!(taken, expected);
+    assert_eq!(writer.dst, Vec::<u8>::new());
+    assert_eq!(writer.dst.capacity(), expected.len());
+}
+
+#[test]
+fn empty_record_is_a_bare_full_header() {
+    let mut writer = LogWriter::new();
+    writer.add_record(&[]);
+    assert_eq!(writer.current_block_offset, HEADER_SIZE);
+
+    let mut expected = mask_crc(crc::crc32([RecordType::Full as u8])).encode_fixed_vec();
+    expected.extend_from_slice(&[0, 0, RecordType::Full as u8]);
+    assert_eq!(writer.dst, expected);
+}
+
+#[test]
+fn last_record_end_tracks_the_last_intact_record() {
+    let big = vec![b'x'; BLOCK_SIZE + 100];
+    let log = frame(&[b"first", &big]);
+    let first_end = HEADER_SIZE + 5;
+
+    assert_eq!(last_end_after_draining(&log), log.len());
+    assert_eq!(last_end_after_draining(&log[..log.len() - 1]), first_end);
+    assert_eq!(last_end_after_draining(&log[..first_end + 3]), first_end);
+
+    let mut flipped = log.clone();
+    *flipped.last_mut().unwrap() ^= 0xff;
+    assert_eq!(last_end_after_draining(&flipped), first_end);
+}
+
+#[test]
+fn last_record_end_ignores_block_trailer_padding() {
+    let tight = frame(&[&vec![b'y'; BLOCK_SIZE - HEADER_SIZE - 3]]);
+    assert_eq!(tight.len(), BLOCK_SIZE - 3);
+    assert_eq!(last_end_after_draining(&tight), tight.len());
+
+    let mut padded = tight.clone();
     padded.extend_from_slice(&[0; 3]);
-    assert_eq!(read_to_end(&padded), near_boundary.len());
+    assert_eq!(last_end_after_draining(&padded), tight.len());
 }
 
 #[test]
-fn test_reader() {
-    let data = [
-        "abcdefghi".as_bytes().to_vec(),
-        "123456789012".as_bytes().to_vec(),
-        "0101010101010101010101".as_bytes().to_vec(),
+fn empty_input_yields_nothing() {
+    let outcome = scan(&[]);
+    assert_eq!(outcome.records, Vec::<Vec<u8>>::new());
+    assert_eq!(outcome.dropped, 0);
+}
+
+#[test]
+fn reader_stays_at_eof_once_exhausted() {
+    let payloads: [&[u8]; 4] = [b"red", b"green", b"", b"blue!"];
+    let log = frame(&payloads);
+    let mut reader = LogReader::new(log.as_slice(), true);
+    let mut scratch = Vec::new();
+    for expected in payloads {
+        assert!(reader.read(&mut scratch).unwrap());
+        assert_eq!(scratch, expected);
+    }
+    for _ in 0..2 {
+        assert!(!reader.read(&mut scratch).unwrap());
+    }
+}
+
+#[test]
+fn many_small_records_span_many_blocks() {
+    let expected: Vec<Vec<u8>> = (0..2000).map(|i| format!("{i}.").into_bytes()).collect();
+    let borrowed: Vec<&[u8]> = expected.iter().map(Vec::as_slice).collect();
+    assert_eq!(records_of(&frame(&borrowed)), expected);
+}
+
+#[test]
+fn records_larger_than_a_block_are_reassembled() {
+    let expected = vec![
+        b"tiny".to_vec(),
+        pattern(b"mid", 50_000),
+        pattern(b"huge", 100_000),
     ];
-    let mut lw = LogWriter::new();
-    lw.block_size = super::HEADER_SIZE + 10;
+    let borrowed: Vec<&[u8]> = expected.iter().map(Vec::as_slice).collect();
+    assert_eq!(records_of(&frame(&borrowed)), expected);
+}
 
-    for e in &data {
-        lw.add_record(e);
+#[test]
+fn random_sized_random_content_round_trips() {
+    use rand::{RngExt, SeedableRng};
+
+    let mut rng = rand::rngs::StdRng::seed_from_u64(7919);
+    let expected: Vec<Vec<u8>> = (0..500)
+        .map(|_| {
+            let ceiling = 1usize << rng.random_range(0..=17);
+            let len = rng.random_range(0..ceiling);
+            (0..len).map(|_| rng.random()).collect()
+        })
+        .collect();
+    let borrowed: Vec<&[u8]> = expected.iter().map(Vec::as_slice).collect();
+    assert_eq!(records_of(&frame(&borrowed)), expected);
+}
+
+#[test]
+fn tiny_blocks_round_trip_with_fragmentation() {
+    let expected: Vec<Vec<u8>> = vec![
+        b"z".to_vec(),
+        b"abcdefghi".to_vec(),
+        b"123456789012".to_vec(),
+        b"0101010101010101010101".to_vec(),
+        b"end".to_vec(),
+    ];
+    let borrowed: Vec<&[u8]> = expected.iter().map(Vec::as_slice).collect();
+    let log = frame_with_block(&borrowed, SMALL_BLOCK);
+    assert_eq!(scan_with_block(&log, SMALL_BLOCK).records, expected);
+}
+
+#[test]
+fn tiny_blocks_skip_a_record_with_a_bad_checksum() {
+    let payloads: [&[u8]; 3] = [b"abcdefghi", b"123456789012", b"0101010101010101010101"];
+    let mut log = frame_with_block(&payloads, SMALL_BLOCK);
+    log[2] += 1;
+    let outcome = scan_with_block(&log, SMALL_BLOCK);
+    assert_eq!(outcome.records, owned(&payloads[1..]));
+}
+
+struct TinyDamage {
+    name: &'static str,
+    payloads: [&'static [u8]; 2],
+    apply: fn(&mut Vec<u8>),
+    survivors: &'static [&'static [u8]],
+}
+
+#[test]
+fn tiny_block_damage_is_skipped_without_looping() {
+    let cases = [
+        TinyDamage {
+            name: "truncated tail",
+            payloads: [b"hello", b"world"],
+            apply: |b| b.truncate(b.len() - 3),
+            survivors: &[b"hello"],
+        },
+        TinyDamage {
+            name: "unknown type",
+            payloads: [b"abcdefghi", b"second"],
+            apply: |b| b[6] = 99,
+            survivors: &[b"second"],
+        },
+        TinyDamage {
+            name: "oversized length",
+            payloads: [b"abcdefghi", b"second"],
+            apply: |b| b[4..6].fill(0xff),
+            survivors: &[b"second"],
+        },
+        TinyDamage {
+            name: "zeroed header",
+            payloads: [b"abcdefghi", b"second"],
+            apply: |b| b[..HEADER_SIZE].fill(0),
+            survivors: &[b"second"],
+        },
+    ];
+    for case in cases {
+        let mut log = frame_with_block(&case.payloads, SMALL_BLOCK);
+        (case.apply)(&mut log);
+        let outcome = scan_with_block(&log, SMALL_BLOCK);
+        assert_eq!(outcome.records, owned(case.survivors), "{}", case.name);
     }
+}
 
-    assert_eq!(lw.dst.len(), 93);
-    lw.dst[2] += 1;
-
-    let mut lr = LogReader::new(lw.dst.as_slice(), true);
-    lr.decoder.block_size = super::HEADER_SIZE + 10;
-    let mut dst = Vec::with_capacity(128);
-
-    let mut i = 1;
-    loop {
-        match lr.read(&mut dst) {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(e) => panic!("{e}"),
+#[test]
+fn block_end_layouts_decode_without_drops() {
+    let trailing_empty: &[&[u8]] = &[b"", b"tail"];
+    let trailing_tail: &[&[u8]] = &[b"tail"];
+    let nothing: &[&[u8]] = &[];
+    let cases: [(&str, usize, usize, &[&[u8]]); 4] = [
+        (
+            "header-sized gap then empty",
+            2 * HEADER_SIZE,
+            0,
+            trailing_empty,
+        ),
+        ("header-sized gap", 2 * HEADER_SIZE, 0, trailing_tail),
+        (
+            "short padding then empty",
+            2 * HEADER_SIZE,
+            4,
+            trailing_empty,
+        ),
+        ("log ends inside padding", 2 * HEADER_SIZE, 4, nothing),
+    ];
+    for (name, reserve, extra, rest) in cases {
+        let head = pattern(b"foo", BLOCK_SIZE - reserve + extra);
+        let mut writer = LogWriter::new();
+        writer.add_record(&head);
+        assert_eq!(
+            writer.current_block_offset,
+            BLOCK_SIZE - HEADER_SIZE + extra,
+            "{name}"
+        );
+        for r in rest {
+            writer.add_record(r);
         }
-
-        assert_eq!(dst, data[i]);
-        i += 1;
+        let outcome = scan(&writer.dst);
+        let mut expected = vec![head];
+        expected.extend(rest.iter().map(|r| r.to_vec()));
+        assert_eq!(outcome.records, expected, "{name}");
+        assert_eq!(outcome.dropped, 0, "{name}");
+        assert_eq!(outcome.reasons, "", "{name}");
     }
-    assert_eq!(i, data.len());
 }
 
-fn build_log(records: &[&[u8]], block_size: usize) -> Vec<u8> {
-    let mut lw = LogWriter::new();
-    lw.block_size = block_size;
-    for r in records {
-        lw.add_record(r);
+struct Corruption {
+    name: &'static str,
+    log: Vec<u8>,
+    records: Vec<Vec<u8>>,
+    dropped: usize,
+    reason: Option<&'static str>,
+}
+
+fn single_foo() -> Vec<u8> {
+    frame(&[b"foo"])
+}
+
+fn header_corruption_cases() -> Vec<Corruption> {
+    let mut cases = Vec::new();
+
+    let mut log = single_foo();
+    log[6] += 100;
+    restamp(&mut log, 0, 3);
+    cases.push(Corruption {
+        name: "unrecognised type byte",
+        log,
+        records: vec![],
+        dropped: 3,
+        reason: Some("unknown record type"),
+    });
+
+    let mut log = single_foo();
+    log.truncate(log.len() - 4);
+    cases.push(Corruption {
+        name: "payload cut short by crash",
+        log,
+        records: vec![],
+        dropped: 0,
+        reason: None,
+    });
+
+    let mut log = single_foo();
+    log.truncate(log.len() - 1);
+    cases.push(Corruption {
+        name: "final byte missing",
+        log,
+        records: vec![],
+        dropped: 0,
+        reason: None,
+    });
+
+    let mut log = frame(&[&pattern(b"bar", BLOCK_SIZE - HEADER_SIZE), b"foo"]);
+    log[4] = log[4].wrapping_add(1);
+    cases.push(Corruption {
+        name: "length field off by one in a full block",
+        log,
+        records: owned(&[b"foo"]),
+        dropped: BLOCK_SIZE,
+        reason: Some("bad record length"),
+    });
+
+    let mut log = frame(&[b"foo", b"bar"]);
+    log[HEADER_SIZE + 3 + 4..HEADER_SIZE + 3 + 6].fill(0xff);
+    cases.push(Corruption {
+        name: "length overruns the last block",
+        log,
+        records: owned(&[b"foo"]),
+        dropped: 0,
+        reason: None,
+    });
+
+    let mut log = single_foo();
+    log[0] = log[0].wrapping_add(10);
+    cases.push(Corruption {
+        name: "stored checksum altered",
+        log,
+        records: vec![],
+        dropped: 10,
+        reason: Some("checksum mismatch"),
+    });
+
+    let mut log = single_foo();
+    log.resize(2 * BLOCK_SIZE + 100, 0);
+    cases.push(Corruption {
+        name: "zero padding after the data",
+        log,
+        records: owned(&[b"foo"]),
+        dropped: 0,
+        reason: None,
+    });
+
+    cases
+}
+
+fn fragment_corruption_cases() -> Vec<Corruption> {
+    let mut cases = Vec::new();
+
+    for (name, kind) in [
+        ("orphaned middle fragment", RecordType::Middle),
+        ("orphaned last fragment", RecordType::Last),
+    ] {
+        let mut log = single_foo();
+        set_type(&mut log, kind);
+        cases.push(Corruption {
+            name,
+            log,
+            records: vec![],
+            dropped: 3,
+            reason: Some("missing start"),
+        });
     }
-    lw.dst
+
+    let mut log = frame(&[b"foo", b"bar"]);
+    set_type(&mut log, RecordType::First);
+    cases.push(Corruption {
+        name: "first fragment never completed before a full record",
+        log,
+        records: owned(&[b"bar"]),
+        dropped: 3,
+        reason: Some("partial record without end"),
+    });
+
+    let spanning = pattern(b"bar", 100_000);
+    let mut log = frame(&[b"foo", &spanning]);
+    set_type(&mut log, RecordType::First);
+    cases.push(Corruption {
+        name: "first fragment never completed before another first",
+        log,
+        records: vec![spanning],
+        dropped: 3,
+        reason: Some("partial record without end"),
+    });
+
+    for (name, cut) in [("last fragment missing", 14), ("last fragment partial", 1)] {
+        let mut log = frame(&[&pattern(b"bar", BLOCK_SIZE)]);
+        log.truncate(log.len() - cut);
+        cases.push(Corruption {
+            name,
+            log,
+            records: vec![],
+            dropped: 0,
+            reason: None,
+        });
+    }
+
+    cases
 }
 
-fn read_all(buf: &[u8], block_size: usize, max_iters: usize) -> Vec<Vec<u8>> {
-    read_all_reporting(buf, block_size, max_iters).0
-}
-
-fn read_all_reporting(
-    buf: &[u8],
-    block_size: usize,
-    max_iters: usize,
-) -> (Vec<Vec<u8>>, usize, String) {
-    let mut lr = LogReader::new(buf, true);
-    lr.decoder.block_size = block_size;
-    let mut out = vec![];
-    let mut dst = Vec::with_capacity(256);
-    for _ in 0..max_iters {
-        match lr.read(&mut dst) {
-            Ok(false) => {
-                let dropped = lr.take_dropped();
-                let bytes = dropped.iter().map(|d| d.bytes).sum();
-                let message = dropped.iter().map(|d| d.reason.to_string()).collect();
-                return (out, bytes, message);
-            }
-            Ok(true) => out.push(dst.clone()),
-            Err(e) => panic!("unexpected read error: {e}"),
+#[test]
+fn corruption_is_reported_with_exact_drop_accounting() {
+    let cases = header_corruption_cases()
+        .into_iter()
+        .chain(fragment_corruption_cases());
+    for case in cases {
+        let outcome = scan(&case.log);
+        assert_eq!(outcome.records, case.records, "{}", case.name);
+        assert_eq!(outcome.dropped, case.dropped, "{}", case.name);
+        match case.reason {
+            Some(text) => assert!(
+                outcome.reasons.contains(text),
+                "{}: {}",
+                case.name,
+                outcome.reasons
+            ),
+            None => assert_eq!(outcome.reasons, "", "{}", case.name),
         }
     }
-    panic!("reader did not terminate within {max_iters} iterations");
 }
 
-struct ShortReads<'a> {
-    data: &'a [u8],
-    max_read: usize,
-    fail_at_end: bool,
+#[test]
+fn wiping_two_whole_blocks_loses_only_what_they_held() {
+    let mut log = frame(&[
+        &pattern(b"foo", BLOCK_SIZE),
+        &pattern(b"bar", BLOCK_SIZE),
+        b"correct",
+    ]);
+    log[BLOCK_SIZE..2 * BLOCK_SIZE].fill(b'x');
+
+    let outcome = scan(&log);
+    assert_eq!(outcome.records, owned(&[b"correct"]));
+    assert!((2 * BLOCK_SIZE..=2 * BLOCK_SIZE + 100).contains(&outcome.dropped));
 }
 
-impl Read for ShortReads<'_> {
+struct Dribble<'a> {
+    rest: &'a [u8],
+    step: usize,
+    fail_when_empty: bool,
+}
+
+impl Read for Dribble<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.data.is_empty() && self.fail_at_end {
-            self.fail_at_end = false;
-            return Err(std::io::Error::other("read error"));
+        if self.rest.is_empty() && self.fail_when_empty {
+            self.fail_when_empty = false;
+            return Err(std::io::Error::other("injected failure"));
         }
-        let n = buf.len().min(self.max_read).min(self.data.len());
-        buf[..n].copy_from_slice(&self.data[..n]);
-        self.data = &self.data[n..];
+        let n = buf.len().min(self.step).min(self.rest.len());
+        buf[..n].copy_from_slice(&self.rest[..n]);
+        self.rest = &self.rest[n..];
         Ok(n)
     }
 }
 
-fn log_with_corrupt_first_block() -> Vec<u8> {
-    let mut lw = LogWriter::new();
-    lw.add_record(b"corrupt");
-    lw.add_record(b"same-block");
-    let spill = BLOCK_SIZE - lw.current_block_offset - HEADER_SIZE + 5;
-    lw.add_record(&big_string(b"p", spill));
-    lw.add_record(b"survivor");
-    let mut buf = lw.dst;
-    buf[0] ^= 0xff;
-    buf
+fn log_damaged_in_first_block() -> Vec<u8> {
+    let mut writer = LogWriter::new();
+    writer.add_record(b"corrupt");
+    writer.add_record(b"same-block");
+    let overflow = BLOCK_SIZE - writer.current_block_offset - HEADER_SIZE + 5;
+    writer.add_record(&pattern(b"p", overflow));
+    writer.add_record(b"survivor");
+    let mut log = writer.dst;
+    log[0] ^= 0xff;
+    log
 }
 
 #[test]
-fn test_reader_resyncs_across_short_reads() {
-    let buf = log_with_corrupt_first_block();
-    let mut lr = LogReader::new(
-        ShortReads {
-            data: &buf,
-            max_read: 100,
-            fail_at_end: false,
+fn resync_after_damage_works_with_small_reads() {
+    let log = log_damaged_in_first_block();
+    let mut reader = LogReader::new(
+        Dribble {
+            rest: &log,
+            step: 100,
+            fail_when_empty: false,
         },
         true,
     );
-    let mut dst = vec![];
-    let mut got = vec![];
-    while lr.read(&mut dst).unwrap() {
-        got.push(dst.clone());
-        assert!(got.len() < 10, "reader did not terminate");
+    let mut scratch = Vec::new();
+    let mut found = Vec::new();
+    while reader.read(&mut scratch).unwrap() {
+        found.push(scratch.clone());
+        assert!(found.len() < 10, "reader did not terminate");
     }
-    assert_eq!(got, vec![b"survivor".to_vec()]);
-    let dropped: usize = lr.take_dropped().iter().map(|d| d.bytes).sum();
+    assert_eq!(found, owned(&[b"survivor"]));
+    let dropped: usize = reader.take_dropped().iter().map(|d| d.bytes).sum();
     assert_eq!(dropped, BLOCK_SIZE + 5);
 }
 
 #[test]
-fn test_reader_resync_propagates_read_error() {
-    let buf = log_with_corrupt_first_block();
-    let mut lr = LogReader::new(
-        ShortReads {
-            data: &buf[..HEADER_SIZE + b"corrupt".len()],
-            max_read: BLOCK_SIZE,
-            fail_at_end: true,
+fn io_errors_surface_while_resyncing() {
+    let log = log_damaged_in_first_block();
+    let mut reader = LogReader::new(
+        Dribble {
+            rest: &log[..HEADER_SIZE + b"corrupt".len()],
+            step: BLOCK_SIZE,
+            fail_when_empty: true,
         },
         true,
     );
-    assert!(lr.read(&mut vec![]).is_err());
+    assert!(reader.read(&mut Vec::new()).is_err());
 }
 
 #[test]
-fn test_reader_roundtrip_multiple() {
-    let bs = super::HEADER_SIZE + 10;
-    let records: Vec<Vec<u8>> = vec![
-        b"a".to_vec(),
-        b"abcdefghi".to_vec(),
-        b"123456789012".to_vec(),
-        b"0101010101010101010101".to_vec(),
-        b"final".to_vec(),
-    ];
-    let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
-    let buf = build_log(&refs, bs);
-    let got = read_all(&buf, bs, 1000);
-    assert_eq!(got, records);
-}
-
-#[test]
-fn test_reader_truncated_tail() {
-    let bs = super::HEADER_SIZE + 10;
-    let records: Vec<&[u8]> = vec![b"hello", b"world"];
-    let mut buf = build_log(&records, bs);
-    buf.truncate(buf.len() - 3);
-
-    let got = read_all(&buf, bs, 1000);
-    assert_eq!(got, vec![b"hello".to_vec()]);
-}
-
-#[test]
-fn test_reader_unknown_type_no_infinite_loop() {
-    let bs = super::HEADER_SIZE + 10;
-    let records: Vec<&[u8]> = vec![b"abcdefghi", b"second"];
-    let mut buf = build_log(&records, bs);
-    buf[6] = 99;
-
-    let got = read_all(&buf, bs, 1000);
-    assert_eq!(got, vec![b"second".to_vec()]);
-}
-
-#[test]
-fn test_reader_corrupt_length_dropped() {
-    let bs = super::HEADER_SIZE + 10;
-    let records: Vec<&[u8]> = vec![b"abcdefghi", b"second"];
-    let mut buf = build_log(&records, bs);
-    buf[4] = 0xff;
-    buf[5] = 0xff;
-
-    let got = read_all(&buf, bs, 1000);
-    assert_eq!(got, vec![b"second".to_vec()]);
-}
-
-fn big_string(partial: &[u8], n: usize) -> Vec<u8> {
-    let mut result = Vec::with_capacity(n);
-    while result.len() < n {
-        result.extend_from_slice(partial);
-    }
-    result.truncate(n);
-    result
-}
-
-fn fix_checksum(buf: &mut [u8], header_offset: usize, len: usize) {
-    let mut digest = crc::digest();
-    digest.update(&buf[header_offset + 6..header_offset + 6 + 1 + len]);
-    let crc = mask_crc(digest.finalize());
-    buf[header_offset..header_offset + 4].copy_from_slice(&crc.encode_fixed_vec());
-}
-
-#[test]
-fn test_cpp_port_log_empty() {
-    let got = read_all(&[], BLOCK_SIZE, 10);
-    assert_eq!(got.len(), 0);
-}
-
-#[test]
-fn test_cpp_port_log_read_write() {
-    let bs = BLOCK_SIZE;
-    let records: Vec<&[u8]> = vec![b"foo", b"bar", b"", b"xxxx"];
-    let buf = build_log(&records, bs);
-    let mut lr = LogReader::new(buf.as_slice(), true);
-    let mut dst = Vec::new();
-    for want in &records {
-        assert!(lr.read(&mut dst).unwrap());
-        assert_eq!(&dst, want);
-    }
-    assert!(!lr.read(&mut dst).unwrap());
-    assert!(!lr.read(&mut dst).unwrap());
-}
-
-#[test]
-fn test_writer_empty_record() {
-    let mut lw = LogWriter::new();
-    lw.add_record(&[]);
-    assert_eq!(lw.current_block_offset, HEADER_SIZE);
-
-    let mut header = mask_crc(crc::crc32([RecordType::Full as u8])).encode_fixed_vec();
-    header.extend_from_slice(&[0, 0, RecordType::Full as u8]);
-    assert_eq!(lw.dst, header);
-}
-
-#[test]
-fn test_cpp_port_log_many_blocks() {
-    const N: usize = 2000;
-    let records: Vec<Vec<u8>> = (0..N).map(|i| format!("{i}.").into_bytes()).collect();
-    let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
-    let buf = build_log(&refs, BLOCK_SIZE);
-    let got = read_all(&buf, BLOCK_SIZE, N + 10);
-    assert_eq!(got, records);
-}
-
-#[test]
-fn test_cpp_port_log_fragmentation() {
-    let records: Vec<Vec<u8>> = vec![
-        b"small".to_vec(),
-        big_string(b"medium", 50000),
-        big_string(b"large", 100_000),
-    ];
-    let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
-    let buf = build_log(&refs, BLOCK_SIZE);
-    let got = read_all(&buf, BLOCK_SIZE, 100);
-    assert_eq!(got, records);
-}
-
-#[test]
-fn test_cpp_port_log_marginal_trailer_with_empty_record() {
-    let n = BLOCK_SIZE - 2 * HEADER_SIZE;
-    let first = big_string(b"foo", n);
-    let mut lw = LogWriter::new();
-    lw.add_record(&first);
-    assert_eq!(lw.current_block_offset, BLOCK_SIZE - HEADER_SIZE);
-    lw.add_record(&[]);
-    lw.add_record(b"bar");
-    let buf = lw.dst;
-
-    let got = read_all(&buf, BLOCK_SIZE, 10);
-    assert_eq!(got, vec![first, vec![], b"bar".to_vec()]);
-}
-
-#[test]
-fn test_cpp_port_log_marginal_trailer_without_empty_record() {
-    let n = BLOCK_SIZE - 2 * HEADER_SIZE;
-    let first = big_string(b"foo", n);
-    let mut lw = LogWriter::new();
-    lw.add_record(&first);
-    assert_eq!(lw.current_block_offset, BLOCK_SIZE - HEADER_SIZE);
-    lw.add_record(b"bar");
-    let buf = lw.dst;
-
-    let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
-    assert_eq!(got, vec![first, b"bar".to_vec()]);
-    assert_eq!(dropped_bytes, 0);
-    assert_eq!(message, "");
-}
-
-#[test]
-fn test_cpp_port_log_short_trailer() {
-    let n = BLOCK_SIZE - 2 * HEADER_SIZE + 4;
-    let first = big_string(b"foo", n);
-    let mut lw = LogWriter::new();
-    lw.add_record(&first);
-    assert_eq!(lw.current_block_offset, BLOCK_SIZE - HEADER_SIZE + 4);
-    lw.add_record(&[]);
-    lw.add_record(b"bar");
-    let buf = lw.dst;
-
-    let got = read_all(&buf, BLOCK_SIZE, 10);
-    assert_eq!(got, vec![first, vec![], b"bar".to_vec()]);
-}
-
-#[test]
-fn test_cpp_port_log_aligned_eof() {
-    let n = BLOCK_SIZE - 2 * HEADER_SIZE + 4;
-    let first = big_string(b"foo", n);
-    let mut lw = LogWriter::new();
-    lw.add_record(&first);
-    assert_eq!(lw.current_block_offset, BLOCK_SIZE - HEADER_SIZE + 4);
-    let buf = lw.dst;
-
-    let got = read_all(&buf, BLOCK_SIZE, 10);
-    assert_eq!(got, vec![first]);
-}
-
-#[test]
-fn test_cpp_port_log_open_for_append() {
-    let mut lw = LogWriter::new();
-    lw.add_record(b"hello");
-    let off = lw.current_block_offset;
-    let written_so_far = lw.dst.clone();
-
-    let mut lw2 = LogWriter::new_with_off(off);
-    lw2.add_record(b"world");
-    let mut buf = written_so_far;
-    buf.extend_from_slice(&lw2.dst);
-
-    let got = read_all(&buf, BLOCK_SIZE, 10);
-    assert_eq!(got, vec![b"hello".to_vec(), b"world".to_vec()]);
-}
-
-#[test]
-fn test_cpp_port_log_read_error() {
-    struct ErrOnceThenEof {
-        errored: bool,
-    }
-    impl Read for ErrOnceThenEof {
-        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.errored {
-                Ok(0)
-            } else {
-                self.errored = true;
-                Err(std::io::Error::other("read error"))
-            }
-        }
-    }
-    let mut lr = LogReader::new(ErrOnceThenEof { errored: false }, true);
-    let mut dst = Vec::new();
-    assert!(lr.read(&mut dst).is_err());
-}
-
-#[test]
-fn test_cpp_port_log_bad_record_type() {
-    let mut lw = LogWriter::new();
-    lw.add_record(b"foo");
-    let mut buf = lw.dst;
-    buf[6] += 100;
-    fix_checksum(&mut buf, 0, 3);
-
-    let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
-    assert_eq!(got.len(), 0);
-    assert_eq!(dropped_bytes, 3);
-    assert!(message.contains("unknown record type"), "{message}");
-}
-
-#[test]
-fn test_cpp_port_log_truncated_trailing_record_is_ignored() {
-    let mut lw = LogWriter::new();
-    lw.add_record(b"foo");
-    let mut buf = lw.dst;
-    buf.truncate(buf.len() - 4);
-
-    let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
-    assert_eq!(got.len(), 0);
-    assert_eq!(dropped_bytes, 0);
-    assert_eq!(message, "");
-}
-
-#[test]
-fn test_cpp_port_log_bad_length() {
-    let payload_size = BLOCK_SIZE - HEADER_SIZE;
-    let mut lw = LogWriter::new();
-    lw.add_record(&big_string(b"bar", payload_size));
-    lw.add_record(b"foo");
-    let mut buf = lw.dst;
-    buf[4] = buf[4].wrapping_add(1);
-
-    let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
-    assert_eq!(got, vec![b"foo".to_vec()]);
-    assert_eq!(dropped_bytes, BLOCK_SIZE);
-    assert!(message.contains("bad record length"), "{message}");
-}
-
-#[test]
-fn test_cpp_port_log_bad_length_at_end_is_ignored() {
-    let mut lw = LogWriter::new();
-    lw.add_record(b"foo");
-    let mut buf = lw.dst;
-    buf.truncate(buf.len() - 1);
-
-    let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
-    assert_eq!(got.len(), 0);
-    assert_eq!(dropped_bytes, 0);
-    assert_eq!(message, "");
-}
-
-#[test]
-fn test_log_length_past_end_of_last_block_is_ignored() {
-    let mut lw = LogWriter::new();
-    lw.add_record(b"foo");
-    lw.add_record(b"bar");
-    let mut buf = lw.dst;
-    let second_header = HEADER_SIZE + 3;
-    buf[second_header + 4] = 0xff;
-    buf[second_header + 5] = 0xff;
-
-    let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
-    assert_eq!(got, vec![b"foo".to_vec()]);
-    assert_eq!(dropped_bytes, 0);
-    assert_eq!(message, "");
-}
-
-#[test]
-fn test_cpp_port_log_checksum_mismatch() {
-    let mut lw = LogWriter::new();
-    lw.add_record(b"foo");
-    let mut buf = lw.dst;
-    buf[0] = buf[0].wrapping_add(10);
-
-    let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
-    assert_eq!(got.len(), 0);
-    assert_eq!(dropped_bytes, 10);
-    assert!(message.contains("checksum mismatch"), "{message}");
-}
-
-#[test]
-fn test_log_zero_padding_is_skipped_silently() {
-    let mut lw = LogWriter::new();
-    lw.add_record(b"foo");
-    let mut buf = lw.dst;
-    buf.resize(2 * BLOCK_SIZE + 100, 0);
-
-    let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
-    assert_eq!(got, vec![b"foo".to_vec()]);
-    assert_eq!(dropped_bytes, 0);
-    assert_eq!(message, "");
-}
-
-#[test]
-fn test_cpp_port_log_unexpected_middle_type() {
-    let mut lw = LogWriter::new();
-    lw.add_record(b"foo");
-    let mut buf = lw.dst;
-    buf[6] = RecordType::Middle as u8;
-    fix_checksum(&mut buf, 0, 3);
-
-    let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
-    assert!(
-        got.is_empty(),
-        "orphaned MIDDLE must not surface as a record: {got:?}"
+fn io_error_on_first_read_is_returned() {
+    let mut reader = LogReader::new(
+        Dribble {
+            rest: &[],
+            step: 1,
+            fail_when_empty: true,
+        },
+        true,
     );
-    assert_eq!(dropped_bytes, 3);
-    assert!(message.contains("missing start"), "{message}");
-}
-
-#[test]
-fn test_cpp_port_log_unexpected_last_type() {
-    let mut lw = LogWriter::new();
-    lw.add_record(b"foo");
-    let mut buf = lw.dst;
-    buf[6] = RecordType::Last as u8;
-    fix_checksum(&mut buf, 0, 3);
-
-    let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
-    assert!(
-        got.is_empty(),
-        "orphaned LAST must not surface as a record: {got:?}"
-    );
-    assert_eq!(dropped_bytes, 3);
-    assert!(message.contains("missing start"), "{message}");
-}
-
-#[test]
-fn test_cpp_port_log_unexpected_full_type() {
-    let mut lw = LogWriter::new();
-    lw.add_record(b"foo");
-    lw.add_record(b"bar");
-    let mut buf = lw.dst;
-    buf[6] = RecordType::First as u8;
-    fix_checksum(&mut buf, 0, 3);
-
-    let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
-    assert_eq!(got, vec![b"bar".to_vec()]);
-    assert_eq!(dropped_bytes, 3);
-    assert!(message.contains("partial record without end"), "{message}");
-}
-
-#[test]
-fn test_cpp_port_log_unexpected_first_type() {
-    let mut lw = LogWriter::new();
-    lw.add_record(b"foo");
-    lw.add_record(&big_string(b"bar", 100_000));
-    let mut buf = lw.dst;
-    buf[6] = RecordType::First as u8;
-    fix_checksum(&mut buf, 0, 3);
-
-    let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
-    assert_eq!(got, vec![big_string(b"bar", 100_000)]);
-    assert_eq!(dropped_bytes, 3);
-    assert!(message.contains("partial record without end"), "{message}");
-}
-
-#[test]
-fn test_cpp_port_log_missing_last_is_ignored() {
-    let mut lw = LogWriter::new();
-    lw.add_record(&big_string(b"bar", BLOCK_SIZE));
-    let mut buf = lw.dst;
-    buf.truncate(buf.len() - 14);
-
-    let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
-    assert_eq!(got.len(), 0);
-    assert_eq!(dropped_bytes, 0);
-    assert_eq!(message, "");
-}
-
-#[test]
-fn test_cpp_port_log_partial_last_is_ignored() {
-    let mut lw = LogWriter::new();
-    lw.add_record(&big_string(b"bar", BLOCK_SIZE));
-    let mut buf = lw.dst;
-    buf.truncate(buf.len() - 1);
-
-    let (got, dropped_bytes, message) = read_all_reporting(&buf, BLOCK_SIZE, 10);
-    assert_eq!(got.len(), 0);
-    assert_eq!(dropped_bytes, 0);
-    assert_eq!(message, "");
-}
-
-#[test]
-fn test_cpp_port_log_error_joins_records() {
-    let mut lw = LogWriter::new();
-    lw.add_record(&big_string(b"foo", BLOCK_SIZE));
-    lw.add_record(&big_string(b"bar", BLOCK_SIZE));
-    lw.add_record(b"correct");
-    let mut buf = lw.dst;
-
-    for b in &mut buf[BLOCK_SIZE..2 * BLOCK_SIZE] {
-        *b = b'x';
-    }
-
-    let (got, dropped_bytes, _) = read_all_reporting(&buf, BLOCK_SIZE, 10);
-    assert_eq!(got, vec![b"correct".to_vec()]);
-    assert!(dropped_bytes >= 2 * BLOCK_SIZE, "{dropped_bytes}");
-    assert!(dropped_bytes <= 2 * BLOCK_SIZE + 100, "{dropped_bytes}");
-}
-
-#[test]
-fn test_cpp_port_log_random_read() {
-    use rand::{RngExt, SeedableRng};
-
-    let mut rng = rand::rngs::StdRng::seed_from_u64(301);
-    let records: Vec<Vec<u8>> = (0..500)
-        .map(|_| {
-            let max_len = 1usize << rng.random_range(0..=17);
-            let len = rng.random_range(0..max_len);
-            (0..len).map(|_| rng.random()).collect()
-        })
-        .collect();
-    let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
-    let buf = build_log(&refs, BLOCK_SIZE);
-    assert_eq!(read_all(&buf, BLOCK_SIZE, records.len() + 10), records);
+    assert!(reader.read(&mut Vec::new()).is_err());
 }

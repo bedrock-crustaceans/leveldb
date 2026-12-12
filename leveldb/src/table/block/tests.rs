@@ -1,477 +1,398 @@
+#![allow(clippy::cast_possible_truncation, clippy::type_complexity)]
+
 use super::*;
-use crate::options;
-use crate::table::block_builder::BlockBuilder;
+use crate::options::{self};
+use crate::table::block_builder::BlockBuilder as Builder;
 use crate::util::error::ErrorKind;
 use crate::util::iterator::LdbIterator;
-use crate::util::test_util::{LdbIteratorIter, test_iterator_properties};
+use crate::util::test_util::{
+    LdbIteratorIter, test_iterator_matches_model, test_iterator_properties,
+};
 
-fn get_data() -> Vec<(&'static [u8], &'static [u8])> {
-    vec![
-        (b"key1", b"value1"),
-        (b"loooooooooooooooooooooooooooooooooongerkey1", b"shrtvl1"),
-        ("medium length key 1".as_bytes(), "some value 2".as_bytes()),
-        (b"prefix_key1", b"value"),
-        (b"prefix_key2", b"value"),
-        (b"prefix_key3", b"value"),
-    ]
+type Pair = (Vec<u8>, Vec<u8>);
+
+const SAMPLE: [(&[u8], &[u8]); 6] = [
+    (b"apple", b"red"),
+    (b"banana-with-a-rather-long-name-indeed-yes", b"y"),
+    (b"cherry pie filling", b"sweet one"),
+    (b"user/0001", b"x"),
+    (b"user/0002", b"x"),
+    (b"user/0003", b"x"),
+];
+
+fn pair(k: &[u8], v: &[u8]) -> Pair {
+    (k.to_vec(), v.to_vec())
 }
 
-#[test]
-fn test_block_iterator_properties() {
-    let o = options::for_test();
-    let mut builder = BlockBuilder::new(o.clone());
-    let mut data = get_data();
-    data.truncate(4);
-    for &(k, v) in &data {
+fn comparator() -> Comparator {
+    crate::options::for_test().cmp
+}
+
+fn build_contents(entries: &[(&[u8], &[u8])], restart_interval: usize) -> BlockContents {
+    let mut opts = options::for_test();
+    opts.block_restart_interval = restart_interval;
+    let mut builder = Builder::new(opts);
+    for (k, v) in entries {
         builder.add(k, v);
     }
-    let block_contents = builder.finish().unwrap();
-
-    let block = Block::new(o.cmp.clone(), block_contents).unwrap().iter();
-    test_iterator_properties(block);
+    builder.finish().unwrap()
 }
 
-#[test]
-fn test_block_empty() {
-    let mut o = options::for_test();
-    o.block_restart_interval = 16;
-    let builder = BlockBuilder::new(o);
-
-    let blockc = builder.finish().unwrap();
-    assert_eq!(blockc.len(), 8);
-    assert_eq!(*blockc, vec![0, 0, 0, 0, 1, 0, 0, 0]);
-
-    let block = Block::new(test_cmp(), blockc).unwrap();
-
-    assert_eq!(
-        LdbIteratorIter::wrap(&mut block.iter()).count(),
-        0,
-        "expected 0 iterations"
-    );
+fn build_block(entries: &[(&[u8], &[u8])], restart_interval: usize) -> Block {
+    Block::new(comparator(), build_contents(entries, restart_interval)).unwrap()
 }
 
-fn test_cmp() -> Comparator {
-    options::for_test().cmp
+fn open(bytes: Vec<u8>) -> Result<Block> {
+    Block::new(comparator(), BlockContents::new(bytes))
 }
 
-fn assert_bad_contents(data: Vec<u8>) {
-    let e = Block::new(test_cmp(), BlockContents::new(data))
-        .err()
-        .expect("a corrupt block must be rejected");
-    assert_eq!(e.kind(), ErrorKind::Corruption);
-    assert!(e.message().contains("bad block contents"), "{e}");
-}
-
-#[test]
-fn test_cpp_port_block_zero_restart_points() {
-    assert_bad_contents(vec![0, 0, 0, 0]);
-}
-
-#[test]
-fn test_block_corrupt_too_short() {
-    for bad in [vec![], vec![0u8], vec![0u8, 1], vec![0u8, 1, 2]] {
-        assert_bad_contents(bad);
+fn with_trailer(mut body: Vec<u8>, restarts: &[u32]) -> Vec<u8> {
+    for r in restarts {
+        body.extend_from_slice(&r.to_le_bytes());
     }
+    body.extend_from_slice(&(restarts.len() as u32).to_le_bytes());
+    body
 }
 
-#[test]
-fn test_block_corrupt_absurd_restart_count() {
-    assert_bad_contents(vec![0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
+fn expect_corruption(cur: &BlockIter, needle: &str) {
+    let err = cur.status().expect_err("status should carry an error");
+    assert_eq!(err.kind(), ErrorKind::Corruption);
+    assert!(err.message().contains(needle), "unexpected message: {err}");
 }
 
-#[test]
-fn test_block_corrupt_first_restart_not_at_zero() {
-    let mut data: Vec<u8> = vec![0, 1, 1, b'a', b'v', 0, 1, 1, b'b', b'v'];
-    for _ in 0..10 {
-        data.extend_from_slice(&100u32.to_le_bytes());
+fn expect_bad_entry(cur: &BlockIter) {
+    expect_corruption(cur, "bad entry in block");
+}
+
+fn drain(cur: &mut BlockIter) -> Vec<Pair> {
+    let mut out = Vec::new();
+    while let Some(p) = cur.next() {
+        out.push(p);
     }
-    data.extend_from_slice(&10u32.to_le_bytes());
-    assert_bad_contents(data);
+    out
 }
 
 #[test]
-fn test_block_corrupt_zero_restarts_with_entries() {
-    let mut data: Vec<u8> = vec![0, 1, 1, b'a', b'v', 0, 1, 1, b'b', b'v'];
-    data.extend_from_slice(&0u32.to_le_bytes());
-    assert_bad_contents(data);
-}
-
-fn assert_status(it: &BlockIter, msg: &str) {
-    let e = it
-        .status()
-        .expect_err("a corrupt block must report an error");
-    assert_eq!(e.kind(), ErrorKind::Corruption);
-    assert!(e.message().contains(msg), "{e}");
-}
-
-fn assert_bad_entry(it: &BlockIter) {
-    assert_status(it, "bad entry in block");
+fn generic_iterator_contract_holds() {
+    let block = build_block(&SAMPLE[..4], 2);
+    test_iterator_properties(block.iter());
 }
 
 #[test]
-fn test_block_corrupt_entry_is_sticky() {
-    let mut data: Vec<u8> = vec![0, 1, 1, b'a', b'v', 0, 1, 200, b'b'];
-    data.extend_from_slice(&0u32.to_le_bytes());
-    data.extend_from_slice(&1u32.to_le_bytes());
-    let block = Block::new(test_cmp(), BlockContents::new(data)).unwrap();
-    let mut it = block.iter();
+fn builder_output_of_nothing_is_a_bare_trailer() {
+    let contents = build_contents(&[], 16);
+    assert_eq!(contents.len(), 8);
+    assert_eq!(*contents, vec![0, 0, 0, 0, 1, 0, 0, 0]);
 
-    assert!(it.advance());
-    assert_eq!(it.current().unwrap().0, b"a");
-    assert!(it.status().is_ok());
-    assert!(!it.advance());
-    assert_bad_entry(&it);
-
-    it.reset();
-    assert!(!it.advance());
-    it.seek(b"a");
-    assert!(!it.valid());
-    it.seek_to_last();
-    assert!(!it.valid());
-    assert_bad_entry(&it);
+    let block = Block::new(comparator(), contents).unwrap();
+    assert_eq!(LdbIteratorIter::wrap(&mut block.iter()).count(), 0);
 }
 
 #[test]
-fn test_block_prev_onto_restart_with_shared_prefix_is_corrupt() {
-    let mut data: Vec<u8> = vec![0, 2, 1, b'a', b'a', b'x'];
-    data.extend_from_slice(&[1, 1, 1, b'b', b'y']);
-    data.extend_from_slice(&[0, 2, 1, b'z', b'z', b'w']);
-    data.extend_from_slice(&0u32.to_le_bytes());
-    data.extend_from_slice(&6u32.to_le_bytes());
-    data.extend_from_slice(&2u32.to_le_bytes());
-    let block = Block::new(test_cmp(), BlockContents::new(data)).unwrap();
-    let mut it = block.iter();
+fn rejects_malformed_block_contents() {
+    let mut first_restart_off =
+        with_trailer(vec![0, 1, 1, b'a', b'v', 0, 1, 1, b'b', b'v'], &[100; 10]);
+    let len = first_restart_off.len();
+    first_restart_off.truncate(len - 4);
+    first_restart_off.extend_from_slice(&10u32.to_le_bytes());
 
-    for _ in 0..3 {
-        assert!(it.advance());
-    }
-    assert_eq!(it.current().unwrap().0, b"zz");
-    assert!(!it.prev());
-    assert_bad_entry(&it);
-}
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("empty", vec![]),
+        ("one byte", vec![9]),
+        ("two bytes", vec![9, 8]),
+        ("three bytes", vec![9, 8, 7]),
+        ("zero restarts and no data", vec![0, 0, 0, 0]),
+        (
+            "restart count too large",
+            vec![0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff],
+        ),
+        ("restart array not starting at zero", first_restart_off),
+        (
+            "entries but no restarts",
+            with_trailer(vec![0, 1, 1, b'a', b'v', 0, 1, 1, b'b', b'v'], &[]),
+        ),
+    ];
 
-#[test]
-fn test_block_seek_corrupt_restart_entry() {
-    let mut data: Vec<u8> = vec![0, 1, 1, b'a', b'v', 0, 100, 1, b'b', b'v'];
-    data.extend_from_slice(&0u32.to_le_bytes());
-    data.extend_from_slice(&5u32.to_le_bytes());
-    data.extend_from_slice(&2u32.to_le_bytes());
-    let block = Block::new(test_cmp(), BlockContents::new(data)).unwrap();
-    let mut it = block.iter();
-
-    it.seek(b"b");
-    assert!(!it.valid());
-    assert_bad_entry(&it);
-}
-
-#[test]
-fn test_block_intact_status_ok() {
-    let o = options::for_test();
-    let mut builder = BlockBuilder::new(o.clone());
-    for (k, v) in get_data() {
-        builder.add(k, v);
-    }
-    let block = Block::new(o.cmp.clone(), builder.finish().unwrap()).unwrap();
-    let mut it = block.iter();
-    while it.advance() {}
-    it.seek(b"zzz");
-    it.seek_to_last();
-    while it.prev() {}
-    assert!(it.status().is_ok());
-
-    let empty = Block::new(o.cmp.clone(), BlockBuilder::new(o).finish().unwrap()).unwrap();
-    let mut it = empty.iter();
-    assert!(!it.advance());
-    it.seek_to_last();
-    assert!(!it.valid());
-    it.seek(b"a");
-    assert!(!it.valid());
-    assert!(it.status().is_ok());
-}
-
-fn make_block_with_raw_entry(entry_header: &[u8], body: &[u8]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(entry_header);
-    buf.extend_from_slice(body);
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    buf.extend_from_slice(&1u32.to_le_bytes());
-    buf
-}
-
-#[test]
-fn test_block_corrupt_entry_non_shared_past_buffer() {
-    let blockc = make_block_with_raw_entry(&[0, 200, 0], &[]);
-    let block = Block::new(test_cmp(), BlockContents::new(blockc)).unwrap();
-
-    let mut it = block.iter();
-    assert_eq!(it.next(), None);
-    assert!(!it.valid());
-
-    it.seek(b"anything");
-    assert!(!it.valid());
-    it.seek_to_last();
-    assert!(!it.valid());
-    assert!(!it.prev());
-    assert_bad_entry(&it);
-}
-
-#[test]
-fn test_block_corrupt_entry_valsize_past_buffer() {
-    let blockc = make_block_with_raw_entry(&[0, 1, 200], b"k");
-    let block = Block::new(test_cmp(), BlockContents::new(blockc)).unwrap();
-
-    let mut it = block.iter();
-    assert_eq!(it.next(), None);
-    assert!(!it.valid());
-
-    it.seek(b"k");
-    assert!(!it.valid());
-    it.seek_to_last();
-    assert!(!it.valid());
-    assert_bad_entry(&it);
-}
-
-#[test]
-fn test_block_corrupt_entry_shared_exceeds_key() {
-    let blockc = make_block_with_raw_entry(&[5, 1, 0], b"k");
-    let block = Block::new(test_cmp(), BlockContents::new(blockc)).unwrap();
-
-    let mut it = block.iter();
-    assert_eq!(it.next(), None);
-    assert!(!it.valid());
-
-    it.seek(b"k");
-    assert!(!it.valid());
-    it.seek_to_last();
-    assert!(!it.valid());
-    assert_bad_entry(&it);
-}
-
-#[test]
-fn test_block_corrupt_entry_truncated_varint() {
-    let blockc = make_block_with_raw_entry(&[0x80], &[]);
-    let block = Block::new(test_cmp(), BlockContents::new(blockc)).unwrap();
-
-    let mut it = block.iter();
-    assert_eq!(it.next(), None);
-    assert!(!it.valid());
-
-    it.seek(b"anything");
-    assert!(!it.valid());
-    it.seek_to_last();
-    assert!(!it.valid());
-    assert!(!it.prev());
-    assert_bad_entry(&it);
-}
-
-#[test]
-fn test_block_build_iterate() {
-    let data = get_data();
-    let mut builder = BlockBuilder::new(options::for_test());
-
-    for &(k, v) in &data {
-        builder.add(k, v);
-    }
-
-    let block_contents = builder.finish().unwrap();
-    let mut block = Block::new(test_cmp(), block_contents).unwrap().iter();
-    let mut i = 0;
-
-    assert!(!block.valid());
-
-    for (k, v) in LdbIteratorIter::wrap(&mut block) {
-        assert_eq!(&k[..], data[i].0);
-        assert_eq!(v, data[i].1);
-        i += 1;
-    }
-    assert_eq!(i, data.len());
-}
-
-#[test]
-fn test_block_empty_key_is_valid_entry() {
-    let o = options::for_test();
-    let mut builder = BlockBuilder::new(o.clone());
-    builder.add(b"", b"v0");
-    builder.add(b"a", b"v1");
-    let block = Block::new(o.cmp, builder.finish().unwrap()).unwrap();
-    let mut it = block.iter();
-
-    assert_eq!(it.next(), Some((b"".to_vec(), b"v0".to_vec())));
-    assert_eq!(it.next(), Some((b"a".to_vec(), b"v1".to_vec())));
-    assert_eq!(it.next(), None);
-
-    it.seek(b"");
-    assert_eq!(it.current(), Some((b"".to_vec(), b"v0".to_vec())));
-    it.seek_to_last();
-    assert!(it.prev());
-    assert_eq!(it.current(), Some((b"".to_vec(), b"v0".to_vec())));
-}
-
-#[test]
-fn test_block_iterate_reverse() {
-    let mut o = options::for_test();
-    o.block_restart_interval = 3;
-    let data = get_data();
-    let mut builder = BlockBuilder::new(o.clone());
-
-    for &(k, v) in &data {
-        builder.add(k, v);
-    }
-
-    let block_contents = builder.finish().unwrap();
-    let mut block = Block::new(o.cmp.clone(), block_contents).unwrap().iter();
-
-    assert!(!block.valid());
-    assert_eq!(block.next(), Some((b"key1".to_vec(), b"value1".to_vec())));
-    assert!(block.valid());
-    block.next();
-    assert!(block.valid());
-    block.prev();
-    assert!(block.valid());
-    assert_eq!(
-        block.current(),
-        Some((b"key1".to_vec(), b"value1".to_vec()))
-    );
-    block.prev();
-    assert!(!block.valid());
-
-    block.seek_to_last();
-    assert!(block.prev());
-    assert_eq!(
-        block.current(),
-        Some((b"prefix_key2".to_vec(), b"value".to_vec()))
-    );
-}
-
-#[test]
-fn test_block_prev_after_reset_or_exhaustion() {
-    let o = options::for_test();
-    let mut builder = BlockBuilder::new(o.clone());
-    builder.add(b"a", b"1");
-    builder.add(b"b", b"2");
-    builder.add(b"c", b"3");
-    let block = Block::new(o.cmp, builder.finish().unwrap()).unwrap();
-    let mut it = block.iter();
-
-    while it.advance() {}
-    assert!(!it.prev());
-    assert!(!it.valid());
-
-    it.seek(b"c");
-    it.reset();
-    assert!(!it.prev());
-    assert!(!it.valid());
-}
-
-#[test]
-fn test_block_seek() {
-    let mut o = options::for_test();
-    o.block_restart_interval = 3;
-
-    let data = get_data();
-    let mut builder = BlockBuilder::new(o.clone());
-
-    for &(k, v) in &data {
-        builder.add(k, v);
-    }
-
-    let block_contents = builder.finish().unwrap();
-
-    let mut block = Block::new(o.cmp.clone(), block_contents).unwrap().iter();
-
-    block.seek(b"prefix_key2");
-    assert!(block.valid());
-    assert_eq!(
-        block.current(),
-        Some((b"prefix_key2".to_vec(), b"value".to_vec()))
-    );
-
-    block.seek(b"prefix_key0");
-    assert!(block.valid());
-    assert_eq!(
-        block.current(),
-        Some((b"prefix_key1".to_vec(), b"value".to_vec()))
-    );
-
-    block.seek(b"key1");
-    assert!(block.valid());
-    assert_eq!(
-        block.current(),
-        Some((b"key1".to_vec(), b"value1".to_vec()))
-    );
-
-    block.seek(b"prefix_key3");
-    assert!(block.valid());
-    assert_eq!(
-        block.current(),
-        Some((b"prefix_key3".to_vec(), b"value".to_vec()))
-    );
-
-    block.seek(b"prefix_key8");
-    assert!(!block.valid());
-    assert_eq!(block.current(), None);
-}
-
-#[test]
-fn test_block_seek_to_last() {
-    let mut o = options::for_test();
-
-    for block_restart_interval in [2, 6, 10] {
-        o.block_restart_interval = block_restart_interval;
-
-        let data = get_data();
-        let mut builder = BlockBuilder::new(o.clone());
-
-        for &(k, v) in &data {
-            builder.add(k, v);
-        }
-
-        let block_contents = builder.finish().unwrap();
-
-        let mut block = Block::new(o.cmp.clone(), block_contents).unwrap().iter();
-
-        block.seek_to_last();
-        assert!(block.valid());
-        assert_eq!(
-            block.current(),
-            Some((b"prefix_key3".to_vec(), b"value".to_vec()))
+    for (name, bytes) in cases {
+        let err = open(bytes)
+            .err()
+            .unwrap_or_else(|| panic!("{name}: accepted"));
+        assert_eq!(err.kind(), ErrorKind::Corruption, "{name}");
+        assert!(
+            err.message().contains("bad block contents"),
+            "{name}: {err}"
         );
     }
 }
 
 #[test]
-fn test_cpp_port_block_randomized_model() {
+fn bad_entry_after_good_one_poisons_the_iterator() {
+    let bytes = with_trailer(vec![0, 1, 1, b'q', b'v', 0, 1, 200, b'r'], &[0]);
+    let block = open(bytes).unwrap();
+    let mut cur = block.iter();
+
+    assert!(cur.advance());
+    assert_eq!(cur.current().unwrap().0, b"q");
+    assert!(cur.status().is_ok());
+
+    assert!(!cur.advance());
+    expect_bad_entry(&cur);
+
+    cur.reset();
+    assert!(!cur.advance());
+    cur.seek(b"q");
+    assert!(!cur.valid());
+    cur.seek_to_last();
+    assert!(!cur.valid());
+    expect_bad_entry(&cur);
+}
+
+#[test]
+fn prev_into_restart_entry_that_shares_a_prefix_is_corruption() {
+    let mut body = vec![0, 2, 1, b'a', b'a', b'x'];
+    body.extend_from_slice(&[1, 1, 1, b'b', b'y']);
+    body.extend_from_slice(&[0, 2, 1, b'z', b'z', b'w']);
+    let block = open(with_trailer(body, &[0, 6])).unwrap();
+    let mut cur = block.iter();
+
+    assert!(cur.advance() && cur.advance() && cur.advance());
+    assert_eq!(cur.current().unwrap().0, b"zz");
+    assert!(!cur.prev());
+    expect_bad_entry(&cur);
+}
+
+#[test]
+fn seek_through_a_corrupt_restart_entry_fails() {
+    let body = vec![0, 1, 1, b'a', b'v', 0, 100, 1, b'b', b'v'];
+    let block = open(with_trailer(body, &[0, 5])).unwrap();
+    let mut cur = block.iter();
+
+    cur.seek(b"b");
+    assert!(!cur.valid());
+    expect_bad_entry(&cur);
+}
+
+#[test]
+fn single_entry_corruptions_are_detected_by_every_operation() {
+    struct Case {
+        name: &'static str,
+        entry: &'static [u8],
+        probe: &'static [u8],
+        check_prev: bool,
+    }
+
+    let cases = [
+        Case {
+            name: "key length beyond buffer",
+            entry: &[0, 200, 0],
+            probe: b"anything",
+            check_prev: true,
+        },
+        Case {
+            name: "value length beyond buffer",
+            entry: &[0, 1, 200, b'k'],
+            probe: b"k",
+            check_prev: false,
+        },
+        Case {
+            name: "shared longer than previous key",
+            entry: &[5, 1, 0, b'k'],
+            probe: b"k",
+            check_prev: false,
+        },
+        Case {
+            name: "varint cut off",
+            entry: &[0x80],
+            probe: b"anything",
+            check_prev: true,
+        },
+    ];
+
+    for case in cases {
+        let block = open(with_trailer(case.entry.to_vec(), &[0])).unwrap();
+        let mut cur = block.iter();
+
+        assert_eq!(cur.next(), None, "{}", case.name);
+        assert!(!cur.valid(), "{}", case.name);
+        cur.seek(case.probe);
+        assert!(!cur.valid(), "{}", case.name);
+        cur.seek_to_last();
+        assert!(!cur.valid(), "{}", case.name);
+        if case.check_prev {
+            assert!(!cur.prev(), "{}", case.name);
+        }
+        expect_bad_entry(&cur);
+    }
+}
+
+#[test]
+fn healthy_blocks_never_report_errors() {
+    let block = build_block(&SAMPLE, 16);
+    let mut cur = block.iter();
+    drain(&mut cur);
+    cur.seek(b"zzz");
+    cur.seek_to_last();
+    while cur.prev() {}
+    assert!(cur.status().is_ok());
+
+    let empty = build_block(&[], 16);
+    let mut cur = empty.iter();
+    assert!(!cur.advance());
+    cur.seek_to_last();
+    assert!(!cur.valid());
+    cur.seek(b"a");
+    assert!(!cur.valid());
+    assert!(cur.status().is_ok());
+}
+
+#[test]
+fn forward_scan_yields_every_entry_in_order() {
+    let block = build_block(&SAMPLE, 16);
+    let mut cur = block.iter();
+    assert!(!cur.valid());
+
+    let got = drain(&mut cur);
+    let want: Vec<Pair> = SAMPLE.iter().map(|(k, v)| pair(k, v)).collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn zero_length_key_is_an_ordinary_entry() {
+    let block = build_block(&[(b"", b"first"), (b"z", b"second")], 16);
+    let mut cur = block.iter();
+
+    assert_eq!(cur.next(), Some(pair(b"", b"first")));
+    assert_eq!(cur.next(), Some(pair(b"z", b"second")));
+    assert_eq!(cur.next(), None);
+
+    cur.seek(b"");
+    assert_eq!(cur.current(), Some(pair(b"", b"first")));
+    cur.seek_to_last();
+    assert!(cur.prev());
+    assert_eq!(cur.current(), Some(pair(b"", b"first")));
+}
+
+#[test]
+fn stepping_backwards_across_restart_boundaries() {
+    let block = build_block(&SAMPLE, 3);
+    let mut cur = block.iter();
+
+    assert!(!cur.valid());
+    assert_eq!(cur.next(), Some(pair(b"apple", b"red")));
+    assert!(cur.valid());
+    cur.next();
+    assert!(cur.valid());
+    cur.prev();
+    assert!(cur.valid());
+    assert_eq!(cur.current(), Some(pair(b"apple", b"red")));
+    cur.prev();
+    assert!(!cur.valid());
+
+    cur.seek_to_last();
+    assert!(cur.prev());
+    assert_eq!(cur.current(), Some(pair(b"user/0002", b"x")));
+}
+
+#[test]
+fn full_reverse_walk_matches_forward_walk() {
+    for interval in [1, 2, 3, 4, 16] {
+        let block = build_block(&SAMPLE, interval);
+        let mut cur = block.iter();
+        let forward = drain(&mut cur);
+
+        cur.seek_to_last();
+        let mut backward = vec![cur.current().unwrap()];
+        while cur.prev() {
+            backward.push(cur.current().unwrap());
+        }
+        backward.reverse();
+        assert_eq!(backward, forward, "restart interval {interval}");
+    }
+}
+
+#[test]
+fn prev_fails_after_exhaustion_or_reset() {
+    let block = build_block(&[(b"a", b"1"), (b"b", b"2"), (b"c", b"3")], 16);
+    let mut cur = block.iter();
+
+    drain(&mut cur);
+    assert!(!cur.prev());
+    assert!(!cur.valid());
+
+    cur.seek(b"c");
+    cur.reset();
+    assert!(!cur.prev());
+    assert!(!cur.valid());
+}
+
+#[test]
+fn seek_lands_on_first_key_not_less_than_target() {
+    let block = build_block(&SAMPLE, 3);
+    let mut cur = block.iter();
+
+    let hits: [(&[u8], Option<(&[u8], &[u8])>); 7] = [
+        (b"user/0002", Some((b"user/0002", b"x"))),
+        (b"user/0000", Some((b"user/0001", b"x"))),
+        (b"apple", Some((b"apple", b"red"))),
+        (b"user/0003", Some((b"user/0003", b"x"))),
+        (b"", Some((b"apple", b"red"))),
+        (b"cherry", Some((b"cherry pie filling", b"sweet one"))),
+        (b"user/0009", None),
+    ];
+
+    for (target, expected) in hits {
+        cur.seek(target);
+        let want = expected.map(|(k, v)| pair(k, v));
+        assert_eq!(cur.valid(), want.is_some(), "target {target:?}");
+        assert_eq!(cur.current(), want, "target {target:?}");
+    }
+}
+
+#[test]
+fn seek_to_last_is_independent_of_restart_interval() {
+    for interval in [1, 2, 6, 10, 100] {
+        let block = build_block(&SAMPLE, interval);
+        let mut cur = block.iter();
+        cur.seek_to_last();
+        assert!(cur.valid(), "interval {interval}");
+        assert_eq!(
+            cur.current(),
+            Some(pair(b"user/0003", b"x")),
+            "interval {interval}"
+        );
+    }
+}
+
+#[test]
+fn randomized_blocks_agree_with_a_btreemap() {
     use crate::rand::rngs::StdRng;
     use crate::rand::{Rng, SeedableRng};
-    use crate::util::test_util::test_iterator_matches_model;
     use std::collections::BTreeMap;
 
-    let mut rnd = StdRng::seed_from_u64(0x5eed_1234);
+    let mut rng = StdRng::seed_from_u64(0xb10c_5eed);
 
-    for &restart_interval in &[1usize, 2, 16] {
-        for &num_entries in &[0usize, 1, 3, 10, 50, 200] {
-            let mut opt = options::for_test();
-            opt.block_restart_interval = restart_interval;
-
+    for interval in [1usize, 2, 16] {
+        for count in [0usize, 1, 3, 10, 50, 200] {
             let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-            for _ in 0..num_entries {
-                let klen = 1 + (rnd.next_u32() % 8) as usize;
-                let vlen = (rnd.next_u32() % 12) as usize;
-                let key: Vec<u8> = (0..klen)
-                    .map(|_| b'a' + (rnd.next_u32() % 4) as u8)
+            for _ in 0..count {
+                let key_len = 1 + rng.next_u32() as usize % 8;
+                let val_len = rng.next_u32() as usize % 12;
+                let key = (0..key_len)
+                    .map(|_| b'a' + (rng.next_u32() % 4) as u8)
                     .collect();
-                let val: Vec<u8> = (0..vlen).map(|_| rnd.next_u32().to_le_bytes()[0]).collect();
+                let val = (0..val_len).map(|_| rng.next_u32() as u8).collect();
                 model.insert(key, val);
             }
 
-            let mut builder = BlockBuilder::new(opt.clone());
+            let mut opts = options::for_test();
+            opts.block_restart_interval = interval;
+            let mut builder = Builder::new(opts.clone());
             for (k, v) in &model {
-                builder.add(k, v);
+                builder.add(k.as_slice(), v.as_slice());
             }
-            let block_contents = builder.finish().unwrap();
-            let block = Block::new(opt.cmp, block_contents).unwrap();
+            let block = Block::new(opts.cmp, builder.finish().unwrap()).unwrap();
 
-            test_iterator_matches_model(&model, || block.iter(), &mut rnd);
+            test_iterator_matches_model(&model, || block.iter(), &mut rng);
         }
     }
 }

@@ -1,7 +1,13 @@
-use crate::util::error::{ErrorKind, Result, err};
+use crate::util::error::{Error, ErrorKind, Result};
 use crate::util::types::FileNum;
 
 use std::path::Path;
+
+const MANIFEST_PREFIX: &str = "MANIFEST-";
+const CURRENT_NAME: &str = "CURRENT";
+const LOCK_NAME: &str = "LOCK";
+const INFO_LOG_NAME: &str = "LOG";
+const OLD_INFO_LOG_NAME: &str = "LOG.old";
 
 /// A file of a database directory, as recognised by [`parse_file_name`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -19,10 +25,10 @@ impl ParsedName {
     /// The file's number, if its name has one.
     pub fn number(self) -> Option<FileNum> {
         match self {
-            ParsedName::Log(n)
-            | ParsedName::Table(n)
-            | ParsedName::Temp(n)
-            | ParsedName::Descriptor(n) => Some(n),
+            ParsedName::Log(num)
+            | ParsedName::Table(num)
+            | ParsedName::Temp(num)
+            | ParsedName::Descriptor(num) => Some(num),
             ParsedName::Current | ParsedName::Lock | ParsedName::InfoLog => None,
         }
     }
@@ -30,14 +36,15 @@ impl ParsedName {
     /// The file's name in a database directory.
     #[must_use]
     pub fn file_name(self) -> String {
+        let numbered = |num: FileNum, extension: &str| format!("{num:06}.{extension}");
         match self {
-            ParsedName::Log(n) => format!("{n:06}.log"),
-            ParsedName::Table(n) => format!("{n:06}.ldb"),
-            ParsedName::Temp(n) => format!("{n:06}.dbtmp"),
-            ParsedName::Descriptor(n) => format!("MANIFEST-{n:06}"),
-            ParsedName::Current => "CURRENT".to_owned(),
-            ParsedName::Lock => "LOCK".to_owned(),
-            ParsedName::InfoLog => "LOG".to_owned(),
+            ParsedName::Log(num) => numbered(num, "log"),
+            ParsedName::Table(num) => numbered(num, "ldb"),
+            ParsedName::Temp(num) => numbered(num, "dbtmp"),
+            ParsedName::Descriptor(num) => format!("{MANIFEST_PREFIX}{num:06}"),
+            ParsedName::Current => CURRENT_NAME.to_owned(),
+            ParsedName::Lock => LOCK_NAME.to_owned(),
+            ParsedName::InfoLog => INFO_LOG_NAME.to_owned(),
         }
     }
 
@@ -46,18 +53,23 @@ impl ParsedName {
     #[must_use]
     pub fn legacy_file_name(self) -> Option<String> {
         match self {
-            ParsedName::Table(n) => Some(format!("{n:06}.sst")),
+            ParsedName::Table(num) => Some(format!("{num:06}.sst")),
             _ => None,
         }
     }
 }
 
-fn parse_file_number(s: &str) -> Option<FileNum> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+fn parse_number(digits: &str) -> Option<FileNum> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let num = FileNum::new(s.parse().ok()?)?;
-    num.next().ok().map(|_| num)
+    let num = FileNum::new(digits.parse().ok()?)?;
+    num.next().ok()?;
+    Some(num)
+}
+
+fn invalid(message: &str) -> Error {
+    Error::new(ErrorKind::InvalidArgument, message)
 }
 
 /// Recognises the name of a database file, such as `000012.log` or `MANIFEST-000002`.
@@ -65,42 +77,33 @@ fn parse_file_number(s: &str) -> Option<FileNum> {
 /// # Errors
 ///
 /// Fails with `InvalidArgument` if the name is not UTF-8 or is not the name of a database file.
-pub fn parse_file_name<P: AsRef<Path>>(ff: P) -> Result<ParsedName> {
-    let Some(f) = ff.as_ref().to_str() else {
-        return err(ErrorKind::InvalidArgument, "file name is not valid UTF-8");
-    };
-    match f {
-        "CURRENT" => return Ok(ParsedName::Current),
-        "LOCK" => return Ok(ParsedName::Lock),
-        "LOG" | "LOG.old" => return Ok(ParsedName::InfoLog),
-        _ => {}
+pub fn parse_file_name<P: AsRef<Path>>(path: P) -> Result<ParsedName> {
+    let name = path
+        .as_ref()
+        .to_str()
+        .ok_or_else(|| invalid("file name is not valid UTF-8"))?;
+
+    if let Some(digits) = name.strip_prefix(MANIFEST_PREFIX) {
+        return parse_number(digits)
+            .map(ParsedName::Descriptor)
+            .ok_or_else(|| invalid("manifest file number is invalid"));
     }
-    if let Some(number) = f.strip_prefix("MANIFEST-") {
-        return match parse_file_number(number) {
-            Some(num) => Ok(ParsedName::Descriptor(num)),
-            None => err(
-                ErrorKind::InvalidArgument,
-                "manifest file number is invalid",
-            ),
-        };
-    }
-    let Some((number, extension)) = f.split_once('.') else {
-        return err(ErrorKind::InvalidArgument, "unknown file type");
+
+    let (digits, extension) = match name {
+        CURRENT_NAME => return Ok(ParsedName::Current),
+        LOCK_NAME => return Ok(ParsedName::Lock),
+        INFO_LOG_NAME | OLD_INFO_LOG_NAME => return Ok(ParsedName::InfoLog),
+        _ => name
+            .split_once('.')
+            .ok_or_else(|| invalid("unknown file type"))?,
     };
-    let Some(num) = parse_file_number(number) else {
-        return err(
-            ErrorKind::InvalidArgument,
-            "invalid file number for table or temp file",
-        );
-    };
+    let num = parse_number(digits)
+        .ok_or_else(|| invalid("invalid file number for table or temp file"))?;
     match extension {
         "log" => Ok(ParsedName::Log(num)),
-        "sst" | "ldb" => Ok(ParsedName::Table(num)),
+        "ldb" | "sst" => Ok(ParsedName::Table(num)),
         "dbtmp" => Ok(ParsedName::Temp(num)),
-        _ => err(
-            ErrorKind::InvalidArgument,
-            "unknown numbered file extension",
-        ),
+        _ => Err(invalid("unknown numbered file extension")),
     }
 }
 
@@ -108,68 +111,36 @@ pub fn parse_file_name<P: AsRef<Path>>(ff: P) -> Result<ParsedName> {
 mod tests {
     use super::*;
 
+    fn num(n: u64) -> FileNum {
+        FileNum::of(n)
+    }
+
     #[test]
-    fn test_types_parse_file_name() {
-        for c in &[
+    fn test_names_parse_to_their_kind() {
+        let cases = [
             ("CURRENT", ParsedName::Current),
             ("LOCK", ParsedName::Lock),
             ("LOG", ParsedName::InfoLog),
             ("LOG.old", ParsedName::InfoLog),
-            ("MANIFEST-01234", ParsedName::Descriptor(FileNum::of(1234))),
-            ("001122.sst", ParsedName::Table(FileNum::of(1122))),
-            ("001122.ldb", ParsedName::Table(FileNum::of(1122))),
-            ("001122.dbtmp", ParsedName::Temp(FileNum::of(1122))),
-        ] {
-            assert_eq!(parse_file_name(c.0).unwrap(), c.1);
-        }
-        assert!(parse_file_name("xyz.LOCK").is_err());
-        assert!(parse_file_name("01a.sst").is_err());
-        assert!(parse_file_name("0011.abc").is_err());
-        assert!(parse_file_name("MANIFEST-trolol").is_err());
-    }
-
-    #[test]
-    fn test_file_name_reads_back_and_only_tables_have_a_legacy_name() {
-        for file in [
-            ParsedName::Log(FileNum::of(7)),
-            ParsedName::Table(FileNum::of(1_234_567)),
-            ParsedName::Temp(FileNum::of(12)),
-            ParsedName::Descriptor(FileNum::of(3)),
-            ParsedName::Current,
-            ParsedName::Lock,
-            ParsedName::InfoLog,
-        ] {
-            assert_eq!(parse_file_name(file.file_name()).unwrap(), file);
-            let legacy = file.legacy_file_name();
-            assert_eq!(legacy.is_some(), matches!(file, ParsedName::Table(_)));
-            if let Some(legacy) = legacy {
-                assert_eq!(parse_file_name(legacy).unwrap(), file);
-            }
-        }
-        assert_eq!(ParsedName::Log(FileNum::of(7)).file_name(), "000007.log");
-    }
-
-    #[test]
-    fn test_cpp_port_filename_parse() {
-        let cases: &[(&str, ParsedName)] = &[
-            ("100.log", ParsedName::Log(FileNum::of(100))),
-            ("CURRENT", ParsedName::Current),
-            ("LOCK", ParsedName::Lock),
-            ("MANIFEST-2", ParsedName::Descriptor(FileNum::of(2))),
-            ("MANIFEST-7", ParsedName::Descriptor(FileNum::of(7))),
-            ("LOG", ParsedName::InfoLog),
-            ("LOG.old", ParsedName::InfoLog),
+            ("MANIFEST-01234", ParsedName::Descriptor(num(1234))),
+            ("MANIFEST-2", ParsedName::Descriptor(num(2))),
+            ("100.log", ParsedName::Log(num(100))),
+            ("001122.sst", ParsedName::Table(num(1122))),
+            ("001122.ldb", ParsedName::Table(num(1122))),
+            ("001122.dbtmp", ParsedName::Temp(num(1122))),
             (
                 "18446744073709551614.log",
-                ParsedName::Log(FileNum::of(u64::MAX - 1)),
+                ParsedName::Log(num(u64::MAX - 1)),
             ),
         ];
-        for (fname, parsed) in cases {
-            let p = parse_file_name(fname).unwrap_or_else(|_| panic!("failed to parse {fname}"));
-            assert_eq!(p, *parsed, "mismatch for {fname}");
+        for (name, expected) in cases {
+            assert_eq!(parse_file_name(name).unwrap(), expected, "{name}");
         }
+    }
 
-        let errors = [
+    #[test]
+    fn test_other_names_are_rejected() {
+        let rejected = [
             "",
             "foo",
             "foo-dx-100.log",
@@ -182,47 +153,73 @@ mod tests {
             "MANIFEST-",
             "XMANIFEST-3",
             "MANIFEST-3x",
+            "MANIFEST-trolol",
+            "MANIFEST-0",
+            "MANIFEST-+3",
             "LOC",
             "LOCKx",
+            "xyz.LOCK",
             "LO",
             "LOGx",
-            "18446744073709551615.log",
-            "18446744073709551616.log",
-            "184467440737095516150.log",
             "100",
             "100.",
             "100.lop",
             "0.log",
             "0.sst",
             "0.ldb",
-            "MANIFEST-0",
+            "01a.sst",
+            "0011.abc",
+            "+7.log",
+            "+5.ldb",
+            "+5.sst",
+            "+1.dbtmp",
+            "-1.log",
+            "18446744073709551615.log",
+            "18446744073709551616.log",
+            "184467440737095516150.log",
         ];
-        for f in errors {
-            assert!(parse_file_name(f).is_err(), "expected error for {f:?}");
+        for name in rejected {
+            let error = parse_file_name(name).expect_err(name);
+            assert_eq!(error.kind(), ErrorKind::InvalidArgument, "{name}");
         }
     }
 
     #[cfg(unix)]
     #[test]
-    fn test_types_parse_file_name_non_utf8() {
+    fn test_names_that_are_not_utf8_are_rejected() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
-        assert!(parse_file_name(OsStr::from_bytes(b"caf\xe9.txt")).is_err());
-        assert!(parse_file_name(OsStr::from_bytes(b"00012\xff.log")).is_err());
+        for bytes in [&b"caf\xe9.txt"[..], b"00012\xff.log"] {
+            assert!(parse_file_name(OsStr::from_bytes(bytes)).is_err());
+        }
     }
 
     #[test]
-    fn test_types_parse_file_name_rejects_signed_numbers() {
-        for f in [
-            "+7.log",
-            "+5.ldb",
-            "+5.sst",
-            "+1.dbtmp",
-            "MANIFEST-+3",
-            "-1.log",
-        ] {
-            assert!(parse_file_name(f).is_err(), "expected error for {f:?}");
+    fn test_formatted_names_read_back_and_only_tables_have_a_legacy_name() {
+        let names = [
+            ParsedName::Log(num(7)),
+            ParsedName::Table(num(1_234_567)),
+            ParsedName::Temp(num(12)),
+            ParsedName::Descriptor(num(3)),
+            ParsedName::Current,
+            ParsedName::Lock,
+            ParsedName::InfoLog,
+        ];
+        for name in names {
+            assert_eq!(parse_file_name(name.file_name()).unwrap(), name);
+            assert_eq!(
+                name.number().is_some(),
+                name != ParsedName::Current
+                    && name != ParsedName::Lock
+                    && name != ParsedName::InfoLog
+            );
+            match (name, name.legacy_file_name()) {
+                (ParsedName::Table(_), Some(legacy)) => {
+                    assert_eq!(parse_file_name(legacy).unwrap(), name);
+                }
+                (_, legacy) => assert_eq!(legacy, None),
+            }
         }
     }
 }

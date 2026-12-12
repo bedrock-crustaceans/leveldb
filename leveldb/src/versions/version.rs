@@ -1,16 +1,12 @@
 use crate::options::Options;
 use crate::util::cmp::{Comparator, InternalKeyCmp};
-use crate::util::key_types::{
-    InternalKey, LookupKey, UserKey, UserKeyBuf, ValueType, debug_internal_key,
-};
+use crate::util::key_types::{InternalKey, LookupKey, UserKey, ValueType, debug_internal_key};
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::files::{
-    FileMetaHandle, find_file, max_grandparent_overlap_bytes, some_file_overlaps_range,
-    some_file_overlaps_range_disjoint, total_size,
+    FileMetaHandle, UserRange, find_file, max_grandparent_overlap_bytes, total_size,
 };
 use crate::versions::level::{Level, PerLevel};
 
-use std::cmp::Ordering;
 use std::fmt::Write as _;
 
 /// The file a lookup consulted first when it consulted several, which is charged a seek.
@@ -36,10 +32,6 @@ pub struct Version {
     pub size_compaction: Option<(Level, f64)>,
 }
 
-type UserRange = (Option<UserKeyBuf>, Option<UserKeyBuf>);
-
-struct DoSearchResult(Option<UserRange>, Vec<FileMetaHandle>);
-
 impl Version {
     pub fn new(opt: &Options) -> Version {
         Version {
@@ -51,31 +43,22 @@ impl Version {
         }
     }
 
-    pub fn num_level_bytes(&self, l: Level) -> usize {
-        total_size(self.files[l].iter())
+    pub fn num_level_bytes(&self, level: Level) -> usize {
+        total_size(&self.files[level])
     }
 
-    pub fn num_level_files(&self, l: Level) -> usize {
-        self.files[l].len()
-    }
-
-    fn overlaps_user_key(&self, f: &FileMetaHandle, ukey: UserKey<'_>) -> bool {
-        self.icmp
-            .user_compare(ukey, f.smallest.as_key().user_key())
-            .is_ge()
-            && self
-                .icmp
-                .user_compare(ukey, f.largest.as_key().user_key())
-                .is_le()
+    pub fn num_level_files(&self, level: Level) -> usize {
+        self.files[level].len()
     }
 
     fn file_covering(&self, level: Level, key: InternalKey<'_>) -> Option<&FileMetaHandle> {
         let files = &self.files[level];
         let file = find_file(&self.icmp, files, key).and_then(|ix| files.get(ix))?;
-        self.icmp
-            .user_compare(key.user_key(), file.smallest.as_key().user_key())
-            .is_ge()
-            .then_some(file)
+        (!self
+            .icmp
+            .user_compare(key.user_key(), file.smallest_user())
+            .is_lt())
+        .then_some(file)
     }
 
     pub(crate) fn next_overlapping(
@@ -85,14 +68,14 @@ impl Version {
     ) -> Option<(Level, &FileMetaHandle)> {
         let ukey = key.user_key();
         if !cursor.l0_done {
-            let next = self.files[Level::ZERO]
+            let newest_unvisited = self.files[Level::ZERO]
                 .iter()
                 .filter(|f| cursor.l0_below.is_none_or(|below| f.num < below))
-                .filter(|f| self.overlaps_user_key(f, ukey))
+                .filter(|f| f.spans_user_key(&self.icmp, ukey))
                 .max_by_key(|f| f.num);
-            if let Some(f) = next {
-                cursor.l0_below = Some(f.num);
-                return Some((Level::ZERO, f));
+            if let Some(file) = newest_unvisited {
+                cursor.l0_below = Some(file.num);
+                return Some((Level::ZERO, file));
             }
             cursor.l0_done = true;
             cursor.level = 1;
@@ -119,57 +102,59 @@ impl Version {
     /// Lists every level and its files, one per line, as
     /// ` <number>:<size>[<smallest> .. <largest>]`.
     pub fn debug_string(&self) -> String {
-        let mut acc = String::new();
+        let mut out = String::new();
         for (level, files) in self.files.iter_levels() {
-            let _ = writeln!(acc, "--- level {level} ---");
+            let _ = writeln!(out, "--- level {level} ---");
             for f in files {
-                let _ = writeln!(
-                    acc,
-                    " {}:{}[{} .. {}]",
-                    f.num,
-                    f.size,
+                let (smallest, largest) = (
                     debug_internal_key(f.smallest.as_key()),
-                    debug_internal_key(f.largest.as_key())
+                    debug_internal_key(f.largest.as_key()),
                 );
+                let _ = writeln!(out, " {}:{}[{smallest} .. {largest}]", f.num, f.size);
             }
         }
-        acc
+        out
     }
 
+    /// The level a memtable covering the user keys `min` to `max` may be written to directly. It
+    /// goes as deep as it can without overlapping a file on the way down, without landing on
+    /// `busy`, and without overlapping too many bytes of the level below its destination.
     pub fn pick_memtable_output_level<'k>(
         &self,
         min: impl Into<UserKey<'k>>,
         max: impl Into<UserKey<'k>>,
         busy: Option<Level>,
     ) -> Level {
-        const MAX_MEM_COMPACT_LEVEL: Level = Level::new(2).unwrap();
+        const DEEPEST_DIRECT_LEVEL: Level = Level::new(2).unwrap();
 
         let (min, max) = (min.into(), max.into());
-        let mut level = Level::ZERO;
-        if !self.overlap_in_level(level, Some(min), Some(max)) {
-            let start = LookupKey::new(min, SequenceNumber::MAX);
-            let limit = LookupKey::new_full(max, SequenceNumber::ZERO, ValueType::TypeDeletion);
+        let range = UserRange::new(Some(min), Some(max));
+        if self.range_overlaps(Level::ZERO, range) {
+            return Level::ZERO;
+        }
+        let first = LookupKey::new(min, SequenceNumber::MAX);
+        let last = LookupKey::new_full(max, SequenceNumber::ZERO, ValueType::TypeDeletion);
+        let grandparent_limit = max_grandparent_overlap_bytes(self.max_file_size);
 
-            while level < MAX_MEM_COMPACT_LEVEL {
-                let Some(next) = level.next() else {
-                    break;
-                };
-                if busy == Some(next) || self.overlap_in_level(next, Some(min), Some(max)) {
-                    break;
-                }
-                if let Some(grandparent) = next.next() {
-                    let overlaps = self.overlapping_inputs(
-                        grandparent,
-                        Some(start.internal_key()),
-                        Some(limit.internal_key()),
-                    );
-                    let size = total_size(overlaps.iter());
-                    if size > max_grandparent_overlap_bytes(self.max_file_size) {
-                        break;
-                    }
-                }
-                level = next;
+        let mut level = Level::ZERO;
+        while level < DEEPEST_DIRECT_LEVEL {
+            let Some(next) = level.next() else {
+                break;
+            };
+            if busy == Some(next) || self.range_overlaps(next, range) {
+                break;
             }
+            if let Some(grandparent) = next.next() {
+                let overlapped = self.overlapping_inputs(
+                    grandparent,
+                    Some(first.internal_key()),
+                    Some(last.internal_key()),
+                );
+                if total_size(&overlapped) > grandparent_limit {
+                    break;
+                }
+            }
+            level = next;
         }
         level
     }
@@ -178,138 +163,110 @@ impl Version {
     /// sample charges a seek to that file.
     pub fn sample_read(&self, key: InternalKey<'_>) -> Option<(FileMetaHandle, Level)> {
         let ukey = key.user_key();
-        let mut contained_in = 0;
-        let mut first_file: Option<(&FileMetaHandle, Level)> = None;
-        for f in &self.files[Level::ZERO] {
-            if self.overlaps_user_key(f, ukey) {
-                contained_in += 1;
-                if first_file.is_none_or(|(newest, _)| f.num > newest.num) {
-                    first_file = Some((f, Level::ZERO));
-                }
-            }
-        }
+        let (l0_count, newest) = self.files[Level::ZERO]
+            .iter()
+            .filter(|f| f.spans_user_key(&self.icmp, ukey))
+            .fold((0, None::<&FileMetaHandle>), |(count, newest), f| {
+                let newer = newest.is_none_or(|current| f.num > current.num);
+                (count + 1, if newer { Some(f) } else { newest })
+            });
+
+        let mut total = l0_count;
+        let mut first = newest.map(|f| (Level::ZERO, f));
         for level in Level::all().skip(1) {
             if let Some(file) = self.file_covering(level, key) {
-                contained_in += 1;
-                first_file.get_or_insert((file, level));
+                total += 1;
+                first.get_or_insert((level, file));
             }
         }
-
-        if contained_in > 1 {
-            first_file.map(|(f, level)| (f.clone(), level))
-        } else {
-            None
-        }
+        let (level, file) = first.filter(|_| total > 1)?;
+        Some((file.clone(), level))
     }
 
     #[cfg(test)]
     fn max_next_level_overlapping_bytes(&self) -> usize {
-        let mut max = 0;
-        for lvl in Level::all().skip(1) {
-            let Some(next) = lvl.next() else {
-                break;
-            };
-            for f in &self.files[lvl] {
-                let ols = self.overlapping_inputs(
-                    next,
-                    Some(f.smallest.as_key()),
-                    Some(f.largest.as_key()),
-                );
-                let sum = total_size(ols.iter());
-                if sum > max {
-                    max = sum;
-                }
-            }
+        Level::all()
+            .skip(1)
+            .filter_map(|level| Some((level, level.next()?)))
+            .flat_map(|(level, next)| {
+                self.files[level].iter().map(move |f| {
+                    let overlapped = self.overlapping_inputs(
+                        next,
+                        Some(f.smallest.as_key()),
+                        Some(f.largest.as_key()),
+                    );
+                    total_size(&overlapped)
+                })
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn range_overlaps(&self, level: Level, range: UserRange<'_>) -> bool {
+        let files = &self.files[level];
+        if level == Level::ZERO {
+            range.touches_any(&self.icmp, files)
+        } else {
+            range.touches_sorted(&self.icmp, files)
         }
-        max
     }
 
     /// Whether the level's files overlap the range [smallest; largest]. A `None` bound leaves
     /// that end unbounded.
-    pub fn overlap_in_level<'a>(
+    pub fn overlap_in_level(
         &self,
         level: Level,
-        smallest: Option<UserKey<'a>>,
-        largest: Option<UserKey<'a>>,
+        smallest: Option<UserKey<'_>>,
+        largest: Option<UserKey<'_>>,
     ) -> bool {
-        if level == Level::ZERO {
-            some_file_overlaps_range(&self.icmp, &self.files[level], smallest, largest)
-        } else {
-            some_file_overlaps_range_disjoint(&self.icmp, &self.files[level], smallest, largest)
-        }
+        self.range_overlaps(level, UserRange::new(smallest, largest))
     }
 
     /// All files that may contain keys between `begin` and `end`. A `None` bound leaves that end
-    /// unbounded.
+    /// unbounded. At level 0 the range grows to take in every file that overlaps a file already
+    /// in it.
     pub fn overlapping_inputs(
         &self,
         level: Level,
         begin: Option<InternalKey<'_>>,
         end: Option<InternalKey<'_>>,
     ) -> Vec<FileMetaHandle> {
-        fn do_search(
-            version: &Version,
-            level: Level,
-            ubegin: Option<UserKeyBuf>,
-            uend: Option<UserKeyBuf>,
-        ) -> DoSearchResult {
-            let mut inputs = vec![];
-            for f in &version.files[level] {
-                let (fsmallest, flargest) = (
-                    f.smallest.as_key().user_key(),
-                    f.largest.as_key().user_key(),
-                );
-                let block_before_current = ubegin.as_ref().is_some_and(|b| {
-                    version
-                        .user_cmp
-                        .cmp(flargest.as_bytes(), b.as_key().as_bytes())
-                        == Ordering::Less
-                });
-                let block_after_current = uend.as_ref().is_some_and(|e| {
-                    version
-                        .user_cmp
-                        .cmp(fsmallest.as_bytes(), e.as_key().as_bytes())
-                        == Ordering::Greater
-                });
-                if block_before_current || block_after_current {
-                    continue;
-                }
-                inputs.push(f.clone());
-                if level == Level::ZERO {
-                    if ubegin.as_ref().is_some_and(|b| {
-                        version
-                            .user_cmp
-                            .cmp(fsmallest.as_bytes(), b.as_key().as_bytes())
-                            == Ordering::Less
-                    }) {
-                        return DoSearchResult(Some((Some(fsmallest.to_owned()), uend)), inputs);
-                    } else if uend.as_ref().is_some_and(|e| {
-                        version
-                            .user_cmp
-                            .cmp(flargest.as_bytes(), e.as_key().as_bytes())
-                            == Ordering::Greater
-                    }) {
-                        return DoSearchResult(Some((ubegin, Some(flargest.to_owned()))), inputs);
-                    }
-                }
-            }
-            DoSearchResult(None, inputs)
-        }
-
-        let (mut ubegin, mut uend) = (
-            begin.map(|k| k.user_key().to_owned()),
-            end.map(|k| k.user_key().to_owned()),
+        let mut range = UserRange::new(
+            begin.map(InternalKey::user_key),
+            end.map(InternalKey::user_key),
         );
+        let files = &self.files[level];
+        if level > Level::ZERO {
+            return range.slice_sorted(&self.icmp, files).to_vec();
+        }
 
         loop {
-            match do_search(self, level, ubegin, uend) {
-                DoSearchResult(Some((newubegin, newuend)), _) => {
-                    ubegin = newubegin;
-                    uend = newuend;
+            let before = (range.low, range.high);
+            for f in files {
+                if range.excludes(&self.icmp, f) {
+                    continue;
                 }
-                DoSearchResult(None, result) => return result,
+                let (low, high) = (f.smallest_user(), f.largest_user());
+                if let Some(bound) = range.low
+                    && self.icmp.user_compare(low, bound).is_lt()
+                {
+                    range.low = Some(low);
+                }
+                if let Some(bound) = range.high
+                    && self.icmp.user_compare(high, bound).is_gt()
+                {
+                    range.high = Some(high);
+                }
+            }
+            if before == (range.low, range.high) {
+                break;
             }
         }
+        files
+            .iter()
+            .filter(|f| !range.excludes(&self.icmp, f))
+            .cloned()
+            .collect()
     }
 }
 

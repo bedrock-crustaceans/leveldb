@@ -1,370 +1,358 @@
-use leveldb::engine::Bytes;
+mod support;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use leveldb::engine::Bytes;
 use leveldb_tokio::files::{FileId, Files, MemFiles};
 use leveldb_tokio::{Db, ErrorKind, Options, Result};
+use support::scratch::SplitMix;
+
+type MemHandle = <MemFiles as Files>::Handle;
 
 #[derive(Default)]
-struct FileState {
-    pos: usize,
-    synced: usize,
+struct Extent {
+    written: usize,
+    durable: usize,
 }
 
 #[derive(Default)]
-struct CrashState {
-    active: bool,
-    files: HashMap<FileId, FileState>,
-    new_since_sync: HashSet<FileId>,
-    tables_unsynced_at_manifest_sync: HashSet<FileId>,
+struct Ledger {
+    recording: bool,
+    extents: HashMap<FileId, Extent>,
+    born_since_sync: HashSet<FileId>,
+    tables_dirty_at_manifest_sync: HashSet<FileId>,
 }
 
-struct CrashIo {
-    base: MemFiles,
-    state: Arc<Mutex<CrashState>>,
+#[derive(Clone, Copy)]
+enum Event {
+    Created(FileId),
+    Appended(FileId, usize),
+    Synced(FileId),
+    Renamed(FileId, FileId),
+    Removed(FileId),
 }
 
-struct CrashHandle {
-    inner: <MemFiles as Files>::Handle,
-    file: Option<FileId>,
-}
-
-impl CrashIo {
-    fn track(&self, tracked: Tracked) {
-        let mut st = self.state.lock().unwrap();
-        if st.active {
-            st.apply(tracked);
+impl Ledger {
+    fn record(&mut self, event: Event) {
+        if !self.recording {
+            return;
+        }
+        match event {
+            Event::Created(id) => {
+                self.extents.insert(id, Extent::default());
+                self.born_since_sync.insert(id);
+            }
+            Event::Appended(id, n) => {
+                if let Some(e) = self.extents.get_mut(&id) {
+                    e.written += n;
+                }
+            }
+            Event::Synced(id) => {
+                if let Some(e) = self.extents.get_mut(&id) {
+                    e.durable = e.written;
+                }
+                self.born_since_sync.clear();
+                if matches!(id, FileId::Descriptor(_)) {
+                    let dirty = self
+                        .extents
+                        .iter()
+                        .filter(|(f, e)| matches!(f, FileId::Table(_)) && e.written != e.durable)
+                        .map(|(f, _)| *f);
+                    let dirty: Vec<FileId> = dirty.collect();
+                    self.tables_dirty_at_manifest_sync.extend(dirty);
+                }
+            }
+            Event::Renamed(from, to) => {
+                if let Some(e) = self.extents.remove(&from) {
+                    self.extents.insert(to, e);
+                }
+                if self.born_since_sync.remove(&from) {
+                    self.born_since_sync.insert(to);
+                }
+            }
+            Event::Removed(id) => {
+                self.extents.remove(&id);
+                self.born_since_sync.remove(&id);
+            }
         }
     }
+}
 
-    fn wrap(inner: <MemFiles as Files>::Handle, file: FileId) -> CrashHandle {
-        CrashHandle {
+struct Tracked {
+    inner: MemHandle,
+    id: Option<FileId>,
+}
+
+struct JournalingFiles {
+    mem: MemFiles,
+    ledger: Arc<Mutex<Ledger>>,
+}
+
+impl JournalingFiles {
+    fn note(&self, event: Event) {
+        self.ledger.lock().unwrap().record(event);
+    }
+
+    fn tracked(inner: MemHandle, id: FileId) -> Tracked {
+        Tracked {
             inner,
-            file: Some(file),
+            id: Some(id),
         }
     }
 }
 
-impl Files for CrashIo {
-    type Handle = CrashHandle;
+impl Files for JournalingFiles {
+    type Handle = Tracked;
 
-    fn lock(&self) -> Result<CrashHandle> {
-        Ok(CrashHandle {
-            inner: self.base.lock()?,
-            file: None,
+    fn lock(&self) -> Result<Tracked> {
+        Ok(Tracked {
+            inner: self.mem.lock()?,
+            id: None,
         })
     }
 
     fn list(&self) -> Result<Vec<FileId>> {
-        self.base.list()
+        self.mem.list()
     }
 
-    fn open(&self, file: FileId) -> Result<CrashHandle> {
-        Ok(CrashIo::wrap(self.base.open(file)?, file))
+    fn open(&self, file: FileId) -> Result<Tracked> {
+        Ok(Self::tracked(self.mem.open(file)?, file))
     }
 
-    fn create(&self, file: FileId) -> Result<CrashHandle> {
-        let handle = self.base.create(file)?;
-        self.track(Tracked::Create(file));
-        Ok(CrashIo::wrap(handle, file))
+    fn create(&self, file: FileId) -> Result<Tracked> {
+        let inner = self.mem.create(file)?;
+        self.note(Event::Created(file));
+        Ok(Self::tracked(inner, file))
     }
 
-    fn open_append(&self, file: FileId) -> Result<CrashHandle> {
-        Ok(CrashIo::wrap(self.base.open_append(file)?, file))
+    fn open_append(&self, file: FileId) -> Result<Tracked> {
+        Ok(Self::tracked(self.mem.open_append(file)?, file))
     }
 
     fn read_all(&self, file: FileId) -> Result<Bytes> {
-        self.base.read_all(file)
+        self.mem.read_all(file)
     }
 
-    fn read(&self, handle: &CrashHandle, offset: u64, len: usize) -> Result<Bytes> {
-        self.base.read(&handle.inner, offset, len)
+    fn read(&self, handle: &Tracked, offset: u64, len: usize) -> Result<Bytes> {
+        self.mem.read(&handle.inner, offset, len)
     }
 
-    fn append(&self, handle: &CrashHandle, data: Vec<u8>) -> Result<Option<Vec<u8>>> {
-        let len = data.len();
-        let kept = self.base.append(&handle.inner, data)?;
-        if let Some(file) = handle.file {
-            self.track(Tracked::Append(file, len));
+    fn append(&self, handle: &Tracked, data: Vec<u8>) -> Result<Option<Vec<u8>>> {
+        let n = data.len();
+        let leftover = self.mem.append(&handle.inner, data)?;
+        if let Some(id) = handle.id {
+            self.note(Event::Appended(id, n));
         }
-        Ok(kept)
+        Ok(leftover)
     }
 
-    fn sync(&self, handle: &CrashHandle) -> Result<()> {
-        self.base.sync(&handle.inner)?;
-        if let Some(file) = handle.file {
-            self.track(Tracked::Sync(file));
+    fn sync(&self, handle: &Tracked) -> Result<()> {
+        self.mem.sync(&handle.inner)?;
+        if let Some(id) = handle.id {
+            self.note(Event::Synced(id));
         }
         Ok(())
     }
 
     fn rename(&self, from: FileId, to: FileId) -> Result<()> {
-        self.base.rename(from, to)?;
-        self.track(Tracked::Rename(from, to));
+        self.mem.rename(from, to)?;
+        self.note(Event::Renamed(from, to));
         Ok(())
     }
 
     fn remove(&self, file: FileId) -> Result<()> {
-        self.base.remove(file)?;
-        self.track(Tracked::Remove(file));
+        self.mem.remove(file)?;
+        self.note(Event::Removed(file));
         Ok(())
     }
 
     fn archive(&self, file: FileId) -> Result<()> {
-        self.base.archive(file)
+        self.mem.archive(file)
     }
 
     fn sync_dir(&self) -> Result<()> {
-        self.base.sync_dir()
+        self.mem.sync_dir()
     }
 }
 
-#[derive(Clone, Copy)]
-enum Tracked {
-    Create(FileId),
-    Append(FileId, usize),
-    Sync(FileId),
-    Rename(FileId, FileId),
-    Remove(FileId),
-}
-
-impl CrashState {
-    fn apply(&mut self, tracked: Tracked) {
-        match tracked {
-            Tracked::Create(file) => {
-                self.files.insert(file, FileState::default());
-                self.new_since_sync.insert(file);
-            }
-            Tracked::Append(file, len) => {
-                if let Some(f) = self.files.get_mut(&file) {
-                    f.pos += len;
-                }
-            }
-            Tracked::Sync(file) => {
-                if let Some(f) = self.files.get_mut(&file) {
-                    f.synced = f.pos;
-                }
-                self.new_since_sync.clear();
-                if matches!(file, FileId::Descriptor(_)) {
-                    let unsynced: Vec<FileId> = self
-                        .files
-                        .iter()
-                        .filter(|(id, f)| matches!(id, FileId::Table(_)) && f.pos != f.synced)
-                        .map(|(id, _)| *id)
-                        .collect();
-                    self.tables_unsynced_at_manifest_sync.extend(unsynced);
-                }
-            }
-            Tracked::Rename(from, to) => {
-                if let Some(f) = self.files.remove(&from) {
-                    self.files.insert(to, f);
-                }
-                if self.new_since_sync.remove(&from) {
-                    self.new_since_sync.insert(to);
-                }
-            }
-            Tracked::Remove(file) => {
-                self.files.remove(&file);
-                self.new_since_sync.remove(&file);
-            }
-        }
-    }
-}
-
-struct Harness {
+struct CrashLab {
     mem: MemFiles,
-    state: Arc<Mutex<CrashState>>,
+    ledger: Arc<Mutex<Ledger>>,
 }
 
-impl Harness {
-    fn new() -> Harness {
-        Harness {
+#[derive(Clone, Copy, PartialEq)]
+enum PowerLoss {
+    TruncateToDurable,
+    ForgetNewFiles,
+}
+
+impl CrashLab {
+    fn new() -> CrashLab {
+        let ledger = Ledger {
+            recording: true,
+            ..Ledger::default()
+        };
+        CrashLab {
             mem: MemFiles::new(),
-            state: Arc::new(Mutex::new(CrashState {
-                active: true,
-                ..CrashState::default()
-            })),
+            ledger: Arc::new(Mutex::new(ledger)),
         }
     }
 
-    fn io(&self) -> CrashIo {
-        CrashIo {
-            base: self.mem.clone(),
-            state: self.state.clone(),
+    fn files(&self) -> JournalingFiles {
+        JournalingFiles {
+            mem: self.mem.clone(),
+            ledger: self.ledger.clone(),
         }
     }
 
-    fn set_active(&self, active: bool) {
-        self.state.lock().unwrap().active = active;
-    }
-
-    async fn wait_until_released(&self) {
-        while self.mem.lock().is_err() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    }
-
-    fn drop_unsynced_data(&self) {
-        let st = self.state.lock().unwrap();
-        for (file, f) in &st.files {
-            if let Some(mut contents) = self.mem.read_file(*file)
-                && contents.len() > f.synced
-            {
-                contents.truncate(f.synced);
-                self.mem.write_file(*file, contents);
-            }
-        }
-    }
-
-    fn remove_files_created_after_last_sync(&self) {
-        let st = self.state.lock().unwrap();
-        for file in &st.new_since_sync {
-            let _ = self.mem.remove_file(*file);
-        }
+    fn recording(&self, on: bool) {
+        self.ledger.lock().unwrap().recording = on;
     }
 
     async fn open(&self, opts: &Options) -> Db {
-        self.set_active(true);
+        self.recording(true);
         loop {
-            match Db::open_with(self.io(), opts.clone()).await {
+            match Db::open_with(self.files(), opts.clone()).await {
                 Err(e) if e.kind() == ErrorKind::Locked => {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
-                other => return other.unwrap(),
+                res => return res.unwrap(),
             }
         }
     }
 
-    async fn crash(&self, store: Db, drop_unsynced: bool) {
-        self.set_active(false);
-        drop(store);
-        self.wait_until_released().await;
-        if drop_unsynced {
-            self.drop_unsynced_data();
-        } else {
-            self.remove_files_created_after_last_sync();
+    async fn crash(&self, db: Db, loss: PowerLoss) {
+        self.recording(false);
+        drop(db);
+        while self.mem.lock().is_err() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let ledger = self.ledger.lock().unwrap();
+        match loss {
+            PowerLoss::TruncateToDurable => {
+                for (id, extent) in &ledger.extents {
+                    if let Some(mut bytes) = self.mem.read_file(*id)
+                        && bytes.len() > extent.durable
+                    {
+                        bytes.truncate(extent.durable);
+                        self.mem.write_file(*id, bytes);
+                    }
+                }
+            }
+            PowerLoss::ForgetNewFiles => {
+                for id in &ledger.born_since_sync {
+                    let _ = self.mem.remove_file(*id);
+                }
+            }
         }
     }
 }
 
-fn options() -> Options {
+fn opts() -> Options {
     Options::default().create_if_missing(true)
 }
 
-fn key(i: usize) -> Vec<u8> {
-    format!("{i:016}").into_bytes()
+fn key(n: usize) -> Vec<u8> {
+    format!("{n:016}").into_bytes()
 }
 
-fn value(k: usize) -> Vec<u8> {
-    let mut x = (k as u64)
-        .wrapping_mul(2_862_933_555_777_941_757)
-        .wrapping_add(3_037_000_493);
+fn value(n: usize) -> Vec<u8> {
+    let mut rng = SplitMix::new(n as u64 + 1);
     (0..1000)
-        .map(|_| {
-            x = x
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            b' ' + ((x >> 33) % 95) as u8
-        })
+        .map(|_| b' ' + u8::try_from(rng.below(95)).unwrap())
         .collect()
 }
 
-#[tokio::test]
-async fn test_table_files_synced_before_manifest_commit() {
-    let h = Harness::new();
-    let store = Db::open_with(h.io(), options()).await.unwrap();
-    for i in 0..100 {
-        store.put(key(i), value(i)).await.unwrap();
+async fn wipe(db: &Db) {
+    let cursor = db.cursor().await.unwrap();
+    let mut doomed = Vec::new();
+    let mut at = cursor.seek_to_first().await.unwrap();
+    while let Some((k, _)) = at {
+        doomed.push(k);
+        at = cursor.advance().await.unwrap();
     }
-    store.flush().await.unwrap();
-    for i in 0..100 {
-        store.put(key(i), value(i + 1)).await.unwrap();
+    drop(cursor);
+    for k in doomed {
+        db.delete(&k).await.unwrap();
     }
-    store.flush().await.unwrap();
-    store.compact_range(None, None).await.unwrap();
-    store.wait_idle().await.unwrap();
+}
 
-    let tables: Vec<FileId> = h
+#[tokio::test]
+async fn tables_are_synced_before_the_manifest_commits_them() {
+    let lab = CrashLab::new();
+    let db = Db::open_with(lab.files(), opts()).await.unwrap();
+
+    for generation in 0..2 {
+        for n in 0..100 {
+            db.put(key(n), value(n + generation)).await.unwrap();
+        }
+        db.flush().await.unwrap();
+    }
+    db.compact_range(None, None).await.unwrap();
+    db.wait_idle().await.unwrap();
+
+    let tables: Vec<FileId> = lab
         .mem
         .files()
         .into_keys()
         .filter(|id| matches!(id, FileId::Table(_)))
         .collect();
     assert_ne!(tables.len(), 0);
-    let st = h.state.lock().unwrap();
+    let ledger = lab.ledger.lock().unwrap();
     for table in tables {
         assert!(
-            !st.tables_unsynced_at_manifest_sync.contains(&table),
-            "{table:?} was committed to the MANIFEST before being synced"
+            !ledger.tables_dirty_at_manifest_sync.contains(&table),
+            "{table:?} was referenced by the MANIFEST before it was synced"
         );
     }
 }
 
 #[tokio::test]
-async fn test_fault_injection_survives_crashes() {
-    const NUM_ITERATIONS: usize = 3;
-    const MAX_NUM_VALUES: u64 = 2000;
+async fn crashes_keep_synced_data_and_discard_the_rest() {
+    const ROUNDS: usize = 3;
+    const MAX_KEYS: usize = 2000;
 
-    let h = Harness::new();
-    let opt = options().paranoid_checks(true).block_cache_capacity(100);
+    let lab = CrashLab::new();
+    let opts = opts().paranoid_checks(true).block_cache_capacity(100);
+    let mut rng = SplitMix::new(0);
+    let mut db = lab.open(&opts).await;
 
-    let mut rng: u64 = 0;
-    let mut uniform = |m: u64| {
-        rng = rng
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        ((rng >> 33) % m) as usize
-    };
-
-    let mut store = h.open(&opt).await;
-    for _ in 0..NUM_ITERATIONS {
-        let num_pre_sync = uniform(MAX_NUM_VALUES);
-        let num_post_sync = uniform(MAX_NUM_VALUES);
-        for drop_unsynced in [true, false] {
-            let mut keys = vec![];
-            let iter = store.cursor().await.unwrap();
-            let mut entry = iter.seek_to_first().await.unwrap();
-            while let Some((k, _)) = entry {
-                keys.push(k);
-                entry = iter.advance().await.unwrap();
+    for _ in 0..ROUNDS {
+        let durable = rng.below(MAX_KEYS);
+        let volatile = rng.below(MAX_KEYS);
+        for loss in [PowerLoss::TruncateToDurable, PowerLoss::ForgetNewFiles] {
+            wipe(&db).await;
+            for n in 0..durable {
+                db.put(key(n), value(n)).await.unwrap();
             }
-            drop(iter);
-            for k in keys {
-                store.delete(&k).await.unwrap();
-            }
-            for i in 0..num_pre_sync {
-                store.put(key(i), value(i)).await.unwrap();
-            }
-            store.compact_range(None, None).await.unwrap();
-            store.wait_idle().await.unwrap();
-            for i in num_pre_sync..num_pre_sync + num_post_sync {
-                store.put(key(i), value(i)).await.unwrap();
+            db.compact_range(None, None).await.unwrap();
+            db.wait_idle().await.unwrap();
+            for n in durable..durable + volatile {
+                db.put(key(n), value(n)).await.unwrap();
             }
 
-            h.crash(store, drop_unsynced).await;
-            store = h.open(&opt).await;
-            let num_survivors = if drop_unsynced {
-                num_pre_sync
-            } else {
-                num_pre_sync + num_post_sync
+            lab.crash(db, loss).await;
+            db = lab.open(&opts).await;
+
+            let kept = match loss {
+                PowerLoss::TruncateToDurable => durable,
+                PowerLoss::ForgetNewFiles => durable + volatile,
             };
-            for i in 0..num_survivors {
-                assert!(
-                    store.get(key(i)).await.unwrap() == Some(value(i)),
-                    "lost synced key {i}"
+            for n in 0..kept {
+                assert_eq!(
+                    db.get(key(n)).await.unwrap(),
+                    Some(value(n)),
+                    "lost key {n}"
                 );
             }
-            for i in num_survivors..num_pre_sync + num_post_sync {
-                assert!(
-                    store.get(key(i)).await.unwrap().is_none(),
-                    "unsynced key {i} survived"
-                );
+            for n in kept..durable + volatile {
+                assert!(db.get(key(n)).await.unwrap().is_none(), "key {n} survived");
             }
 
-            h.crash(store, drop_unsynced).await;
-            store = h.open(&opt).await;
+            lab.crash(db, loss).await;
+            db = lab.open(&opts).await;
         }
     }
 }

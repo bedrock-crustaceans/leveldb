@@ -14,26 +14,23 @@ pub struct Rnd(u64);
 
 impl Rnd {
     pub fn new(seed: u64) -> Rnd {
-        Rnd(seed
-            .wrapping_mul(2_862_933_555_777_941_757)
-            .wrapping_add(3_037_000_493))
+        Rnd(seed ^ 0x2545_f491_4f6c_dd1d | 1)
     }
 
     fn byte(&mut self) -> u8 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        u8::try_from((self.0 >> 33) & 0xff).unwrap()
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0.to_le_bytes()[3]
     }
 
     pub fn string(&mut self, len: usize) -> Vec<u8> {
-        (0..len).map(|_| self.byte()).collect()
+        std::iter::repeat_with(|| self.byte()).take(len).collect()
     }
 }
 
 pub fn dkey(i: usize) -> Vec<u8> {
-    format!("key{i:06}").into_bytes()
+    [b"key".as_slice(), format!("{i:06}").as_bytes()].concat()
 }
 
 pub fn default_opts() -> Options {
@@ -42,12 +39,13 @@ pub fn default_opts() -> Options {
 
 pub fn status_of(entry: Option<&Entry>) -> String {
     match entry {
-        Some((k, v)) => format!(
-            "{}->{}",
+        Some((k, v)) => [
             String::from_utf8_lossy(k),
-            String::from_utf8_lossy(v)
-        ),
-        None => "(invalid)".to_string(),
+            "->".into(),
+            String::from_utf8_lossy(v),
+        ]
+        .concat(),
+        None => String::from("(invalid)"),
     }
 }
 
@@ -138,8 +136,8 @@ impl Harness {
     /// Get returning the sentinel "`NOT_FOUND`" when absent, like the C++ `Get()`.
     pub async fn get(&self, k: &[u8]) -> String {
         match self.store().get(k).await.unwrap() {
-            Some(v) => String::from_utf8_lossy(&v).to_string(),
-            None => "NOT_FOUND".to_string(),
+            Some(v) => String::from_utf8_lossy(&v).into_owned(),
+            None => String::from("NOT_FOUND"),
         }
     }
 
@@ -216,11 +214,11 @@ impl Harness {
     }
 
     pub async fn total_table_files(&self) -> usize {
-        let mut total = 0;
+        let mut sum = 0;
         for level in 0..LEVELS {
-            total += self.num_files_at_level(level).await;
+            sum += self.num_files_at_level(level).await;
         }
-        total
+        sum
     }
 
     pub fn files(&self) -> Vec<FileId> {
@@ -229,24 +227,25 @@ impl Harness {
 
     /// C++ `Contents()`: "(k->v)" for every entry, checking that a reverse scan agrees.
     pub async fn contents(&self) -> String {
-        let mut forward = vec![];
-        let mut iter = self.new_iter().await;
-        iter.seek_to_first().await;
-        while iter.valid() {
-            forward.push(iter.status());
-            iter.next().await;
+        let mut cur = self.new_iter().await;
+        let mut ascending = Vec::new();
+        cur.seek_to_first().await;
+        while cur.valid() {
+            ascending.push(cur.status());
+            cur.next().await;
         }
-        let mut backward = vec![];
-        iter.seek_to_last().await;
-        while iter.valid() {
-            backward.push(iter.status());
-            iter.prev().await;
+        let mut descending = Vec::new();
+        cur.seek_to_last().await;
+        while cur.valid() {
+            descending.push(cur.status());
+            cur.prev().await;
         }
-        backward.reverse();
-        assert_eq!(forward, backward);
-        forward
+        descending.reverse();
+        assert_eq!(ascending, descending);
+        ascending
             .iter()
-            .flat_map(|e| ["(", e.as_str(), ")"])
-            .collect()
+            .map(|e| format!("({e})"))
+            .collect::<Vec<_>>()
+            .concat()
     }
 }

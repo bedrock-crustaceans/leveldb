@@ -1,563 +1,493 @@
 use super::*;
 use crate::options;
+use crate::util::cmp::{Cmp, Comparator};
 use crate::util::iterator::LdbIterator;
-use crate::util::key_types::{InternalKeyBuf, Tag};
+use crate::util::key_types::Tag;
 use crate::util::test_util::{LdbIteratorIter, test_iterator_properties};
+use std::collections::BTreeMap;
 
-struct Bound {
+const PUT: ValueType = ValueType::TypeValue;
+const DEL: ValueType = ValueType::TypeDeletion;
+
+struct Walker {
     tables: Memtables,
-    cursor: MemCursor,
+    inner: MemCursor,
 }
 
-fn cursor(table: MemTable) -> Bound {
-    Bound {
+type Entry<'a> = (&'a [u8], &'a [u8]);
+
+fn walker(table: MemTable) -> Walker {
+    Walker {
         tables: Memtables::new(table),
-        cursor: MemCursor::new(0),
+        inner: MemCursor::new(0),
     }
 }
 
-impl LdbIterator for Bound {
+impl LdbIterator for Walker {
     fn advance(&mut self) -> bool {
-        self.cursor.advance(&self.tables);
-        self.cursor.is_valid()
+        self.inner.advance(&self.tables);
+        self.inner.is_valid()
     }
     fn seek(&mut self, key: &[u8]) {
-        self.cursor.seek(&self.tables, key);
+        self.inner.seek(&self.tables, key);
     }
     fn prev(&mut self) -> bool {
-        self.cursor.prev(&self.tables);
-        self.cursor.is_valid()
+        self.inner.prev(&self.tables);
+        self.inner.is_valid()
     }
     fn seek_to_last(&mut self) {
-        self.cursor.seek_to_last(&self.tables);
+        self.inner.seek_to_last(&self.tables);
     }
     fn current_entry(&self) -> Option<(&[u8], &[u8])> {
-        self.cursor.entry()
+        self.inner.entry()
     }
     fn reset(&mut self) {
-        self.cursor.rewind();
+        self.inner.rewind();
     }
     fn valid(&self) -> bool {
-        self.cursor.is_valid()
+        self.inner.is_valid()
     }
     fn status(&self) -> Result<()> {
-        self.cursor.failure()
+        self.inner.failure()
     }
 }
 
-fn get_memtable() -> MemTable {
-    let mut mt = MemTable::new(options::for_test().cmp);
-    let entries = [
-        (ValueType::TypeValue, 115, "abc", "122"),
-        (ValueType::TypeValue, 120, "abc", "123"),
-        (ValueType::TypeValue, 121, "abd", "124"),
-        (ValueType::TypeDeletion, 122, "abe", "125"),
-        (ValueType::TypeValue, 123, "abf", "126"),
+fn empty_table() -> MemTable {
+    MemTable::new(options::for_test().cmp)
+}
+
+fn put(table: &mut MemTable, seq: u64, kind: ValueType, key: &[u8], value: &[u8]) -> bool {
+    table.add(SequenceNumber::of(seq), kind, key, value)
+}
+
+fn probe(key: &[u8], seq: u64) -> LookupKey {
+    LookupKey::new(key, SequenceNumber::of(seq))
+}
+
+fn hit(value: &str) -> LookupResult {
+    LookupResult::Value(value.as_bytes().to_vec())
+}
+
+fn table_from(rows: &[(u64, ValueType, &str, &str)]) -> MemTable {
+    let mut table = empty_table();
+    for &(seq, kind, key, value) in rows {
+        assert!(put(&mut table, seq, kind, key.as_bytes(), value.as_bytes()));
+    }
+    table
+}
+
+fn sample_rows() -> [(u64, ValueType, &'static str, &'static str); 5] {
+    [
+        (30, PUT, "mango", "m-old"),
+        (35, PUT, "mango", "m-new"),
+        (36, PUT, "melon", "melon-v"),
+        (37, DEL, "mint", "ignored"),
+        (38, PUT, "mocha", "mocha-v"),
+    ]
+}
+
+fn internal_key(user: &str, seq: u64) -> Vec<u8> {
+    let mut out = user.as_bytes().to_vec();
+    out.push(1);
+    out.extend_from_slice(&seq.to_le_bytes()[..7]);
+    out
+}
+
+fn split(ikey: &[u8]) -> (Vec<u8>, u64) {
+    let parsed = InternalKey::from_bytes(ikey);
+    (
+        parsed.user_key().as_bytes().to_vec(),
+        parsed.tag().unwrap().seq().get(),
+    )
+}
+
+fn current_split(cur: &impl LdbIterator) -> Option<(Vec<u8>, u64)> {
+    cur.key().map(split)
+}
+
+fn current_user(cur: &impl LdbIterator) -> Option<Vec<u8>> {
+    current_split(cur).map(|(user, _)| user)
+}
+
+fn seek_user(cur: &mut Walker, user: &[u8]) {
+    let key = LookupKey::new(user, SequenceNumber::MAX);
+    cur.seek(key.internal_key().as_bytes());
+}
+
+fn letter_table() -> MemTable {
+    let mut table = empty_table();
+    for (n, letter) in ('a'..='z').enumerate() {
+        let key = format!("ab{letter}");
+        assert!(put(&mut table, n as u64 + 1, PUT, key.as_bytes(), b"def"));
+    }
+    table
+}
+
+#[test]
+fn tag_decodes_sequence_and_kind() {
+    for seq in [0u64, 1, 12345, 1 << 40] {
+        let tag = Tag::from_u64((seq << 8) | 1);
+        assert_eq!(tag.value_type(), Some(PUT));
+        assert_eq!(tag.seq(), SequenceNumber::of(seq));
+    }
+    let deleted = Tag::from_u64(77 << 8);
+    assert_eq!(deleted.value_type(), Some(DEL));
+    assert_eq!(deleted.seq(), SequenceNumber::of(77));
+}
+
+#[test]
+fn single_entry_is_stored_as_internal_key_plus_value() {
+    let mut table = empty_table();
+    assert!(put(&mut table, 9, PUT, b"zed", b"payload"));
+
+    let expected = internal_key("zed", 9);
+    let (stored_key, stored_value) = table.entries().next().unwrap();
+    assert_eq!(stored_key, expected.as_slice());
+    assert_eq!(stored_value, b"payload");
+    assert_eq!(table.entries().count(), 1);
+
+    let mut cur = walker(table);
+    assert!(cur.advance());
+    assert_eq!(cur.key().unwrap(), expected.as_slice());
+}
+
+#[test]
+fn lookups_pick_the_newest_visible_version() {
+    let table = table_from(&sample_rows());
+    let cases = [
+        ("mango", 29, LookupResult::NotFound),
+        ("mocha", 29, LookupResult::NotFound),
+        ("mango", 31, hit("m-old")),
+        ("mango", 35, hit("m-new")),
+        ("mango", 1000, hit("m-new")),
+        ("mint", 37, LookupResult::Deleted),
+        ("mint", 36, LookupResult::NotFound),
+        ("mocha", 99, hit("mocha-v")),
+        ("absent", 99, LookupResult::NotFound),
+    ];
+    for (key, seq, expected) in cases {
+        assert_eq!(
+            table.get(&probe(key.as_bytes(), seq)),
+            expected,
+            "{key}@{seq}"
+        );
+    }
+}
+
+#[test]
+fn rejected_duplicate_keeps_original_value() {
+    let mut table = empty_table();
+    assert!(put(&mut table, 4, PUT, b"dup", b"one"));
+    assert!(!put(&mut table, 4, PUT, b"dup", b"two"));
+    assert!(put(&mut table, 5, PUT, b"dup", b"three"));
+
+    assert_eq!(table.len(), 2);
+    assert_eq!(table.get(&probe(b"dup", 4)), hit("one"));
+    assert_eq!(table.get(&probe(b"dup", 5)), hit("three"));
+}
+
+#[test]
+fn cursor_is_unpositioned_until_advanced_and_rewinds() {
+    let mut cur = walker(table_from(&sample_rows()));
+    assert!(!cur.valid(), "cursor should be parked");
+    assert_eq!(cur.current_entry(), None);
+
+    assert!(cur.advance());
+    assert_eq!(current_split(&cur), Some((b"mango".to_vec(), 35)));
+
+    cur.reset();
+    assert!(!cur.valid(), "cursor should be parked");
+    assert!(cur.advance());
+    assert_eq!(current_split(&cur), Some((b"mango".to_vec(), 35)));
+}
+
+#[test]
+fn seek_lands_on_first_entry_not_before_target() {
+    let mut cur = walker(table_from(&sample_rows()));
+    assert!(!cur.valid(), "cursor should be parked");
+
+    let cases: [(&[u8], Option<Entry>); 6] = [
+        (b"mango", Some((b"mango", b"m-new"))),
+        (b"melon", Some((b"melon", b"melon-v"))),
+        (b"men", Some((b"mint", b"ignored"))),
+        (b"a", Some((b"mango", b"m-new"))),
+        (b"mocha", Some((b"mocha", b"mocha-v"))),
+        (b"zzz", None),
+    ];
+    for (target, expected) in cases {
+        seek_user(&mut cur, target);
+        let got = cur.current_entry().map(|(k, v)| (split(k).0, v.to_vec()));
+        let want = expected.map(|(k, v)| (k.to_vec(), v.to_vec()));
+        assert_eq!(got, want, "seek {:?}", String::from_utf8_lossy(target));
+    }
+}
+
+#[test]
+fn forward_iteration_yields_newest_version_first_within_a_key() {
+    let mut cur = walker(table_from(&sample_rows()));
+    let values: Vec<Vec<u8>> = LdbIteratorIter::wrap(&mut cur).map(|(_, v)| v).collect();
+    let want: Vec<&[u8]> = vec![b"m-new", b"m-old", b"melon-v", b"ignored", b"mocha-v"];
+    assert_eq!(values, want);
+}
+
+#[test]
+fn stepping_forward_then_backward_retraces_entries() {
+    let mut cur = walker(table_from(&sample_rows()));
+    let order = [
+        (b"mango".to_vec(), 35),
+        (b"mango".to_vec(), 30),
+        (b"melon".to_vec(), 36),
     ];
 
-    for e in &entries {
-        assert!(mt.add(SequenceNumber::of(e.1), e.0, e.2.as_bytes(), e.3.as_bytes()));
+    for expected in &order {
+        assert!(cur.advance());
+        assert_eq!(current_split(&cur).as_ref(), Some(expected));
     }
-    mt
-}
-
-#[test]
-fn test_memtable_parse_tag() {
-    let tag = Tag::from_u64((12345 << 8) | 1);
-    assert_eq!(tag.value_type(), Some(ValueType::TypeValue));
-    assert_eq!(tag.seq(), SequenceNumber::of(12345));
-}
-
-#[test]
-fn test_memtable_add() {
-    let mut mt = MemTable::new(options::for_test().cmp);
-    assert!(mt.add(
-        SequenceNumber::of(123),
-        ValueType::TypeValue,
-        "abc".as_bytes(),
-        "123".as_bytes(),
-    ));
-
-    assert_eq!(
-        mt.entries().next().unwrap(),
-        (&[97, 98, 99, 1, 123, 0, 0, 0, 0, 0, 0][..], &b"123"[..])
-    );
-    assert_eq!(
-        cursor(mt).next().unwrap().0,
-        &[97, 98, 99, 1, 123, 0, 0, 0, 0, 0, 0]
-    );
-}
-
-#[test]
-fn test_memtable_add_get() {
-    let mt = get_memtable();
-
-    assert_eq!(
-        mt.get(&LookupKey::new("abc".as_bytes(), SequenceNumber::of(110))),
-        LookupResult::NotFound
-    );
-    assert_eq!(
-        mt.get(&LookupKey::new("abf".as_bytes(), SequenceNumber::of(110))),
-        LookupResult::NotFound
-    );
-
-    assert_eq!(
-        mt.get(&LookupKey::new("abc".as_bytes(), SequenceNumber::of(116))),
-        LookupResult::Value(b"122".to_vec())
-    );
-
-    assert_eq!(
-        mt.get(&LookupKey::new("abc".as_bytes(), SequenceNumber::of(120))),
-        LookupResult::Value(b"123".to_vec())
-    );
-
-    assert_eq!(
-        mt.get(&LookupKey::new("abe".as_bytes(), SequenceNumber::of(122))),
-        LookupResult::Deleted
-    );
-
-    assert_eq!(
-        mt.get(&LookupKey::new("abf".as_bytes(), SequenceNumber::of(129))),
-        LookupResult::Value(b"126".to_vec())
-    );
-}
-
-#[test]
-fn test_memtable_iterator_init() {
-    let mt = get_memtable();
-    let mut iter = cursor(mt);
-
-    assert!(!iter.valid());
-    iter.next();
-    assert!(iter.valid());
-    assert_eq!(
-        iter.current().unwrap().0,
-        vec![97, 98, 99, 1, 120, 0, 0, 0, 0, 0, 0].as_slice()
-    );
-    iter.reset();
-    assert!(!iter.valid());
-}
-
-#[test]
-fn test_memtable_iterator_seek() {
-    let mt = get_memtable();
-    let mut iter = cursor(mt);
-
-    assert!(!iter.valid());
-
-    iter.seek(
-        LookupKey::new("abc".as_bytes(), SequenceNumber::of(400))
-            .internal_key()
-            .as_bytes(),
-    );
-    let (gotkey, gotval) = iter.current().unwrap();
-    let gotkey = InternalKeyBuf::from_vec(gotkey).into_user_key().into_vec();
-    assert_eq!(
-        ("abc".as_bytes(), "123".as_bytes()),
-        (gotkey.as_slice(), gotval.as_slice())
-    );
-
-    iter.seek(
-        LookupKey::new("xxx".as_bytes(), SequenceNumber::of(400))
-            .internal_key()
-            .as_bytes(),
-    );
-    assert!(!iter.valid());
-
-    iter.seek(
-        LookupKey::new("abd".as_bytes(), SequenceNumber::of(400))
-            .internal_key()
-            .as_bytes(),
-    );
-    let (gotkey, gotval) = iter.current().unwrap();
-    let gotkey = InternalKeyBuf::from_vec(gotkey).into_user_key().into_vec();
-    assert_eq!(
-        ("abd".as_bytes(), "124".as_bytes()),
-        (gotkey.as_slice(), gotval.as_slice())
-    );
-}
-
-#[test]
-fn test_memtable_iterator_fwd() {
-    let mt = get_memtable();
-    let mut iter = cursor(mt);
-
-    let expected = [
-        "123".as_bytes(), /* i.e., the abc entry with
-                           * higher sequence number comes first */
-        "122".as_bytes(),
-        "124".as_bytes(),
-        "125".as_bytes(),
-        "126".as_bytes(),
-    ];
-    for (i, (_k, v)) in LdbIteratorIter::wrap(&mut iter).enumerate() {
-        assert_eq!(v, expected[i]);
+    for expected in order.iter().rev().skip(1) {
+        assert!(cur.prev());
+        assert_eq!(current_split(&cur).as_ref(), Some(expected));
     }
+    assert!(!cur.prev());
+    assert!(!cur.valid(), "cursor should be parked");
 }
 
 #[test]
-fn test_memtable_iterator_reverse() {
-    let mt = get_memtable();
-    let mut iter = cursor(mt);
-
-    iter.next();
-    assert!(iter.valid());
-    assert_eq!(
-        iter.current().unwrap().0,
-        vec![97, 98, 99, 1, 120, 0, 0, 0, 0, 0, 0].as_slice()
-    );
-
-    iter.next();
-    assert!(iter.valid());
-    assert_eq!(
-        iter.current().unwrap().0,
-        vec![97, 98, 99, 1, 115, 0, 0, 0, 0, 0, 0].as_slice()
-    );
-
-    iter.next();
-    assert!(iter.valid());
-    assert_eq!(
-        iter.current().unwrap().0,
-        vec![97, 98, 100, 1, 121, 0, 0, 0, 0, 0, 0].as_slice()
-    );
-
-    iter.prev();
-    assert!(iter.valid());
-    assert_eq!(
-        iter.current().unwrap().0,
-        vec![97, 98, 99, 1, 115, 0, 0, 0, 0, 0, 0].as_slice()
-    );
-
-    iter.prev();
-    assert!(iter.valid());
-    assert_eq!(
-        iter.current().unwrap().0,
-        vec![97, 98, 99, 1, 120, 0, 0, 0, 0, 0, 0].as_slice()
-    );
-
-    iter.prev();
-    assert!(!iter.valid());
+fn cursor_satisfies_generic_iterator_properties() {
+    let table = table_from(&[
+        (11, PUT, "kiwi", "a"),
+        (12, PUT, "lime", "b"),
+        (13, PUT, "lychee", "c"),
+        (14, PUT, "papaya", "d"),
+    ]);
+    test_iterator_properties(walker(table));
 }
 
 #[test]
-fn test_memtable_iterator_behavior() {
-    let mut mt = MemTable::new(options::for_test().cmp);
-    let entries = [
-        (115, "abc", "122"),
-        (120, "abd", "123"),
-        (121, "abe", "124"),
-        (123, "abf", "126"),
-    ];
+fn model_check_across_length_prefix_boundaries() {
+    let key_sizes = [4usize, 117, 118, 119, 126, 127, 128, 129, 255, 256, 400];
+    let value_sizes = [0usize, 1, 126, 127, 128, 130, 16382, 16383, 16385];
 
-    for e in &entries {
-        assert!(mt.add(
-            SequenceNumber::of(e.0),
-            ValueType::TypeValue,
-            e.1.as_bytes(),
-            e.2.as_bytes()
-        ));
-    }
-
-    test_iterator_properties(cursor(mt));
-}
-
-#[test]
-fn test_memtable_add_duplicate() {
-    let mut mt = MemTable::new(options::for_test().cmp);
-    assert!(mt.add(
-        SequenceNumber::of(7),
-        ValueType::TypeValue,
-        b"abc",
-        b"first"
-    ));
-    assert!(!mt.add(
-        SequenceNumber::of(7),
-        ValueType::TypeValue,
-        b"abc",
-        b"second"
-    ));
-    assert!(mt.add(
-        SequenceNumber::of(8),
-        ValueType::TypeValue,
-        b"abc",
-        b"third"
-    ));
-    assert_eq!(mt.len(), 2);
-    assert_eq!(
-        mt.get(&LookupKey::new(b"abc", SequenceNumber::of(7))),
-        LookupResult::Value(b"first".to_vec())
-    );
-}
-
-fn split_internal_key(ikey: &[u8]) -> (&[u8], u64) {
-    let ikey = InternalKey::from_bytes(ikey);
-    (ikey.user_key().as_bytes(), ikey.tag().unwrap().seq().get())
-}
-
-#[test]
-fn test_memtable_varint_boundaries_model() {
-    use std::cmp::Reverse;
-    use std::collections::BTreeMap;
-
-    let mut mt = MemTable::new(options::for_test().cmp);
-    let mut model = BTreeMap::new();
-    let mut seq = 1;
-    for (i, key_len) in [5, 118, 119, 120, 121, 127, 128, 200, 300]
-        .iter()
-        .enumerate()
-    {
-        for (j, value_len) in [0, 1, 127, 128, 129, 16383, 16384].iter().enumerate() {
-            let mut key = format!("{:05}", i * 10 + j).into_bytes();
-            key.resize(*key_len, b'x');
-            for fill in *b"vw" {
-                let value = vec![fill; *value_len];
-                assert!(mt.add(SequenceNumber::of(seq), ValueType::TypeValue, &key, &value));
-                model.insert((key.clone(), Reverse(seq)), value);
-                seq += 1;
+    let mut table = empty_table();
+    let mut model: BTreeMap<(Vec<u8>, std::cmp::Reverse<u64>), Vec<u8>> = BTreeMap::new();
+    let mut seq = 100;
+    for (ki, &key_size) in key_sizes.iter().enumerate() {
+        for (vi, &value_size) in value_sizes.iter().enumerate() {
+            let mut key = format!("{:03}", ki * 20 + vi).into_bytes();
+            key.resize(key_size, b'q');
+            for &filler in b"12" {
+                let value = vec![filler; value_size];
+                assert!(table.add(SequenceNumber::of(seq), PUT, &key, &value));
+                model.insert((key.clone(), std::cmp::Reverse(seq)), value);
+                seq += 3;
             }
         }
     }
 
-    for ((key, Reverse(seq)), value) in &model {
+    for ((key, std::cmp::Reverse(seq)), value) in &model {
         assert_eq!(
-            mt.get(&LookupKey::new(key, SequenceNumber::of(*seq))),
+            table.get(&probe(key, *seq)),
             LookupResult::Value(value.clone()),
             "{:?}@{}",
-            &key[..5],
+            String::from_utf8_lossy(&key[..3]),
             seq
         );
     }
 
-    let mut iter = cursor(mt);
-    for ((key, Reverse(seq)), value) in &model {
-        assert!(iter.advance());
-        let (ikey, v) = iter.current().unwrap();
-        assert_eq!(split_internal_key(&ikey), (key.as_slice(), *seq));
-        assert_eq!(&v, value);
+    let mut cur = walker(table);
+    for ((key, std::cmp::Reverse(seq)), value) in &model {
+        assert!(cur.advance());
+        let (ikey, stored) = cur.current().unwrap();
+        assert_eq!(split(&ikey), (key.clone(), *seq));
+        assert_eq!(&stored, value);
     }
-    assert!(!iter.advance());
+    assert!(!cur.advance());
 
-    iter.seek_to_last();
-    for ((key, Reverse(seq)), value) in model.iter().rev() {
-        let (ikey, v) = iter.current().unwrap();
-        assert_eq!(split_internal_key(&ikey), (key.as_slice(), *seq));
-        assert_eq!(&v, value);
-        iter.prev();
+    cur.seek_to_last();
+    for ((key, std::cmp::Reverse(seq)), value) in model.iter().rev() {
+        let (ikey, stored) = cur.current().unwrap();
+        assert_eq!(split(&ikey), (key.clone(), *seq));
+        assert_eq!(&stored, value);
+        cur.prev();
     }
-    assert!(!iter.valid());
+    assert!(!cur.valid(), "cursor should be parked");
 }
 
 #[test]
-fn test_memtable_empty_user_key() {
-    let mut mt = MemTable::new(options::for_test().cmp);
-    assert!(mt.add(SequenceNumber::of(5), ValueType::TypeValue, b"", b"v5"));
-    assert!(mt.add(SequenceNumber::of(6), ValueType::TypeDeletion, b"", b""));
-    assert!(mt.add(SequenceNumber::of(7), ValueType::TypeValue, b"a", b"va"));
-    assert_eq!(
-        mt.get(&LookupKey::new(b"", SequenceNumber::of(5))),
-        LookupResult::Value(b"v5".to_vec())
-    );
-    assert_eq!(
-        mt.get(&LookupKey::new(b"", SequenceNumber::of(9))),
-        LookupResult::Deleted
-    );
-    assert_eq!(
-        mt.get(&LookupKey::new(b"", SequenceNumber::of(4))),
-        LookupResult::NotFound
-    );
+fn zero_length_user_key_is_a_valid_key() {
+    let mut table = empty_table();
+    assert!(put(&mut table, 2, PUT, b"", b"first"));
+    assert!(put(&mut table, 3, DEL, b"", b""));
+    assert!(put(&mut table, 4, PUT, b"x", b"ex"));
 
-    let mut iter = cursor(mt);
-    iter.seek(
-        LookupKey::new(b"", SequenceNumber::of(100))
-            .internal_key()
-            .as_bytes(),
-    );
-    let (ikey, _) = iter.current().unwrap();
-    assert_eq!(split_internal_key(&ikey), (&b""[..], 6));
-}
-
-#[test]
-fn test_memtable_get_does_not_match_prefix_keys() {
-    let mut mt = MemTable::new(options::for_test().cmp);
-    assert!(mt.add(SequenceNumber::of(1), ValueType::TypeValue, b"abc", b"1"));
-    assert_eq!(
-        mt.get(&LookupKey::new(b"ab", SequenceNumber::of(10))),
-        LookupResult::NotFound
-    );
-    assert_eq!(
-        mt.get(&LookupKey::new(b"abcd", SequenceNumber::of(10))),
-        LookupResult::NotFound
-    );
-    assert_eq!(
-        mt.get(&LookupKey::new(b"abc", SequenceNumber::of(10))),
-        LookupResult::Value(b"1".to_vec())
-    );
-}
-
-#[test]
-fn test_memtable_max_sequence_number() {
-    use crate::util::types::SequenceNumber;
-    let mut mt = MemTable::new(options::for_test().cmp);
-    assert!(mt.add(SequenceNumber::MAX, ValueType::TypeValue, b"k", b"max"));
-    assert!(mt.add(SequenceNumber::of(1), ValueType::TypeValue, b"k", b"one"));
-    assert_eq!(
-        mt.get(&LookupKey::new(b"k", SequenceNumber::MAX)),
-        LookupResult::Value(b"max".to_vec())
-    );
-    assert_eq!(
-        mt.get(&LookupKey::new(
-            b"k",
-            SequenceNumber::of(SequenceNumber::MAX.get() - 1)
-        )),
-        LookupResult::Value(b"one".to_vec())
-    );
-}
-
-#[test]
-fn test_memtable_get_uses_user_comparator() {
-    struct CaseInsensitive;
-    impl crate::util::cmp::Cmp for CaseInsensitive {
-        fn cmp(&self, a: &[u8], b: &[u8]) -> std::cmp::Ordering {
-            a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
-        }
-        fn id(&self) -> &'static str {
-            "test.CaseInsensitive"
-        }
-        fn find_shortest_sep(&self, a: &[u8], _: &[u8]) -> Vec<u8> {
-            a.to_vec()
-        }
-        fn find_short_succ(&self, a: &[u8]) -> Vec<u8> {
-            a.to_vec()
-        }
+    let cases = [
+        (2, hit("first")),
+        (3, LookupResult::Deleted),
+        (50, LookupResult::Deleted),
+        (1, LookupResult::NotFound),
+    ];
+    for (seq, expected) in cases {
+        assert_eq!(table.get(&probe(b"", seq)), expected, "@{seq}");
     }
 
-    let mut mt = MemTable::new(crate::util::cmp::Comparator::new(CaseInsensitive));
-    assert!(mt.add(SequenceNumber::of(1), ValueType::TypeValue, b"Key", b"1"));
-    assert!(mt.add(SequenceNumber::of(2), ValueType::TypeDeletion, b"KEY", b""));
-    assert!(mt.add(SequenceNumber::of(3), ValueType::TypeValue, b"kEy", b"3"));
-    assert_eq!(
-        mt.get(&LookupKey::new(b"key", SequenceNumber::of(1))),
-        LookupResult::Value(b"1".to_vec())
-    );
-    assert_eq!(
-        mt.get(&LookupKey::new(b"key", SequenceNumber::of(2))),
-        LookupResult::Deleted
-    );
-    assert_eq!(
-        mt.get(&LookupKey::new(b"KEY", SequenceNumber::of(3))),
-        LookupResult::Value(b"3".to_vec())
-    );
+    let mut cur = walker(table);
+    seek_user(&mut cur, b"");
+    assert_eq!(current_split(&cur), Some((Vec::new(), 3)));
+    assert!(cur.advance());
+    assert_eq!(current_split(&cur), Some((Vec::new(), 2)));
+    assert!(cur.advance());
+    assert_eq!(current_split(&cur), Some((b"x".to_vec(), 4)));
 }
 
-fn many_keys() -> MemTable {
-    let mut mt = MemTable::new(options::for_test().cmp);
-    for (i, c) in ('a'..='z').enumerate() {
-        let key = format!("ab{c}");
-        assert!(mt.add(
-            SequenceNumber::of(i as u64 + 1),
-            ValueType::TypeValue,
-            key.as_bytes(),
-            b"def"
-        ));
+#[test]
+fn lookup_requires_the_whole_user_key_to_match() {
+    let mut table = empty_table();
+    assert!(put(&mut table, 1, PUT, b"tree", b"oak"));
+    for near_miss in [&b"tre"[..], b"treee", b"tr", b"", b"Tree"] {
+        assert_eq!(
+            table.get(&probe(near_miss, 10)),
+            LookupResult::NotFound,
+            "{:?}",
+            String::from_utf8_lossy(near_miss)
+        );
     }
-    mt
-}
-
-fn user_key_of(iter: &impl LdbIterator) -> Option<Vec<u8>> {
-    iter.key().map(|k| split_internal_key(k).0.to_vec())
-}
-
-fn lookup(key: &[u8]) -> Vec<u8> {
-    LookupKey::new(key, SequenceNumber::MAX)
-        .internal_key()
-        .as_bytes()
-        .to_vec()
+    assert_eq!(table.get(&probe(b"tree", 10)), hit("oak"));
 }
 
 #[test]
-fn test_memtable_cursor_on_an_empty_memtable() {
-    let mt = MemTable::new(options::for_test().cmp);
-    let mut iter = cursor(mt);
-    iter.seek(&lookup(b"abc"));
-    assert!(!iter.valid());
-    iter.reset();
-    assert!(!iter.advance());
-    iter.seek_to_last();
-    assert!(!iter.valid());
-    assert!(iter.status().is_ok());
+fn largest_sequence_number_is_ordered_first() {
+    let mut table = empty_table();
+    assert!(table.add(SequenceNumber::MAX, PUT, b"edge", b"top"));
+    assert!(put(&mut table, 1, PUT, b"edge", b"bottom"));
+
+    let below_max = SequenceNumber::of(SequenceNumber::MAX.get() - 1);
+    assert_eq!(
+        table.get(&LookupKey::new(b"edge", SequenceNumber::MAX)),
+        hit("top")
+    );
+    assert_eq!(
+        table.get(&LookupKey::new(b"edge", below_max)),
+        hit("bottom")
+    );
+    assert_eq!(table.get(&probe(b"edge", 0)), LookupResult::NotFound);
 }
 
-#[test]
-fn test_memtable_cursor_init_and_prev() {
-    let mt = many_keys();
-    let mut iter = cursor(mt);
-    assert!(!iter.valid());
-    iter.next();
-    assert!(iter.valid());
-    iter.prev();
-    assert!(!iter.valid());
-    assert!(!iter.prev());
-    iter.seek(&lookup(b"abc"));
-    assert!(iter.prev());
-    assert_eq!(user_key_of(&iter), Some(b"abb".to_vec()));
-}
+struct IgnoreCase;
 
-#[test]
-fn test_memtable_cursor_seek_boundaries() {
-    let mt = many_keys();
-    let mut iter = cursor(mt);
-    iter.seek(&lookup(b"abz"));
-    assert_eq!(user_key_of(&iter), Some(b"abz".to_vec()));
-    iter.seek(&lookup(b"ab{"));
-    assert!(!iter.valid());
-    iter.seek(&lookup(b""));
-    assert_eq!(user_key_of(&iter), Some(b"aba".to_vec()));
-    iter.prev();
-    assert!(!iter.valid());
-    iter.seek_to_last();
-    assert_eq!(user_key_of(&iter), Some(b"abz".to_vec()));
-    assert!(!iter.advance());
-    assert!(!iter.advance());
-    assert!(!iter.prev());
-    assert_eq!(iter.current(), None);
-}
-
-#[test]
-fn test_memtable_cursor_walks_back_to_the_front() {
-    let mt = many_keys();
-    let mut iter = cursor(mt);
-    iter.seek_to_last();
-    let mut seen = 1;
-    while iter.prev() {
-        seen += 1;
+impl Cmp for IgnoreCase {
+    fn cmp(&self, lhs: &[u8], rhs: &[u8]) -> std::cmp::Ordering {
+        lhs.to_ascii_lowercase().cmp(&rhs.to_ascii_lowercase())
     }
-    assert_eq!(seen, 26);
-    assert!(!iter.valid());
+    fn id(&self) -> &'static str {
+        "memtable-tests.IgnoreCase"
+    }
+    fn find_shortest_sep(&self, from: &[u8], _to: &[u8]) -> Vec<u8> {
+        from.to_vec()
+    }
+    fn find_short_succ(&self, key: &[u8]) -> Vec<u8> {
+        key.to_vec()
+    }
 }
 
 #[test]
-fn test_memtable_cursor_sees_a_memtable_that_changed_between_moves() {
-    let mut iter = cursor(many_keys());
-    iter.next();
-    assert_eq!(user_key_of(&iter), Some(b"aba".to_vec()));
+fn custom_comparator_folds_case_when_looking_up() {
+    let mut table = MemTable::new(Comparator::new(IgnoreCase));
+    assert!(put(&mut table, 10, PUT, b"Widget", b"v10"));
+    assert!(put(&mut table, 20, DEL, b"WIDGET", b""));
+    assert!(put(&mut table, 30, PUT, b"wIdGeT", b"v30"));
 
-    assert!(iter.tables.active.add(
-        SequenceNumber::of(100),
-        ValueType::TypeValue,
-        b"abaa",
-        b"later"
-    ));
-    iter.next();
-    assert_eq!(user_key_of(&iter), Some(b"abaa".to_vec()));
+    let cases = [
+        (&b"widget"[..], 10, hit("v10")),
+        (b"widget", 25, LookupResult::Deleted),
+        (b"WIDGET", 30, hit("v30")),
+        (b"WiDgEt", 9, LookupResult::NotFound),
+    ];
+    for (key, seq, expected) in cases {
+        assert_eq!(table.get(&probe(key, seq)), expected, "{key:?}@{seq}");
+    }
 }
 
 #[test]
-fn test_memtable_cursor_stops_when_its_memtable_is_gone() {
-    let mut iter = cursor(many_keys());
-    iter.cursor = MemCursor::new(7);
-    assert!(!iter.advance());
-    assert!(!iter.valid());
-    assert!(iter.status().is_err());
-    iter.reset();
-    assert!(iter.status().is_err());
+fn empty_table_cursor_never_becomes_valid() {
+    let mut cur = walker(empty_table());
+    seek_user(&mut cur, b"anything");
+    assert!(!cur.valid(), "cursor should be parked");
+    cur.reset();
+    assert!(!cur.advance());
+    cur.seek_to_last();
+    assert!(!cur.valid(), "cursor should be parked");
+    assert!(!cur.prev());
+    assert!(cur.status().is_ok());
+}
+
+#[test]
+fn prev_before_first_entry_invalidates_cursor() {
+    let mut cur = walker(letter_table());
+    assert!(!cur.valid(), "cursor should be parked");
+    assert!(cur.advance());
+    assert!(!cur.prev());
+    assert!(!cur.valid(), "cursor should be parked");
+    assert!(!cur.prev());
+
+    seek_user(&mut cur, b"abm");
+    assert!(cur.prev());
+    assert_eq!(current_user(&cur), Some(b"abl".to_vec()));
+}
+
+#[test]
+fn seeking_and_stepping_at_both_ends() {
+    let mut cur = walker(letter_table());
+
+    seek_user(&mut cur, b"abz");
+    assert_eq!(current_user(&cur), Some(b"abz".to_vec()));
+    seek_user(&mut cur, b"ab{");
+    assert!(!cur.valid(), "cursor should be parked");
+
+    seek_user(&mut cur, b"");
+    assert_eq!(current_user(&cur), Some(b"aba".to_vec()));
+    assert!(!cur.prev());
+    assert!(!cur.valid(), "cursor should be parked");
+
+    cur.seek_to_last();
+    assert_eq!(current_user(&cur), Some(b"abz".to_vec()));
+    assert!(!cur.advance());
+    assert!(!cur.advance());
+    assert!(!cur.prev());
+    assert_eq!(cur.current(), None);
+}
+
+#[test]
+fn backward_walk_from_last_visits_every_entry() {
+    let mut cur = walker(letter_table());
+    cur.seek_to_last();
+    let mut visited = vec![current_user(&cur).unwrap()];
+    while cur.prev() {
+        visited.push(current_user(&cur).unwrap());
+    }
+    assert_eq!(visited.len(), 26);
+    assert_eq!(visited.first().unwrap(), b"abz");
+    assert_eq!(visited.last().unwrap(), b"aba");
+    assert!(visited.windows(2).all(|pair| pair[0] > pair[1]));
+    assert!(!cur.valid(), "cursor should be parked");
+}
+
+#[test]
+fn cursor_picks_up_entries_added_between_moves() {
+    let mut cur = walker(letter_table());
+    assert!(cur.advance());
+    assert_eq!(current_user(&cur), Some(b"aba".to_vec()));
+
+    assert!(put(&mut cur.tables.active, 500, PUT, b"abaa", b"fresh"));
+    assert!(cur.advance());
+    assert_eq!(current_user(&cur), Some(b"abaa".to_vec()));
+}
+
+#[test]
+fn cursor_reports_failure_when_its_table_is_missing() {
+    let mut cur = walker(letter_table());
+    cur.inner = MemCursor::new(9);
+    assert!(!cur.advance());
+    assert!(!cur.valid(), "cursor should be parked");
+    assert!(cur.status().is_err());
+    cur.reset();
+    assert!(cur.status().is_err());
 }

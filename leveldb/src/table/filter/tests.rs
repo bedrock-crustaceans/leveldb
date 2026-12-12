@@ -2,220 +2,165 @@ use super::*;
 use crate::util::key_types::LookupKey;
 use crate::util::types::SequenceNumber;
 
-const BITS_PER_KEY: u32 = 12;
+const SAMPLE_KEYS: [&[u8]; 5] = [
+    b"alpha-001",
+    b"alpha-002",
+    b"zz9",
+    b"0123456789abcdef",
+    b"k",
+];
+
+fn bloom_filter(bits_per_key: u32, keys: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    BloomPolicy::new(bits_per_key).create_filter(keys, &mut out);
+    out
+}
+
+fn counter_keys(count: u32) -> Vec<[u8; 4]> {
+    (0..count).map(u32::to_le_bytes).collect()
+}
+
+fn as_slices(keys: &[[u8; 4]]) -> Vec<&[u8]> {
+    keys.iter().map(<[u8; 4]>::as_slice).collect()
+}
+
+fn false_positives(policy: &BloomPolicy, filter: &[u8]) -> f64 {
+    let probes = 10_000u32;
+    let hits = (0..probes)
+        .map(|i| (i + 1_000_000_000).to_le_bytes())
+        .filter(|probe| policy.key_may_match(probe, filter))
+        .count();
+    f64::from(u32::try_from(hits).unwrap()) / f64::from(probes)
+}
 
 #[test]
-fn test_internal_filter_policy_short_keys_do_not_panic() {
-    let policy = InternalFilterPolicy::new(Arc::new(BloomPolicy::new(BITS_PER_KEY)));
+fn internal_policy_tolerates_keys_shorter_than_a_trailer() {
+    let policy = InternalFilterPolicy::new(Arc::new(BloomPolicy::new(12)));
+    let full = [b"owner".as_slice(), &[0; 8]].concat();
     let mut filter = Vec::new();
-    let valid = [b"user".as_slice(), &[0; 8]].concat();
-    policy.create_filter(&[b"short", b"", &valid], &mut filter);
-    assert!(policy.key_may_match(&valid, &filter));
-    assert!(policy.key_may_match(b"short", &filter));
+    policy.create_filter(&[b"ab", b"", &full], &mut filter);
+    for key in [full.as_slice(), b"ab"] {
+        assert!(policy.key_may_match(key, &filter));
+    }
 }
 
-fn input_data() -> [&'static [u8]; 4] {
-    [
-        b"abc123def456",
-        b"xxx111xxx222",
-        b"ab00cd00ab",
-        b"908070605040302010",
-    ]
-}
-
-fn create_filter() -> Vec<u8> {
-    let fpol = BloomPolicy::new(BITS_PER_KEY);
-    let mut filter = vec![];
-    fpol.create_filter(&input_data(), &mut filter);
-
-    assert_eq!(filter, vec![194, 148, 129, 140, 192, 196, 132, 164, 8]);
-    filter
-}
-
-fn create_internalkey_filter() -> Vec<u8> {
-    let fpol = InternalFilterPolicy::new(Arc::new(BloomPolicy::new(BITS_PER_KEY)));
-    let ikeys: Vec<LookupKey> = input_data()
+#[test]
+fn internal_policy_filter_equals_user_key_filter() {
+    let internal = InternalFilterPolicy::new(Arc::new(BloomPolicy::new(12)));
+    let lookups: Vec<LookupKey> = SAMPLE_KEYS
         .iter()
-        .map(|key| LookupKey::new(*key, SequenceNumber::of(123)))
+        .map(|k| LookupKey::new(*k, SequenceNumber::of(77)))
         .collect();
-    let ikeys: Vec<&[u8]> = ikeys.iter().map(|k| k.internal_key().as_bytes()).collect();
-
-    let mut filter = vec![];
-    fpol.create_filter(&ikeys, &mut filter);
-    filter
-}
-
-#[test]
-fn test_filter_bloom() {
-    let f = create_filter();
-    let fp = BloomPolicy::new(BITS_PER_KEY);
-
-    for key in input_data() {
-        assert!(fp.key_may_match(key, &f));
+    let encoded: Vec<&[u8]> = lookups
+        .iter()
+        .map(|l| l.internal_key().as_bytes())
+        .collect();
+    let mut wrapped = Vec::new();
+    internal.create_filter(&encoded, &mut wrapped);
+    assert_eq!(wrapped, bloom_filter(12, &SAMPLE_KEYS));
+    for lookup in &lookups {
+        assert!(internal.key_may_match(lookup.internal_key().as_bytes(), &wrapped));
     }
 }
 
 #[test]
-fn test_filter_bloom_appends() {
-    let mut dst = b"prefix".to_vec();
-    BloomPolicy::new(BITS_PER_KEY).create_filter(&input_data(), &mut dst);
-    assert_eq!(&dst[..6], b"prefix");
-    assert_eq!(dst[6..], create_filter());
-}
-
-#[test]
-fn test_filter_internal_keys_identical() {
-    assert_eq!(create_filter(), create_internalkey_filter());
-}
-
-struct BloomHarness {
-    policy: BloomPolicy,
-    keys: Vec<Vec<u8>>,
-    filter: Vec<u8>,
-}
-
-impl BloomHarness {
-    fn new() -> BloomHarness {
-        BloomHarness {
-            policy: BloomPolicy::new(10),
-            keys: vec![],
-            filter: vec![],
-        }
-    }
-
-    fn reset(&mut self) {
-        self.keys.clear();
-        self.filter.clear();
-    }
-
-    fn add(&mut self, k: &[u8]) {
-        self.keys.push(k.to_vec());
-    }
-
-    fn build(&mut self) {
-        let keys: Vec<&[u8]> = self.keys.iter().map(Vec::as_slice).collect();
-        self.filter.clear();
-        self.policy.create_filter(&keys, &mut self.filter);
-        self.keys.clear();
-    }
-
-    fn matches(&mut self, k: &[u8]) -> bool {
-        if !self.keys.is_empty() {
-            self.build();
-        }
-        self.policy.key_may_match(k, &self.filter)
-    }
-
-    fn false_positive_rate(&mut self) -> f64 {
-        let mut result = 0;
-        for i in 0..10000 {
-            let key = (i + 1_000_000_000u32).to_le_bytes();
-            if self.matches(&key) {
-                result += 1;
-            }
-        }
-        f64::from(result) / 10000.0
+fn bloom_golden_bytes_and_membership() {
+    let filter = bloom_filter(12, &SAMPLE_KEYS);
+    assert_eq!(filter, vec![202, 16, 147, 189, 93, 221, 157, 248, 8]);
+    let policy = BloomPolicy::new(12);
+    for key in SAMPLE_KEYS {
+        assert!(policy.key_may_match(key, &filter));
     }
 }
 
 #[test]
-fn test_cpp_port_bloom_empty_filter() {
-    let mut h = BloomHarness::new();
-    assert!(!h.matches(b"hello"));
-    assert!(!h.matches(b"world"));
+fn bloom_create_filter_appends_to_destination() {
+    let mut dst = b"header".to_vec();
+    BloomPolicy::new(12).create_filter(&SAMPLE_KEYS, &mut dst);
+    assert_eq!(&dst[..6], b"header");
+    assert_eq!(&dst[6..], bloom_filter(12, &SAMPLE_KEYS).as_slice());
 }
 
 #[test]
-fn test_cpp_port_bloom_small() {
-    let mut h = BloomHarness::new();
-    h.add(b"hello");
-    h.add(b"world");
-    assert!(h.matches(b"hello"));
-    assert!(h.matches(b"world"));
-    assert!(!h.matches(b"x"));
-    assert!(!h.matches(b"foo"));
-}
+fn bloom_empty_and_tiny_filters() {
+    let policy = BloomPolicy::new(10);
+    let empty = bloom_filter(10, &[]);
+    for probe in [b"left".as_slice(), b"right", b""] {
+        assert!(!policy.key_may_match(probe, &empty));
+    }
 
-fn next_length(length: u32) -> u32 {
-    if length < 10 {
-        length + 1
-    } else if length < 100 {
-        length + 10
-    } else if length < 1000 {
-        length + 100
-    } else {
-        length + 1000
+    let tiny = bloom_filter(10, &[b"north", b"south"]);
+    assert!(policy.key_may_match(b"north", &tiny));
+    assert!(policy.key_may_match(b"south", &tiny));
+    for absent in [b"east".as_slice(), b"west", b"n"] {
+        assert!(!policy.key_may_match(absent, &tiny));
     }
 }
 
 #[test]
-fn test_cpp_port_bloom_varying_lengths() {
-    let mut h = BloomHarness::new();
-    let mut mediocre_filters = 0;
-    let mut good_filters = 0;
+fn bloom_quality_across_key_counts() {
+    let policy = BloomPolicy::new(10);
+    let counts = std::iter::successors(Some(1u32), |&n| {
+        let step = match n {
+            0..=9 => 1,
+            10..=99 => 10,
+            100..=999 => 100,
+            _ => 1000,
+        };
+        Some(n + step).filter(|next| *next <= 10_000)
+    });
 
-    let mut length: u32 = 1;
-    while length <= 10000 {
-        h.reset();
-        for i in 0..length {
-            h.add(&i.to_le_bytes());
-        }
-        h.build();
-
+    let (mut good, mut mediocre) = (0u32, 0u32);
+    for count in counts {
+        let owned = counter_keys(count);
+        let filter = bloom_filter(10, &as_slices(&owned));
         assert!(
-            h.filter.len() <= (length as usize * 10 / 8) + 40,
-            "length={length}"
+            filter.len() <= count as usize * 10 / 8 + 40,
+            "filter too large for {count} keys"
         );
-
-        for i in 0..length {
-            assert!(h.matches(&i.to_le_bytes()), "length={length}; key={i}");
+        for (i, key) in owned.iter().enumerate() {
+            assert!(
+                policy.key_may_match(key, &filter),
+                "count={count} index={i}"
+            );
         }
-
-        let rate = h.false_positive_rate();
-        assert!(rate <= 0.02, "false positive rate too high: {rate}");
+        let rate = false_positives(&policy, &filter);
+        assert!(rate <= 0.02, "count={count} rate={rate}");
         if rate > 0.0125 {
-            mediocre_filters += 1;
+            mediocre += 1;
         } else {
-            good_filters += 1;
+            good += 1;
         }
-
-        length = next_length(length);
     }
-    assert!(
-        mediocre_filters <= good_filters / 5,
-        "mediocre={mediocre_filters}, good={good_filters}"
-    );
+    assert!(mediocre * 5 <= good, "good={good} mediocre={mediocre}");
 }
 
 #[test]
-fn test_filter_bloom_hash() {
-    let d1 = vec![0x62];
-    let d2 = vec![0xc3, 0x97];
-    let d3 = vec![0xe2, 0x99, 0xa5];
-    let d4 = vec![0xe1, 0x80, 0xb9, 0x32];
-
-    assert_eq!(BloomPolicy::bloom_hash(&d1), 0xef13_45c4);
-    assert_eq!(BloomPolicy::bloom_hash(&d2), 0x5b66_3814);
-    assert_eq!(BloomPolicy::bloom_hash(&d3), 0x323c_078f);
-    assert_eq!(BloomPolicy::bloom_hash(&d4), 0xed21_633a);
+fn bloom_hash_known_values() {
+    let cases: [(&[u8], u32); 5] = [
+        (b"", 0xbc9f_1d34),
+        (&[0x41], 0x53d9_ab6b),
+        (&[0xc3, 0xa9], 0xef2e_8ea0),
+        (&[0xe2, 0x82, 0xac], 0xfc32_d241),
+        (&[0xf0, 0x9f, 0x92, 0xa9, 0x31], 0xbb32_ef86),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(BloomPolicy::bloom_hash(input), expected, "input={input:x?}");
+    }
 }
 
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
 #[test]
-fn test_filter_bloom_k_matches_leveldb() {
-    assert_eq!(BloomPolicy::new(10).k, 6);
-    assert_eq!(BloomPolicy::new(100).k, 30);
-
-    let edge_cases = [u32::MAX - 1, u32::MAX];
-    for bits_per_key in (0..=100_000).chain(edge_cases) {
-        let leveldb = ((f64::from(bits_per_key) * 0.69) as u64).clamp(1, 30);
-        let old_f32 = ((bits_per_key as f32 * 0.69) as u32).clamp(1, 30);
-        let k = BloomPolicy::new(bits_per_key).k;
-        assert_eq!(u64::from(k), leveldb, "bits_per_key={bits_per_key}");
-        assert_eq!(u32::from(k), old_f32, "bits_per_key={bits_per_key}");
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn bloom_probe_count_is_stored_in_last_byte() {
+    let stored = |bits_per_key: u32| *bloom_filter(bits_per_key, &[]).last().unwrap();
+    assert_eq!(stored(10), 6);
+    assert_eq!(stored(100), 30);
+    for bits_per_key in (0..=100_000u32).chain([u32::MAX - 1, u32::MAX]) {
+        let expected = ((f64::from(bits_per_key) * 0.69) as u64).clamp(1, 30);
+        assert_eq!(
+            u64::from(stored(bits_per_key)),
+            expected,
+            "bits_per_key={bits_per_key}"
+        );
     }
 }

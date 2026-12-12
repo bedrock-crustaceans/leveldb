@@ -1,410 +1,403 @@
+mod support;
+
 use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use leveldb_tokio::files::{FileId, MemFiles};
-use leveldb_tokio::{Cursor, Db, Options};
+use leveldb_tokio::{Cursor, Db, Entry, Options};
+use support::scratch::SplitMix;
 
-type Entries = Vec<(Vec<u8>, Vec<u8>)>;
+type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
+type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
-fn options(write_buffer_size: usize) -> Options {
+fn with_buffer(bytes: usize) -> Options {
     Options::default()
         .create_if_missing(true)
-        .write_buffer_size(write_buffer_size)
+        .write_buffer_size(bytes)
 }
 
-async fn open() -> Db {
-    Db::open_with(MemFiles::new(), options(4 << 20))
+async fn roomy_db() -> Db {
+    Db::open_with(MemFiles::new(), with_buffer(4 << 20))
         .await
         .unwrap()
 }
 
-fn key_of(entry: Option<leveldb_tokio::Entry>) -> Option<Vec<u8>> {
+fn just_key(entry: Option<Entry>) -> Option<Vec<u8>> {
     entry.map(|(k, _)| k.to_vec())
 }
 
-async fn entries_forward(it: &Cursor) -> Entries {
-    let mut out = vec![];
-    let mut entry = it.seek_to_first().await.unwrap();
-    while let Some(e) = entry {
-        out.push((e.0.to_vec(), e.1.to_vec()));
-        entry = it.advance().await.unwrap();
-    }
-    out
+fn owned(entry: &Entry) -> (Vec<u8>, Vec<u8>) {
+    (entry.0.to_vec(), entry.1.to_vec())
 }
 
-async fn entries_backward(it: &Cursor) -> Entries {
-    let mut out = vec![];
-    let mut entry = it.seek_to_last().await.unwrap();
-    while let Some(e) = entry {
-        out.push((e.0.to_vec(), e.1.to_vec()));
-        entry = it.prev().await.unwrap();
+async fn scan_up(cursor: &Cursor) -> Pairs {
+    let mut found = Vec::new();
+    let mut at = cursor.seek_to_first().await.unwrap();
+    while let Some(entry) = at {
+        found.push(owned(&entry));
+        at = cursor.advance().await.unwrap();
     }
-    out.reverse();
-    out
+    found
 }
 
-fn table_files(io: &MemFiles) -> HashSet<FileId> {
-    io.files()
+async fn scan_down(cursor: &Cursor) -> Pairs {
+    let mut found = Vec::new();
+    let mut at = cursor.seek_to_last().await.unwrap();
+    while let Some(entry) = at {
+        found.push(owned(&entry));
+        at = cursor.prev().await.unwrap();
+    }
+    found.reverse();
+    found
+}
+
+fn table_ids(files: &MemFiles) -> HashSet<FileId> {
+    files
+        .files()
         .into_keys()
-        .filter(|f| matches!(f, FileId::Table(_)))
+        .filter(|id| matches!(id, FileId::Table(_)))
         .collect()
 }
 
-async fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if cond() {
+async fn eventually(limit: Duration, mut check: impl FnMut() -> bool) -> bool {
+    let give_up = Instant::now() + limit;
+    while Instant::now() < give_up {
+        if check() {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    cond()
+    check()
 }
 
-fn key(i: u32) -> Vec<u8> {
-    format!("key{i:04}").into_bytes()
+fn numbered(n: u32) -> Vec<u8> {
+    format!("key{n:04}").into_bytes()
 }
 
-async fn fill_table_and_memtable(store: &Db) {
-    for i in 0..100 {
-        store
-            .put(format!("a{i:03}").as_bytes(), b"table")
-            .await
-            .unwrap();
+async fn two_tier_fixture(db: &Db) {
+    for n in 0..100 {
+        db.put(format!("a{n:03}"), b"table").await.unwrap();
     }
-    store.flush().await.unwrap();
-    for i in 0..100 {
-        store
-            .put(format!("b{i:03}").as_bytes(), b"mem")
-            .await
-            .unwrap();
+    db.flush().await.expect("flush");
+    for n in 0..100 {
+        db.put(format!("b{n:03}"), b"mem").await.unwrap();
     }
 }
 
-async fn assert_full_scans(it: &Cursor) {
-    assert_eq!(entries_forward(it).await.len(), 200);
-    assert_eq!(entries_backward(it).await.len(), 200);
-}
-
-async fn split_a_c_table_b_memtable() -> Db {
-    let store = open().await;
-    store.put(b"a", b"1").await.unwrap();
-    store.put(b"c", b"3").await.unwrap();
-    store.flush().await.unwrap();
-    store.put(b"b", b"2").await.unwrap();
-    store
+async fn table_a_c_with_memtable_b() -> Db {
+    let db = roomy_db().await;
+    db.put(b"a", b"1").await.unwrap();
+    db.put(b"c", b"3").await.unwrap();
+    db.flush().await.expect("flush");
+    db.put(b"b", b"2").await.unwrap();
+    db
 }
 
 #[tokio::test]
-async fn prev_after_seek_following_seek_to_last() {
-    let store = split_a_c_table_b_memtable().await;
-    let it = store.cursor().await.unwrap();
+async fn seek_then_prev_after_seek_to_last() {
+    let db = table_a_c_with_memtable_b().await;
+    let cur = db.cursor().await.unwrap();
     assert_eq!(
-        key_of(it.seek_to_last().await.unwrap()),
+        just_key(cur.seek_to_last().await.unwrap()),
         Some(b"c".to_vec())
     );
-    assert_eq!(key_of(it.seek(b"c").await.unwrap()), Some(b"c".to_vec()));
-    assert_eq!(key_of(it.prev().await.unwrap()), Some(b"b".to_vec()));
+    assert_eq!(just_key(cur.seek(b"c").await.unwrap()), Some(b"c".to_vec()));
+    assert_eq!(just_key(cur.prev().await.unwrap()), Some(b"b".to_vec()));
 }
 
 #[tokio::test]
-async fn prev_after_seek_following_prev() {
-    let store = split_a_c_table_b_memtable().await;
-    let it = store.cursor().await.unwrap();
-    it.seek(b"c").await.unwrap();
-    assert_eq!(key_of(it.prev().await.unwrap()), Some(b"b".to_vec()));
-    assert_eq!(key_of(it.seek(b"c").await.unwrap()), Some(b"c".to_vec()));
-    assert_eq!(key_of(it.prev().await.unwrap()), Some(b"b".to_vec()));
+async fn seek_then_prev_after_a_prev() {
+    let db = table_a_c_with_memtable_b().await;
+    let cur = db.cursor().await.unwrap();
+    cur.seek(b"c").await.unwrap();
+    assert_eq!(just_key(cur.prev().await.unwrap()), Some(b"b".to_vec()));
+    assert_eq!(just_key(cur.seek(b"c").await.unwrap()), Some(b"c".to_vec()));
+    assert_eq!(just_key(cur.prev().await.unwrap()), Some(b"b".to_vec()));
 }
 
 #[tokio::test]
-async fn seek_at_snapshot_skips_newer_entries_in_every_layout() {
-    for (flush_old, flush_new) in [(false, false), (false, true), (true, false), (true, true)] {
-        let store = open().await;
-        store.put(b"k039", b"v").await.unwrap();
-        let snap = store.snapshot().await.unwrap();
-        if flush_old {
-            store.flush().await.unwrap();
-        }
-        store.put(b"k038", b"x").await.unwrap();
-        store.delete(b"k039").await.unwrap();
-        if flush_new {
-            store.flush().await.unwrap();
-        }
+async fn snapshot_seek_ignores_newer_versions_whatever_the_layout() {
+    for flush_old in [false, true] {
+        for flush_new in [false, true] {
+            let db = roomy_db().await;
+            db.put(b"k039", b"v").await.unwrap();
+            let snap = db.snapshot().await.unwrap();
+            if flush_old {
+                db.flush().await.expect("flush");
+            }
+            db.put(b"k038", b"x").await.unwrap();
+            db.delete(b"k039").await.unwrap();
+            if flush_new {
+                db.flush().await.expect("flush");
+            }
 
-        let it = snap.cursor().await.unwrap();
-        assert_eq!(
-            key_of(it.seek(b"k038").await.unwrap()),
-            Some(b"k039".to_vec()),
-            "flush_old={flush_old} flush_new={flush_new}"
-        );
+            let cur = snap.cursor().await.unwrap();
+            assert_eq!(
+                just_key(cur.seek(b"k038").await.unwrap()),
+                Some(b"k039".to_vec()),
+                "flush_old={flush_old} flush_new={flush_new}"
+            );
+        }
     }
 }
 
 #[tokio::test]
-async fn read_sampling_schedules_seek_compaction() {
-    let io = MemFiles::new();
-    let store = Db::open_with(io.clone(), options(4 << 20)).await.unwrap();
+async fn heavy_scanning_triggers_a_seek_compaction() {
+    let files = MemFiles::new();
+    let db = Db::open_with(files.clone(), with_buffer(4 << 20))
+        .await
+        .unwrap();
 
-    let val = vec![b'x'; 10_000];
     for _ in 0..2 {
-        for i in 0..100 {
-            store
-                .put(format!("key{i:03}").as_bytes(), &val)
+        for n in 0..100 {
+            db.put(format!("key{n:03}"), vec![b'x'; 10_000])
                 .await
                 .unwrap();
         }
-        store.flush().await.unwrap();
+        db.flush().await.expect("flush");
     }
-    let flushed = table_files(&io);
-    assert_eq!(flushed.len(), 2);
+    let before = table_ids(&files);
+    assert_eq!(before.len(), 2);
 
     for _ in 0..100 {
-        let it = store.cursor().await.unwrap();
-        let mut entry = it.seek_to_first().await.unwrap();
-        while entry.is_some() {
-            entry = it.advance().await.unwrap();
+        let cur = db.cursor().await.unwrap();
+        let mut at = cur.seek_to_first().await.unwrap();
+        while at.is_some() {
+            at = cur.advance().await.unwrap();
         }
     }
 
-    assert!(
-        wait_until(Duration::from_secs(5), || {
-            !table_files(&io).is_subset(&flushed)
-        })
-        .await,
-        "read sampling did not trigger a seek compaction"
-    );
-    assert_eq!(
-        entries_forward(&store.cursor().await.unwrap()).await.len(),
-        100
-    );
+    let rewritten = eventually(Duration::from_secs(5), || {
+        !table_ids(&files).is_subset(&before)
+    })
+    .await;
+    assert!(rewritten, "read sampling never scheduled a compaction");
+    assert_eq!(scan_up(&db.cursor().await.unwrap()).await.len(), 100);
 }
 
 #[tokio::test]
-async fn iterators_and_snapshots_are_stable_across_compaction() {
-    let store = Db::open_with(MemFiles::new(), options(4 * 1024))
+async fn cursors_and_snapshots_are_immune_to_compaction() {
+    let db = Db::open_with(MemFiles::new(), with_buffer(4 * 1024))
         .await
         .unwrap();
-    let mut model = BTreeMap::new();
-    for i in 0..200 {
-        let v = vec![b'a' + (i % 26) as u8; 100];
-        store.put(key(i), &v).await.unwrap();
-        model.insert(key(i), v);
+    let mut model = Model::new();
+    for n in 0..200u32 {
+        let value = vec![b'a' + (n % 26) as u8; 100];
+        db.put(numbered(n), &value).await.unwrap();
+        model.insert(numbered(n), value);
     }
-    for i in (0..200).step_by(7) {
-        store.delete(key(i)).await.unwrap();
-        model.remove(&key(i));
+    for n in (0..200).step_by(7) {
+        db.delete(numbered(n)).await.unwrap();
+        model.remove(&numbered(n));
     }
-    let expected: Entries = model.into_iter().collect();
+    let expected: Pairs = model.into_iter().collect();
 
-    let snap = store.snapshot().await.unwrap();
-    let forward = store.cursor().await.unwrap();
-    let backward = store.cursor().await.unwrap();
+    let snap = db.snapshot().await.unwrap();
+    let up = db.cursor().await.unwrap();
+    let down = db.cursor().await.unwrap();
     for round in 0..3 {
-        for i in 0..200 {
-            if (i + round) % 3 == 0 {
-                store.delete(key(i)).await.unwrap();
+        for n in 0..200 {
+            if (n + round) % 3 == 0 {
+                db.delete(numbered(n)).await.unwrap();
             } else {
-                store.put(key(i), b"overwritten").await.unwrap();
+                db.put(numbered(n), b"overwritten").await.unwrap();
             }
         }
-        store.flush().await.unwrap();
-        store.compact_range(None, None).await.unwrap();
+        db.flush().await.expect("flush");
+        db.compact_range(None, None).await.unwrap();
     }
 
-    assert_eq!(entries_forward(&forward).await, expected);
-    assert_eq!(entries_backward(&backward).await, expected);
-    let at_snap = snap.cursor().await.unwrap();
-    assert_eq!(entries_forward(&at_snap).await, expected);
+    assert_eq!(scan_up(&up).await, expected);
+    assert_eq!(scan_down(&down).await, expected);
+    assert_eq!(scan_up(&snap.cursor().await.unwrap()).await, expected);
     for (k, v) in &expected {
         assert_eq!(snap.get(k).await.unwrap().as_ref(), Some(v));
     }
-    assert_eq!(snap.get(key(0)).await.unwrap(), None);
+    assert_eq!(snap.get(numbered(0)).await.unwrap(), None);
 }
 
 #[tokio::test]
-async fn snapshots_with_equal_sequence_survive_compaction() {
-    let store = open().await;
-    let empty = store.snapshot().await.unwrap();
-    store.put(b"a", b"1").await.unwrap();
-    let first = store.snapshot().await.unwrap();
-    let second = store.snapshot().await.unwrap();
-    assert_eq!(first.sequence(), second.sequence());
-    store.put(b"a", b"2").await.unwrap();
-    store.delete(b"a").await.unwrap();
+async fn snapshots_sharing_a_sequence_keep_their_versions() {
+    let db = roomy_db().await;
+    let before_any_write = db.snapshot().await.unwrap();
+    db.put(b"a", b"1").await.unwrap();
+    let twin_a = db.snapshot().await.unwrap();
+    let twin_b = db.snapshot().await.unwrap();
+    assert_eq!(twin_a.sequence(), twin_b.sequence());
+    db.put(b"a", b"2").await.unwrap();
+    db.delete(b"a").await.unwrap();
 
-    drop(first);
-    store.flush().await.unwrap();
-    store.compact_range(None, None).await.unwrap();
+    drop(twin_a);
+    db.flush().await.expect("flush");
+    db.compact_range(None, None).await.unwrap();
 
-    assert_eq!(second.get(b"a").await.unwrap(), Some(b"1".to_vec()));
-    assert_eq!(empty.get(b"a").await.unwrap(), None);
-    assert_eq!(store.get(b"a").await.unwrap(), None);
+    assert_eq!(twin_b.get(b"a").await.unwrap(), Some(b"1".to_vec()));
+    assert_eq!(before_any_write.get(b"a").await.unwrap(), None);
+    assert_eq!(db.get(b"a").await.unwrap(), None);
 }
 
 #[tokio::test]
-async fn iterator_outlives_dropped_store() {
-    let store = open().await;
-    fill_table_and_memtable(&store).await;
-    let it = store.cursor().await.unwrap();
-    drop(store);
-    assert_full_scans(&it).await;
+async fn cursor_keeps_working_after_the_db_handle_is_dropped() {
+    let db = roomy_db().await;
+    two_tier_fixture(&db).await;
+    let cur = db.cursor().await.unwrap();
+    drop(db);
+    assert_eq!(scan_up(&cur).await.len(), 200);
+    assert_eq!(scan_down(&cur).await.len(), 200);
 }
 
 #[tokio::test]
-async fn snapshot_outlives_dropped_store() {
-    let store = open().await;
-    fill_table_and_memtable(&store).await;
-    let snap = store.snapshot().await.unwrap();
-    drop(store);
+async fn snapshot_keeps_working_after_the_db_handle_is_dropped() {
+    let db = roomy_db().await;
+    two_tier_fixture(&db).await;
+    let snap = db.snapshot().await.unwrap();
+    drop(db);
     assert_eq!(snap.get(b"a000").await.unwrap(), Some(b"table".to_vec()));
-    drop(snap);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn concurrent_iterators_see_a_consistent_prefix() {
-    const WRITES: usize = 3000;
-    let ordered_key = |i: usize| format!("k{i:08}").into_bytes();
+async fn scans_during_sequential_inserts_see_a_gapless_prefix() {
+    const TOTAL: usize = 3000;
+    let name = |n: usize| format!("k{n:08}").into_bytes();
 
-    let store = Db::open_with(MemFiles::new(), options(8 * 1024))
+    let db = Db::open_with(MemFiles::new(), with_buffer(8 * 1024))
         .await
         .unwrap();
-    let writer = {
-        let store = store.clone();
+    let producer = {
+        let db = db.clone();
         tokio::spawn(async move {
-            for i in 0..WRITES {
-                store.put(ordered_key(i), [b'v'; 64]).await.unwrap();
+            for n in 0..TOTAL {
+                db.put(name(n), [b'v'; 64]).await.unwrap();
             }
         })
     };
 
-    let mut rounds = 0;
-    while !writer.is_finished() || rounds == 0 {
-        rounds += 1;
-        let it = store.cursor().await.unwrap();
-        let forward = entries_forward(&it).await;
-        assert_eq!(forward, entries_backward(&it).await, "round {rounds}");
-        for (i, (k, _)) in forward.iter().enumerate() {
-            assert_eq!(k, &ordered_key(i), "round {rounds}");
+    let mut scans = 0;
+    while scans == 0 || !producer.is_finished() {
+        scans += 1;
+        let cur = db.cursor().await.unwrap();
+        let up = scan_up(&cur).await;
+        assert_eq!(up, scan_down(&cur).await, "scan {scans}");
+        for (n, (k, _)) in up.iter().enumerate() {
+            assert_eq!(k, &name(n), "scan {scans}");
         }
     }
-    writer.await.unwrap();
+    producer.await.unwrap();
 }
 
-struct Rng(u64);
+fn narrow_key(n: usize) -> Vec<u8> {
+    format!("k{n:03}").into_bytes()
+}
 
-impl Rng {
-    fn below(&mut self, n: u64) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        (self.0 >> 33) % n
+#[derive(Debug)]
+enum Move {
+    Next,
+    Prev,
+    Seek(Vec<u8>),
+    First,
+    Last,
+}
+
+async fn apply(cur: &Cursor, mv: &Move) -> Option<Entry> {
+    match mv {
+        Move::Next => cur.advance().await,
+        Move::Prev => cur.prev().await,
+        Move::Seek(target) => cur.seek(target).await,
+        Move::First => cur.seek_to_first().await,
+        Move::Last => cur.seek_to_last().await,
+    }
+    .unwrap()
+}
+
+#[derive(Clone, Copy)]
+enum Spot {
+    Fresh,
+    On(usize),
+    Off,
+}
+
+fn next_spot(mv: &Move, at: Spot, keys: &[&Vec<u8>]) -> Spot {
+    let to_index = |idx: Option<usize>| idx.map_or(Spot::Off, Spot::On);
+    match (mv, at) {
+        (Move::Next, Spot::Fresh) | (Move::First, _) => to_index((!keys.is_empty()).then_some(0)),
+        (Move::Next, Spot::On(p)) => to_index(Some(p + 1).filter(|&p| p < keys.len())),
+        (Move::Prev, Spot::On(p)) => to_index(p.checked_sub(1)),
+        (Move::Next | Move::Prev, Spot::Off) => Spot::Off,
+        (Move::Prev, Spot::Fresh) => Spot::Fresh,
+        (Move::Seek(target), _) => to_index(keys.iter().position(|k| *k >= target)),
+        (Move::Last, _) => to_index(keys.len().checked_sub(1)),
     }
 }
 
-fn model_key(i: u64) -> Vec<u8> {
-    format!("k{i:03}").into_bytes()
-}
-
-type Model = BTreeMap<Vec<u8>, Vec<u8>>;
-
-async fn check_iterator_against_model(iter: &Cursor, model: &Model, rng: &mut Rng) {
+async fn random_walk(cur: &Cursor, model: &Model, rng: &mut SplitMix) {
     let keys: Vec<&Vec<u8>> = model.keys().collect();
-    let mut pos: Option<Option<usize>> = None;
-    let mut ops = vec![];
+    let mut at = Spot::Fresh;
+    let mut history = Vec::new();
     for _ in 0..300 {
-        let got = match rng.below(5) {
-            0 => {
-                let got = iter.advance().await.unwrap();
-                pos = Some(match pos {
-                    None => (!keys.is_empty()).then_some(0),
-                    Some(p) => p.map(|p| p + 1).filter(|&p| p < keys.len()),
-                });
-                ops.push("next".to_string());
-                got
-            }
-            1 => {
-                let got = iter.prev().await.unwrap();
-                pos = pos.map(|p| p.and_then(|p| p.checked_sub(1)));
-                ops.push("prev".to_string());
-                got
-            }
-            2 => {
-                let target = model_key(rng.below(44));
-                let got = iter.seek(&target).await.unwrap();
-                pos = Some(keys.iter().position(|k| **k >= target));
-                ops.push(format!("seek {}", String::from_utf8_lossy(&target)));
-                got
-            }
-            3 => {
-                let got = iter.seek_to_first().await.unwrap();
-                pos = Some((!keys.is_empty()).then_some(0));
-                ops.push("seek_to_first".to_string());
-                got
-            }
-            _ => {
-                let got = iter.seek_to_last().await.unwrap();
-                pos = Some(keys.len().checked_sub(1));
-                ops.push("seek_to_last".to_string());
-                got
-            }
+        let mv = match rng.below(5) {
+            0 => Move::Next,
+            1 => Move::Prev,
+            2 => Move::Seek(narrow_key(rng.below(44))),
+            3 => Move::First,
+            _ => Move::Last,
         };
-        let expected = pos
-            .flatten()
-            .map(|p| (keys[p].clone(), model[keys[p]].clone()));
-        let got = got.map(|(k, v)| (k.to_vec(), v.to_vec()));
-        assert_eq!(got, expected, "after {ops:?}");
+        let got = apply(cur, &mv).await.map(|e| owned(&e));
+        at = next_spot(&mv, at, &keys);
+        history.push(mv);
+        let wanted = match at {
+            Spot::On(p) => Some((keys[p].clone(), model[keys[p]].clone())),
+            Spot::Fresh | Spot::Off => None,
+        };
+        assert_eq!(got, wanted, "after {history:?}");
     }
 }
 
-async fn iterator_model(write_buffer_size: usize, seeds: std::ops::Range<u64>) {
+async fn compare_with_model(buffer: usize, seeds: Range<u64>) {
     for seed in seeds {
-        let store = Db::open_with(MemFiles::new(), options(write_buffer_size))
+        let db = Db::open_with(MemFiles::new(), with_buffer(buffer))
             .await
             .unwrap();
-        let mut rng = Rng(seed + 1);
+        let mut rng = SplitMix::new(seed);
         let mut model = Model::new();
-        let mut snapshot = None;
+        let mut frozen = None;
         for round in 0..8 {
             if round == 4 {
-                snapshot = Some((store.snapshot().await.unwrap(), model.clone()));
+                frozen = Some((db.snapshot().await.unwrap(), model.clone()));
             }
             for _ in 0..60 {
-                let key = model_key(rng.below(40));
+                let key = narrow_key(rng.below(40));
                 if rng.below(3) == 0 {
-                    store.delete(&key).await.unwrap();
+                    db.delete(&key).await.unwrap();
                     model.remove(&key);
                 } else {
-                    let value = format!("v{}-{}", round, rng.below(1000)).into_bytes();
-                    store.put(&key, &value).await.unwrap();
+                    let value = format!("v{round}-{}", rng.below(1000)).into_bytes();
+                    db.put(&key, &value).await.unwrap();
                     model.insert(key, value);
                 }
             }
             match rng.below(3) {
                 0 => {
-                    store.flush().await.unwrap();
-                    store.wait_idle().await.unwrap();
+                    db.flush().await.expect("flush");
+                    db.wait_idle().await.unwrap();
                 }
-                1 => store.flush().await.unwrap(),
+                1 => db.flush().await.unwrap(),
                 _ => {}
             }
         }
 
-        let iter = store.cursor().await.unwrap();
-        check_iterator_against_model(&iter, &model, &mut rng).await;
-        let (snapshot, snapshot_model) = snapshot.unwrap();
-        let iter = snapshot.cursor().await.unwrap();
-        check_iterator_against_model(&iter, &snapshot_model, &mut rng).await;
+        random_walk(&db.cursor().await.unwrap(), &model, &mut rng).await;
+        let (snap, snap_model) = frozen.unwrap();
+        random_walk(&snap.cursor().await.unwrap(), &snap_model, &mut rng).await;
     }
 }
 
 #[tokio::test]
-async fn iterator_model_default_write_buffer() {
-    iterator_model(4 << 20, 0..20).await;
+async fn random_cursor_walks_match_model_with_large_buffer() {
+    compare_with_model(4 << 20, 0..20).await;
 }
 
 #[tokio::test]
-async fn iterator_model_small_write_buffer() {
-    iterator_model(1024, 0..20).await;
+async fn random_cursor_walks_match_model_with_tiny_buffer() {
+    compare_with_model(1024, 0..20).await;
 }

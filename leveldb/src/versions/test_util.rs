@@ -1,3 +1,9 @@
+#![allow(
+    clippy::too_many_lines,
+    clippy::type_complexity,
+    clippy::assert_is_empty
+)]
+
 use crate::engine::sansio::{Need, Poll, PollIterator, Supplied};
 use crate::options::{self, Options};
 use crate::table::table_builder::TableBuilder;
@@ -194,111 +200,154 @@ impl LdbIterator for Driven<'_> {
     }
 }
 
+type Row<'a> = (&'a [u8], &'a [u8], ValueType);
+
 /// Writes a table with the given number and sorted contents into `store`. Sequence numbers start
 /// at `startseq`.
 pub fn write_table(
     store: &mut TableStore,
-    contents: &[(&[u8], &[u8], ValueType)],
+    contents: &[Row<'_>],
     startseq: u64,
     num: u64,
 ) -> FileMetaHandle {
-    let mut seq = startseq;
-    let keys: Vec<Vec<u8>> = contents
-        .iter()
-        .map(|&(k, _, typ)| {
-            seq += 1;
-            LookupKey::new_full(k, SequenceNumber::of(seq - 1), typ)
-                .internal_key()
-                .as_bytes()
-                .to_vec()
-        })
-        .collect();
-
-    let mut tbl = TableBuilder::new(options::for_test(), Vec::new());
-    for (key, &(_, value, _)) in keys.iter().zip(contents) {
-        tbl.add(key, value).unwrap();
+    let mut builder = TableBuilder::new(options::for_test(), Vec::new());
+    let mut last_seq = startseq;
+    for (offset, &(user, value, kind)) in (startseq..).zip(contents) {
+        let key = LookupKey::new_full(user, SequenceNumber::of(offset), kind);
+        builder.add(key.internal_key().as_bytes(), value).unwrap();
+        last_seq = offset;
     }
-    let (size, bytes) = tbl.finish_with_dst().unwrap();
+    let (size, bytes) = builder.finish_with_dst().unwrap();
     store.add(FileNum::of(num), bytes);
 
+    let (first, last) = (contents.first().unwrap().0, contents.last().unwrap().0);
     Arc::new(FileMetaData {
         size,
-        ..file_meta(
-            num,
-            contents[0].0,
-            startseq,
-            contents[contents.len() - 1].0,
-            seq - 1,
-        )
+        ..file_meta(num, first, startseq, last, last_seq)
     })
 }
 
+const L0_TABLES: [(u64, u64, &[Row<'static>]); 2] = [
+    (
+        1,
+        22,
+        &[
+            (b"aaa", b"val1", ValueType::TypeValue),
+            (b"aab", b"val2", ValueType::TypeValue),
+            (b"aac", b"val3", ValueType::TypeValue),
+            (b"aba", b"val4", ValueType::TypeValue),
+        ],
+    ),
+    (
+        2,
+        26,
+        &[
+            (b"aac", b"val1", ValueType::TypeDeletion),
+            (b"aax", b"val2", ValueType::TypeValue),
+            (b"aba", b"val3", ValueType::TypeValue),
+            (b"bab", b"val4", ValueType::TypeValue),
+            (b"bba", b"val5", ValueType::TypeValue),
+        ],
+    ),
+];
+
+const DEEPER_TABLES: [(usize, &[(u64, u64, &[Row<'static>])]); 3] = [
+    (
+        1,
+        &[
+            (
+                3,
+                19,
+                &[
+                    (b"aaa", b"val0", ValueType::TypeValue),
+                    (b"cab", b"val2", ValueType::TypeValue),
+                    (b"cba", b"val3", ValueType::TypeValue),
+                ],
+            ),
+            (
+                4,
+                16,
+                &[
+                    (b"daa", b"val1", ValueType::TypeValue),
+                    (b"dab", b"val2", ValueType::TypeValue),
+                    (b"dba", b"val3", ValueType::TypeValue),
+                ],
+            ),
+            (
+                5,
+                13,
+                &[
+                    (b"eaa", b"val1", ValueType::TypeValue),
+                    (b"eab", b"val2", ValueType::TypeValue),
+                    (b"fab", b"val3", ValueType::TypeValue),
+                ],
+            ),
+        ],
+    ),
+    (
+        2,
+        &[
+            (
+                6,
+                10,
+                &[
+                    (b"cab", b"val1", ValueType::TypeValue),
+                    (b"fab", b"val2", ValueType::TypeValue),
+                    (b"fba", b"val3", ValueType::TypeValue),
+                ],
+            ),
+            (
+                7,
+                5,
+                &[
+                    (b"gaa", b"val1", ValueType::TypeValue),
+                    (b"gab", b"val2", ValueType::TypeValue),
+                    (b"gba", b"val3", ValueType::TypeValue),
+                    (b"gca", b"val4", ValueType::TypeDeletion),
+                    (b"gda", b"val5", ValueType::TypeValue),
+                ],
+            ),
+        ],
+    ),
+    (
+        3,
+        &[
+            (
+                8,
+                3,
+                &[
+                    (b"haa", b"val1", ValueType::TypeValue),
+                    (b"hba", b"val2", ValueType::TypeValue),
+                ],
+            ),
+            (
+                9,
+                1,
+                &[
+                    (b"iaa", b"val1", ValueType::TypeValue),
+                    (b"iba", b"val2", ValueType::TypeValue),
+                ],
+            ),
+        ],
+    ),
+];
+
+/// A version with two overlapping files at level 0 and ordered files at levels 1 to 3, backed by
+/// real tables in the returned store.
 pub fn make_version() -> (Version, TableStore) {
     let opts = options::for_test();
     let mut store = TableStore::new(opts.clone());
+    let mut version = Version::new(&opts);
 
-    let f2: &[(&[u8], &[u8], ValueType)] = &[
-        (b"aac", b"val1", ValueType::TypeDeletion),
-        (b"aax", b"val2", ValueType::TypeValue),
-        (b"aba", b"val3", ValueType::TypeValue),
-        (b"bab", b"val4", ValueType::TypeValue),
-        (b"bba", b"val5", ValueType::TypeValue),
-    ];
-    let t2 = write_table(&mut store, f2, 26, 2);
-    let f1: &[(&[u8], &[u8], ValueType)] = &[
-        (b"aaa", b"val1", ValueType::TypeValue),
-        (b"aab", b"val2", ValueType::TypeValue),
-        (b"aac", b"val3", ValueType::TypeValue),
-        (b"aba", b"val4", ValueType::TypeValue),
-    ];
-    let t1 = write_table(&mut store, f1, 22, 1);
-    let f3: &[(&[u8], &[u8], ValueType)] = &[
-        (b"aaa", b"val0", ValueType::TypeValue),
-        (b"cab", b"val2", ValueType::TypeValue),
-        (b"cba", b"val3", ValueType::TypeValue),
-    ];
-    let t3 = write_table(&mut store, f3, 19, 3);
-    let f4: &[(&[u8], &[u8], ValueType)] = &[
-        (b"daa", b"val1", ValueType::TypeValue),
-        (b"dab", b"val2", ValueType::TypeValue),
-        (b"dba", b"val3", ValueType::TypeValue),
-    ];
-    let t4 = write_table(&mut store, f4, 16, 4);
-    let f5: &[(&[u8], &[u8], ValueType)] = &[
-        (b"eaa", b"val1", ValueType::TypeValue),
-        (b"eab", b"val2", ValueType::TypeValue),
-        (b"fab", b"val3", ValueType::TypeValue),
-    ];
-    let t5 = write_table(&mut store, f5, 13, 5);
-    let f6: &[(&[u8], &[u8], ValueType)] = &[
-        (b"cab", b"val1", ValueType::TypeValue),
-        (b"fab", b"val2", ValueType::TypeValue),
-        (b"fba", b"val3", ValueType::TypeValue),
-    ];
-    let t6 = write_table(&mut store, f6, 10, 6);
-    let f7: &[(&[u8], &[u8], ValueType)] = &[
-        (b"gaa", b"val1", ValueType::TypeValue),
-        (b"gab", b"val2", ValueType::TypeValue),
-        (b"gba", b"val3", ValueType::TypeValue),
-        (b"gca", b"val4", ValueType::TypeDeletion),
-        (b"gda", b"val5", ValueType::TypeValue),
-    ];
-    let t7 = write_table(&mut store, f7, 5, 7);
-    let f8: &[(&[u8], &[u8], ValueType)] = &[
-        (b"haa", b"val1", ValueType::TypeValue),
-        (b"hba", b"val2", ValueType::TypeValue),
-    ];
-    let t8 = write_table(&mut store, f8, 3, 8);
-    let f9: &[(&[u8], &[u8], ValueType)] = &[
-        (b"iaa", b"val1", ValueType::TypeValue),
-        (b"iba", b"val2", ValueType::TypeValue),
-    ];
-    let t9 = write_table(&mut store, f9, 1, 9);
-
-    let mut v = Version::new(&opts);
-    v.files[Level::ZERO] = vec![t1, t2];
-    v.files[Level::of(1)] = vec![t3, t4, t5];
-    v.files[Level::of(2)] = vec![t6, t7];
-    v.files[Level::of(3)] = vec![t8, t9];
-    (v, store)
+    for (num, startseq, rows) in L0_TABLES {
+        let file = write_table(&mut store, rows, startseq, num);
+        version.files[Level::ZERO].push(file);
+    }
+    for (level, tables) in DEEPER_TABLES {
+        for &(num, startseq, rows) in tables {
+            let file = write_table(&mut store, rows, startseq, num);
+            version.files[Level::of(level)].push(file);
+        }
+    }
+    (version, store)
 }

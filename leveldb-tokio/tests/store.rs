@@ -27,29 +27,38 @@ async fn open_memory() -> Db {
         .unwrap()
 }
 
-async fn forward(it: &Cursor) -> Entries {
-    let mut out = vec![];
-    let mut entry = it.seek_to_first().await.unwrap();
-    while let Some(e) = entry {
-        out.push((e.0.to_vec(), e.1.to_vec()));
-        entry = it.advance().await.unwrap();
-    }
-    out
+fn owned_pair((k, v): leveldb_tokio::Entry) -> (Vec<u8>, Vec<u8>) {
+    (k.to_vec(), v.to_vec())
 }
 
-async fn backward(it: &Cursor) -> Entries {
-    let mut out = vec![];
-    let mut entry = it.seek_to_last().await.unwrap();
-    while let Some(e) = entry {
-        out.push((e.0.to_vec(), e.1.to_vec()));
-        entry = it.prev().await.unwrap();
+async fn forward(cursor: &Cursor) -> Entries {
+    let mut found = Entries::new();
+    let mut at = cursor.seek_to_first().await.unwrap();
+    while let Some(pair) = at {
+        found.push(owned_pair(pair));
+        at = cursor.advance().await.unwrap();
     }
-    out.reverse();
-    out
+    found
 }
 
-fn key(i: u32) -> Vec<u8> {
-    format!("key{i:06}").into_bytes()
+async fn backward(cursor: &Cursor) -> Entries {
+    let mut found = descending_raw(cursor).await;
+    found.reverse();
+    found
+}
+
+async fn descending_raw(cursor: &Cursor) -> Entries {
+    let mut found = Entries::new();
+    let mut at = cursor.seek_to_last().await.unwrap();
+    while let Some(pair) = at {
+        found.push(owned_pair(pair));
+        at = cursor.prev().await.unwrap();
+    }
+    found
+}
+
+fn key(n: u32) -> Vec<u8> {
+    [b"key".as_slice(), format!("{n:06}").as_bytes()].concat()
 }
 
 #[tokio::test]

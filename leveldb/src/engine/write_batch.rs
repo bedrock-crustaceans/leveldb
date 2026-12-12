@@ -9,9 +9,10 @@ use crate::util::types::SequenceNumber;
 
 use std::fmt;
 
-const SEQNUM_OFFSET: usize = 0;
-const COUNT_OFFSET: usize = 8;
-const HEADER_SIZE: usize = 12;
+const SEQUENCE_WIDTH: usize = 8;
+const COUNT_WIDTH: usize = 4;
+const COUNT_OFFSET: usize = SEQUENCE_WIDTH;
+const HEADER_SIZE: usize = COUNT_OFFSET + COUNT_WIDTH;
 
 /// A set of puts and deletes that `Db::write` applies atomically.
 ///
@@ -58,7 +59,9 @@ impl WriteBatch {
     /// Returns a `Corruption` error unless `bytes` holds a header and exactly as many
     /// well-formed records as the header's count.
     pub fn from_bytes(bytes: &[u8]) -> Result<WriteBatch> {
-        let mut batch = WriteBatch::new();
+        let mut batch = WriteBatch {
+            entries: Vec::new(),
+        };
         batch.set_contents(bytes)?;
         batch.validate()?;
         Ok(batch)
@@ -111,8 +114,8 @@ impl WriteBatch {
     fn set_count(&mut self, count: u32) {
         if let Some(slot) = self
             .entries
-            .get_mut(COUNT_OFFSET..)
-            .and_then(<[u8]>::first_chunk_mut::<4>)
+            .get_mut(COUNT_OFFSET..HEADER_SIZE)
+            .and_then(|field| <&mut [u8; COUNT_WIDTH]>::try_from(field).ok())
         {
             *slot = count.to_le_bytes();
         }
@@ -122,7 +125,7 @@ impl WriteBatch {
     #[must_use]
     pub fn count(&self) -> u32 {
         self.entries
-            .get(COUNT_OFFSET..COUNT_OFFSET + 4)
+            .get(COUNT_OFFSET..HEADER_SIZE)
             .and_then(u32::decode_fixed)
             .unwrap_or_default()
     }
@@ -130,8 +133,8 @@ impl WriteBatch {
     pub(crate) fn set_sequence(&mut self, sequence: SequenceNumber) {
         if let Some(slot) = self
             .entries
-            .get_mut(SEQNUM_OFFSET..)
-            .and_then(<[u8]>::first_chunk_mut::<8>)
+            .get_mut(..SEQUENCE_WIDTH)
+            .and_then(|field| <&mut [u8; SEQUENCE_WIDTH]>::try_from(field).ok())
         {
             *slot = sequence.get().to_le_bytes();
         }
@@ -140,7 +143,7 @@ impl WriteBatch {
     pub(crate) fn sequence(&self) -> Result<SequenceNumber> {
         let Some(seq) = self
             .entries
-            .get(SEQNUM_OFFSET..SEQNUM_OFFSET + 8)
+            .get(..SEQUENCE_WIDTH)
             .and_then(u64::decode_fixed)
         else {
             return err(ErrorKind::Corruption, "WriteBatch has no header");
@@ -166,8 +169,7 @@ impl WriteBatch {
 
     pub(crate) fn records(&self) -> WriteBatchIter<'_> {
         WriteBatchIter {
-            batch: self,
-            ix: HEADER_SIZE,
+            rest: self.entries.get(HEADER_SIZE..).unwrap_or_default(),
         }
     }
 
@@ -177,10 +179,11 @@ impl WriteBatch {
             entry?;
             found = found.saturating_add(1);
         }
-        if found != self.count() {
-            return err(ErrorKind::Corruption, "WriteBatch has wrong count");
+        if found == self.count() {
+            Ok(())
+        } else {
+            err(ErrorKind::Corruption, "WriteBatch has wrong count")
         }
-        Ok(())
     }
 
     pub(crate) fn insert_into_memtable(
@@ -248,39 +251,33 @@ impl fmt::Debug for WriteBatch {
 }
 
 pub(crate) struct WriteBatchIter<'a> {
-    batch: &'a WriteBatch,
-    ix: usize,
+    rest: &'a [u8],
 }
 
 impl<'a> WriteBatchIter<'a> {
-    fn read_length_prefixed(&mut self) -> Result<&'a [u8]> {
-        let buf = &self.batch.entries;
-        let Some((len, width)) = buf.get(self.ix..).and_then(usize::decode_var) else {
+    fn take_prefixed(&mut self) -> Result<&'a [u8]> {
+        let Some((len, width)) = usize::decode_var(self.rest) else {
             return err(ErrorKind::Corruption, "bad WriteBatch length prefix");
         };
-        self.ix = self.ix.saturating_add(width);
-        let Some(bytes) = self
-            .ix
-            .checked_add(len)
-            .and_then(|end| buf.get(self.ix..end))
-        else {
+        let payload = self
+            .rest
+            .get(width..)
+            .and_then(|after| after.split_at_checked(len));
+        let Some((bytes, rest)) = payload else {
             return err(ErrorKind::Corruption, "truncated WriteBatch record");
         };
-        self.ix = self.ix.saturating_add(len);
+        self.rest = rest;
         Ok(bytes)
     }
-}
 
-impl<'a> WriteBatchIter<'a> {
-    fn read_record(&mut self, tag: u8) -> Result<(&'a [u8], Option<&'a [u8]>)> {
-        if tag == ValueType::TypeValue as u8 {
-            let key = self.read_length_prefixed()?;
-            let value = self.read_length_prefixed()?;
-            Ok((key, Some(value)))
-        } else if tag == ValueType::TypeDeletion as u8 {
-            Ok((self.read_length_prefixed()?, None))
-        } else {
-            err(ErrorKind::Corruption, "unknown WriteBatch tag")
+    fn take_record(&mut self, tag: u8) -> Result<(&'a [u8], Option<&'a [u8]>)> {
+        match ValueType::try_from(tag) {
+            Ok(ValueType::TypeValue) => {
+                let key = self.take_prefixed()?;
+                Ok((key, Some(self.take_prefixed()?)))
+            }
+            Ok(ValueType::TypeDeletion) => Ok((self.take_prefixed()?, None)),
+            Err(_) => err(ErrorKind::Corruption, "unknown WriteBatch tag"),
         }
     }
 }
@@ -289,15 +286,18 @@ impl<'a> Iterator for WriteBatchIter<'a> {
     type Item = Result<(&'a [u8], Option<&'a [u8]>)>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let &tag = self.batch.entries.get(self.ix)?;
-        self.ix = self.ix.saturating_add(1);
-        let record = self.read_record(tag);
+        let (&tag, after_tag) = self.rest.split_first()?;
+        self.rest = after_tag;
+        let record = self.take_record(tag);
         if record.is_err() {
-            self.ix = self.batch.entries.len();
+            self.rest = &[];
         }
         Some(record)
     }
 }
+
+#[cfg(test)]
+mod golden;
 
 #[cfg(test)]
 mod tests;
@@ -305,74 +305,51 @@ mod tests;
 #[cfg(test)]
 mod proptests {
     use super::*;
-    use crate::engine::memtable::MemTable;
     use crate::options;
     use proptest::prelude::*;
 
-    fn memtable_for_test() -> MemTable {
-        MemTable::new(options::for_test().cmp)
+    type Op = (Vec<u8>, Option<Vec<u8>>);
+
+    fn ops() -> impl Strategy<Value = Vec<Op>> {
+        let bytes = || proptest::collection::vec(any::<u8>(), 0..64);
+        proptest::collection::vec((bytes(), proptest::option::of(bytes())), 0..30)
     }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
         #[test]
-        fn write_batch_arbitrary_bytes_no_panic(
-            data in proptest::collection::vec(any::<u8>(), 0..512),
-        ) {
-            let mut b = WriteBatch::new();
-            let _ = b.set_contents(&data);
-
-            let _ = b.count();
-            let _ = b.sequence();
-
-            for entry in b.records() {
-                let _ = entry;
-            }
-
-            let mut mt = memtable_for_test();
-            let _ = b.insert_into_memtable(SequenceNumber::of(1), &mut mt);
-
-            b.put(b"k", b"v");
-            b.delete(b"k");
+        fn arbitrary_bytes_are_handled(noise in proptest::collection::vec(any::<u8>(), 0..512)) {
+            let mut batch = WriteBatch::new();
+            let _ = batch.set_contents(&noise);
+            let _ = (batch.count(), batch.sequence());
+            batch.records().for_each(drop);
+            let mut memtable = MemTable::new(options::for_test().cmp);
+            let _ = batch.insert_into_memtable(SequenceNumber::of(1), &mut memtable);
+            batch.put(b"k", b"v");
+            batch.delete(b"k");
         }
 
         #[test]
-        fn write_batch_roundtrip(
-            ops in proptest::collection::vec(
-                (any::<bool>(),
-                 proptest::collection::vec(any::<u8>(), 0..64),
-                 proptest::collection::vec(any::<u8>(), 0..64)),
-                0..30
-            ),
-        ) {
-            let mut b = WriteBatch::new();
-            let mut expected: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-
-            for (is_put, k, v) in &ops {
-                if *is_put {
-                    b.put(k, v);
-                    expected.push((k.clone(), Some(v.clone())));
-                } else {
-                    b.delete(k);
-                    expected.push((k.clone(), None));
+        fn encoded_batches_decode_to_their_ops(ops in ops()) {
+            let mut batch = WriteBatch::new();
+            for (key, value) in &ops {
+                match value {
+                    Some(value) => batch.put(key, value),
+                    None => batch.delete(key),
                 }
             }
-
-            let encoded = b.encode(SequenceNumber::of(42));
-
-            let mut b2 = WriteBatch::new();
-            b2.set_contents(&encoded).unwrap();
-            assert_eq!(b2.count() as usize, expected.len());
-            assert_eq!(b2.sequence().unwrap(), SequenceNumber::of(42));
-
-            let recovered: Vec<(Vec<u8>, Option<Vec<u8>>)> = b2.records()
-                .map(|r| {
-                    let (k, v) = r.expect("roundtrip entry must be Ok");
-                    (k.to_vec(), v.map(<[u8]>::to_vec))
+            let reread = WriteBatch::from_bytes(&batch.encode(SequenceNumber::of(42))).unwrap();
+            prop_assert_eq!(reread.count() as usize, ops.len());
+            prop_assert_eq!(reread.sequence().unwrap(), SequenceNumber::of(42));
+            let decoded: Vec<Op> = reread
+                .records()
+                .map(|record| {
+                    let (key, value) = record.unwrap();
+                    (key.to_vec(), value.map(<[u8]>::to_vec))
                 })
                 .collect();
-            assert_eq!(recovered, expected);
+            prop_assert_eq!(decoded, ops);
         }
     }
 }

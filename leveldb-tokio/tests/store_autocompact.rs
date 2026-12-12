@@ -1,84 +1,85 @@
 use leveldb_tokio::files::MemFiles;
 use leveldb_tokio::{Db, Options};
 
-const VALUE_SIZE: usize = 10 * 1024;
-const TOTAL_SIZE: usize = 10 * 1024 * 1024;
-const COUNT: usize = TOTAL_SIZE / VALUE_SIZE;
+const ENTRY_BYTES: usize = 10 * 1024;
+const ENTRIES: usize = 1024;
+const MAX_SCAN_PASSES: usize = 100;
 
-fn key(i: usize) -> Vec<u8> {
-    format!("key{i:06}").into_bytes()
+fn name(n: usize) -> Vec<u8> {
+    format!("key{n:06}").into_bytes()
 }
 
-async fn open() -> Db {
-    let opt = Options::default()
+async fn open_small_files() -> Db {
+    let opts = Options::default()
         .create_if_missing(true)
         .write_buffer_size(200 * 1024)
         .max_file_size(200 * 1024);
-    Db::open_with(MemFiles::new(), opt).await.unwrap()
+    Db::open_with(MemFiles::new(), opts).await.unwrap()
 }
 
-async fn size(store: &Db, start: &[u8], limit: &[u8]) -> u64 {
-    store
-        .approximate_sizes(&[(start, limit)])
-        .await
-        .unwrap()
-        .remove(0)
+async fn span_bytes(db: &Db, from: usize, to: usize) -> u64 {
+    let (lo, hi) = (name(from), name(to));
+    db.approximate_sizes(&[(&lo[..], &hi[..])]).await.unwrap()[0]
 }
 
-async fn do_reads(store: &Db, n: usize) {
-    let value = vec![b'x'; VALUE_SIZE];
+async fn settle(db: &Db) {
+    db.flush().await.unwrap();
+    db.wait_idle().await.unwrap();
+}
 
-    for i in 0..COUNT {
-        store.put(key(i), &value).await.unwrap();
-    }
-    store.flush().await.unwrap();
-    store.wait_idle().await.unwrap();
-
-    for i in 0..COUNT {
-        store.delete(key(i)).await.unwrap();
-    }
-    store.flush().await.unwrap();
-    store.wait_idle().await.unwrap();
-
-    let initial_size = size(store, &key(0), &key(n)).await;
-    let initial_other_size = size(store, &key(n), &key(COUNT)).await;
-
-    let limit_key = key(n);
-    let mut read = 0;
-    loop {
-        assert!(read < 100, "Taking too long to compact");
-
-        let iter = store.cursor().await.unwrap();
-        let mut entry = iter.seek_to_first().await.unwrap();
-        while let Some((k, _)) = entry {
-            if k >= limit_key {
-                break;
-            }
-            entry = iter.advance().await.unwrap();
-        }
-        drop(iter);
-        store.wait_idle().await.unwrap();
-
-        let sz = size(store, &key(0), &key(n)).await;
-        if sz <= initial_size / 10 {
+async fn scan_up_to(db: &Db, stop: &[u8]) {
+    let cursor = db.cursor().await.unwrap();
+    let mut at = cursor.seek_to_first().await.unwrap();
+    while let Some((k, _)) = at {
+        if k >= *stop {
             break;
         }
-        read += 1;
+        at = cursor.advance().await.unwrap();
+    }
+    drop(cursor);
+    db.wait_idle().await.unwrap();
+}
+
+async fn reads_trigger_compaction_of_deleted_prefix(boundary: usize) {
+    let db = open_small_files().await;
+    let payload = vec![b'x'; ENTRY_BYTES];
+
+    for n in 0..ENTRIES {
+        db.put(name(n), &payload).await.unwrap();
+    }
+    settle(&db).await;
+    for n in 0..ENTRIES {
+        db.delete(name(n)).await.unwrap();
+    }
+    settle(&db).await;
+
+    let prefix_before = span_bytes(&db, 0, boundary).await;
+    let suffix_before = span_bytes(&db, boundary, ENTRIES).await;
+    let stop = name(boundary);
+
+    let mut passes = 0;
+    while span_bytes(&db, 0, boundary).await > prefix_before / 10 {
+        assert!(
+            passes < MAX_SCAN_PASSES,
+            "compaction never reclaimed the prefix"
+        );
+        scan_up_to(&db, &stop).await;
+        passes += 1;
     }
 
-    let final_other_size = size(store, &key(n), &key(COUNT)).await;
+    let suffix_after = span_bytes(&db, boundary, ENTRIES).await;
     assert!(
-        final_other_size <= initial_other_size + 1_048_576,
-        "other range grew unexpectedly: {final_other_size} > {initial_other_size} + 1MB"
+        suffix_after <= suffix_before + (1 << 20),
+        "untouched range grew: {suffix_after} vs {suffix_before}"
     );
 }
 
 #[tokio::test]
-async fn read_all() {
-    do_reads(&open().await, COUNT).await;
+async fn scanning_whole_keyspace_compacts_away_tombstones() {
+    reads_trigger_compaction_of_deleted_prefix(ENTRIES).await;
 }
 
 #[tokio::test]
-async fn read_half() {
-    do_reads(&open().await, COUNT / 2).await;
+async fn scanning_half_keyspace_compacts_away_tombstones() {
+    reads_trigger_compaction_of_deleted_prefix(ENTRIES / 2).await;
 }

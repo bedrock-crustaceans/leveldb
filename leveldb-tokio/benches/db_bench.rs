@@ -13,16 +13,16 @@ use leveldb_tokio::{Db, Options, WriteBatch};
 static RUNTIME: LazyLock<Runtime> =
     LazyLock::new(|| Runtime::new().expect("start the tokio runtime"));
 
-const N: usize = 2_000;
-const BATCH_SIZE: usize = 1_000;
-const READ_N: usize = 5_000;
-const VALUE_SIZE: usize = 100;
+const ROWS: usize = 2_000;
+const BATCH_LEN: usize = 1_000;
+const READ_COUNT: usize = 5_000;
+const VALUE_LEN: usize = 100;
 
-fn key_for(i: usize) -> Vec<u8> {
-    format!("{i:016}").into_bytes()
+fn bench_key(i: usize) -> Vec<u8> {
+    format!("{i:0>16}").into_bytes()
 }
 
-fn gen_value(rng: &mut impl Rng, len: usize) -> Vec<u8> {
+fn random_value(rng: &mut impl Rng, len: usize) -> Vec<u8> {
     (0..len).map(|_| rng.random()).collect()
 }
 
@@ -54,7 +54,7 @@ async fn fill(n: usize) -> Db {
     let mut rng = StdRng::seed_from_u64(42);
     for i in 0..n {
         store
-            .put(key_for(i), gen_value(&mut rng, VALUE_SIZE))
+            .put(bench_key(i), random_value(&mut rng, VALUE_LEN))
             .await
             .expect("put");
     }
@@ -68,10 +68,10 @@ fn put_sequential(c: &mut Criterion) {
         b.to_async(&*RUNTIME).iter_batched(
             fresh_store,
             |store| async move {
-                let mut rng = StdRng::seed_from_u64(7);
-                for i in 0..N {
+                let mut rng = StdRng::seed_from_u64(0x7);
+                for i in 0..ROWS {
                     store
-                        .put(key_for(i), gen_value(&mut rng, VALUE_SIZE))
+                        .put(bench_key(i), random_value(&mut rng, VALUE_LEN))
                         .await
                         .expect("put");
                 }
@@ -83,7 +83,7 @@ fn put_sequential(c: &mut Criterion) {
 }
 
 fn put_random(c: &mut Criterion) {
-    let mut order: Vec<usize> = (0..N).collect();
+    let mut order: Vec<usize> = (0..ROWS).collect();
     order.shuffle(&mut StdRng::seed_from_u64(11));
     let order = &order;
 
@@ -91,10 +91,10 @@ fn put_random(c: &mut Criterion) {
         b.to_async(&*RUNTIME).iter_batched(
             fresh_store,
             |store| async move {
-                let mut rng = StdRng::seed_from_u64(7);
+                let mut rng = StdRng::seed_from_u64(0x7);
                 for &i in order {
                     store
-                        .put(key_for(i), gen_value(&mut rng, VALUE_SIZE))
+                        .put(bench_key(i), random_value(&mut rng, VALUE_LEN))
                         .await
                         .expect("put");
                 }
@@ -110,11 +110,11 @@ fn write_batch(c: &mut Criterion) {
         b.to_async(&*RUNTIME).iter_batched(
             fresh_store,
             |store| async move {
-                let mut rng = StdRng::seed_from_u64(7);
-                for start in (0..N).step_by(BATCH_SIZE) {
+                let mut rng = StdRng::seed_from_u64(0x7);
+                for start in (0..ROWS).step_by(BATCH_LEN) {
                     let mut batch = WriteBatch::new();
-                    for i in start..(start + BATCH_SIZE).min(N) {
-                        batch.put(&key_for(i), &gen_value(&mut rng, VALUE_SIZE));
+                    for i in start..(start + BATCH_LEN).min(ROWS) {
+                        batch.put(&bench_key(i), &random_value(&mut rng, VALUE_LEN));
                     }
                     store.write(batch).await.expect("write batch");
                 }
@@ -128,10 +128,10 @@ fn write_batch(c: &mut Criterion) {
 fn delete_sequential(c: &mut Criterion) {
     c.bench_function("delete_sequential", |b| {
         b.to_async(&*RUNTIME).iter_batched(
-            || filled_store(N),
+            || filled_store(ROWS),
             |store| async move {
-                for i in 0..N {
-                    store.delete(key_for(i)).await.expect("delete");
+                for i in 0..ROWS {
+                    store.delete(bench_key(i)).await.expect("delete");
                 }
                 black_box(&store);
             },
@@ -141,10 +141,10 @@ fn delete_sequential(c: &mut Criterion) {
 }
 
 fn get_random(c: &mut Criterion) {
-    let store = filled_store(READ_N);
-    let mut order: Vec<usize> = (0..READ_N).collect();
+    let store = filled_store(READ_COUNT);
+    let mut order: Vec<usize> = (0..READ_COUNT).collect();
     order.shuffle(&mut StdRng::seed_from_u64(13));
-    let keys: Vec<Vec<u8>> = order.into_iter().take(N).map(key_for).collect();
+    let keys: Vec<Vec<u8>> = order.into_iter().take(ROWS).map(bench_key).collect();
 
     c.bench_function("get_random", |b| {
         b.to_async(&*RUNTIME).iter(|| async {
@@ -156,8 +156,10 @@ fn get_random(c: &mut Criterion) {
 }
 
 fn get_missing(c: &mut Criterion) {
-    let store = filled_store(READ_N);
-    let keys: Vec<Vec<u8>> = (0..N).map(|i| format!("{i:016}.").into_bytes()).collect();
+    let store = filled_store(READ_COUNT);
+    let keys: Vec<Vec<u8>> = (0..ROWS)
+        .map(|i| format!("{i:016}.").into_bytes())
+        .collect();
 
     c.bench_function("get_missing", |b| {
         b.to_async(&*RUNTIME).iter(|| async {
@@ -171,12 +173,12 @@ fn get_missing(c: &mut Criterion) {
 fn get_memtable(c: &mut Criterion) {
     let store = fresh_store();
     let mut rng = StdRng::seed_from_u64(42);
-    for i in 0..N {
+    for i in 0..ROWS {
         RUNTIME
-            .block_on(store.put(key_for(i), gen_value(&mut rng, VALUE_SIZE)))
+            .block_on(store.put(bench_key(i), random_value(&mut rng, VALUE_LEN)))
             .expect("put");
     }
-    let keys: Vec<Vec<u8>> = (0..N).map(key_for).collect();
+    let keys: Vec<Vec<u8>> = (0..ROWS).map(bench_key).collect();
 
     c.bench_function("get_memtable", |b| {
         b.to_async(&*RUNTIME).iter(|| async {
@@ -188,7 +190,7 @@ fn get_memtable(c: &mut Criterion) {
 }
 
 fn iterate_forward(c: &mut Criterion) {
-    let store = filled_store(READ_N);
+    let store = filled_store(READ_COUNT);
 
     c.bench_function("iterate_forward", |b| {
         b.to_async(&*RUNTIME).iter(|| async {
@@ -200,13 +202,13 @@ fn iterate_forward(c: &mut Criterion) {
                 count += 1;
                 entry = iter.advance().await.expect("next");
             }
-            assert_eq!(count, READ_N);
+            assert_eq!(count, READ_COUNT);
         });
     });
 }
 
 fn iterate_backward(c: &mut Criterion) {
-    let store = filled_store(READ_N);
+    let store = filled_store(READ_COUNT);
 
     c.bench_function("iterate_backward", |b| {
         b.to_async(&*RUNTIME).iter(|| async {
@@ -218,16 +220,16 @@ fn iterate_backward(c: &mut Criterion) {
                 count += 1;
                 entry = iter.prev().await.expect("prev");
             }
-            assert_eq!(count, READ_N);
+            assert_eq!(count, READ_COUNT);
         });
     });
 }
 
 fn seek_random(c: &mut Criterion) {
-    let store = filled_store(READ_N);
-    let mut order: Vec<usize> = (0..READ_N).collect();
+    let store = filled_store(READ_COUNT);
+    let mut order: Vec<usize> = (0..READ_COUNT).collect();
     order.shuffle(&mut StdRng::seed_from_u64(17));
-    let keys: Vec<Vec<u8>> = order.into_iter().take(N).map(key_for).collect();
+    let keys: Vec<Vec<u8>> = order.into_iter().take(ROWS).map(bench_key).collect();
 
     c.bench_function("seek_random", |b| {
         let iter = RUNTIME.block_on(store.cursor()).expect("iterator");
