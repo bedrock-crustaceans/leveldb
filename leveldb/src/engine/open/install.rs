@@ -1,20 +1,17 @@
 use super::recover::{ManifestPlan, Recovered};
 use super::{Cx, OpenStep, Shared};
-use crate::engine::core::{Background, Core, FlushState, WriteState};
+use crate::engine::core::{Core, WriteState};
 use crate::engine::io::{FileId, FileScript, IoRequest, Syncs};
 use crate::engine::manifest::ManifestCommit;
 use crate::engine::memtable::MemTable;
 use crate::engine::memtables::Memtables;
-use crate::engine::needs::Reads;
 use crate::engine::outbox::Waiting;
-use crate::engine::parked::ParkedQueue;
-use crate::engine::snapshot::SnapshotList;
 use crate::log::LogWriter;
 use crate::options::Durability;
 use crate::util::error::Result;
 use crate::util::types::FileNum;
 use crate::versions::edit::VersionEdit;
-use crate::versions::level::{Level, PerLevel};
+use crate::versions::level::Level;
 use crate::versions::{Staged, Versions};
 
 use rustc_hash::FxHashSet;
@@ -145,28 +142,21 @@ fn finish_open(inst: Installing, sh: &mut Shared, cx: &mut Cx<'_>) -> OpenStep {
         })
         .collect();
     let mem = std::mem::replace(&mut sh.mem, MemTable::new(cx.opt.cmp.clone()));
-    let core = Box::new(Core {
-        opt: cx.opt.clone(),
-        versions: *versions,
-        memtables: Memtables::new(mem),
-        write: WriteState::new(
-            match reuse_log {
-                Some((_, size)) => LogWriter::new_with_off(size),
-                None => LogWriter::new(),
-            },
-            log_number,
-        ),
-        flush: FlushState::default(),
-        background: Background::default(),
-        commit: ManifestCommit::new(manifest_writer),
-        parked: ParkedQueue::default(),
-        failed: None,
-        closing: None,
-        reads: Reads::new(cx.opt, cx.table_opt.clone()),
-        snapshots: SnapshotList::new(cx.opt.instance_tag),
-        stats: PerLevel::default(),
-        idle_waiters: Vec::new(),
-    });
+    let write = WriteState::new(
+        match reuse_log {
+            Some((_, size)) => LogWriter::new_with_off(size),
+            None => LogWriter::new(),
+        },
+        log_number,
+    );
+    let core = Box::new(Core::new(
+        cx.opt,
+        cx.table_opt,
+        *versions,
+        Memtables::new(mem),
+        write,
+        ManifestCommit::new(manifest_writer),
+    ));
     if garbage.is_empty() {
         return OpenStep::Ready(core);
     }

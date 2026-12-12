@@ -55,18 +55,11 @@ impl Inner {
         snapshot: Option<leveldb::engine::Snapshot>,
         options: ReadOptions,
     ) -> Pending<Vec<Option<Vec<u8>>>> {
-        let mut keys = keys.into_iter().enumerate().collect::<Vec<_>>();
-        keys.sort_unstable_by(|(_, a), (_, b)| a.as_ref().cmp(b.as_ref()));
-        let answers = keys
+        let answers = Request::get_many(keys, snapshot, options, |request| self.answer(request))
             .into_iter()
-            .map(|(at, key)| Ok((at, self.answer(Request::get(key, snapshot, options))?)))
             .collect::<Result<Vec<_>>>();
         match answers {
-            Ok(mut answers) => {
-                answers.sort_unstable_by_key(|&(at, _)| at);
-                let answers = answers.into_iter().map(|(_, answer)| answer).collect();
-                Pending::many(answers, <Vec<Option<Vec<u8>>>>::from_responses)
-            }
+            Ok(answers) => Pending::many(answers, <Vec<Option<Vec<u8>>>>::from_responses),
             Err(e) => Pending::failed(e),
         }
     }

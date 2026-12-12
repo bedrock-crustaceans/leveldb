@@ -1,5 +1,5 @@
 use leveldb_tokio::files::{FileId, MemFiles};
-use leveldb_tokio::{Db, Options};
+use leveldb_tokio::{Db, HostOptions, Options};
 
 async fn write_db(dir: &std::path::Path) {
     let db = Db::open(dir, Options::default().create_if_missing(true))
@@ -65,10 +65,14 @@ async fn databases_share_one_io_pool() {
 
     let pool = Arc::new(IoPool::new(2).unwrap());
     let options = || Options::default().create_if_missing(true);
-    let first = Db::open_with_pool(MemFiles::new(), options(), pool.clone())
+    let first = HostOptions::new()
+        .io_pool(pool.clone())
+        .open(MemFiles::new(), options())
         .await
         .unwrap();
-    let second = Db::open_with_pool(MemFiles::new(), options(), pool.clone())
+    let second = HostOptions::new()
+        .io_pool(pool.clone())
+        .open(MemFiles::new(), options())
         .await
         .unwrap();
     first.put("a", "1").await.unwrap();

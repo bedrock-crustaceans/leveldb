@@ -12,7 +12,7 @@
 //! ([`Options::max_queued_write_bytes`]), through a [`WriteGate`](leveldb::engine::WriteGate).
 //!
 //! Dropping the last handle closes the database in the background without flushing.
-//! `close().await` or [`Db::shutdown`] flushes and releases the lock first.
+//! [`Db::close`] flushes and releases the lock first.
 //!
 //! ```no_run
 //! # async fn run() -> leveldb_tokio::Result<()> {
@@ -77,6 +77,7 @@ mod db;
 mod entries;
 mod exec;
 pub mod files;
+mod host;
 mod inner;
 mod maintenance;
 mod pending;
@@ -89,6 +90,7 @@ pub use cursor::Cursor;
 pub use db::Db;
 pub use entries::Entries;
 pub use files::{Files, MemFiles, StdFiles, StdHandle};
+pub use host::HostOptions;
 #[cfg(feature = "log-file")]
 pub use leveldb_files::{LogFile, log_file};
 pub use maintenance::{destroy, destroy_with, repair, repair_with};

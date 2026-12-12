@@ -79,13 +79,13 @@ Both hosts have the same methods under the same names, with the same argument ty
 | `put`, `delete`, `write(batch)` | Write. The `_with` variants take `WriteOptions`, e.g. `WriteOptions::synced()`. |
 | `iter`, `range`, `prefix`, then `.rev()` | An `Entries` scan in key order, a page at a time. |
 | `snapshot` | A read-only view, released on drop. Tokio reads on the `Snapshot`, Bevy through `db.at(&snapshot)`, which returns a `SnapshotView` with the same read methods. |
-| `cursor`, `cursor_with(bounds, options)` | A `Cursor` that seeks and moves both ways: `seek`, `seek_to_first`, `seek_to_last`, `advance`, `prev`, `next_page`, `prev_page`. |
+| `cursor`, `cursor_with(bounds, options)` | A `Cursor` that seeks and moves both ways: `seek`, `seek_to_first`, `seek_to_last`, `advance`, `prev`, `next_page`, `prev_page`, raw `step`. |
 | `property`, `property_raw` | Statistics. |
 | `flush`, `compact_range`, `wait_idle`, `close` | Maintenance. |
 
 On tokio a method returns a `Pending<T>` future and scans are `Stream`s. In Bevy a method returns a `Ticket<T>` you `take` after driving the database, or `wait` on.
 
-`repair(path, options)` and `destroy(path)` exist in both hosts, blocking in Bevy and on tokio's blocking pool in tokio. The `repair_with` and `destroy_with` variants run on any `Files`; Bevy borrows it and tokio takes it by value. Repair rebuilds the manifest from whatever tables and logs are still readable and moves the rest into `lost/`.
+`repair(path, options)` and `destroy(path)` exist in both hosts, blocking in Bevy and on tokio's blocking pool in tokio. The `repair_with` and `destroy_with` variants run on any `Files`, taken by value in both hosts (clones of `MemFiles` share their files). Repair rebuilds the manifest from whatever tables and logs are still readable and moves the rest into `lost/`.
 
 ### Writing your own host
 

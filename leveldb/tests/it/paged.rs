@@ -2,7 +2,7 @@ use bytes::Bytes;
 use leveldb::cursor::Bounds;
 use leveldb::engine::{Request, Response};
 use leveldb::{ErrorKind, Options, ReadOptions};
-use leveldb_testkit::{Host, Mem, Order, keys, scan};
+use leveldb_test_utils::{Host, Mem, Order, keys, scan};
 
 fn open() -> Host {
     Host::open(

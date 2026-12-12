@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use leveldb::engine::{Engine, Input, IoRequest, IoResult, OpId, Output, Request, Response};
 use leveldb::{Error, ErrorKind, Options, Result, WriteBatch};
-use leveldb_testkit::Mem;
+use leveldb_test_utils::Mem;
 use proptest::prelude::*;
 
 const KEYS: usize = 12;
@@ -60,7 +60,7 @@ struct Harness {
 impl Harness {
     fn open(io: Mem, fault_at: usize, fault: Fault, torn_percent: usize) -> Harness {
         let mut harness = Harness {
-            engine: Engine::open(options(), leveldb_testkit::clock()).unwrap(),
+            engine: Engine::open(options(), leveldb_test_utils::clock()).unwrap(),
             io,
             requests: 0,
             fault_at: usize::MAX,
@@ -107,7 +107,7 @@ impl Harness {
                 match self.engine.deadline() {
                     Some(at) => {
                         self.engine
-                            .handle(at.max(leveldb_testkit::clock()), Input::Tick);
+                            .handle(at.max(leveldb_test_utils::clock()), Input::Tick);
                         continue;
                     }
                     None => break,
@@ -117,7 +117,7 @@ impl Harness {
                 Output::Io(id, request, _) => match self.execute(request) {
                     Some(result) => self
                         .engine
-                        .handle(leveldb_testkit::clock(), Input::Completed(id, result)),
+                        .handle(leveldb_test_utils::clock(), Input::Completed(id, result)),
                     None => return answers,
                 },
                 Output::Done(op, result) => answers.push((op, result)),
@@ -129,10 +129,10 @@ impl Harness {
                 Output::Abandon(_) => {}
                 Output::Continue => self
                     .engine
-                    .handle(leveldb_testkit::clock(), Input::Continue),
+                    .handle(leveldb_test_utils::clock(), Input::Continue),
                 Output::Work(id, job) => {
                     self.engine
-                        .handle(leveldb_testkit::clock(), Input::Work(id, job.run()));
+                        .handle(leveldb_test_utils::clock(), Input::Work(id, job.run()));
                 }
             }
         }
@@ -143,7 +143,7 @@ impl Harness {
         let op = OpId(self.next_op);
         self.next_op += 1;
         self.engine
-            .handle(leveldb_testkit::clock(), Input::Request(op, request));
+            .handle(leveldb_test_utils::clock(), Input::Request(op, request));
         self.drive()
             .into_iter()
             .find(|(id, _)| *id == op)

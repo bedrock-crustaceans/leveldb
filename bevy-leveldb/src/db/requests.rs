@@ -3,7 +3,7 @@ use crate::cursor::Cursor;
 use crate::snapshot::{Snapshot, SnapshotView};
 use crate::ticket::{Kind, Ticket};
 use leveldb::cursor::Bounds;
-use leveldb::engine::Request;
+use leveldb::engine::{FromResponse, Request};
 use leveldb::{Property, ReadOptions, WriteBatch, WriteOptions};
 
 impl LevelDb {
@@ -86,15 +86,11 @@ impl LevelDb {
         snapshot: Option<leveldb::engine::Snapshot>,
         options: ReadOptions,
     ) -> Ticket<Vec<Option<Vec<u8>>>> {
-        let mut keys = keys.into_iter().enumerate().collect::<Vec<_>>();
-        keys.sort_unstable_by(|(_, a), (_, b)| a.as_ref().cmp(b.as_ref()));
-        let mut ops = keys
-            .into_iter()
-            .map(|(at, key)| (at, self.track(Request::get(key, snapshot, options))))
-            .collect::<Vec<_>>();
-        ops.sort_unstable_by_key(|&(at, _)| at);
-        let ops = ops.into_iter().map(|(_, op)| op).collect();
-        Ticket::new(Kind::Many(ops), &self.releases)
+        let ops = Request::get_many(keys, snapshot, options, |request| self.track(request)).into();
+        Ticket::new(
+            Kind::Many(ops, <Vec<Option<Vec<u8>>> as FromResponse>::from_responses),
+            &self.releases,
+        )
     }
 
     /// Writes the memtable to a table; the ticket resolves when that is done.

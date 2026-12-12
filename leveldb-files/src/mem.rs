@@ -155,33 +155,6 @@ impl Drop for MemHandle {
     }
 }
 
-/// Limits on how much [`MemFiles::from_zip_with`] inflates, counted in bytes actually inflated.
-#[cfg(feature = "zip")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ZipLimits {
-    max_entry: usize,
-    max_total: usize,
-}
-
-#[cfg(feature = "zip")]
-impl ZipLimits {
-    /// At most `max_entry` bytes for one database file and `max_total` for all of them.
-    #[must_use]
-    pub fn new(max_entry: usize, max_total: usize) -> ZipLimits {
-        ZipLimits {
-            max_entry,
-            max_total,
-        }
-    }
-}
-
-#[cfg(feature = "zip")]
-impl Default for ZipLimits {
-    fn default() -> ZipLimits {
-        ZipLimits::new(256 << 20, 4 << 30)
-    }
-}
-
 /// Files that live in memory only. Clones share the same files, so a test can keep one to inspect
 /// or change what the database wrote.
 ///
@@ -199,6 +172,13 @@ impl std::fmt::Debug for MemFiles {
             .field("files", &self.shared.files.load().len())
             .field("locked", &(self.shared.holder.load(Ordering::Acquire) != 0))
             .finish()
+    }
+}
+
+pub(crate) fn database_file(name: impl AsRef<Path>) -> Option<FileId> {
+    match parse_file_name(name) {
+        Ok(FileId::Lock | FileId::InfoLog) | Err(_) => None,
+        Ok(file) => Some(file),
     }
 }
 
@@ -239,9 +219,8 @@ impl MemFiles {
     ) -> Result<MemFiles> {
         let mut files = HashMap::new();
         for (name, contents) in entries {
-            let file = match parse_file_name(name.as_ref()) {
-                Ok(FileId::Lock | FileId::InfoLog) | Err(_) => continue,
-                Ok(file) => file,
+            let Some(file) = database_file(name) else {
+                continue;
             };
             if files.insert(file, contents).is_some() {
                 return Err(Error::new(
@@ -263,11 +242,7 @@ impl MemFiles {
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(dir.as_ref())? {
             let entry = entry?;
-            let wanted = !matches!(
-                parse_file_name(entry.file_name()),
-                Ok(FileId::Lock | FileId::InfoLog) | Err(_)
-            );
-            if wanted && entry.file_type()?.is_file() {
+            if database_file(entry.file_name()).is_some() && entry.file_type()?.is_file() {
                 entries.push((entry.file_name(), std::fs::read(entry.path())?));
             }
         }
@@ -288,10 +263,7 @@ impl MemFiles {
         std::fs::create_dir_all(dir)?;
         for entry in std::fs::read_dir(dir)? {
             let name = entry?.file_name();
-            if matches!(
-                parse_file_name(&name),
-                Ok(file) if !matches!(file, FileId::Lock | FileId::InfoLog)
-            ) {
+            if database_file(&name).is_some() {
                 return Err(Error::new(
                     ErrorKind::InvalidArgument,
                     "the directory already holds a database",
@@ -310,89 +282,6 @@ impl MemFiles {
             std::fs::rename(&temporary, dir.join(&name))?;
         }
         crate::files::sync_dir(dir)
-    }
-
-    /// Reads the database stored under `prefix` in the zip archive `bytes`, such as `"db/"`;
-    /// an empty prefix means the archive root. Only files directly in that directory whose
-    /// names are database files are read, within [`ZipLimits::default`].
-    ///
-    /// ```ignore
-    /// let files = MemFiles::from_zip(include_bytes!("archive.zip"), "db/")?;
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Fails with `Corruption` if `bytes` is not a readable zip archive, and with
-    /// `InvalidArgument` if the files inflate past the limits.
-    #[cfg(feature = "zip")]
-    pub fn from_zip(bytes: &[u8], prefix: &str) -> Result<MemFiles> {
-        MemFiles::from_zip_with(bytes, prefix, ZipLimits::default())
-    }
-
-    /// Like [`from_zip`](MemFiles::from_zip), within `limits`.
-    ///
-    /// # Errors
-    ///
-    /// Fails with `Corruption` if `bytes` is not a readable zip archive, and with
-    /// `InvalidArgument` if the files inflate past `limits`.
-    #[cfg(feature = "zip")]
-    pub fn from_zip_with(bytes: &[u8], prefix: &str, limits: ZipLimits) -> Result<MemFiles> {
-        use std::io::Read;
-        let corrupt =
-            |e: rawzip::Error| Error::new(ErrorKind::Corruption, format!("bad zip archive: {e}"));
-        let archive = rawzip::ZipArchive::from_slice(bytes).map_err(corrupt)?;
-        let mut listing = archive.entries();
-        let mut entries = Vec::new();
-        let mut total = 0_usize;
-        while let Some(record) = listing.next_entry().map_err(corrupt)? {
-            if record.is_dir() {
-                continue;
-            }
-            let Ok(path) = record.file_path().try_normalize() else {
-                continue;
-            };
-            let full = path.as_ref().to_owned();
-            let Some(name) = full.strip_prefix(prefix) else {
-                continue;
-            };
-            if name.contains('/')
-                || matches!(
-                    parse_file_name(name),
-                    Ok(FileId::Lock | FileId::InfoLog) | Err(_)
-                )
-            {
-                continue;
-            }
-            let budget = limits.max_entry.min(limits.max_total.saturating_sub(total));
-            let local = archive.get_entry(record.wayfinder()).map_err(corrupt)?;
-            let mut contents = Vec::new();
-            let cap = u64::try_from(budget).unwrap_or(u64::MAX).saturating_add(1);
-            match record.compression_method() {
-                rawzip::CompressionMethod::STORE => local
-                    .verifying_reader(local.data())
-                    .take(cap)
-                    .read_to_end(&mut contents)?,
-                rawzip::CompressionMethod::DEFLATE => local
-                    .verifying_reader(flate2::bufread::DeflateDecoder::new(local.data()))
-                    .take(cap)
-                    .read_to_end(&mut contents)?,
-                other => {
-                    return Err(Error::new(
-                        ErrorKind::Corruption,
-                        format!("{full} uses unsupported zip compression {other:?}"),
-                    ));
-                }
-            };
-            if contents.len() > budget {
-                return Err(Error::new(
-                    ErrorKind::InvalidArgument,
-                    format!("{full} inflates past the zip limits"),
-                ));
-            }
-            total += contents.len();
-            entries.push((name.to_owned(), contents));
-        }
-        MemFiles::from_named(entries)
     }
 
     fn update<R>(&self, mut change: impl FnMut(&mut HashMap<FileId, Arc<MemFile>>) -> R) -> R {
@@ -569,126 +458,4 @@ impl Files for MemFiles {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use leveldb::FileNum;
-
-    #[test]
-    fn mem_files_append_read_and_rename() {
-        let files = MemFiles::new();
-        let name = FileId::Log(FileNum::new(3).unwrap());
-        let handle = files.create(name).unwrap();
-        files.append(&handle, b"hello ".to_vec()).unwrap();
-        files.append(&handle, b"world".to_vec()).unwrap();
-        assert_eq!(files.read(&handle, 6, 100).unwrap(), &b"world"[..]);
-        assert_eq!(files.read(&handle, 3, 5).unwrap(), &b"lo wo"[..]);
-        files.rename(name, FileId::Current).unwrap();
-        assert_eq!(
-            files.read_file(FileId::Current),
-            Some(b"hello world".to_vec())
-        );
-        assert_eq!(files.read_file(name), None);
-    }
-
-    #[test]
-    fn mem_files_read_any_range_across_chunks() {
-        let files = MemFiles::new();
-        let name = FileId::Table(FileNum::new(4).unwrap());
-        let handle = files.create(name).unwrap();
-        let mut whole = Vec::new();
-        for size in [1, 7, 0, 3, 64, 2, 9] {
-            let chunk: Vec<u8> = (0..size)
-                .map(|i| u8::try_from((whole.len() + i) % 251).unwrap())
-                .collect();
-            whole.extend_from_slice(&chunk);
-            files.append(&handle, chunk).unwrap();
-        }
-        for offset in 0..=whole.len() + 2 {
-            for len in [0, 1, 5, 13, 200] {
-                let start = offset.min(whole.len());
-                let end = (offset + len).min(whole.len());
-                assert_eq!(
-                    files.read(&handle, offset as u64, len).unwrap(),
-                    &whole[start..end],
-                    "offset {offset} len {len}"
-                );
-            }
-        }
-        assert_eq!(files.read_file(name), Some(whole));
-    }
-
-    #[test]
-    fn mem_files_lock_is_exclusive_until_the_handle_drops() {
-        let first = MemFiles::new();
-        let second = first.clone();
-        let lock = first.lock().unwrap();
-        assert!(second.lock().is_err());
-        drop(lock);
-        second.lock().unwrap();
-    }
-
-    #[test]
-    fn mem_files_count_open_read_handles() {
-        let files = MemFiles::new();
-        let name = FileId::Table(FileNum::new(5).unwrap());
-        files.write_file(name, b"abc".to_vec());
-        let handle = files.open(name).unwrap();
-        assert_eq!(files.open_handles(), 1);
-        drop(handle);
-        assert_eq!(files.open_handles(), 0);
-        assert!(files.open(FileId::Table(FileNum::new(6).unwrap())).is_err());
-    }
-
-    #[test]
-    fn a_stale_lock_handle_dropping_keeps_the_new_holders_lock() {
-        let files = MemFiles::new();
-        let old = files.lock().unwrap();
-        files.unlock();
-        let new = files.lock().unwrap();
-        drop(old);
-        assert!(files.lock().is_err());
-        drop(new);
-        files.lock().unwrap();
-    }
-
-    #[test]
-    fn crash_drops_the_unsynced_tail_and_keeps_the_synced_prefix() {
-        let files = MemFiles::new();
-        let name = FileId::Log(FileNum::new(3).unwrap());
-        let handle = files.create(name).unwrap();
-        files.append(&handle, b"synced ".to_vec()).unwrap();
-        files.sync(&handle).unwrap();
-        files.append(&handle, b"tail".to_vec()).unwrap();
-        assert_eq!(files.read_file(name), Some(b"synced tail".to_vec()));
-        let crashed = files.crash();
-        assert_eq!(crashed.read_file(name), Some(b"synced ".to_vec()));
-        assert_eq!(files.read_file(name), Some(b"synced tail".to_vec()));
-        files.sync(&handle).unwrap();
-        assert_eq!(files.crash().read_file(name), Some(b"synced tail".to_vec()));
-    }
-
-    #[test]
-    fn crash_keeps_a_file_created_but_never_synced_empty() {
-        let files = MemFiles::new();
-        let name = FileId::Table(FileNum::new(7).unwrap());
-        let handle = files.create(name).unwrap();
-        files.append(&handle, b"lost".to_vec()).unwrap();
-        assert_eq!(files.crash().read_file(name), Some(Vec::new()));
-    }
-
-    #[test]
-    fn crash_keeps_the_durable_length_across_a_rename_and_frees_the_lock() {
-        let files = MemFiles::new();
-        let name = FileId::Table(FileNum::new(8).unwrap());
-        let _lock = files.lock().unwrap();
-        let handle = files.create(name).unwrap();
-        files.append(&handle, b"ab".to_vec()).unwrap();
-        files.sync(&handle).unwrap();
-        files.append(&handle, b"cd".to_vec()).unwrap();
-        files.rename(name, FileId::Current).unwrap();
-        let crashed = files.crash();
-        assert_eq!(crashed.read_file(FileId::Current), Some(b"ab".to_vec()));
-        assert_eq!(crashed.read_file(name), None);
-        crashed.lock().unwrap();
-    }
-}
+mod tests;

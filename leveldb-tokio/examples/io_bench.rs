@@ -44,6 +44,6 @@ async fn main() {
         fill.as_secs_f64() * 1e6 / f64::from(KEYS),
         reads.as_secs_f64() * 1e6 / f64::from(ROUNDS * FANOUT)
     );
-    db.shutdown().await.unwrap();
+    db.close().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

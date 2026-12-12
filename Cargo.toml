@@ -2,7 +2,7 @@
 members = [
   "leveldb",
   "leveldb-files",
-  "leveldb-testkit",
+  "leveldb-test-utils",
   "leveldb-tokio",
   "bevy-leveldb",
   "examples/basic",
@@ -38,7 +38,7 @@ tempfile = "3"
 tokio = "1.40"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
-zip = { version = "9.7", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip-writer = { package = "zip", version = "9.7", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [workspace.package]
 version = "0.1.0"

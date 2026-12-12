@@ -54,11 +54,6 @@ impl TicketValue for Snapshot {
         <leveldb::engine::Snapshot as FromResponse>::from_response(response)
             .map(|snapshot| Snapshot::leased(snapshot, releases))
     }
-
-    fn from_responses(responses: Vec<Result<Response>>, releases: &Releases) -> Result<Self> {
-        <leveldb::engine::Snapshot as FromResponse>::from_responses(responses)
-            .map(|snapshot| Snapshot::leased(snapshot, releases))
-    }
 }
 
 impl Snapshot {

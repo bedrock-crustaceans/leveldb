@@ -96,6 +96,7 @@ pub(crate) mod core;
 mod drop_filter;
 pub(crate) mod flush;
 mod get;
+mod get_many;
 pub(crate) mod io;
 mod iter;
 mod iter_requests;

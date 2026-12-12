@@ -18,7 +18,7 @@ app.update();
 
 - Requests return a `Ticket`. Get the result with `take` once the database has been driven, or block on it with `wait(ticket)`.
 - `iter()`, `range(..)` and `prefix(..)` return an `Entries` that you poll with the resource. Entries are `(Bytes, Bytes)` slices of a page, so no copies are made.
-- `cursor()` and `cursor_with(bounds, options)` return a `Cursor` with `seek`, `seek_to_first`, `seek_to_last`, `advance`, `prev`, `next_page` and `prev_page`, each taking the database.
+- `cursor()` and `cursor_with(bounds, options)` return a `Cursor` with `seek`, `seek_to_first`, `seek_to_last`, `advance`, `prev`, `next_page`, `prev_page` and the raw `step`, each taking the database.
 - `at(&snapshot)` returns a `SnapshotView` with the read methods as of the snapshot.
 - Snapshots and cursors are released when dropped.
 - Writes past `Options::max_queued_write_bytes` fail with `Busy`; check `can_write()`, or call `set_queue_writes(true)` to hold them back in order as the tokio host does.
@@ -71,12 +71,7 @@ Work that has been lent but not started is taken back by `wait` and on drop, so 
 
 ## In-memory databases
 
-`MemFiles` keeps a database in memory. `MemFiles::load(dir)` reads one from disk and `save(dir)` writes it back safely. `MemFiles::from_named` builds one from `(name, bytes)` pairs. With the `zip` feature, `MemFiles::from_zip` reads a database out of a zip archive:
-
-```rust,ignore
-let files = MemFiles::from_zip(include_bytes!("archive.zip"), "db/")?;
-let db = LevelDb::open_with(files, Options::default())?;
-```
+`MemFiles` keeps a database in memory; load and save it, build it from `(name, bytes)` pairs, or read it from a zip archive with the `zip` feature. See the [`leveldb-files` README](../leveldb-files/README.md).
 
 ## Features
 
@@ -84,8 +79,7 @@ let db = LevelDb::open_with(files, Options::default())?;
 | --- | --- |
 | `zstd` | `ZstdCompressor` (id `2`). |
 | `zlib` | `ZlibCompressor` (id `2`) and `RawDeflateCompressor` (id `4`). Neither is registered by default. |
-| `mmap` | `unsafe fn StdFiles::new_mapped`, which memory-maps table files. Faster random reads, but nothing else may write to or truncate a table file while it is mapped. |
-| `zip` | `MemFiles::from_zip`. |
+| `mmap`, `zip`, `log-file` | Forwarded to [`leveldb-files`](../leveldb-files/README.md), which documents them. |
 
 ## License
 

@@ -2,7 +2,7 @@ use leveldb::engine::{
     Engine, FileId, Input, IoRequest, IoResult, OpId, Output, Request, Response,
 };
 use leveldb::{Options, WriteBatch};
-use leveldb_testkit::{Host, Mem, Order, clock};
+use leveldb_test_utils::{Host, Mem, Order, clock};
 use std::collections::{HashMap, HashSet};
 
 pub struct Disk {

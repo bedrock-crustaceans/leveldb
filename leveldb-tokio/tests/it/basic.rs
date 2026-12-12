@@ -378,15 +378,15 @@ async fn futures_made_in_a_row_run_in_call_order() {
 }
 
 #[tokio::test]
-async fn shutdown_flushes_and_releases_the_lock_before_returning() {
+async fn close_flushes_and_releases_the_lock_before_returning() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path().join("db");
     let db = Db::open(&dir, options(4 << 20)).await.unwrap();
     db.put(b"a", b"1").await.unwrap();
-    db.shutdown().await.unwrap();
+    db.close().await.unwrap();
     let again = Db::open(&dir, options(4 << 20)).await.unwrap();
     assert_eq!(again.get(b"a").await.unwrap(), Some(b"1".to_vec()));
-    again.shutdown().await.unwrap();
+    again.close().await.unwrap();
     destroy(&dir).await.unwrap();
 }
 
@@ -400,7 +400,7 @@ async fn repair_recovers_a_database_without_its_manifest() {
             .await
             .unwrap();
     }
-    db.shutdown().await.unwrap();
+    db.close().await.unwrap();
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         if path
@@ -415,7 +415,7 @@ async fn repair_recovers_a_database_without_its_manifest() {
     repair(&dir, options(4 << 20)).await.unwrap();
     let db = Db::open(&dir, options(4 << 20)).await.unwrap();
     assert_eq!(db.get(b"key049").await.unwrap(), Some(b"value".to_vec()));
-    db.shutdown().await.unwrap();
+    db.close().await.unwrap();
     destroy(&dir).await.unwrap();
 }
 

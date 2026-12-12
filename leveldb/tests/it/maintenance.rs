@@ -1,6 +1,6 @@
 use leveldb::engine::{FileId, IoRequest};
 use leveldb::{ErrorKind, Options};
-use leveldb_testkit::{Host, Mem, Order, key, run_destroy, run_repair, value};
+use leveldb_test_utils::{Host, Mem, Order, key, run_destroy, run_repair, value};
 
 fn options() -> Options {
     Options::default().create_if_missing(true)

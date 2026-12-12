@@ -55,7 +55,7 @@ async fn fill(dir: &Path) {
         db.write(batch).await.unwrap();
     }
     db.compact_range(None, None).await.unwrap();
-    db.shutdown().await.unwrap();
+    db.close().await.unwrap();
 }
 
 async fn measure(dir: &Path, inline_reads: bool, cold: bool) {
@@ -115,7 +115,7 @@ async fn measure(dir: &Path, inline_reads: bool, cold: bool) {
         percentile(&mut puts, 50),
         percentile(&mut puts, 99),
     );
-    db.shutdown().await.unwrap();
+    db.close().await.unwrap();
 }
 
 #[tokio::main(flavor = "multi_thread")]

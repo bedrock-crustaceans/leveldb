@@ -1,6 +1,6 @@
 use crate::inner::Inner;
 use crate::pending::Pending;
-use leveldb::cursor::{Entry, Page};
+use leveldb::cursor::{Entry, IterReply, Page};
 use leveldb::engine::{FromResponse, IterId, IterStep, Request};
 
 use std::sync::Arc;
@@ -41,7 +41,23 @@ impl std::fmt::Debug for Cursor {
 }
 
 impl Cursor {
-    fn step<T: FromResponse + 'static>(&self, step: IterStep) -> Pending<T> {
+    /// The engine's id of the iterator.
+    #[must_use]
+    pub fn id(&self) -> IterId {
+        self.id
+    }
+
+    /// Moves the iterator by `step` and returns the engine's answer: an entry for a seek, a page for
+    /// [`IterStep::Next`] and [`IterStep::Prev`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if a block the step needs cannot be read or is corrupt.
+    pub fn step(&self, step: IterStep) -> Pending<IterReply> {
+        self.call(step)
+    }
+
+    fn call<T: FromResponse + 'static>(&self, step: IterStep) -> Pending<T> {
         self.inner.call(Request::step(self.id, step))
     }
 
@@ -51,7 +67,7 @@ impl Cursor {
     ///
     /// Fails if a block the step needs cannot be read or is corrupt.
     pub fn seek_to_first(&self) -> Pending<Option<Entry>> {
-        self.step(IterStep::SeekFirst)
+        self.call(IterStep::SeekFirst)
     }
 
     /// Moves to the last entry and returns it.
@@ -60,7 +76,7 @@ impl Cursor {
     ///
     /// Fails if a block the step needs cannot be read or is corrupt.
     pub fn seek_to_last(&self) -> Pending<Option<Entry>> {
-        self.step(IterStep::SeekLast)
+        self.call(IterStep::SeekLast)
     }
 
     /// Moves to the first entry at or after `key` and returns it.
@@ -78,7 +94,7 @@ impl Cursor {
     ///
     /// Fails if a block the step needs cannot be read or is corrupt.
     pub fn advance(&self) -> Pending<Option<Entry>> {
-        self.step(IterStep::Next1)
+        self.call(IterStep::Next1)
     }
 
     /// Moves forward over up to `max_entries` entries, or until their keys and values total
@@ -88,7 +104,7 @@ impl Cursor {
     ///
     /// Fails if a block the step needs cannot be read or is corrupt.
     pub fn next_page(&self, max_entries: usize, max_bytes: usize) -> Pending<Page> {
-        self.step(IterStep::Next {
+        self.call(IterStep::Next {
             max_entries,
             max_bytes,
         })
@@ -100,7 +116,7 @@ impl Cursor {
     ///
     /// Fails if a block the step needs cannot be read or is corrupt.
     pub fn prev(&self) -> Pending<Option<Entry>> {
-        self.step(IterStep::Prev1)
+        self.call(IterStep::Prev1)
     }
 
     /// Moves backward over up to `max_entries` entries, or until their keys and values total
@@ -110,7 +126,7 @@ impl Cursor {
     ///
     /// Fails if a block the step needs cannot be read or is corrupt.
     pub fn prev_page(&self, max_entries: usize, max_bytes: usize) -> Pending<Page> {
-        self.step(IterStep::Prev {
+        self.call(IterStep::Prev {
             max_entries,
             max_bytes,
         })
@@ -119,6 +135,6 @@ impl Cursor {
 
 impl Drop for Cursor {
     fn drop(&mut self) {
-        let _ = self.inner.submit(Request::CloseIterator(self.id));
+        self.inner.fire(Request::CloseIterator(self.id));
     }
 }

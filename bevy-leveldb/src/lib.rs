@@ -141,6 +141,7 @@ mod cursor;
 mod db;
 mod exec;
 pub mod files;
+mod maintenance;
 mod plugin;
 mod runner;
 mod scan;
@@ -158,10 +159,8 @@ pub use leveldb::cursor::{Bounds, Entry, IterReply, Page};
 pub use leveldb::engine::{IterStep, JobKind, Urgency};
 #[cfg(feature = "log-file")]
 pub use leveldb_files::{LogFile, log_file};
-pub use leveldb_files::{
-    destroy_dir as destroy, destroy_files as destroy_with, repair_dir as repair,
-    repair_files as repair_with,
-};
+pub use leveldb_files::{destroy_dir as destroy, repair_dir as repair};
+pub use maintenance::{destroy_with, repair_with};
 pub use plugin::{DEFAULT_BUDGET, LevelDbBudget, LevelDbPlugin, LevelDbSet, Offload};
 pub use runner::JobRunner;
 pub use scan::Entries;

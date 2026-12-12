@@ -1,5 +1,5 @@
 [package]
-name = "leveldb-testkit"
+name = "leveldb-test-utils"
 description = "In-memory host and helpers shared by the leveldb tests and the fuzz targets"
 publish = false
 version = "0.0.0"

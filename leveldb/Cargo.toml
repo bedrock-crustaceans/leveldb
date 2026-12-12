@@ -30,7 +30,7 @@ zstd = ["dep:zstd"]
 zlib = ["dep:flate2"]
 
 [dev-dependencies]
-leveldb-testkit = { path = "../leveldb-testkit" }
+leveldb-test-utils = { path = "../leveldb-test-utils" }
 rand.workspace = true
 proptest.workspace = true
 hex = "0.4"

@@ -138,8 +138,4 @@ impl TicketValue for Cursor {
     fn from_response(response: Response, releases: &Releases) -> Result<Self> {
         <IterId as FromResponse>::from_response(response).map(|id| Cursor::leased(id, releases))
     }
-
-    fn from_responses(responses: Vec<Result<Response>>, releases: &Releases) -> Result<Self> {
-        <IterId as FromResponse>::from_responses(responses).map(|id| Cursor::leased(id, releases))
-    }
 }

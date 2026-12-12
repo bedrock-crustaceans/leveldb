@@ -36,7 +36,12 @@
     )
 )]
 
+#[cfg(all(doctest, feature = "zip"))]
+#[doc = include_str!("../README.md")]
+struct CrateReadmeDoctests;
+
 mod clock;
+mod dynamic;
 mod files;
 mod handles;
 mod lock;
@@ -44,8 +49,11 @@ mod lock;
 mod log_file;
 mod maintenance;
 mod mem;
+#[cfg(feature = "zip")]
+mod zip;
 
 pub use clock::Clock;
+pub use dynamic::{DynFiles, DynHandle, DynLock};
 pub use files::{Files, StdFiles, StdHandle, db_label};
 pub use handles::{Dispatched, Gained, Handles, Prepared, Work};
 pub use leveldb::engine::{Bytes, FileId, IoDone, IoRequest, IoResult};
@@ -53,6 +61,6 @@ pub use lock::StdLock;
 #[cfg(feature = "log-file")]
 pub use log_file::{LogFile, log_file};
 pub use maintenance::{destroy_dir, destroy_files, repair_dir, repair_files, run_maintenance};
-#[cfg(feature = "zip")]
-pub use mem::ZipLimits;
 pub use mem::{MemFiles, MemHandle, MemLock};
+#[cfg(feature = "zip")]
+pub use zip::ZipLimits;

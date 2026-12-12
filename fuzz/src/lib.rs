@@ -5,7 +5,7 @@ use leveldb::{
     FileNum, Options, ReadOptions, WriteBatch,
     compressor::{RawDeflateCompressor, SnappyCompressor, ZlibCompressor, ZstdCompressor},
 };
-pub use leveldb_testkit::{Host, Mem, Order};
+pub use leveldb_test_utils::{Host, Mem, Order};
 
 pub fn scan_all(host: &mut Host, reverse: bool) -> usize {
     let mut scan = Scan::new(Bounds::all());

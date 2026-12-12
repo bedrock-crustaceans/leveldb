@@ -38,7 +38,7 @@ log-file = ["leveldb-files/log-file"]
 [dev-dependencies]
 tempfile.workspace = true
 bevy_tasks = { version = "0.20.0", features = ["multi_threaded"] }
-zip.workspace = true
+zip-writer.workspace = true
 proptest.workspace = true
 
 [lints]

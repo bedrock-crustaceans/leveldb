@@ -1,20 +1,14 @@
-use crate::files::Files;
 use leveldb::engine::{IoClass, IoId, IoRequest, IoResult};
-use leveldb_files::{Dispatched, Gained, Handles};
+use leveldb_files::{Dispatched, DynFiles, DynHandle, DynLock, Gained, Handles};
 
 use crate::waker::SharedWaker;
 use crossbeam_channel::{Receiver, Select, Sender, bounded, unbounded};
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::Arc;
 
 type Task = Box<dyn FnOnce() + Send>;
-type Finished<F> = (
-    IoId,
-    IoResult,
-    Gained<<F as Files>::Handle, <F as Files>::Lock>,
-);
+type Finished = (IoId, IoResult, Gained<DynHandle, DynLock>);
 
 fn run_slot(slot: &Receiver<Task>) -> bool {
     match slot.try_recv() {
@@ -64,24 +58,11 @@ impl fmt::Debug for IoRunner {
     }
 }
 
-pub(crate) trait Execute: Send + Sync {
-    fn submit(&mut self, id: IoId, request: IoRequest, class: IoClass, lend: bool);
-    fn poll(&mut self) -> Option<(IoId, IoResult)>;
-    fn lend(&mut self) -> Option<IoRunner>;
-    fn run_one(&mut self) -> bool;
-    fn reclaim(&mut self) -> bool;
-    fn has_completed(&self) -> bool;
-    fn has_lendable(&self) -> bool;
-    fn in_flight(&self) -> usize;
-    fn lent(&self) -> usize;
-    fn register<'a>(&'a self, select: &mut Select<'a>);
-}
-
-pub(crate) struct Executor<F: Files> {
-    files: Arc<F>,
-    handles: Handles<F::Handle, F::Lock>,
-    sink: Sender<Finished<F>>,
-    finished: Receiver<Finished<F>>,
+pub(crate) struct Executor {
+    files: DynFiles,
+    handles: Handles<DynHandle, DynLock>,
+    sink: Sender<Finished>,
+    finished: Receiver<Finished>,
     returns: Sender<IoId>,
     returned: Receiver<IoId>,
     slots: FxHashMap<IoId, Receiver<Task>>,
@@ -90,12 +71,12 @@ pub(crate) struct Executor<F: Files> {
     ready: VecDeque<(IoId, IoResult)>,
 }
 
-impl<F: Files> Executor<F> {
-    pub(crate) fn new(files: F, waker: SharedWaker) -> Executor<F> {
+impl Executor {
+    pub(crate) fn new(files: DynFiles, waker: SharedWaker) -> Executor {
         let (sink, finished) = unbounded();
         let (returns, returned) = unbounded();
         Executor {
-            files: Arc::new(files),
+            files,
             handles: Handles::new(),
             sink,
             finished,
@@ -117,17 +98,17 @@ impl<F: Files> Executor<F> {
     }
 }
 
-impl<F: Files> Execute for Executor<F> {
-    fn submit(&mut self, id: IoId, request: IoRequest, class: IoClass, lend: bool) {
+impl Executor {
+    pub(crate) fn submit(&mut self, id: IoId, request: IoRequest, class: IoClass, lend: bool) {
         let inline = !(lend && class == IoClass::Pooled);
-        match self.handles.dispatch(&*self.files, request, inline) {
+        match self.handles.dispatch(&self.files, request, inline) {
             Dispatched::Done(result) => self.ready.push_back((id, result)),
             Dispatched::Deferred(work) => {
                 let files = self.files.clone();
                 let sink = self.sink.clone();
                 let waker = self.waker.clone();
                 let task: Task = Box::new(move || {
-                    let (result, gained) = work.run_caught(&*files);
+                    let (result, gained) = work.run_caught(&files);
                     let _ = sink.send((id, result, gained));
                     waker.wake();
                 });
@@ -139,7 +120,7 @@ impl<F: Files> Execute for Executor<F> {
         }
     }
 
-    fn poll(&mut self) -> Option<(IoId, IoResult)> {
+    pub(crate) fn poll(&mut self) -> Option<(IoId, IoResult)> {
         if let Some(done) = self.ready.pop_front() {
             return Some(done);
         }
@@ -149,7 +130,7 @@ impl<F: Files> Execute for Executor<F> {
         Some((id, result))
     }
 
-    fn lend(&mut self) -> Option<IoRunner> {
+    pub(crate) fn lend(&mut self) -> Option<IoRunner> {
         self.take_returns();
         while let Some(id) = self.lendable.pop_front() {
             if let Some(slot) = self.slots.get(&id)
@@ -166,7 +147,7 @@ impl<F: Files> Execute for Executor<F> {
         None
     }
 
-    fn run_one(&mut self) -> bool {
+    pub(crate) fn run_one(&mut self) -> bool {
         self.take_returns();
         while let Some(id) = self.lendable.pop_front() {
             if let Some(slot) = self.slots.get(&id)
@@ -178,7 +159,7 @@ impl<F: Files> Execute for Executor<F> {
         false
     }
 
-    fn reclaim(&mut self) -> bool {
+    pub(crate) fn reclaim(&mut self) -> bool {
         self.lendable.clear();
         let mut ran = false;
         for slot in self.slots.values() {
@@ -187,23 +168,23 @@ impl<F: Files> Execute for Executor<F> {
         ran
     }
 
-    fn has_completed(&self) -> bool {
+    pub(crate) fn has_completed(&self) -> bool {
         !self.ready.is_empty() || !self.finished.is_empty()
     }
 
-    fn has_lendable(&self) -> bool {
+    pub(crate) fn has_lendable(&self) -> bool {
         !self.lendable.is_empty() || !self.returned.is_empty()
     }
 
-    fn in_flight(&self) -> usize {
+    pub(crate) fn in_flight(&self) -> usize {
         self.slots.len()
     }
 
-    fn lent(&self) -> usize {
+    pub(crate) fn lent(&self) -> usize {
         self.slots.len().saturating_sub(self.lendable.len())
     }
 
-    fn register<'a>(&'a self, select: &mut Select<'a>) {
+    pub(crate) fn register<'a>(&'a self, select: &mut Select<'a>) {
         select.recv(&self.finished);
     }
 }

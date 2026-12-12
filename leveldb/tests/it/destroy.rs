@@ -1,10 +1,10 @@
 use leveldb::{ErrorKind, Options};
-use leveldb_testkit::{Host, Order, run_destroy};
+use leveldb_test_utils::{Host, Order, run_destroy};
 
 #[test]
 fn destroy_removes_a_closed_database_and_refuses_an_open_one() {
     let options = Options::default().create_if_missing(true);
-    let mut host = Host::open(leveldb_testkit::Mem::new(), options, Order::Forward);
+    let mut host = Host::open(leveldb_test_utils::Mem::new(), options, Order::Forward);
     host.put(b"key", b"value").unwrap();
     host.flush();
     assert!(!host.mem.files.is_empty());

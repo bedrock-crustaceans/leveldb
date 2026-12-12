@@ -1,7 +1,7 @@
 use leveldb::cursor::Bounds;
 use leveldb::engine::{FileId, parse_file_name};
 use leveldb::{Options, Result};
-use leveldb_testkit::{Host, Mem, Order, scan};
+use leveldb_test_utils::{Host, Mem, Order, scan};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 

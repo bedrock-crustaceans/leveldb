@@ -98,7 +98,7 @@ async fn no_table_write_handle_stays_open_after_flushes_and_compaction() {
     db.compact_range(None, None).await.unwrap();
     assert_eq!(live.writers.load(Ordering::SeqCst), 2);
     assert_eq!(db.get(key(7)).await.unwrap(), Some(vec![b'v'; 64]));
-    db.shutdown().await.unwrap();
+    db.close().await.unwrap();
     assert_eq!(live.writers.load(Ordering::SeqCst), 0);
     assert_eq!(live.readers.load(Ordering::SeqCst), 0);
 }
@@ -119,7 +119,7 @@ async fn writers_are_closed_after_reopening_with_reuse() {
         let db = Db::open_with(files, options.clone()).await.unwrap();
         db.put(key(round), b"v").await.unwrap();
         assert_eq!(live.writers.load(Ordering::SeqCst), 2);
-        db.shutdown().await.unwrap();
+        db.close().await.unwrap();
         assert_eq!(live.writers.load(Ordering::SeqCst), 0);
         assert_eq!(live.readers.load(Ordering::SeqCst), 0);
     }

@@ -11,6 +11,7 @@ use crate::engine::outbox::{Outbox, Waiting};
 use crate::engine::parked::{Parked, ParkedQueue};
 use crate::engine::snapshot::{Snapshot, SnapshotList};
 use crate::options::{Options, ReadOptions};
+use crate::table::table_options::TableOptions;
 use crate::util::error::{Error, ErrorKind};
 use crate::util::key_types::LookupKey;
 use crate::util::types::FileNum;
@@ -70,6 +71,32 @@ pub(super) struct Core {
 }
 
 impl Core {
+    pub(super) fn new(
+        opt: &Arc<Options>,
+        table_opt: &Arc<TableOptions>,
+        versions: Versions,
+        memtables: Memtables,
+        write: WriteState,
+        commit: ManifestCommit,
+    ) -> Core {
+        Core {
+            opt: opt.clone(),
+            stats: PerLevel::default(),
+            idle_waiters: Vec::new(),
+            versions,
+            memtables,
+            commit,
+            write,
+            flush: FlushState::default(),
+            background: Background::default(),
+            parked: ParkedQueue::default(),
+            failed: None,
+            closing: None,
+            reads: Reads::new(opt, table_opt.clone()),
+            snapshots: SnapshotList::new(opt.instance_tag),
+        }
+    }
+
     pub(super) fn l0_files(&self) -> usize {
         self.versions.current().files[Level::ZERO].len()
     }

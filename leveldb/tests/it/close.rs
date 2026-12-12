@@ -1,6 +1,6 @@
 use leveldb::engine::{FileId, OpId, Request, Response};
 use leveldb::{ErrorKind, Options, WriteBatch};
-use leveldb_testkit::{Host, Mem, Order, key, value};
+use leveldb_test_utils::{Host, Mem, Order, key, value};
 
 fn options() -> Options {
     Options::default()

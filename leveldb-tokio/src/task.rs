@@ -34,10 +34,6 @@ pub(crate) fn closed() -> Error {
 const JOB_REPORTS_IN_FLIGHT: usize = 8;
 const COMMANDS_PER_TURN: usize = 1024;
 
-struct RunningJob {
-    stop: Arc<AtomicBool>,
-}
-
 struct JobEvent {
     id: WorkId,
     report: JobReport,
@@ -52,7 +48,7 @@ struct Task<F: Files> {
     ops: Ops<Reply>,
     ids: Arc<AtomicU64>,
     opened: Option<oneshot::Sender<Result<()>>>,
-    jobs: FxHashMap<WorkId, RunningJob>,
+    jobs: FxHashMap<WorkId, Arc<AtomicBool>>,
     disconnected: bool,
     continuing: bool,
     clock: Clock,
@@ -80,8 +76,8 @@ pub(crate) fn spawn<F: Files>(
 
 impl<F: Files> Drop for Task<F> {
     fn drop(&mut self) {
-        for running in self.jobs.values() {
-            running.stop.store(true, Ordering::Release);
+        for stop in self.jobs.values() {
+            stop.store(true, Ordering::Release);
         }
     }
 }
@@ -253,8 +249,8 @@ impl<F: Files> Task<F> {
     }
 
     fn abandon_job(&mut self, id: WorkId) {
-        if let Some(running) = self.jobs.remove(&id) {
-            running.stop.store(true, Ordering::Release);
+        if let Some(stop) = self.jobs.remove(&id) {
+            stop.store(true, Ordering::Release);
         }
     }
 
@@ -262,10 +258,7 @@ impl<F: Files> Task<F> {
         let stop = self
             .jobs
             .entry(id)
-            .or_insert_with(|| RunningJob {
-                stop: Arc::new(AtomicBool::new(false)),
-            })
-            .stop
+            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
             .clone();
         let reports = self.report_sender.clone();
         drop(tokio::task::spawn_blocking(move || {
@@ -303,65 +296,4 @@ async fn wait_until(clock: Clock, at: Option<Time>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::files::MemFiles;
-    use leveldb::ReadOptions;
-    use tokio::sync::oneshot::error::TryRecvError;
-
-    fn task() -> Task<MemFiles> {
-        let (_, received) = mpsc::unbounded_channel();
-        let (opened, _) = oneshot::channel();
-        let options = Options::default().create_if_missing(true);
-        let pool = Arc::new(IoPool::new(1).unwrap());
-        Task::new(
-            MemFiles::new(),
-            options,
-            received,
-            opened,
-            pool,
-            Arc::new(AtomicU64::new(0)),
-        )
-        .unwrap()
-    }
-
-    fn read(task: &mut Task<MemFiles>, op: u64) -> oneshot::Receiver<Result<Response>> {
-        let (reply, answer) = oneshot::channel();
-        task.accept(Command::Submit {
-            op: OpId(op),
-            request: Request::get(b"k", None, ReadOptions::default()),
-            reply: Some(reply),
-        });
-        answer
-    }
-
-    #[test]
-    fn a_cancel_command_abandons_only_the_read_it_names() {
-        let mut task = task();
-        let mut first = read(&mut task, 1000);
-        let mut second = read(&mut task, 1001);
-        task.accept(Command::Cancel(OpId(1000)));
-        assert_eq!(first.try_recv().unwrap_err(), TryRecvError::Closed);
-        assert_eq!(second.try_recv().unwrap_err(), TryRecvError::Empty);
-        task.accept(Command::Cancel(OpId(1000)));
-        assert_eq!(second.try_recv().unwrap_err(), TryRecvError::Empty);
-    }
-
-    #[test]
-    fn an_answered_read_is_delivered_under_its_caller_assigned_id() {
-        let mut task = task();
-        let mut answer = read(&mut task, 1007);
-        task.route(OpId(1007), Ok(Response::Value(None)));
-        assert!(matches!(answer.try_recv(), Ok(Ok(Response::Value(None)))));
-        task.accept(Command::Cancel(OpId(1007)));
-        assert!(task.ops.is_empty());
-    }
-
-    #[test]
-    fn ids_the_task_picks_do_not_collide_with_the_handles() {
-        let task = task();
-        let first = task.next_op();
-        let second = task.next_op();
-        assert_ne!(first, second);
-    }
-}
+mod tests;

@@ -3,14 +3,15 @@
 use leveldb::ErrorKind;
 use leveldb_files::{MemFiles, ZipLimits};
 use std::io::{Cursor, Write};
-use zip::write::SimpleFileOptions;
+use zip_writer::write::SimpleFileOptions;
 
 fn bomb(name: &str, mib: usize) -> Vec<u8> {
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let mut writer = zip_writer::ZipWriter::new(Cursor::new(Vec::new()));
     writer
         .start_file(
             name,
-            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+            SimpleFileOptions::default()
+                .compression_method(zip_writer::CompressionMethod::Deflated),
         )
         .unwrap();
     let chunk = vec![0u8; 1 << 20];
@@ -39,8 +40,9 @@ fn regression_host20_zip_limits_count_inflated_bytes_and_skip_other_names() {
 
 #[test]
 fn zip_stored_entries_are_read_and_other_names_are_skipped() {
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let mut writer = zip_writer::ZipWriter::new(Cursor::new(Vec::new()));
+    let stored =
+        SimpleFileOptions::default().compression_method(zip_writer::CompressionMethod::Stored);
     writer.start_file("other/000005.ldb", stored).unwrap();
     writer.write_all(b"skipped").unwrap();
     writer.start_file("db/000007.ldb", stored).unwrap();
@@ -53,8 +55,9 @@ fn zip_stored_entries_are_read_and_other_names_are_skipped() {
 
 #[test]
 fn zip_unlimited_limits_keep_the_contents() {
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let mut writer = zip_writer::ZipWriter::new(Cursor::new(Vec::new()));
+    let stored =
+        SimpleFileOptions::default().compression_method(zip_writer::CompressionMethod::Stored);
     writer.start_file("db/000007.ldb", stored).unwrap();
     writer.write_all(b"kept").unwrap();
     let bytes = writer.finish().unwrap().into_inner();
@@ -66,8 +69,9 @@ fn zip_unlimited_limits_keep_the_contents() {
 }
 
 fn zip_of(files: &MemFiles, prefix: &str) -> Vec<u8> {
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let mut writer = zip_writer::ZipWriter::new(Cursor::new(Vec::new()));
+    let options =
+        SimpleFileOptions::default().compression_method(zip_writer::CompressionMethod::Deflated);
     if !prefix.is_empty() {
         writer.add_directory(prefix, options).unwrap();
     }

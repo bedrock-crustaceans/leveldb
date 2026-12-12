@@ -3,7 +3,6 @@ use leveldb::Result;
 use leveldb::engine::{FromResponse, OpId, Request, Response};
 
 use std::fmt;
-use std::marker::PhantomData;
 use std::sync::Arc;
 
 pub(crate) enum Release {
@@ -50,9 +49,6 @@ pub(crate) mod sealed {
 pub trait TicketValue: sealed::Sealed + Sized {
     #[doc(hidden)]
     fn from_response(response: Response, releases: &Releases) -> Result<Self>;
-
-    #[doc(hidden)]
-    fn from_responses(responses: Vec<Result<Response>>, releases: &Releases) -> Result<Self>;
 }
 
 impl<T: FromResponse> sealed::Sealed for T {}
@@ -61,15 +57,11 @@ impl<T: FromResponse> TicketValue for T {
     fn from_response(response: Response, _: &Releases) -> Result<Self> {
         <T as FromResponse>::from_response(response)
     }
-
-    fn from_responses(responses: Vec<Result<Response>>, _: &Releases) -> Result<Self> {
-        <T as FromResponse>::from_responses(responses)
-    }
 }
 
-pub(crate) enum Kind {
+pub(crate) enum Kind<T> {
     One(OpId),
-    Many(Box<[OpId]>),
+    Many(Box<[OpId]>, fn(Vec<Result<Response>>) -> Result<T>),
 }
 
 /// The claim on the result of a request made on a [`LevelDb`](crate::LevelDb).
@@ -79,19 +71,17 @@ pub(crate) enum Kind {
 /// An iterator or snapshot that the dropped ticket would have opened is released.
 #[must_use = "dropping a ticket gives up the result of a request and cancels a read that is still waiting"]
 pub struct Ticket<T> {
-    pub(crate) kind: Kind,
+    pub(crate) kind: Kind<T>,
     releases: Releases,
     taken: bool,
-    marker: PhantomData<fn() -> T>,
 }
 
 impl<T> Ticket<T> {
-    pub(crate) fn new(kind: Kind, releases: &Releases) -> Ticket<T> {
+    pub(crate) fn new(kind: Kind<T>, releases: &Releases) -> Ticket<T> {
         Ticket {
             kind,
             releases: releases.clone(),
             taken: false,
-            marker: PhantomData,
         }
     }
 
@@ -111,7 +101,7 @@ impl<T> Drop for Ticket<T> {
         }
         match &self.kind {
             Kind::One(op) => self.releases.push(Release::Op(*op)),
-            Kind::Many(ops) => {
+            Kind::Many(ops, _) => {
                 for op in ops {
                     self.releases.push(Release::Op(*op));
                 }
@@ -124,7 +114,7 @@ impl<T> fmt::Debug for Ticket<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
             Kind::One(op) => f.debug_tuple("Ticket").field(&op.0).finish(),
-            Kind::Many(ops) => f
+            Kind::Many(ops, _) => f
                 .debug_tuple("Ticket")
                 .field(&ops.iter().map(|op| op.0).collect::<Vec<_>>())
                 .finish(),

@@ -103,15 +103,15 @@ pub struct MergingIter {
     motion: Option<Motion>,
     waiting: Option<usize>,
     heap: Vec<usize>,
-    heap_forward: bool,
+    heap_dir: Direction,
 }
 
 enum Kind {
     Reset,
     Seek,
     SeekLast,
-    Turn { current: usize, forward: bool },
-    Step { ix: usize, forward: bool },
+    Turn { current: usize, dir: Direction },
+    Step { ix: usize, dir: Direction },
 }
 
 enum Call {
@@ -127,17 +127,26 @@ struct Motion {
     key: Vec<u8>,
     child: usize,
     phase: u8,
-    settle_forward: bool,
+    settle_dir: Direction,
+}
+
+impl Call {
+    fn moving(dir: Direction) -> Call {
+        match dir {
+            Direction::Forward => Call::Advance,
+            Direction::Backward => Call::Prev,
+        }
+    }
 }
 
 impl Motion {
-    fn new(kind: Kind, key: Vec<u8>, settle_forward: bool) -> Motion {
+    fn new(kind: Kind, key: Vec<u8>, settle_dir: Direction) -> Motion {
         Motion {
             kind,
             key,
             child: 0,
             phase: 0,
-            settle_forward,
+            settle_dir,
         }
     }
 }
@@ -165,13 +174,13 @@ impl MergingIter {
             motion: None,
             waiting: None,
             heap: Vec::new(),
-            heap_forward: true,
+            heap_dir: Direction::Forward,
         }
     }
 
-    fn settle(&mut self, forward: bool, stepped: Option<usize>) -> bool {
-        let reuse = stepped
-            .is_some_and(|ix| self.heap_forward == forward && self.heap.first() == Some(&ix));
+    fn settle(&mut self, dir: Direction, stepped: Option<usize>) -> bool {
+        let reuse =
+            stepped.is_some_and(|ix| self.heap_dir == dir && self.heap.first() == Some(&ix));
         let failed = match stepped {
             Some(ix) if reuse => self.iters.get(ix).and_then(|it| it.failure().err()),
             _ => self
@@ -182,34 +191,33 @@ impl MergingIter {
         };
         if failed.is_none() {
             if reuse {
-                self.replace_top(forward);
+                self.replace_top(dir);
             } else {
-                self.rebuild_heap(forward);
+                self.rebuild_heap(dir);
             }
         }
         self.pos = match (failed, self.heap.first()) {
             (Some(e), _) => Position::Failed(e),
-            (None, Some(&ix)) if forward => Position::At(ix, Direction::Forward),
-            (None, Some(&ix)) => Position::At(ix, Direction::Backward),
+            (None, Some(&ix)) => Position::At(ix, dir),
             (None, None) => Position::Exhausted,
         };
         self.is_valid()
     }
 
-    fn comes_first(&self, a: usize, b: usize, forward: bool) -> bool {
+    fn comes_first(&self, a: usize, b: usize, dir: Direction) -> bool {
         let keys = self
             .iters
             .get(a)
             .and_then(Child::key)
             .zip(self.iters.get(b).and_then(Child::key));
         match keys.map(|(ka, kb)| self.cmp.compare(ka, kb)) {
-            Some(Ordering::Less) => forward,
-            Some(Ordering::Greater) => !forward,
+            Some(Ordering::Less) => dir == Direction::Forward,
+            Some(Ordering::Greater) => dir == Direction::Backward,
             _ => a < b,
         }
     }
 
-    fn rebuild_heap(&mut self, forward: bool) {
+    fn rebuild_heap(&mut self, dir: Direction) {
         self.heap.clear();
         let with_keys = self
             .iters
@@ -218,13 +226,13 @@ impl MergingIter {
             .filter(|(_, it)| it.key().is_some())
             .map(|(i, _)| i);
         self.heap.extend(with_keys);
-        self.heap_forward = forward;
+        self.heap_dir = dir;
         for at in (0..self.heap.len() / 2).rev() {
-            self.sift_down(at, forward);
+            self.sift_down(at, dir);
         }
     }
 
-    fn replace_top(&mut self, forward: bool) {
+    fn replace_top(&mut self, dir: Direction) {
         let top_has_key = self
             .heap
             .first()
@@ -233,15 +241,15 @@ impl MergingIter {
         if !top_has_key {
             self.heap.swap_remove(0);
         }
-        self.sift_down(0, forward);
+        self.sift_down(0, dir);
     }
 
-    fn sift_down(&mut self, mut at: usize, forward: bool) {
+    fn sift_down(&mut self, mut at: usize, dir: Direction) {
         loop {
             let mut best = at;
             for child in [at * 2 + 1, at * 2 + 2] {
                 if let (Some(&c), Some(&b)) = (self.heap.get(child), self.heap.get(best))
-                    && self.comes_first(c, b, forward)
+                    && self.comes_first(c, b, dir)
                 {
                     best = child;
                 }
@@ -271,20 +279,20 @@ impl MergingIter {
                 };
                 Some((i, call))
             }
-            Kind::Step { ix, forward } => {
+            Kind::Step { ix, dir } => {
                 if motion.phase > 0 {
                     return None;
                 }
                 motion.phase = 1;
-                Some((ix, if forward { Call::Advance } else { Call::Prev }))
+                Some((ix, Call::moving(dir)))
             }
-            Kind::Turn { current, forward } => loop {
+            Kind::Turn { current, dir } => loop {
                 if motion.child >= n {
                     if motion.phase == 2 {
                         return None;
                     }
                     motion.phase = 2;
-                    return Some((current, if forward { Call::Advance } else { Call::Prev }));
+                    return Some((current, Call::moving(dir)));
                 }
                 let i = motion.child;
                 if i == current {
@@ -300,7 +308,7 @@ impl MergingIter {
                 let Some(it) = self.iters.get(i) else {
                     continue;
                 };
-                if forward {
+                if dir == Direction::Forward {
                     if let Some(child_key) = it.key()
                         && self.cmp.compare(child_key, &motion.key) == Ordering::Equal
                     {
@@ -347,7 +355,7 @@ impl MergingIter {
                     Kind::Step { ix, .. } => Some(ix),
                     _ => None,
                 };
-                self.settle(motion.settle_forward, stepped);
+                self.settle(motion.settle_dir, stepped);
             }
             None => self.pos = Position::Failed(internal("a merge finished without a job")),
         }
@@ -386,19 +394,12 @@ impl MergingIter {
             .map(<[u8]>::to_vec)
     }
 
-    fn turn(&mut self, ix: usize, forward: bool) -> Option<Motion> {
+    fn turn(&mut self, ix: usize, dir: Direction) -> Option<Motion> {
         let Some(key) = self.current_key(ix) else {
             self.pos = Position::Failed(internal("the merge is on a child without a key"));
             return None;
         };
-        Some(Motion::new(
-            Kind::Turn {
-                current: ix,
-                forward,
-            },
-            key,
-            forward,
-        ))
+        Some(Motion::new(Kind::Turn { current: ix, dir }, key, dir))
     }
 }
 
@@ -407,11 +408,16 @@ impl MergingIter {
         self.motion = None;
         self.waiting = None;
         let motion = match self.pos {
-            Position::BeforeFirst => Motion::new(Kind::Reset, Vec::new(), true),
-            Position::At(ix, Direction::Forward) => {
-                Motion::new(Kind::Step { ix, forward: true }, Vec::new(), true)
-            }
-            Position::At(ix, Direction::Backward) => match self.turn(ix, true) {
+            Position::BeforeFirst => Motion::new(Kind::Reset, Vec::new(), Direction::Forward),
+            Position::At(ix, Direction::Forward) => Motion::new(
+                Kind::Step {
+                    ix,
+                    dir: Direction::Forward,
+                },
+                Vec::new(),
+                Direction::Forward,
+            ),
+            Position::At(ix, Direction::Backward) => match self.turn(ix, Direction::Forward) {
                 Some(motion) => motion,
                 None => return Ok(()),
             },
@@ -426,20 +432,28 @@ impl MergingIter {
         if let Position::Failed(_) = self.pos {
             return Ok(());
         }
-        self.start(Motion::new(Kind::Seek, key.to_vec(), true), mem)
+        self.start(
+            Motion::new(Kind::Seek, key.to_vec(), Direction::Forward),
+            mem,
+        )
     }
 
     pub(super) fn prev_in(&mut self, mem: Option<&Memtables>) -> Polled {
         self.motion = None;
         self.waiting = None;
         let motion = match self.pos {
-            Position::At(ix, Direction::Forward) => match self.turn(ix, false) {
+            Position::At(ix, Direction::Forward) => match self.turn(ix, Direction::Backward) {
                 Some(motion) => motion,
                 None => return Ok(()),
             },
-            Position::At(ix, Direction::Backward) => {
-                Motion::new(Kind::Step { ix, forward: false }, Vec::new(), false)
-            }
+            Position::At(ix, Direction::Backward) => Motion::new(
+                Kind::Step {
+                    ix,
+                    dir: Direction::Backward,
+                },
+                Vec::new(),
+                Direction::Backward,
+            ),
             _ => return Ok(()),
         };
         self.start(motion, mem)
@@ -451,7 +465,10 @@ impl MergingIter {
         if let Position::Failed(_) = self.pos {
             return Ok(());
         }
-        self.start(Motion::new(Kind::SeekLast, Vec::new(), false), mem)
+        self.start(
+            Motion::new(Kind::SeekLast, Vec::new(), Direction::Backward),
+            mem,
+        )
     }
 
     pub(super) fn supply_in(

@@ -3,7 +3,7 @@ mod requests;
 
 pub use drive::{Drive, Lending};
 
-use crate::exec::{Execute, Executor};
+use crate::exec::Executor;
 use crate::files::{Files, MemFiles, StdFiles};
 use crate::runner::Lent;
 use crate::ticket::{Kind, Release, Releases, Ticket, TicketValue};
@@ -15,6 +15,7 @@ use leveldb::engine::{
     Response, Routed, Status, Time, Urgency, WorkId, WriteGate,
 };
 use leveldb::{Error, ErrorKind, Options, Result};
+use leveldb_files::DynFiles;
 use leveldb_files::{Clock, db_label};
 
 use rustc_hash::FxHashMap;
@@ -47,7 +48,7 @@ use std::time::Instant;
 pub struct LevelDb {
     engine: Engine,
     clock: Clock,
-    exec: Box<dyn Execute>,
+    exec: Executor,
     io: VecDeque<(IoId, IoRequest, IoClass)>,
     continuing: bool,
     jobs: JobQueue,
@@ -125,7 +126,7 @@ impl LevelDb {
         let mut db = LevelDb {
             engine,
             clock: Clock::new(),
-            exec: Box::new(Executor::new(files, waker.clone())),
+            exec: Executor::new(DynFiles::new(files), waker.clone()),
             io: VecDeque::new(),
             continuing: false,
             jobs: JobQueue::new(),
@@ -343,7 +344,7 @@ impl LevelDb {
         }
         match &ticket.kind {
             Kind::One(op) => self.results.contains_key(op),
-            Kind::Many(ops) => ops.iter().all(|op| self.results.contains_key(op)),
+            Kind::Many(ops, _) => ops.iter().all(|op| self.results.contains_key(op)),
         }
     }
 
@@ -361,7 +362,7 @@ impl LevelDb {
             Kind::One(op) => self.results.remove(op).map(|result| {
                 result.and_then(|response| T::from_response(response, &self.releases))
             }),
-            Kind::Many(ops) => {
+            Kind::Many(ops, join) => {
                 if !ops.iter().all(|op| self.results.contains_key(op)) {
                     return None;
                 }
@@ -369,7 +370,7 @@ impl LevelDb {
                     .iter()
                     .filter_map(|op| self.results.remove(op))
                     .collect();
-                Some(T::from_responses(responses, &self.releases))
+                Some(join(responses))
             }
         };
         if value.is_some() {

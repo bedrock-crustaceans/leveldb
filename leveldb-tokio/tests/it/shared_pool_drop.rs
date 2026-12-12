@@ -1,7 +1,7 @@
 use crate::support::forward::{Forward, Role, forward_files};
 use leveldb_tokio::IoPool;
 use leveldb_tokio::files::{Files, MemFiles, MemHandle};
-use leveldb_tokio::{Db, Options, Result, WriteOptions};
+use leveldb_tokio::{HostOptions, Options, Result, WriteOptions};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,13 +61,11 @@ fn regression_lock_outlives_a_dropped_dbs_work_on_a_shared_pool() {
         .build()
         .unwrap();
     let db = runtime.block_on(async {
-        Db::open_with_pool(
-            files,
-            Options::default().create_if_missing(true),
-            pool.clone(),
-        )
-        .await
-        .unwrap()
+        HostOptions::new()
+            .io_pool(pool.clone())
+            .open(files, Options::default().create_if_missing(true))
+            .await
+            .unwrap()
     });
     armed.store(true, Ordering::SeqCst);
     let pending = db.put_with("k", "v", WriteOptions::default().sync(true));

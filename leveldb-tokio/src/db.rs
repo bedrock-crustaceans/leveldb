@@ -1,12 +1,12 @@
 use crate::cursor::Cursor;
 use crate::entries::Entries;
 use crate::files::{Files, MemFiles, StdFiles};
+use crate::host::HostOptions;
 use crate::inner::Inner;
 use crate::pending::Pending;
-use crate::pool::IoPool;
 use crate::reads::Reads;
 use crate::snapshot::Snapshot;
-use crate::task::{closed, spawn};
+
 use leveldb::cursor::Bounds;
 use leveldb::engine::{FromResponse, Request};
 use leveldb::{Options, Property, ReadOptions, Result, WriteBatch, WriteOptions};
@@ -15,8 +15,6 @@ use leveldb_files::db_label;
 use std::ops::RangeBounds;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use tokio::sync::{mpsc, oneshot};
 
 /// A handle to a database run by a tokio task.
 ///
@@ -27,8 +25,8 @@ use tokio::sync::{mpsc, oneshot};
 ///
 /// # Closing and dropping
 ///
-/// [`close`](Db::close) and [`shutdown`](Db::shutdown) flush the memtable, release the database
-/// lock and complete once it is released.
+/// [`close`](Db::close) flushes the memtable, releases the database lock and completes once it is
+/// released.
 ///
 /// Dropping the last handle closes the database in the background without flushing. Unflushed
 /// writes stay in the write-ahead log and are recovered at the next open. An open in the same
@@ -69,48 +67,18 @@ impl Db {
         Db::open_with(MemFiles::new(), options.create_if_missing(true)).await
     }
 
-    /// Opens the database on `files`, such as [`MemFiles`].
+    /// Opens the database on `files`, such as [`MemFiles`]. Use [`HostOptions`] to choose the IO
+    /// threads.
     ///
     /// # Errors
     ///
     /// Fails as [`open`](Db::open) does.
     pub async fn open_with(files: impl Files, options: Options) -> Result<Db> {
-        Db::open_with_io_threads(files, options, IoPool::default_threads()).await
+        HostOptions::new().open(files, options).await
     }
 
-    /// Like [`open_with`](Db::open_with), with `io_threads` threads of its own for blocking file
-    /// operations.
-    ///
-    /// # Errors
-    ///
-    /// Fails as [`open`](Db::open) does, and if a thread cannot be started or the call is not
-    /// within a tokio runtime.
-    pub async fn open_with_io_threads(
-        files: impl Files,
-        options: Options,
-        io_threads: usize,
-    ) -> Result<Db> {
-        Db::open_with_pool(files, options, Arc::new(IoPool::new(io_threads)?)).await
-    }
-
-    /// Like [`open_with`](Db::open_with), running file operations on `pool`. Several databases can
-    /// share one pool.
-    ///
-    /// # Errors
-    ///
-    /// Fails as [`open`](Db::open) does, and if the call is not within a tokio runtime.
-    pub async fn open_with_pool(
-        files: impl Files,
-        options: Options,
-        pool: Arc<IoPool>,
-    ) -> Result<Db> {
-        let (commands, received) = mpsc::unbounded_channel();
-        let (opened, open_result) = oneshot::channel();
-        let ids = Arc::new(AtomicU64::new(0));
-        spawn(files, options, received, opened, pool, ids.clone())?;
-        let inner = Arc::new(Inner::new(commands, ids));
-        open_result.await.map_err(|_| closed())??;
-        Ok(Db { inner })
+    pub(crate) fn from_inner(inner: Arc<Inner>) -> Db {
+        Db { inner }
     }
 
     /// Applies `batch` atomically.
@@ -182,15 +150,6 @@ impl Db {
     /// Fails with the error that stopped the flush; the lock is released regardless.
     pub fn close(&self) -> Pending<()> {
         self.inner.call(Request::Close { flush: true })
-    }
-
-    /// Closes the database like [`close`](Db::close), consuming this handle.
-    ///
-    /// # Errors
-    ///
-    /// Fails as [`close`](Db::close) does.
-    pub async fn shutdown(self) -> Result<()> {
-        self.close().await
     }
 
     /// Reads the value of `key`, which is `None` if it has none.

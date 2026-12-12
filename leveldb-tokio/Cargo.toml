@@ -35,7 +35,7 @@ libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-zip.workspace = true
+zip-writer.workspace = true
 leveldb-tokio = { path = ".", features = ["log-file"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

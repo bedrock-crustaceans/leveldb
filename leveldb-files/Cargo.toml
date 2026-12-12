@@ -2,6 +2,7 @@
 name = "leveldb-files"
 description = "File backends for the leveldb hosts: on disk, in memory and from a zip archive"
 keywords = ["LevelDB", "key-value", "database", "storage"]
+readme = "README.md"
 publish = true
 version.workspace = true
 authors.workspace = true
@@ -9,7 +10,7 @@ repository.workspace = true
 license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-include = ["src/**/*", "Cargo.toml"]
+include = ["src/**/*", "Cargo.toml", "README.md"]
 
 [dependencies]
 leveldb.workspace = true
@@ -38,4 +39,4 @@ workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-zip.workspace = true
+zip-writer.workspace = true

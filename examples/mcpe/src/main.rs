@@ -48,11 +48,11 @@ async fn check_world(world_db: &std::path::Path) {
     println!("compaction took {:.1} s", started.elapsed().as_secs_f64());
     let after = count_entries(&store).await;
     assert_eq!(before, after);
-    store.shutdown().await.unwrap();
+    store.close().await.unwrap();
     let store = open().await;
     assert_eq!(count_entries(&store).await, before);
     println!("ok after compaction and reopen");
-    store.shutdown().await.unwrap();
+    store.close().await.unwrap();
     let _ = std::fs::remove_dir_all(&copy);
 }
 
@@ -72,5 +72,5 @@ async fn main() {
         .unwrap();
     let value = store.get(b"~local_player").await.unwrap().unwrap();
     assert_eq!(value, b"NBT data goes here");
-    store.shutdown().await.unwrap();
+    store.close().await.unwrap();
 }
