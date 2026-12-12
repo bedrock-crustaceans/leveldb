@@ -1,11 +1,12 @@
 use crate::cursor::Bounds;
-use crate::engine::core::{Cont, Core, IterId, IterStep, OpId, Outbox, Response};
+use crate::engine::core::{Core, IterId, IterStep, OpId, Response};
 use crate::engine::iter::{EngineIter, Stepped};
 use crate::engine::needs::{Awaited, Waiter};
-use crate::engine::sansio::{Poll, Supplied};
+use crate::engine::outbox::{Cont, Outbox};
 use crate::engine::snapshot::Snapshot;
 use crate::options::ReadOptions;
 use crate::util::error::{Error, ErrorKind, Result};
+use crate::util::poll_cursor::{Polled, Supplied};
 
 const MAX_QUEUED_STEPS: usize = 64;
 
@@ -124,7 +125,7 @@ impl Core {
         self.drive_iter(ox, id, polled);
     }
 
-    fn drive_iter(&mut self, ox: &mut Outbox, id: IterId, mut poll: Poll) {
+    fn drive_iter(&mut self, ox: &mut Outbox, id: IterId, mut poll: Polled) {
         loop {
             match poll {
                 Ok(()) if self.iter_yielded(ox, id) => return,
@@ -188,7 +189,7 @@ impl Core {
         self.run_iter_steps(ox, id);
     }
 
-    fn finish_iter_step(&mut self, ox: &mut Outbox, id: IterId) -> Option<Poll> {
+    fn finish_iter_step(&mut self, ox: &mut Outbox, id: IterId) -> Option<Polled> {
         let iter = self.reads.iters.get_mut(&id)?;
         let op = iter.in_flight?;
         let samples = iter.take_samples();

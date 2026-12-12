@@ -472,7 +472,7 @@ async fn test_open_deletes_obsolete_files_only() {
     let stale = [
         FileId::Table(FileNum::new(9_000).unwrap()),
         FileId::Log(FileNum::new(9_001).unwrap()),
-        FileId::Descriptor(FileNum::new(9_002).unwrap()),
+        FileId::Manifest(FileNum::new(9_002).unwrap()),
         FileId::Temp(FileNum::new(9_003).unwrap()),
     ];
     let live_before = io.files();

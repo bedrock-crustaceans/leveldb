@@ -3,9 +3,9 @@ use leveldb::engine::{
     Bytes, Engine, FileId, FromResponse, Input, IoDone, IoRequest, IoResult, IterId, IterStep,
     OpId, Output, Request, Response, Snapshot, Time,
 };
+use leveldb::maintenance::{Maintenance, MaintenanceInput, MaintenanceOutput, Repair};
 use leveldb::{
-    Error, ErrorKind, FileNum, Maintenance, MaintenanceInput, MaintenanceOutput, Options,
-    ReadOptions, Repair, Result, WriteBatch,
+    Error, ErrorKind, FileNum, Options, ReadOptions, Result, WriteBatch,
     compressor::{RawDeflateCompressor, SnappyCompressor, ZlibCompressor, ZstdCompressor},
 };
 use std::collections::{HashMap, HashSet};
@@ -381,7 +381,7 @@ fn load(data: &[u8]) -> Option<(u8, Mem, &[u8])> {
     if flags & 64 != 0 {
         manifest = leveldb::fuzzing::fixup_log(&manifest);
     }
-    put(F::Descriptor(n(m)), &manifest);
+    put(F::Manifest(n(m)), &manifest);
     put(F::Current, take(&mut rest));
     let mut log = take(&mut rest).to_vec();
     if flags & 128 != 0 {
@@ -447,7 +447,7 @@ pub fn run_repair(data: &[u8]) {
         second_manifest = leveldb::fuzzing::fixup_log(&second_manifest);
     }
     mem.files
-        .insert(F::Descriptor(n(numbers[0])), second_manifest);
+        .insert(F::Manifest(n(numbers[0])), second_manifest);
     let extra = rest.first().copied().unwrap_or(0);
     let Ok(mut repair) = Repair::new(options(flags, extra)) else {
         return;

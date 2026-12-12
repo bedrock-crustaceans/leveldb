@@ -37,7 +37,7 @@ fn serial_of(id: FileId, kind: Kind) -> Option<u64> {
     match (id, kind) {
         (FileId::Log(n), Kind::Log)
         | (FileId::Table(n), Kind::Table)
-        | (FileId::Descriptor(n), Kind::Manifest) => Some(n.get()),
+        | (FileId::Manifest(n), Kind::Manifest) => Some(n.get()),
         _ => None,
     }
 }

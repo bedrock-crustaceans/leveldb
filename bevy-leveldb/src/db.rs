@@ -744,7 +744,7 @@ impl LevelDb {
     fn get_many_at(
         &mut self,
         keys: impl IntoIterator<Item = impl AsRef<[u8]>>,
-        snapshot: Option<leveldb::Snapshot>,
+        snapshot: Option<leveldb::engine::Snapshot>,
         options: ReadOptions,
     ) -> Ticket<Vec<Option<Vec<u8>>>> {
         let mut keys = keys.into_iter().enumerate().collect::<Vec<_>>();

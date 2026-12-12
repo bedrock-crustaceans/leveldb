@@ -4,73 +4,70 @@ use super::{
 };
 use crate::engine::OpId;
 use crate::engine::Time;
-use crate::engine::core::{Engine, Request, Response};
-use crate::engine::driver::{MemHost, call, get, open, put};
+use crate::engine::core::{Request, Response};
+use crate::engine::io::FileId;
 use crate::engine::io::IoRequest;
+use crate::engine::machine::Engine;
+use crate::engine::test_host::{MemHost, call, get, open, put};
 use crate::engine::work::JobKind;
 use crate::engine::write_batch::WriteBatch;
 use crate::util::error::{Error, ErrorKind};
-use crate::versions::filename::ParsedName;
 
 #[test]
 fn regression_dur13_a_missing_current_with_only_logs_replays_them() {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, opts());
-    call(&mut driver, &mut engine, 1, put(b"k", b"acked")).unwrap();
-    call(&mut driver, &mut engine, 2, Request::Close { flush: false }).unwrap();
-    driver
-        .files
-        .retain(|file, _| matches!(file, ParsedName::Log(_)));
-    let mut engine = open(&mut driver, opts());
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opts());
+    call(&mut host, &mut engine, 1, put(b"k", b"acked")).unwrap();
+    call(&mut host, &mut engine, 2, Request::Close { flush: false }).unwrap();
+    host.files.retain(|file, _| matches!(file, FileId::Log(_)));
+    let mut engine = open(&mut host, opts());
     assert_eq!(
-        value_of(&mut driver, &mut engine, 3, b"k"),
+        value_of(&mut host, &mut engine, 3, b"k"),
         Some(b"acked".to_vec())
     );
-    call(&mut driver, &mut engine, 4, put(b"k", b"new")).unwrap();
-    call(&mut driver, &mut engine, 5, Request::Close { flush: false }).unwrap();
-    let mut engine = open(&mut driver, opts());
+    call(&mut host, &mut engine, 4, put(b"k", b"new")).unwrap();
+    call(&mut host, &mut engine, 5, Request::Close { flush: false }).unwrap();
+    let mut engine = open(&mut host, opts());
     assert_eq!(
-        value_of(&mut driver, &mut engine, 6, b"k"),
+        value_of(&mut host, &mut engine, 6, b"k"),
         Some(b"new".to_vec())
     );
 }
 
 #[test]
 fn regression_dur13_a_missing_current_replays_every_log_and_keeps_sequences_monotonic() {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, opts());
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opts());
     for i in 0..3_u64 {
-        call(&mut driver, &mut engine, 10 + i, put(b"pad", b"x")).unwrap();
-        call(&mut driver, &mut engine, 20 + i, Request::Flush).unwrap();
+        call(&mut host, &mut engine, 10 + i, put(b"pad", b"x")).unwrap();
+        call(&mut host, &mut engine, 20 + i, Request::Flush).unwrap();
     }
-    call(&mut driver, &mut engine, 1, put(b"k", b"old")).unwrap();
-    call(&mut driver, &mut engine, 2, Request::Close { flush: false }).unwrap();
-    driver.files.remove(&ParsedName::Current);
-    let mut engine = open(&mut driver, opts());
+    call(&mut host, &mut engine, 1, put(b"k", b"old")).unwrap();
+    call(&mut host, &mut engine, 2, Request::Close { flush: false }).unwrap();
+    host.files.remove(&FileId::Current);
+    let mut engine = open(&mut host, opts());
     assert_eq!(
-        value_of(&mut driver, &mut engine, 3, b"k"),
+        value_of(&mut host, &mut engine, 3, b"k"),
         Some(b"old".to_vec())
     );
-    call(&mut driver, &mut engine, 4, put(b"k", b"new")).unwrap();
-    call(&mut driver, &mut engine, 5, Request::Close { flush: false }).unwrap();
-    let mut engine = open(&mut driver, opts());
+    call(&mut host, &mut engine, 4, put(b"k", b"new")).unwrap();
+    call(&mut host, &mut engine, 5, Request::Close { flush: false }).unwrap();
+    let mut engine = open(&mut host, opts());
     assert_eq!(
-        value_of(&mut driver, &mut engine, 6, b"k"),
+        value_of(&mut host, &mut engine, 6, b"k"),
         Some(b"new".to_vec())
     );
 }
 
 #[test]
 fn regression_dur7_current_naming_a_missing_manifest_is_corruption() {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, opts());
-    call(&mut driver, &mut engine, 1, put(b"a", b"1")).unwrap();
-    call(&mut driver, &mut engine, 2, Request::Close { flush: true }).unwrap();
-    driver
-        .files
-        .retain(|f, _| !matches!(f, ParsedName::Descriptor(_)));
-    driver.locked = false;
-    let Err(err) = try_open(&mut driver, opts()) else {
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opts());
+    call(&mut host, &mut engine, 1, put(b"a", b"1")).unwrap();
+    call(&mut host, &mut engine, 2, Request::Close { flush: true }).unwrap();
+    host.files.retain(|f, _| !matches!(f, FileId::Manifest(_)));
+    host.locked = false;
+    let Err(err) = try_open(&mut host, opts()) else {
         panic!("open succeeded");
     };
     assert_eq!(err.kind(), ErrorKind::Corruption, "{err}");
@@ -78,28 +75,27 @@ fn regression_dur7_current_naming_a_missing_manifest_is_corruption() {
 
 #[test]
 fn regression_dur5_an_in_flight_group_is_not_failed_by_an_unrelated_latch() {
-    let (mut driver, mut engine, _) = compaction_held_engine();
-    let mut outs = run_until_compaction_output_create(&mut driver, &mut engine);
+    let (mut host, mut engine, _) = compaction_held_engine();
+    let mut outs = run_until_compaction_output_create(&mut host, &mut engine);
     let mut batch = WriteBatch::new();
     batch.put(b"dur5-key", b"dur5-value");
     submit(&mut engine, 777_000, Request::Write { batch, sync: true });
-    outs.extend(driver.run(&mut engine));
+    outs.extend(host.run(&mut engine));
     assert!(
-        driver
-            .deferred
+        host.deferred
             .iter()
-            .any(|(_, r)| matches!(r, IoRequest::Append(ParsedName::Log(_), _)))
+            .any(|(_, r)| matches!(r, IoRequest::Append(FileId::Log(_), _)))
     );
     outs.extend(fail_deferred(
-        &mut driver,
+        &mut host,
         &mut engine,
         is_table_create,
         Error::new(ErrorKind::Io, "compaction output create failed"),
     ));
-    driver.defer = false;
-    outs.extend(driver.complete_all_deferred(&mut engine));
+    host.defer = false;
+    outs.extend(host.complete_all_deferred(&mut engine));
     let acked = answer(&outs, 777_000).map(|r| r.is_ok());
-    let mut next = crash_copy(&driver);
+    let mut next = crash_copy(&host);
     let mut engine2 = open(&mut next, small_buffer());
     let after = value_of(&mut next, &mut engine2, 1, b"dur5-key");
     assert_eq!(
@@ -112,15 +108,15 @@ fn regression_dur5_an_in_flight_group_is_not_failed_by_an_unrelated_latch() {
 
 #[test]
 fn regression_dur5_requests_parked_behind_the_group_and_failed_writes_wait_for_it() {
-    let (mut driver, mut engine, _) = compaction_held_engine();
-    let mut outs = run_until_compaction_output_create(&mut driver, &mut engine);
+    let (mut host, mut engine, _) = compaction_held_engine();
+    let mut outs = run_until_compaction_output_create(&mut host, &mut engine);
     let write = |value: &[u8]| {
         let mut batch = WriteBatch::new();
         batch.put(b"parked-key", value);
         Request::Write { batch, sync: true }
     };
     submit(&mut engine, 777_001, write(b"in-flight"));
-    outs.extend(driver.run(&mut engine));
+    outs.extend(host.run(&mut engine));
     submit(&mut engine, 777_002, write(b"queued"));
     let options = crate::ReadOptions {
         wait_for_pending_writes: true,
@@ -132,10 +128,10 @@ fn regression_dur5_requests_parked_behind_the_group_and_failed_writes_wait_for_i
         Request::get(b"parked-key", None, options),
     );
     submit(&mut engine, 777_004, write(b"queued later"));
-    outs.extend(driver.run(&mut engine));
+    outs.extend(host.run(&mut engine));
     assert!(answer(&outs, 777_003).is_none());
     outs.extend(fail_deferred(
-        &mut driver,
+        &mut host,
         &mut engine,
         is_table_create,
         Error::new(ErrorKind::Io, "compaction output create failed"),
@@ -144,8 +140,8 @@ fn regression_dur5_requests_parked_behind_the_group_and_failed_writes_wait_for_i
         answer(&outs, 777_003).is_none(),
         "read released before the group landed"
     );
-    driver.defer = false;
-    outs.extend(driver.complete_all_deferred(&mut engine));
+    host.defer = false;
+    outs.extend(host.complete_all_deferred(&mut engine));
     assert!(matches!(
         answer(&outs, 777_001),
         Some(Ok(Response::Written))
@@ -160,24 +156,24 @@ fn regression_dur5_requests_parked_behind_the_group_and_failed_writes_wait_for_i
 
 #[test]
 fn regression_dur5_a_flush_parked_behind_the_group_fails_when_closing_a_failed_engine() {
-    let (mut driver, mut engine, _) = compaction_held_engine();
-    let mut outs = run_until_compaction_output_create(&mut driver, &mut engine);
+    let (mut host, mut engine, _) = compaction_held_engine();
+    let mut outs = run_until_compaction_output_create(&mut host, &mut engine);
     let mut batch = WriteBatch::new();
     batch.put(b"parked-key", b"in-flight");
     submit(&mut engine, 778_001, Request::Write { batch, sync: true });
-    outs.extend(driver.run(&mut engine));
+    outs.extend(host.run(&mut engine));
     submit(&mut engine, 778_002, Request::Flush);
-    outs.extend(driver.run(&mut engine));
+    outs.extend(host.run(&mut engine));
     outs.extend(fail_deferred(
-        &mut driver,
+        &mut host,
         &mut engine,
         is_table_create,
         Error::new(ErrorKind::Io, "compaction output create failed"),
     ));
     submit(&mut engine, 778_003, Request::Close { flush: true });
-    outs.extend(driver.run(&mut engine));
-    driver.defer = false;
-    outs.extend(driver.complete_all_deferred(&mut engine));
+    outs.extend(host.run(&mut engine));
+    host.defer = false;
+    outs.extend(host.complete_all_deferred(&mut engine));
     assert!(matches!(
         answer(&outs, 778_001),
         Some(Ok(Response::Written))
@@ -191,9 +187,9 @@ fn regression_dur5_a_flush_parked_behind_the_group_fails_when_closing_a_failed_e
 
 #[test]
 fn regression_eng4_a_write_group_is_capped() {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, opts());
-    driver.defer = true;
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opts());
+    host.defer = true;
     let batch_of = |i: u64| {
         let mut b = WriteBatch::new();
         b.put(format!("key{i:010}").as_bytes(), &[b'v'; 100]);
@@ -207,7 +203,7 @@ fn regression_eng4_a_write_group_is_capped() {
             sync: false,
         },
     );
-    let mut outputs = driver.run(&mut engine);
+    let mut outputs = host.run(&mut engine);
     for i in 1..=30_000_u64 {
         submit(
             &mut engine,
@@ -218,15 +214,15 @@ fn regression_eng4_a_write_group_is_capped() {
             },
         );
     }
-    outputs.extend(driver.run(&mut engine));
+    outputs.extend(host.run(&mut engine));
     let mut largest = 0;
-    while !driver.deferred.is_empty() {
-        for (_, r) in &driver.deferred {
-            if let IoRequest::Append(ParsedName::Log(_), data) = r {
+    while !host.deferred.is_empty() {
+        for (_, r) in &host.deferred {
+            if let IoRequest::Append(FileId::Log(_), data) = r {
                 largest = largest.max(data.len());
             }
         }
-        outputs.extend(driver.complete_deferred(&mut engine, 0));
+        outputs.extend(host.complete_deferred(&mut engine, 0));
     }
     assert!(
         largest <= (1 << 20) + (1 << 16),
@@ -234,25 +230,25 @@ fn regression_eng4_a_write_group_is_capped() {
     );
 }
 
-fn flush_keys(driver: &mut MemHost, engine: &mut Engine, op: u64, keys: &[&[u8]]) {
+fn flush_keys(host: &mut MemHost, engine: &mut Engine, op: u64, keys: &[&[u8]]) {
     let mut batch = WriteBatch::new();
     for k in keys {
         batch.put(k, b"v");
     }
-    call(driver, engine, op, Request::Write { batch, sync: false }).unwrap();
-    call(driver, engine, op + 1000, Request::Flush).unwrap();
+    call(host, engine, op, Request::Write { batch, sync: false }).unwrap();
+    call(host, engine, op + 1000, Request::Flush).unwrap();
 }
 
 #[test]
 fn regression_sem1_flush_during_manual_compaction_does_not_overlap_its_output() {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, opts());
-    flush_keys(&mut driver, &mut engine, 1, &[b"a", b"z"]);
-    flush_keys(&mut driver, &mut engine, 2, &[b"a", b"b"]);
-    flush_keys(&mut driver, &mut engine, 3, &[b"y", b"z"]);
-    flush_keys(&mut driver, &mut engine, 4, &[b"a", b"c"]);
-    flush_keys(&mut driver, &mut engine, 5, &[b"x", b"z"]);
-    driver.hold = Some(JobKind::Compaction);
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opts());
+    flush_keys(&mut host, &mut engine, 1, &[b"a", b"z"]);
+    flush_keys(&mut host, &mut engine, 2, &[b"a", b"b"]);
+    flush_keys(&mut host, &mut engine, 3, &[b"y", b"z"]);
+    flush_keys(&mut host, &mut engine, 4, &[b"a", b"c"]);
+    flush_keys(&mut host, &mut engine, 5, &[b"x", b"z"]);
+    host.hold = Some(JobKind::Compaction);
     engine.handle(
         Time::ZERO,
         crate::engine::Input::Request(
@@ -263,18 +259,18 @@ fn regression_sem1_flush_during_manual_compaction_does_not_overlap_its_output() 
             },
         ),
     );
-    let mut outs = driver.run(&mut engine);
-    assert!(!driver.held.is_empty(), "compaction held");
-    flush_keys(&mut driver, &mut engine, 6, &[b"m", b"n"]);
-    driver.hold = None;
-    outs.extend(driver.release_jobs(&mut engine));
+    let mut outs = host.run(&mut engine);
+    assert!(!host.held.is_empty(), "compaction held");
+    flush_keys(&mut host, &mut engine, 6, &[b"m", b"n"]);
+    host.hold = None;
+    outs.extend(host.release_jobs(&mut engine));
     assert!(
         matches!(answer(&outs, 50), Some(Ok(_))),
         "{:?}",
         answer(&outs, 50)
     );
-    let r = call(&mut driver, &mut engine, 77, get(b"m"));
+    let r = call(&mut host, &mut engine, 77, get(b"m"));
     assert!(matches!(r, Ok(Response::Value(Some(_)))), "{r:?}");
-    let r = call(&mut driver, &mut engine, 78, put(b"q", b"v"));
+    let r = call(&mut host, &mut engine, 78, put(b"q", b"v"));
     assert!(r.is_ok(), "{r:?}");
 }

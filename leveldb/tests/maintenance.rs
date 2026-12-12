@@ -26,7 +26,7 @@ fn test_repair_machine_rebuilds_a_database_when_requests_complete_in_reverse() {
     let manifests: Vec<FileId> = mem
         .files()
         .keys()
-        .filter(|f| matches!(f, FileId::Descriptor(_)))
+        .filter(|f| matches!(f, FileId::Manifest(_)))
         .copied()
         .collect();
     for manifest in manifests {
@@ -73,7 +73,7 @@ fn test_repair_machine_writes_a_large_recovered_table_as_several_appends() {
     let manifests: Vec<FileId> = mem
         .files()
         .keys()
-        .filter(|f| matches!(f, FileId::Descriptor(_)))
+        .filter(|f| matches!(f, FileId::Manifest(_)))
         .copied()
         .collect();
     for manifest in manifests {

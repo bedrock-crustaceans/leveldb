@@ -1,5 +1,5 @@
 use super::write_kv;
-use crate::engine::driver::{MemHost, call, open, opts};
+use crate::engine::test_host::{MemHost, call, open, opts};
 use crate::engine::write_batch::WriteBatch;
 use crate::engine::{FromResponse, Request, Response};
 use crate::util::cmp::{BytewiseComparator, Comparator};
@@ -61,22 +61,22 @@ impl Comparator for LenFirst {
         key.to_vec()
     }
     fn name(&self) -> &'static str {
-        "known_bugs.LenFirst"
+        "regressions.LenFirst"
     }
 }
 
 fn scan_keys(
-    driver: &mut MemHost,
+    host: &mut MemHost,
     engine: &mut crate::engine::Engine,
     bounds: &crate::cursor::Bounds,
 ) -> Vec<String> {
     let request = Request::new_bounded_iterator(None, bounds, crate::ReadOptions::default());
-    let Response::Iterator(id) = call(driver, engine, 7_000_000, request).unwrap() else {
+    let Response::Iterator(id) = call(host, engine, 7_000_000, request).unwrap() else {
         panic!()
     };
     let mut keys = Vec::new();
     let mut r = call(
-        driver,
+        host,
         engine,
         7_000_001,
         Request::step(id, crate::engine::IterStep::SeekFirst),
@@ -92,7 +92,7 @@ fn scan_keys(
                 max_bytes: 1,
             },
         );
-        let Response::Entries(p) = call(driver, engine, n, step).unwrap() else {
+        let Response::Entries(p) = call(host, engine, n, step).unwrap() else {
             panic!()
         };
         n += 1;
@@ -106,18 +106,18 @@ fn scan_keys(
 
 #[test]
 fn regression_eng12_bounds_follow_the_user_comparator() {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, opts().comparator(LenFirst));
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opts().comparator(LenFirst));
     for k in ["a", "b", "c", "d", "aa", "ab", "ac", "ba", "bb", "ca"] {
-        write_kv(&mut driver, &mut engine, 0, k, "v");
+        write_kv(&mut host, &mut engine, 0, k, "v");
     }
     let incl = scan_keys(
-        &mut driver,
+        &mut host,
         &mut engine,
         &crate::cursor::Bounds::range(b"b".as_slice()..=b"c".as_slice()),
     );
     let excl = scan_keys(
-        &mut driver,
+        &mut host,
         &mut engine,
         &crate::cursor::Bounds::range((
             std::ops::Bound::Excluded(b"d".to_vec()),
@@ -125,7 +125,7 @@ fn regression_eng12_bounds_follow_the_user_comparator() {
         )),
     );
     let backward = scan_keys_back(
-        &mut driver,
+        &mut host,
         &mut engine,
         &crate::cursor::Bounds::range(b"b".as_slice()..=b"ab".as_slice()),
     );
@@ -137,7 +137,7 @@ fn regression_eng12_bounds_follow_the_user_comparator() {
         &crate::cursor::Bounds::prefix(b"a"),
         crate::ReadOptions::default(),
     );
-    let refused = call(&mut driver, &mut engine, 7_100_000, prefix).unwrap_err();
+    let refused = call(&mut host, &mut engine, 7_100_000, prefix).unwrap_err();
     assert_eq!(
         refused.kind(),
         crate::util::error::ErrorKind::InvalidArgument
@@ -145,17 +145,17 @@ fn regression_eng12_bounds_follow_the_user_comparator() {
 }
 
 fn scan_keys_back(
-    driver: &mut MemHost,
+    host: &mut MemHost,
     engine: &mut crate::engine::Engine,
     bounds: &crate::cursor::Bounds,
 ) -> Vec<String> {
     let request = Request::new_bounded_iterator(None, bounds, crate::ReadOptions::default());
-    let Response::Iterator(id) = call(driver, engine, 7_200_000, request).unwrap() else {
+    let Response::Iterator(id) = call(host, engine, 7_200_000, request).unwrap() else {
         panic!()
     };
     let last = Request::step(id, crate::engine::IterStep::SeekLast);
     let mut keys = Vec::new();
-    let mut entry = match call(driver, engine, 7_200_001, last).unwrap() {
+    let mut entry = match call(host, engine, 7_200_001, last).unwrap() {
         Response::Entry(entry) => entry,
         other => panic!("{other:?}"),
     };
@@ -169,7 +169,7 @@ fn scan_keys_back(
                 max_bytes: 1,
             },
         );
-        let Response::Entries(p) = call(driver, engine, n, step).unwrap() else {
+        let Response::Entries(p) = call(host, engine, n, step).unwrap() else {
             panic!()
         };
         n += 1;
@@ -205,12 +205,12 @@ fn regression_api22_a_write_of_a_saturated_batch_is_refused() {
     full.set_contents(&raw).unwrap();
     full.put(b"x", b"y");
     assert_eq!(full.count(), u32::MAX);
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, opts());
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opts());
     let request = Request::Write {
         batch: full,
         sync: false,
     };
-    let refused = call(&mut driver, &mut engine, 1, request).unwrap_err();
+    let refused = call(&mut host, &mut engine, 1, request).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::InvalidArgument);
 }

@@ -1,25 +1,26 @@
 use super::{answer, small_buffer, table_count, write_kv};
 use crate::engine::Time;
-use crate::engine::core::{Engine, Input, OpId, Output, Request};
-use crate::engine::driver::{MemHost, call, open, opts, put};
+use crate::engine::core::{Input, OpId, Output, Request};
+use crate::engine::io::FileId;
 use crate::engine::io::IoRequest;
+use crate::engine::machine::Engine;
+use crate::engine::test_host::{MemHost, call, open, opts, put};
 use crate::engine::{IterId, IterStep};
 use crate::options::Options;
 use crate::util::error::ErrorKind;
-use crate::versions::filename::ParsedName;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 #[test]
 fn regression_sem5_max_file_size_zero_does_not_make_a_table_per_key() {
-    let mut driver = MemHost::new();
+    let mut host = MemHost::new();
     let mut opt = small_buffer();
     opt.max_file_size = 0;
-    let mut engine = open(&mut driver, opt);
+    let mut engine = open(&mut host, opt);
     for round in 0..600_u64 {
         let key = format!("key{:05}", (round * 7) % 150);
         write_kv(
-            &mut driver,
+            &mut host,
             &mut engine,
             round,
             &key,
@@ -27,13 +28,13 @@ fn regression_sem5_max_file_size_zero_does_not_make_a_table_per_key() {
         );
     }
     call(
-        &mut driver,
+        &mut host,
         &mut engine,
         9_000,
         Request::compact_range(None, None),
     )
     .unwrap();
-    let n = table_count(&driver);
+    let n = table_count(&host);
     assert!(n <= 100, "tables {n}");
 }
 
@@ -41,13 +42,13 @@ type Tweak = fn(&mut Options);
 
 fn extreme_options_survive(tweak: Tweak) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
-        let mut driver = MemHost::new();
+        let mut host = MemHost::new();
         let mut opt = small_buffer();
         tweak(&mut opt);
         let Ok(mut engine) = Engine::open(opt, Time::ZERO) else {
             return;
         };
-        if !matches!(driver.run(&mut engine).first(), Some(Output::Ready(Ok(())))) {
+        if !matches!(host.run(&mut engine).first(), Some(Output::Ready(Ok(())))) {
             return;
         }
         for round in 0..400_u64 {
@@ -58,13 +59,13 @@ fn extreme_options_survive(tweak: Tweak) -> bool {
                     put(format!("key{:04}", round % 120).as_bytes(), &[b'v'; 50]),
                 ),
             );
-            driver.run(&mut engine);
+            host.run(&mut engine);
         }
         engine.handle(
             Time::ZERO,
             Input::Request(OpId(9000), Request::compact_range(None, None)),
         );
-        driver.run(&mut engine);
+        host.run(&mut engine);
     }))
     .is_ok()
 }
@@ -93,17 +94,17 @@ fn regression_sem5_extreme_size_options_do_not_panic() {
 
 #[test]
 fn regression_eng14_a_slowed_write_is_released_by_any_input_past_the_deadline() {
-    let mut driver = MemHost::new();
+    let mut host = MemHost::new();
     let mut opt = small_buffer();
     opt.l0_compaction_trigger = 1;
     opt.l0_slowdown_writes_trigger = 1;
     opt.l0_stop_writes_trigger = 100;
-    driver.hold = Some(crate::engine::work::JobKind::Compaction);
-    let mut engine = open(&mut driver, opt);
+    host.hold = Some(crate::engine::work::JobKind::Compaction);
+    let mut engine = open(&mut host, opt);
     let mut round = 0;
     while engine.level_file_counts().first().copied().unwrap_or(0) < 1 {
         write_kv(
-            &mut driver,
+            &mut host,
             &mut engine,
             round,
             &format!("key{:05}", round % 300),
@@ -120,10 +121,10 @@ fn regression_eng14_a_slowed_write_is_released_by_any_input_past_the_deadline() 
     while let Some(output) = engine.poll() {
         match output {
             Output::Io(id, request, _) => {
-                let result = driver.execute_for_test(request);
+                let result = host.execute_for_test(request);
                 engine.handle(Time::ZERO, Input::Completed(id, result));
             }
-            Output::Work(id, job) => driver.held.push((id, job)),
+            Output::Work(id, job) => host.held.push((id, job)),
             _ => {}
         }
     }
@@ -131,13 +132,13 @@ fn regression_eng14_a_slowed_write_is_released_by_any_input_past_the_deadline() 
     let later = deadline.saturating_add(Duration::from_secs(5));
     engine.handle(
         later,
-        Input::Request(OpId(5_000_001), crate::engine::driver::get(b"key00001")),
+        Input::Request(OpId(5_000_001), crate::engine::test_host::get(b"key00001")),
     );
     let mut appended = false;
     let mut answered = false;
     while let Some(o) = engine.poll() {
         match o {
-            Output::Io(_, IoRequest::Append(ParsedName::Log(_), _), _) => appended = true,
+            Output::Io(_, IoRequest::Append(FileId::Log(_), _), _) => appended = true,
             Output::Done(OpId(5_000_000), _) => answered = true,
             _ => {}
         }

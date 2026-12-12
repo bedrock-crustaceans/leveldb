@@ -1,18 +1,19 @@
-use crate::engine::sansio::{BlockStart, Need, Poll, PollCursor, Supplied, mismatch};
 use crate::options::Options;
 use crate::table::block::{Block, BlockIter};
 use crate::table::blockhandle::BlockHandle;
 use crate::table::filter;
 use crate::table::filter_block::FilterBlockReader;
 use crate::table::format::Footer;
-use crate::table::table_block::{self, ReadRequest};
+use crate::table::table_block;
 use crate::table::table_open::{Opening, TableMeta, TableOpen};
 #[cfg(test)]
 use crate::table::table_open::{parse_footer, plan_footer_read};
 use crate::util::cmp::KeyOrder;
 use crate::util::compressor::Scratch;
 use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
+use crate::util::error::mismatch;
 use crate::util::error::{self, Error, Result, err};
+use crate::util::poll_cursor::{BlockStart, Need, PollCursor, Polled, ReadRequest, Supplied};
 use crate::util::types::FileNum;
 use bytes::Bytes;
 
@@ -373,7 +374,7 @@ struct Awaiting {
 }
 
 impl TableIterator {
-    fn load(&mut self, landing: Landing, heading: Heading) -> Poll {
+    fn load(&mut self, landing: Landing, heading: Heading) -> Polled {
         let Some((handle, _)) = self.index_block.value().and_then(BlockHandle::decode) else {
             let corrupt = Error::new(
                 error::ErrorKind::Corruption,
@@ -441,7 +442,7 @@ impl TableIterator {
         }
     }
 
-    fn skip_empty(&mut self, heading: Heading) -> Poll {
+    fn skip_empty(&mut self, heading: Heading) -> Polled {
         while !self.is_valid() {
             self.release_block();
             if self.stopped() || !self.step_index(heading) {
@@ -482,7 +483,7 @@ impl EntryCursor for TableIterator {
 }
 
 impl PollCursor for TableIterator {
-    fn poll_step_forward(&mut self) -> Poll {
+    fn poll_step_forward(&mut self) -> Polled {
         self.awaiting = None;
         if self
             .current_block
@@ -494,7 +495,7 @@ impl PollCursor for TableIterator {
         self.skip_empty(Heading::Forward)
     }
 
-    fn poll_seek_ge(&mut self, to: &[u8]) -> Poll {
+    fn poll_seek_ge(&mut self, to: &[u8]) -> Polled {
         self.awaiting = None;
         if self.stopped() {
             return Ok(());
@@ -510,7 +511,7 @@ impl PollCursor for TableIterator {
         self.skip_empty(Heading::Forward)
     }
 
-    fn poll_step_back(&mut self) -> Poll {
+    fn poll_step_back(&mut self) -> Polled {
         self.awaiting = None;
         let Some(block) = self.current_block.as_mut().filter(|block| block.is_valid()) else {
             return Ok(());
@@ -521,7 +522,7 @@ impl PollCursor for TableIterator {
         self.skip_empty(Heading::Backward)
     }
 
-    fn poll_seek_last(&mut self) -> Poll {
+    fn poll_seek_last(&mut self) -> Polled {
         self.awaiting = None;
         if self.stopped() {
             return Ok(());
@@ -535,7 +536,7 @@ impl PollCursor for TableIterator {
         self.skip_empty(Heading::Backward)
     }
 
-    fn supply(&mut self, supplied: Result<Supplied>) -> Poll {
+    fn supply(&mut self, supplied: Result<Supplied>) -> Polled {
         let Some(Awaiting {
             handle,
             landing,

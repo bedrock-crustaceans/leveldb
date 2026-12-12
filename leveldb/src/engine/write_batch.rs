@@ -1,11 +1,11 @@
 #![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
 
 use crate::engine::memtable::MemTable;
-use crate::integer_encoding::{FixedInt, VarInt};
 use crate::util::coding::put_varint;
 use crate::util::error::{ErrorKind, Result, err};
 use crate::util::key_types::ValueType;
 use crate::util::types::SequenceNumber;
+use integer_encoding::{FixedInt, VarInt};
 
 use std::fmt;
 

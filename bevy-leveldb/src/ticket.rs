@@ -71,7 +71,7 @@ impl<T: FromResponse> TicketValue for T {
 }
 
 struct Lease {
-    snapshot: leveldb::Snapshot,
+    snapshot: leveldb::engine::Snapshot,
     releases: Releases,
 }
 
@@ -90,7 +90,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub(crate) fn engine(&self) -> leveldb::Snapshot {
+    pub(crate) fn engine(&self) -> leveldb::engine::Snapshot {
         self.lease.snapshot
     }
 
@@ -113,18 +113,18 @@ impl sealed::Sealed for Snapshot {}
 
 impl TicketValue for Snapshot {
     fn from_response(response: Response, releases: &Releases) -> Result<Self> {
-        <leveldb::Snapshot as FromResponse>::from_response(response)
+        <leveldb::engine::Snapshot as FromResponse>::from_response(response)
             .map(|snapshot| Snapshot::leased(snapshot, releases))
     }
 
     fn from_responses(responses: Vec<Result<Response>>, releases: &Releases) -> Result<Self> {
-        <leveldb::Snapshot as FromResponse>::from_responses(responses)
+        <leveldb::engine::Snapshot as FromResponse>::from_responses(responses)
             .map(|snapshot| Snapshot::leased(snapshot, releases))
     }
 }
 
 impl Snapshot {
-    fn leased(snapshot: leveldb::Snapshot, releases: &Releases) -> Snapshot {
+    fn leased(snapshot: leveldb::engine::Snapshot, releases: &Releases) -> Snapshot {
         Snapshot {
             lease: Arc::new(Lease {
                 snapshot,

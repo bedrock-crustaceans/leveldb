@@ -1,8 +1,10 @@
 use crate::engine::Time;
-use crate::engine::core::{Core, Outbox, Output, Response, Waiting};
+use crate::engine::core::{Core, Output, Response};
+use crate::engine::io::FileId;
 use crate::engine::io::{FileScript, IoRequest, IoResult};
 use crate::engine::manifest::Committer;
 use crate::engine::memtable::MemTable;
+use crate::engine::outbox::{Outbox, Waiting};
 use crate::engine::work::{Job, JobOutput, WorkId};
 use crate::log::LogWriter;
 use crate::options::Durability;
@@ -11,7 +13,6 @@ use crate::util::error::{Error, ErrorKind, Result};
 use crate::util::types::FileNum;
 use crate::versions::Staged;
 use crate::versions::edit::VersionEdit;
-use crate::versions::filename::ParsedName;
 use crate::versions::files::NewFile;
 use crate::versions::level::Level;
 
@@ -76,7 +77,7 @@ impl Core {
             started: Some(ox.now()),
             output: None,
         });
-        ox.issue(Waiting::Flush, IoRequest::Create(ParsedName::Log(new_wal)));
+        ox.issue(Waiting::Flush, IoRequest::Create(FileId::Log(new_wal)));
     }
 
     fn release_flush_waiters(&mut self, ox: &mut Outbox) {
@@ -186,8 +187,8 @@ impl Core {
 
     fn retire_wal(&mut self, ox: &mut Outbox, wal: FileNum) {
         self.background.removing += 1;
-        ox.issue(Waiting::Ignore, IoRequest::Close(ParsedName::Log(wal)));
-        ox.issue(Waiting::Obsolete, IoRequest::Remove(ParsedName::Log(wal)));
+        ox.issue(Waiting::Ignore, IoRequest::Close(FileId::Log(wal)));
+        ox.issue(Waiting::Obsolete, IoRequest::Remove(FileId::Log(wal)));
     }
 
     pub(super) fn retire_wal_after_group(&mut self, ox: &mut Outbox) {

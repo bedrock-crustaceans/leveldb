@@ -2,7 +2,7 @@ use crate::util::error::{ErrorKind, Result, err};
 use std::num::NonZeroU64;
 
 /// The sequence number of a write. Every entry is tagged with one, and a
-/// [`Snapshot`](crate::Snapshot) sees the entries up to its own.
+/// [`Snapshot`](crate::engine::Snapshot) sees the entries up to its own.
 ///
 /// A sequence number is at most 2<sup>56</sup> - 1.
 #[repr(transparent)]

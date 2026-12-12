@@ -1,10 +1,11 @@
 use crate::files::Files;
 use crate::handles::Handles;
-use leveldb::{Error, ErrorKind, Maintenance, MaintenanceInput, MaintenanceOutput, Result};
+use leveldb::maintenance::{Maintenance, MaintenanceInput, MaintenanceOutput};
+use leveldb::{Error, ErrorKind, Result};
 
 use std::path::Path;
 
-/// Drives a [`Repair`](leveldb::Repair) or [`Destroy`](leveldb::Destroy) machine to the end on the
+/// Drives a [`Repair`](leveldb::maintenance::Repair) or [`Destroy`](leveldb::maintenance::Destroy) machine to the end on the
 /// calling thread, running its file requests on `files`. A panic in `files` fails the request
 /// with [`ErrorKind::Internal`].
 ///
@@ -38,8 +39,9 @@ mod tests {
     use super::*;
     use crate::handles::Panicking;
     use crate::mem::MemFiles;
+    use leveldb::FileNum;
     use leveldb::engine::FileId;
-    use leveldb::{Destroy, FileNum};
+    use leveldb::maintenance::Destroy;
 
     #[test]
     fn test_destroy_removes_every_file() {

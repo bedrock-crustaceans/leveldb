@@ -1,12 +1,13 @@
 use crate::engine::Time;
-use crate::engine::core::{Core, OpId, Outbox, Response, Waiting};
+use crate::engine::core::{Core, OpId, Response};
+use crate::engine::io::FileId;
 use crate::engine::io::{BufferPool, FileScript, IoRequest, IoResult, Syncs};
+use crate::engine::outbox::{Outbox, Waiting};
 use crate::engine::write_batch::WriteBatch;
 use crate::log::LogWriter;
 use crate::options::Durability;
 use crate::util::error::{Error, ErrorKind};
 use crate::util::types::{FileNum, SequenceNumber};
-use crate::versions::filename::ParsedName;
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -46,6 +47,28 @@ pub(super) struct WriteState {
     pub(super) wal_dir_synced: bool,
     pub(super) old_wal: Option<FileNum>,
     pub(super) retired_wal: Option<FileNum>,
+}
+
+impl WriteState {
+    pub(super) fn new(wal: LogWriter, wal_number: FileNum) -> WriteState {
+        WriteState {
+            wal,
+            wal_number,
+            buffers: BufferPool::default(),
+            queue: VecDeque::new(),
+            queued_bytes: 0,
+            accepted_writes: 0,
+            applied_writes: 0,
+            group: None,
+            spare_ops: Vec::new(),
+            delay_until: None,
+            head_slowed: false,
+            wal_dirty: false,
+            wal_dir_synced: true,
+            old_wal: None,
+            retired_wal: None,
+        }
+    }
 }
 
 impl Core {
@@ -122,7 +145,7 @@ impl Core {
         }
         let spare = self.write.buffers.take();
         let bytes = self.write.wal.swap_buffer(spare);
-        let file = ParsedName::Log(self.write.wal_number);
+        let file = FileId::Log(self.write.wal_number);
         let durable = sync && self.opt.durability == Durability::Full;
         let mut write = FileScript::new(file, bytes).syncing(Syncs::at_end(durable));
         let syncs_dir = durable && !self.write.wal_dir_synced;
@@ -134,7 +157,7 @@ impl Core {
             .old_wal
             .filter(|_| self.opt.durability == Durability::Full);
         if let Some(old) = syncs_old {
-            write = write.preceded_by(IoRequest::Sync(ParsedName::Log(old)));
+            write = write.preceded_by(IoRequest::Sync(FileId::Log(old)));
         }
         if let Some(request) = write.next_request() {
             ox.issue(Waiting::Write, request);

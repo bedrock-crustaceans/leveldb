@@ -1,6 +1,7 @@
 use crate::engine::Time;
-use crate::engine::core::{Engine, Input, OpId, Output, Request, Response};
+use crate::engine::core::{Input, OpId, Output, Request, Response};
 use crate::engine::io::{FileId, IoDone, IoId, IoRequest, IoResult};
+use crate::engine::machine::Engine;
 use crate::engine::work::{Job, JobKind, JobReport, JobStep, WorkId};
 use crate::engine::write_batch::WriteBatch;
 use crate::options::{self, Options};
@@ -342,9 +343,9 @@ pub fn opts() -> Options {
     opt
 }
 
-pub fn open(driver: &mut MemHost, opt: Options) -> Engine {
+pub fn open(host: &mut MemHost, opt: Options) -> Engine {
     let mut engine = Engine::open(opt, Time::ZERO).unwrap();
-    let outputs = driver.run(&mut engine);
+    let outputs = host.run(&mut engine);
     assert!(
         matches!(outputs.first(), Some(Output::Ready(Ok(())))),
         "open failed"
@@ -353,13 +354,13 @@ pub fn open(driver: &mut MemHost, opt: Options) -> Engine {
 }
 
 pub fn call(
-    driver: &mut MemHost,
+    host: &mut MemHost,
     engine: &mut Engine,
     id: u64,
     request: Request,
 ) -> Result<Response> {
     engine.handle(Time::ZERO, Input::Request(OpId(id), request));
-    let outputs = driver.run(engine);
+    let outputs = host.run(engine);
     outputs
         .into_iter()
         .find_map(|output| match output {

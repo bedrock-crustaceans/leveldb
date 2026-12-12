@@ -1,7 +1,8 @@
-use crate::engine::core::{Core, IterId, OpId, Outbox, Output, Waiting};
+use crate::engine::core::{Core, IterId, OpId, Output};
+use crate::engine::io::FileId;
 use crate::engine::io::{IoDone, IoRequest, IoResult};
 use crate::engine::iter::EngineIter;
-use crate::engine::sansio::{Need, ReadRequest, Supplied, mismatch};
+use crate::engine::outbox::{Outbox, Waiting};
 use crate::engine::sizes::SizesOp;
 use crate::engine::work::{Job, JobData, JobOutput, WorkId};
 use crate::options::{NUM_NON_TABLE_CACHE_FILES, Options, ReadOptions};
@@ -10,9 +11,10 @@ use crate::table::table_open::{Opening, TableOpen};
 use crate::table::table_reader::Table;
 use crate::util::cache::Cache;
 use crate::util::compressor::Scratch;
+use crate::util::error::mismatch;
 use crate::util::error::{Error, Result};
+use crate::util::poll_cursor::{Need, ReadRequest, Supplied};
 use crate::util::types::FileNum;
-use crate::versions::filename::ParsedName;
 use crate::versions::get::GetOp;
 use crate::versions::version::Version;
 
@@ -150,7 +152,7 @@ impl Reads {
 
     pub(super) fn forget_table(&mut self, ox: &mut Outbox, file: FileNum) {
         if self.tables.remove(&file).is_some() {
-            ox.issue(Waiting::Ignore, IoRequest::Close(ParsedName::Table(file)));
+            ox.issue(Waiting::Ignore, IoRequest::Close(FileId::Table(file)));
         }
     }
 
@@ -169,20 +171,17 @@ impl Reads {
         };
         if !resident {
             self.tables.insert_evicting(&file, None, 1, |evicted| {
-                ox.issue(
-                    Waiting::Ignore,
-                    IoRequest::Close(ParsedName::Table(evicted)),
-                );
+                ox.issue(Waiting::Ignore, IoRequest::Close(FileId::Table(evicted)));
             });
             ox.issue(
                 Waiting::TableOpen(file),
-                IoRequest::Open(ParsedName::Table(file)),
+                IoRequest::Open(FileId::Table(file)),
             );
         }
         ox.issue(
             waiting,
             IoRequest::Read {
-                file: ParsedName::Table(file),
+                file: FileId::Table(file),
                 offset: request.offset,
                 len: request.len,
             },
@@ -340,7 +339,7 @@ impl Core {
     }
 
     pub(super) fn open_failed(&mut self, ox: &mut Outbox, file: FileNum, e: &Error) {
-        let (cancelled, reopened) = ox.gate.open_failed(ParsedName::Table(file));
+        let (cancelled, reopened) = ox.gate.open_failed(FileId::Table(file));
         if !reopened {
             self.reads.tables.remove(&file);
         }

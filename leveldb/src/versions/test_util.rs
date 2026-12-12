@@ -4,7 +4,6 @@
     clippy::assert_is_empty
 )]
 
-use crate::engine::sansio::{Need, Poll, PollCursor, Supplied};
 use crate::options::{self, Options};
 use crate::table::table_builder::TableBuilder;
 use crate::table::table_reader::Table;
@@ -14,6 +13,7 @@ use crate::util::error::{Error, Result};
 use crate::util::key_types::InternalKeyBuf;
 use crate::util::key_types::ValueType;
 use crate::util::key_types::{InternalKey, LookupKey};
+use crate::util::poll_cursor::{Need, PollCursor, Polled, Supplied};
 use crate::util::types::FileNum;
 use crate::util::types::SequenceNumber;
 use crate::versions::files::FileMetaHandle;
@@ -159,7 +159,7 @@ impl<'a> Driven<'a> {
         Driven::new(iter, store)
     }
 
-    fn settle(&mut self, mut poll: Poll) {
+    fn settle(&mut self, mut poll: Polled) {
         while let Err(need) = poll {
             self.needs += 1;
             poll = self.iter.supply(self.store.resolve(&need));

@@ -1,14 +1,15 @@
 use crate::engine::Time;
-use crate::engine::core::{Engine, Input, IterId, IterStep, OpId, Output, Request, Response};
-use crate::engine::driver::{MemHost, call, get, open, opts, put};
+use crate::engine::core::{Input, IterId, IterStep, OpId, Output, Request, Response};
+use crate::engine::io::FileId;
 use crate::engine::io::IoRequest;
+use crate::engine::machine::Engine;
+use crate::engine::test_host::{MemHost, call, get, open, opts, put};
 use crate::engine::work::{JobKind, JobReport, JobStep};
 use crate::engine::write_batch::WriteBatch;
 use crate::options::Options;
 use crate::table::table_builder::TableBuilder;
 use crate::util::error::{ErrorKind, Result};
 use crate::util::types::FileNum;
-use crate::versions::filename::ParsedName;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Entries = Vec<(Vec<u8>, Vec<u8>)>;
@@ -25,7 +26,7 @@ fn key(i: usize) -> Vec<u8> {
 }
 
 fn churn(
-    driver: &mut MemHost,
+    host: &mut MemHost,
     engine: &mut Engine,
     rounds: u64,
     space: usize,
@@ -44,41 +45,40 @@ fn churn(
             batch.put(&key(i), &value);
             model.insert(key(i), value);
         }
-        call(driver, engine, round, Request::Write { batch, sync: false }).unwrap();
+        call(host, engine, round, Request::Write { batch, sync: false }).unwrap();
     }
     model
 }
 
-fn table_files(driver: &MemHost) -> BTreeSet<FileNum> {
-    driver
-        .files
+fn table_files(host: &MemHost) -> BTreeSet<FileNum> {
+    host.files
         .keys()
         .filter_map(|f| match f {
-            ParsedName::Table(n) => Some(*n),
+            FileId::Table(n) => Some(*n),
             _ => None,
         })
         .collect()
 }
 
-fn open_iter(driver: &mut MemHost, engine: &mut Engine) -> IterId {
+fn open_iter(host: &mut MemHost, engine: &mut Engine) -> IterId {
     let request = Request::NewIterator {
         bounds: crate::cursor::Bounds::all(),
         snapshot: None,
         options: crate::ReadOptions::default(),
     };
-    match call(driver, engine, 1 << 40, request).unwrap() {
+    match call(host, engine, 1 << 40, request).unwrap() {
         Response::Iterator(id) => id,
         other => panic!("unexpected {other:?}"),
     }
 }
 
-fn scan(driver: &mut MemHost, engine: &mut Engine) -> Entries {
-    let id = open_iter(driver, engine);
+fn scan(host: &mut MemHost, engine: &mut Engine) -> Entries {
+    let id = open_iter(host, engine);
     let mut out = Vec::new();
     let mut step = IterStep::SeekFirst;
     loop {
         let request = Request::Iter { id, step };
-        let entry = match call(driver, engine, 1 << 41, request).unwrap() {
+        let entry = match call(host, engine, 1 << 41, request).unwrap() {
             Response::Entry(entry) => entry,
             Response::Entries(page) => page.into_entries().next(),
             other => panic!("unexpected {other:?}"),
@@ -90,15 +90,15 @@ fn scan(driver: &mut MemHost, engine: &mut Engine) -> Entries {
             max_bytes: 1,
         };
     }
-    call(driver, engine, 1 << 42, Request::CloseIterator(id)).unwrap();
+    call(host, engine, 1 << 42, Request::CloseIterator(id)).unwrap();
     out
 }
 
 #[test]
 fn test_compaction_pushes_data_down_and_preserves_every_entry() {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, small_buffer());
-    let model = churn(&mut driver, &mut engine, 3000, 400);
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, small_buffer());
+    let model = churn(&mut host, &mut engine, 3000, 400);
     let counts = engine.level_file_counts();
     assert!(counts[0] < 4, "level 0 was compacted: {counts:?}");
     assert!(
@@ -106,13 +106,13 @@ fn test_compaction_pushes_data_down_and_preserves_every_entry() {
         "data moved down: {counts:?}"
     );
     assert_eq!(
-        scan(&mut driver, &mut engine),
+        scan(&mut host, &mut engine),
         model.clone().into_iter().collect::<Entries>()
     );
     for i in 0..400 {
         let expected = model.get(&key(i)).cloned();
         assert_eq!(
-            call(&mut driver, &mut engine, 5, get(&key(i))).unwrap(),
+            call(&mut host, &mut engine, 5, get(&key(i))).unwrap(),
             Response::Value(expected),
             "key {i}"
         );
@@ -121,35 +121,35 @@ fn test_compaction_pushes_data_down_and_preserves_every_entry() {
 
 #[test]
 fn test_compaction_reads_its_inputs_in_ranges_through_table_handles() {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, small_buffer());
-    let model = churn(&mut driver, &mut engine, 3000, 400);
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, small_buffer());
+    let model = churn(&mut host, &mut engine, 3000, 400);
     assert!(engine.level_file_counts()[1..].iter().any(|n| *n > 0));
-    let is_table = |file: &ParsedName| matches!(file, ParsedName::Table(_));
-    assert!(!driver.read_alls.iter().any(is_table));
-    assert!(driver.reads.iter().any(|(file, _)| is_table(file)));
-    assert!(driver.reads.iter().all(|(_, len)| *len <= 256 * 1024));
+    let is_table = |file: &FileId| matches!(file, FileId::Table(_));
+    assert!(!host.read_alls.iter().any(is_table));
+    assert!(host.reads.iter().any(|(file, _)| is_table(file)));
+    assert!(host.reads.iter().all(|(_, len)| *len <= 256 * 1024));
     assert_eq!(
-        scan(&mut driver, &mut engine),
+        scan(&mut host, &mut engine),
         model.into_iter().collect::<Entries>()
     );
 }
 
 #[test]
 fn test_a_compaction_whose_inputs_cannot_be_read_fails_and_commits_nothing() {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, small_buffer());
-    let _ = hold_a_compaction(&mut driver, &mut engine);
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, small_buffer());
+    let _ = hold_a_compaction(&mut host, &mut engine);
     let before = engine.version_files();
-    let saved: Vec<(ParsedName, Vec<u8>)> = before
+    let saved: Vec<(FileId, Vec<u8>)> = before
         .iter()
-        .map(|n| ParsedName::Table(*n))
-        .map(|file| (file, driver.files.remove(&file).unwrap()))
+        .map(|n| FileId::Table(*n))
+        .map(|file| (file, host.files.remove(&file).unwrap()))
         .collect();
-    driver.release_jobs(&mut engine);
+    host.release_jobs(&mut engine);
     assert_eq!(engine.version_files(), before);
-    assert!(call(&mut driver, &mut engine, 9999, put(b"late", b"x")).is_err());
-    driver.files.extend(saved);
+    assert!(call(&mut host, &mut engine, 9999, put(b"late", b"x")).is_err());
+    host.files.extend(saved);
 }
 
 fn large_tables() -> Options {
@@ -161,14 +161,14 @@ fn large_tables() -> Options {
 
 #[test]
 fn test_a_compaction_over_large_tables_reads_ahead_within_a_bounded_number_of_windows() {
-    let mut driver = MemHost::new();
-    driver.hold = Some(JobKind::Compaction);
-    driver.slice = 64;
-    let mut engine = open(&mut driver, large_tables());
+    let mut host = MemHost::new();
+    host.hold = Some(JobKind::Compaction);
+    host.slice = 64;
+    let mut engine = open(&mut host, large_tables());
     let mut model = BTreeMap::new();
     let mut state = 7_u32;
     let mut round = 0_u64;
-    while driver.held.is_empty() {
+    while host.held.is_empty() {
         state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
         let i = usize::try_from((state >> 8) % 3000).unwrap();
         let value: Vec<u8> = (0..1000)
@@ -177,51 +177,51 @@ fn test_a_compaction_over_large_tables_reads_ahead_within_a_bounded_number_of_wi
                 u8::try_from(state >> 24).unwrap()
             })
             .collect();
-        call(&mut driver, &mut engine, round, put(&key(i), &value)).unwrap();
+        call(&mut host, &mut engine, round, put(&key(i), &value)).unwrap();
         model.insert(key(i), value);
         round += 1;
         assert!(round < 40_000, "no compaction was scheduled");
     }
-    driver.hold = None;
-    driver.reads.clear();
-    driver.release_jobs(&mut engine);
-    assert!(driver.ahead_reports > 0, "the job never read ahead");
-    assert!(driver.max_input_ranges > 1);
-    assert!(driver.max_input_ranges <= crate::engine::work::WINDOWS + 1);
-    assert!(driver.reads.iter().all(|(_, len)| *len <= 256 * 1024));
+    host.hold = None;
+    host.reads.clear();
+    host.release_jobs(&mut engine);
+    assert!(host.ahead_reports > 0, "the job never read ahead");
+    assert!(host.max_input_ranges > 1);
+    assert!(host.max_input_ranges <= crate::engine::work::WINDOWS + 1);
+    assert!(host.reads.iter().all(|(_, len)| *len <= 256 * 1024));
     assert_eq!(
-        scan(&mut driver, &mut engine),
+        scan(&mut host, &mut engine),
         model.into_iter().collect::<Entries>()
     );
 }
 
 #[test]
 fn test_compaction_in_small_slices_preserves_every_entry() {
-    let mut driver = MemHost::new();
-    driver.slice = 5;
-    let mut engine = open(&mut driver, small_buffer());
-    let model = churn(&mut driver, &mut engine, 2000, 300);
+    let mut host = MemHost::new();
+    host.slice = 5;
+    let mut engine = open(&mut host, small_buffer());
+    let model = churn(&mut host, &mut engine, 2000, 300);
     assert!(engine.level_file_counts()[1..].iter().any(|n| *n > 0));
     assert_eq!(
-        scan(&mut driver, &mut engine),
+        scan(&mut host, &mut engine),
         model.into_iter().collect::<Entries>()
     );
 }
 
 #[test]
 fn test_writes_and_reads_carry_on_while_a_compaction_job_is_pending() {
-    let mut driver = MemHost::new();
-    driver.hold = Some(JobKind::Compaction);
-    let mut engine = open(&mut driver, small_buffer());
+    let mut host = MemHost::new();
+    host.hold = Some(JobKind::Compaction);
+    let mut engine = open(&mut host, small_buffer());
     let mut model = BTreeMap::new();
     let mut round = 0_u64;
-    while driver.held.is_empty() {
+    while host.held.is_empty() {
         let mut batch = WriteBatch::new();
         let k = key(usize::try_from(round % 300).unwrap());
         batch.put(&k, b"before");
         model.insert(k, b"before".to_vec());
         call(
-            &mut driver,
+            &mut host,
             &mut engine,
             round,
             Request::Write { batch, sync: false },
@@ -235,7 +235,7 @@ fn test_writes_and_reads_carry_on_while_a_compaction_job_is_pending() {
         batch.put(&k, b"during");
         model.insert(k, b"during".to_vec());
         call(
-            &mut driver,
+            &mut host,
             &mut engine,
             round,
             Request::Write { batch, sync: false },
@@ -243,33 +243,33 @@ fn test_writes_and_reads_carry_on_while_a_compaction_job_is_pending() {
         .unwrap();
         round += 1;
     }
-    assert_eq!(driver.held.len(), 1);
+    assert_eq!(host.held.len(), 1);
     assert_eq!(
-        scan(&mut driver, &mut engine),
+        scan(&mut host, &mut engine),
         model.clone().into_iter().collect::<Entries>()
     );
-    driver.release_jobs(&mut engine);
-    assert_eq!(table_files(&driver), engine.version_files());
+    host.release_jobs(&mut engine);
+    assert_eq!(table_files(&host), engine.version_files());
     assert_eq!(
-        scan(&mut driver, &mut engine),
+        scan(&mut host, &mut engine),
         model.into_iter().collect::<Entries>()
     );
 }
 
-fn hold_a_compaction(driver: &mut MemHost, engine: &mut Engine) -> BTreeMap<Vec<u8>, Vec<u8>> {
-    driver.hold = Some(JobKind::Compaction);
+fn hold_a_compaction(host: &mut MemHost, engine: &mut Engine) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    host.hold = Some(JobKind::Compaction);
     let mut model = BTreeMap::new();
     let mut round = 0_u64;
-    while driver.held.is_empty() {
+    while host.held.is_empty() {
         let mut batch = WriteBatch::new();
         let k = key(usize::try_from(round % 300).unwrap());
         let value = format!("v{round}-{}", "p".repeat(40)).into_bytes();
         batch.put(&k, &value);
         model.insert(k, value);
-        call(driver, engine, round, Request::Write { batch, sync: false }).unwrap();
+        call(host, engine, round, Request::Write { batch, sync: false }).unwrap();
         round += 1;
     }
-    driver.hold = None;
+    host.hold = None;
     model
 }
 
@@ -280,11 +280,11 @@ struct Streamed {
 }
 
 fn stream_held_compaction(
-    driver: &mut MemHost,
+    host: &mut MemHost,
     engine: &mut Engine,
     fail_after_first: bool,
 ) -> Streamed {
-    let (id, job) = driver.held.pop().expect("a compaction is held");
+    let (id, job) = host.held.pop().expect("a compaction is held");
     let mut job = Some(job);
     let mut streamed = Streamed {
         outputs: 0,
@@ -300,7 +300,7 @@ fn stream_held_compaction(
                 while job.is_none() {
                     match engine.poll().expect("the engine reads for the job") {
                         Output::Io(io, request, _) => {
-                            let result = driver.execute_for_test(request);
+                            let result = host.execute_for_test(request);
                             engine.handle(Time::ZERO, Input::Completed(io, result));
                         }
                         Output::Work(back, returned) if back == id => job = Some(returned),
@@ -313,7 +313,7 @@ fn stream_held_compaction(
                 engine.handle(Time::ZERO, Input::Work(id, JobReport::ReadAhead(ahead)));
                 while let Some(output) = engine.poll() {
                     if let Output::Io(io, request, _) = output {
-                        let result = driver.execute_for_test(request);
+                        let result = host.execute_for_test(request);
                         engine.handle(Time::ZERO, Input::Completed(io, result));
                     }
                 }
@@ -325,20 +325,19 @@ fn stream_held_compaction(
                 while let Some(output) = engine.poll() {
                     if let Output::Io(io, request, _) = output {
                         streamed.created_before_done |=
-                            matches!(request, IoRequest::Create(ParsedName::Table(_)));
-                        let result = driver.execute_for_test(request);
+                            matches!(request, IoRequest::Create(FileId::Table(_)));
+                        let result = host.execute_for_test(request);
                         engine.handle(Time::ZERO, Input::Completed(io, result));
                     }
                 }
                 if fail_after_first && streamed.outputs == 1 {
-                    driver.fail_appends_matching =
-                        Some(|file| matches!(file, ParsedName::Table(_)));
+                    host.fail_appends_matching = Some(|file| matches!(file, FileId::Table(_)));
                 }
                 streamed.files_before_done = engine.version_files();
             }
             JobStep::Report(JobReport::Done(output)) => {
                 engine.handle(Time::ZERO, Input::Work(id, JobReport::Done(output)));
-                driver.run(engine);
+                host.run(engine);
                 return streamed;
             }
             JobStep::Report(JobReport::Wait(_)) => panic!("a step never reports a wait"),
@@ -347,20 +346,14 @@ fn stream_held_compaction(
 }
 
 fn io_trace_of_a_flush_compaction_and_obsolete_removal() -> Vec<String> {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, small_buffer());
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, small_buffer());
     for i in 0..400 {
-        call(
-            &mut driver,
-            &mut engine,
-            i as u64,
-            put(&key(i), &[b'v'; 64]),
-        )
-        .unwrap();
+        call(&mut host, &mut engine, i as u64, put(&key(i), &[b'v'; 64])).unwrap();
     }
-    call(&mut driver, &mut engine, 1000, Request::Flush).unwrap();
+    call(&mut host, &mut engine, 1000, Request::Flush).unwrap();
     call(
-        &mut driver,
+        &mut host,
         &mut engine,
         1001,
         Request::CompactRange {
@@ -371,20 +364,14 @@ fn io_trace_of_a_flush_compaction_and_obsolete_removal() -> Vec<String> {
     .unwrap();
     let ranges = vec![(key(10), key(300)), (key(50), key(60))];
     call(
-        &mut driver,
+        &mut host,
         &mut engine,
         1002,
         Request::ApproximateSizes(ranges),
     )
     .unwrap();
-    call(
-        &mut driver,
-        &mut engine,
-        1003,
-        Request::Close { flush: true },
-    )
-    .unwrap();
-    driver.trace
+    call(&mut host, &mut engine, 1003, Request::Close { flush: true }).unwrap();
+    host.trace
 }
 
 #[test]
@@ -397,73 +384,73 @@ fn test_two_identical_runs_emit_identical_io_request_sequences() {
 
 #[test]
 fn test_compaction_outputs_are_written_while_the_job_keeps_merging() {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, small_buffer());
-    let model = hold_a_compaction(&mut driver, &mut engine);
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, small_buffer());
+    let model = hold_a_compaction(&mut host, &mut engine);
     let before = engine.version_files();
-    let streamed = stream_held_compaction(&mut driver, &mut engine, false);
+    let streamed = stream_held_compaction(&mut host, &mut engine, false);
     assert!(streamed.outputs >= 2, "{} outputs", streamed.outputs);
     assert!(streamed.created_before_done);
     assert_eq!(streamed.files_before_done, before);
     assert_ne!(engine.version_files(), before);
-    assert_eq!(table_files(&driver), engine.version_files());
+    assert_eq!(table_files(&host), engine.version_files());
     assert_eq!(
-        scan(&mut driver, &mut engine),
+        scan(&mut host, &mut engine),
         model.into_iter().collect::<Entries>()
     );
 }
 
 #[test]
 fn test_a_compaction_failing_midway_commits_nothing_and_the_database_reopens() {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, small_buffer());
-    let model = hold_a_compaction(&mut driver, &mut engine);
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, small_buffer());
+    let model = hold_a_compaction(&mut host, &mut engine);
     let before = engine.version_files();
-    let streamed = stream_held_compaction(&mut driver, &mut engine, true);
+    let streamed = stream_held_compaction(&mut host, &mut engine, true);
     assert!(streamed.outputs >= 2);
     assert_eq!(engine.version_files(), before);
-    assert!(call(&mut driver, &mut engine, 9999, put(b"late", b"x")).is_err());
+    assert!(call(&mut host, &mut engine, 9999, put(b"late", b"x")).is_err());
     drop(engine);
-    driver.fail_appends_matching = None;
-    driver.locked = false;
-    let mut engine = open(&mut driver, small_buffer());
-    assert_eq!(table_files(&driver), engine.version_files());
+    host.fail_appends_matching = None;
+    host.locked = false;
+    let mut engine = open(&mut host, small_buffer());
+    assert_eq!(table_files(&host), engine.version_files());
     assert_eq!(
-        scan(&mut driver, &mut engine),
+        scan(&mut host, &mut engine),
         model.into_iter().collect::<Entries>()
     );
 }
 
 #[test]
 fn test_compaction_removes_the_tables_it_replaced() {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, small_buffer());
-    churn(&mut driver, &mut engine, 3000, 400);
-    assert_eq!(table_files(&driver), engine.version_files());
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, small_buffer());
+    churn(&mut host, &mut engine, 3000, 400);
+    assert_eq!(table_files(&host), engine.version_files());
 }
 
 #[test]
 fn test_a_compacted_database_reopens_with_the_same_contents() {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, small_buffer());
-    let model = churn(&mut driver, &mut engine, 3000, 400);
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, small_buffer());
+    let model = churn(&mut host, &mut engine, 3000, 400);
     drop(engine);
-    driver.locked = false;
-    let mut engine = open(&mut driver, small_buffer());
+    host.locked = false;
+    let mut engine = open(&mut host, small_buffer());
     assert_eq!(
-        scan(&mut driver, &mut engine),
+        scan(&mut host, &mut engine),
         model.into_iter().collect::<Entries>()
     );
 }
 
 #[test]
 fn test_a_live_iterator_keeps_replaced_tables_until_it_is_closed() {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, small_buffer());
-    churn(&mut driver, &mut engine, 800, 300);
-    let id = open_iter(&mut driver, &mut engine);
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, small_buffer());
+    churn(&mut host, &mut engine, 800, 300);
+    let id = open_iter(&mut host, &mut engine);
     let pinned = engine.version_files();
-    churn(&mut driver, &mut engine, 4000, 300);
+    churn(&mut host, &mut engine, 4000, 300);
     let replaced = pinned.difference(&engine.version_files()).count();
     assert!(
         replaced > 0,
@@ -471,29 +458,29 @@ fn test_a_live_iterator_keeps_replaced_tables_until_it_is_closed() {
     );
     for number in &pinned {
         assert!(
-            driver.files.contains_key(&ParsedName::Table(*number)),
+            host.files.contains_key(&FileId::Table(*number)),
             "the iterator keeps table {number}"
         );
     }
-    call(&mut driver, &mut engine, 2, Request::CloseIterator(id)).unwrap();
-    assert_eq!(table_files(&driver), engine.version_files());
+    call(&mut host, &mut engine, 2, Request::CloseIterator(id)).unwrap();
+    assert_eq!(table_files(&host), engine.version_files());
 }
 
 #[test]
 fn test_a_snapshot_keeps_overwritten_values_readable_through_compaction() {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, small_buffer());
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, small_buffer());
     let mut batch = WriteBatch::new();
     batch.put(&key(7), b"original");
     call(
-        &mut driver,
+        &mut host,
         &mut engine,
         1,
         Request::Write { batch, sync: false },
     )
     .unwrap();
     let snapshot = match call(
-        &mut driver,
+        &mut host,
         &mut engine,
         2,
         Request::GetSnapshot {
@@ -505,43 +492,43 @@ fn test_a_snapshot_keeps_overwritten_values_readable_through_compaction() {
         Response::Snapshot(snapshot) => snapshot,
         other => panic!("unexpected {other:?}"),
     };
-    churn(&mut driver, &mut engine, 3000, 300);
+    churn(&mut host, &mut engine, 3000, 300);
     let mut batch = WriteBatch::new();
     batch.put(&key(7), b"replacement");
     call(
-        &mut driver,
+        &mut host,
         &mut engine,
         3,
         Request::Write { batch, sync: false },
     )
     .unwrap();
-    churn(&mut driver, &mut engine, 3000, 300);
+    churn(&mut host, &mut engine, 3000, 300);
     let request = Request::Get {
         key: key(7),
         snapshot: Some(snapshot),
         options: crate::ReadOptions::default(),
     };
     assert_eq!(
-        call(&mut driver, &mut engine, 4, request).unwrap(),
+        call(&mut host, &mut engine, 4, request).unwrap(),
         Response::Value(Some(b"original".to_vec()))
     );
 }
 
 #[test]
 fn test_a_snapshot_pins_old_versions_until_it_is_released() {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, small_buffer());
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, small_buffer());
     let mut batch = WriteBatch::new();
     batch.put(&key(7), b"original");
     call(
-        &mut driver,
+        &mut host,
         &mut engine,
         1,
         Request::Write { batch, sync: false },
     )
     .unwrap();
     let Response::Snapshot(snapshot) = call(
-        &mut driver,
+        &mut host,
         &mut engine,
         2,
         Request::GetSnapshot {
@@ -554,15 +541,15 @@ fn test_a_snapshot_pins_old_versions_until_it_is_released() {
     let mut batch = WriteBatch::new();
     batch.put(&key(7), b"replacement");
     call(
-        &mut driver,
+        &mut host,
         &mut engine,
         3,
         Request::Write { batch, sync: false },
     )
     .unwrap();
-    let compact_all = |driver: &mut MemHost, engine: &mut Engine, id| {
+    let compact_all = |host: &mut MemHost, engine: &mut Engine, id| {
         call(
-            driver,
+            host,
             engine,
             id,
             Request::CompactRange {
@@ -572,24 +559,24 @@ fn test_a_snapshot_pins_old_versions_until_it_is_released() {
         )
         .unwrap();
     };
-    let read_at_snapshot = |driver: &mut MemHost, engine: &mut Engine, id| {
+    let read_at_snapshot = |host: &mut MemHost, engine: &mut Engine, id| {
         let request = Request::Get {
             key: key(7),
             snapshot: Some(snapshot),
             options: crate::ReadOptions::default(),
         };
-        call(driver, engine, id, request)
+        call(host, engine, id, request)
     };
-    churn(&mut driver, &mut engine, 1500, 300);
-    compact_all(&mut driver, &mut engine, 10);
+    churn(&mut host, &mut engine, 1500, 300);
+    compact_all(&mut host, &mut engine, 10);
     assert!(engine.has_snapshots());
     assert_eq!(
-        read_at_snapshot(&mut driver, &mut engine, 11).unwrap(),
+        read_at_snapshot(&mut host, &mut engine, 11).unwrap(),
         Response::Value(Some(b"original".to_vec()))
     );
     assert_eq!(
         call(
-            &mut driver,
+            &mut host,
             &mut engine,
             12,
             Request::ReleaseSnapshot(snapshot)
@@ -598,10 +585,10 @@ fn test_a_snapshot_pins_old_versions_until_it_is_released() {
         Response::Released
     );
     assert!(!engine.has_snapshots());
-    churn(&mut driver, &mut engine, 1500, 300);
-    compact_all(&mut driver, &mut engine, 13);
+    churn(&mut host, &mut engine, 1500, 300);
+    compact_all(&mut host, &mut engine, 13);
     assert_eq!(
-        read_at_snapshot(&mut driver, &mut engine, 14).map_err(|e| e.kind()),
+        read_at_snapshot(&mut host, &mut engine, 14).map_err(|e| e.kind()),
         Err(crate::ErrorKind::InvalidArgument)
     );
 }
@@ -610,8 +597,8 @@ fn test_a_snapshot_pins_old_versions_until_it_is_released() {
 fn test_trivial_moves_are_not_counted_as_compaction_reads() {
     let mut opt = opts();
     opt.max_file_size = 1 << 20;
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, opt);
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opt);
     let value = vec![b'x'; 100 << 10];
     for flush in 0..8 {
         let mut batch = WriteBatch::new();
@@ -622,15 +609,15 @@ fn test_trivial_moves_are_not_counted_as_compaction_reads() {
             }
         }
         call(
-            &mut driver,
+            &mut host,
             &mut engine,
             flush as u64,
             Request::Write { batch, sync: false },
         )
         .unwrap();
-        call(&mut driver, &mut engine, 100 + flush as u64, Request::Flush).unwrap();
+        call(&mut host, &mut engine, 100 + flush as u64, Request::Flush).unwrap();
     }
-    call(&mut driver, &mut engine, 1 << 40, Request::WaitIdle).unwrap();
+    call(&mut host, &mut engine, 1 << 40, Request::WaitIdle).unwrap();
     let (read, written) = engine.compaction_totals();
     assert!(
         engine.level_file_counts()[2] > 0,
@@ -641,23 +628,23 @@ fn test_trivial_moves_are_not_counted_as_compaction_reads() {
 fn with_a_short_key_in_a_table(paranoid: bool) -> Result<Response> {
     let mut opt = opts();
     opt.paranoid_checks = paranoid;
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, opt.clone());
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opt.clone());
     for round in 0..2 {
         let mut batch = WriteBatch::new();
         batch.put(b"key", &[b'v'; 300]);
         let op = 2 * round;
         call(
-            &mut driver,
+            &mut host,
             &mut engine,
             op,
             Request::Write { batch, sync: false },
         )
         .unwrap();
-        call(&mut driver, &mut engine, op + 1, Request::Flush).unwrap();
+        call(&mut host, &mut engine, op + 1, Request::Flush).unwrap();
     }
-    let files = table_files(&driver);
-    let size = driver.files[&ParsedName::Table(*files.iter().next().unwrap())].len();
+    let files = table_files(&host);
+    let size = host.files[&FileId::Table(*files.iter().next().unwrap())].len();
     let bytes = (0..size)
         .map(|padding| {
             let mut bytes = Vec::new();
@@ -672,13 +659,13 @@ fn with_a_short_key_in_a_table(paranoid: bool) -> Result<Response> {
         .find(|bytes| bytes.len() == size)
         .expect("a table of the same size");
     for file in files {
-        driver.files.insert(ParsedName::Table(file), bytes.clone());
+        host.files.insert(FileId::Table(file), bytes.clone());
     }
     let request = Request::CompactRange {
         from: None,
         to: None,
     };
-    call(&mut driver, &mut engine, 3, request)
+    call(&mut host, &mut engine, 3, request)
 }
 
 #[test]
@@ -694,12 +681,12 @@ fn test_compaction_drops_a_key_shorter_than_a_tag_without_paranoid_checks() {
 
 #[test]
 fn test_wait_idle_waits_for_the_obsolete_files_to_be_removed() {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, opts());
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opts());
     for round in 0..2u8 {
         for i in 0..50u8 {
             call(
-                &mut driver,
+                &mut host,
                 &mut engine,
                 u64::from(round) * 100 + u64::from(i) + 1,
                 put(&[i], &[round; 100]),
@@ -707,14 +694,14 @@ fn test_wait_idle_waits_for_the_obsolete_files_to_be_removed() {
             .unwrap();
         }
         call(
-            &mut driver,
+            &mut host,
             &mut engine,
             1000 + u64::from(round),
             Request::Flush,
         )
         .unwrap();
     }
-    driver.defer = true;
+    host.defer = true;
     let now = Time::ZERO;
     engine.handle(
         now,
@@ -727,14 +714,14 @@ fn test_wait_idle_waits_for_the_obsolete_files_to_be_removed() {
         ),
     );
     engine.handle(now, Input::Request(OpId(2001), Request::WaitIdle));
-    let mut done = driver.run(&mut engine);
+    let mut done = host.run(&mut engine);
     loop {
-        let next = driver
+        let next = host
             .deferred
             .iter()
             .position(|(_, request)| !matches!(request, IoRequest::Remove(_)));
         match next {
-            Some(index) => done.extend(driver.complete_deferred(&mut engine, index)),
+            Some(index) => done.extend(host.complete_deferred(&mut engine, index)),
             None => break,
         }
     }
@@ -744,24 +731,23 @@ fn test_wait_idle_waits_for_the_obsolete_files_to_be_removed() {
             .any(|output| matches!(output, Output::Done(OpId(2001), Ok(Response::Idle))))
     };
     assert!(
-        driver
-            .deferred
+        host.deferred
             .iter()
             .any(|(_, request)| matches!(request, IoRequest::Remove(_)))
     );
     assert!(!idle(&done));
-    done.extend(driver.complete_all_deferred(&mut engine));
+    done.extend(host.complete_all_deferred(&mut engine));
     assert!(idle(&done));
 }
 #[test]
 fn test_run_hands_back_each_output_table_before_writing_the_next() {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, small_buffer());
-    let model = hold_a_compaction(&mut driver, &mut engine);
-    driver.hold = Some(JobKind::Compaction);
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, small_buffer());
+    let model = hold_a_compaction(&mut host, &mut engine);
+    host.hold = Some(JobKind::Compaction);
     let now = Time::ZERO;
     let mut streamed = 0;
-    while let Some((id, job)) = driver.held.pop() {
+    while let Some((id, job)) = host.held.pop() {
         let report = match job.run() {
             JobReport::Wait(job) => {
                 let held = job.held_tables();
@@ -772,20 +758,20 @@ fn test_run_hands_back_each_output_table_before_writing_the_next() {
             other => other,
         };
         engine.handle(now, Input::Work(id, report));
-        driver.run(&mut engine);
+        host.run(&mut engine);
     }
-    driver.hold = None;
+    host.hold = None;
     assert!(streamed > 1, "only {streamed} tables streamed");
     assert_eq!(
-        scan(&mut driver, &mut engine),
+        scan(&mut host, &mut engine),
         model.into_iter().collect::<Entries>()
     );
 }
 
-fn stored_blocks(driver: &MemHost, opt: &Options, files: &BTreeSet<FileNum>) -> Vec<Vec<u8>> {
+fn stored_blocks(host: &MemHost, opt: &Options, files: &BTreeSet<FileNum>) -> Vec<Vec<u8>> {
     let mut blocks = Vec::new();
     for &file in files {
-        let bytes = driver.files[&ParsedName::Table(file)].clone();
+        let bytes = host.files[&FileId::Table(file)].clone();
         let size = bytes.len();
         let table = crate::table::table_reader::Table::new(
             file,
@@ -819,40 +805,34 @@ impl crate::Compressor for CountingCompressor {
 #[test]
 fn test_a_compaction_copies_blocks_that_no_other_input_overlaps_as_they_are_stored() {
     let encodes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut driver = MemHost::new();
+    let mut host = MemHost::new();
     let mut opt = opts().compressor(CountingCompressor(encodes.clone()));
     opt.write_buffer_size = 1 << 20;
     opt.max_file_size = 1 << 20;
-    let mut engine = open(&mut driver, opt.clone());
+    let mut engine = open(&mut host, opt.clone());
     let mut model = BTreeMap::new();
     for round in 0..3_usize {
         for group in (0..30).filter(|group| group % 3 == round) {
             for i in group * 200..(group + 1) * 200 {
                 let value = format!("value {i} {}", "x".repeat(60)).into_bytes();
-                call(&mut driver, &mut engine, i as u64, put(&key(i), &value)).unwrap();
+                call(&mut host, &mut engine, i as u64, put(&key(i), &value)).unwrap();
                 model.insert(key(i), value);
             }
         }
-        call(
-            &mut driver,
-            &mut engine,
-            9000 + round as u64,
-            Request::Flush,
-        )
-        .unwrap();
+        call(&mut host, &mut engine, 9000 + round as u64, Request::Flush).unwrap();
     }
-    let inputs = table_files(&driver);
+    let inputs = table_files(&host);
     assert_eq!(inputs.len(), 3, "one overlapping table per round");
-    let before = stored_blocks(&driver, &opt, &inputs);
+    let before = stored_blocks(&host, &opt, &inputs);
     let encoded_before = encodes.load(std::sync::atomic::Ordering::Relaxed);
     let request = Request::CompactRange {
         from: None,
         to: None,
     };
-    call(&mut driver, &mut engine, 9100, request).unwrap();
+    call(&mut host, &mut engine, 9100, request).unwrap();
     let compressed = encodes.load(std::sync::atomic::Ordering::Relaxed) - encoded_before;
-    let outputs: BTreeSet<FileNum> = table_files(&driver).difference(&inputs).copied().collect();
-    let after = stored_blocks(&driver, &opt, &outputs);
+    let outputs: BTreeSet<FileNum> = table_files(&host).difference(&inputs).copied().collect();
+    let after = stored_blocks(&host, &opt, &outputs);
     let copied = after.iter().filter(|block| before.contains(block)).count();
     assert!(
         copied * 2 >= after.len() && compressed * 2 <= after.len(),
@@ -860,24 +840,24 @@ fn test_a_compaction_copies_blocks_that_no_other_input_overlaps_as_they_are_stor
         after.len()
     );
     assert_eq!(
-        scan(&mut driver, &mut engine),
+        scan(&mut host, &mut engine),
         model.into_iter().collect::<Entries>()
     );
 }
 
 #[test]
 fn test_a_compaction_over_interleaved_inputs_keeps_every_entry() {
-    let mut driver = MemHost::new();
+    let mut host = MemHost::new();
     let mut opt = opts().compressor(crate::compressor::SnappyCompressor);
     opt.write_buffer_size = 16 * 1024;
     opt.max_file_size = 1 << 20;
-    let mut engine = open(&mut driver, opt);
+    let mut engine = open(&mut host, opt);
     let mut model = BTreeMap::new();
     for round in 0..3_usize {
         for i in (0..1500_usize).filter(|i| !(i + round).is_multiple_of(3)) {
             let value = format!("value {round} {i} {}", "y".repeat(50)).into_bytes();
             call(
-                &mut driver,
+                &mut host,
                 &mut engine,
                 u64::try_from(round * 10_000 + i).unwrap(),
                 put(&key(i), &value),
@@ -886,7 +866,7 @@ fn test_a_compaction_over_interleaved_inputs_keeps_every_entry() {
             model.insert(key(i), value);
         }
         call(
-            &mut driver,
+            &mut host,
             &mut engine,
             u64::try_from(round * 10_000 + 9_999).unwrap(),
             Request::Flush,
@@ -897,45 +877,45 @@ fn test_a_compaction_over_interleaved_inputs_keeps_every_entry() {
         from: None,
         to: None,
     };
-    call(&mut driver, &mut engine, 50_000, request).unwrap();
+    call(&mut host, &mut engine, 50_000, request).unwrap();
     assert_eq!(
-        scan(&mut driver, &mut engine),
+        scan(&mut host, &mut engine),
         model.into_iter().collect::<Entries>()
     );
 }
 
 #[test]
 fn test_a_compaction_split_into_parts_runs_them_as_separate_jobs_and_keeps_every_entry() {
-    let mut driver = MemHost::new();
+    let mut host = MemHost::new();
     let opt = small_buffer().compaction_parts(4);
-    let mut engine = open(&mut driver, opt.clone());
-    let model = churn(&mut driver, &mut engine, 3000, 400);
-    driver.hold = Some(JobKind::Compaction);
+    let mut engine = open(&mut host, opt.clone());
+    let model = churn(&mut host, &mut engine, 3000, 400);
+    host.hold = Some(JobKind::Compaction);
     let request = Request::CompactRange {
         from: None,
         to: None,
     };
     engine.handle(Time::ZERO, Input::Request(OpId(1 << 30), request));
-    driver.run(&mut engine);
-    let parts = driver.held.len();
-    driver.hold = None;
-    driver.release_jobs(&mut engine);
-    call(&mut driver, &mut engine, 1 << 32, Request::WaitIdle).unwrap();
+    host.run(&mut engine);
+    let parts = host.held.len();
+    host.hold = None;
+    host.release_jobs(&mut engine);
+    call(&mut host, &mut engine, 1 << 32, Request::WaitIdle).unwrap();
     assert!(parts > 1, "the compaction ran as {parts} jobs");
     assert_eq!(
-        scan(&mut driver, &mut engine),
+        scan(&mut host, &mut engine),
         model.clone().into_iter().collect::<Entries>()
     );
     call(
-        &mut driver,
+        &mut host,
         &mut engine,
         1 << 31,
         Request::Close { flush: true },
     )
     .unwrap();
-    let mut engine = open(&mut driver, opt);
+    let mut engine = open(&mut host, opt);
     assert_eq!(
-        scan(&mut driver, &mut engine),
+        scan(&mut host, &mut engine),
         model.into_iter().collect::<Entries>()
     );
 }

@@ -3,7 +3,6 @@ use crate::engine::core::{IterStep, MAX_STEP_ENTRIES, OpId, Response};
 use crate::engine::memtables::Memtables;
 use crate::engine::merging_iter::MergingIter;
 use crate::engine::sampler::ReadSampler;
-use crate::engine::sansio::{Poll, PollCursor, Supplied};
 use crate::options::{Options, ReadOptions};
 use crate::util::cmp::KeyOrder;
 use crate::util::entry_cursor::EntryCursor;
@@ -11,6 +10,7 @@ use crate::util::error::{Error, ErrorKind, Result};
 use crate::util::key_types::{
     InternalKey, InternalKeyBuf, LookupKey, UserKey, UserKeyBuf, ValueType,
 };
+use crate::util::poll_cursor::{PollCursor, Polled, Supplied};
 use crate::util::types::SequenceNumber;
 use crate::versions::files::{FileMetaData, FileMetaHandle};
 use crate::versions::level::Level;
@@ -79,7 +79,7 @@ struct Batch {
 
 pub(super) enum Stepped {
     Done(Result<Response>),
-    More(Poll),
+    More(Polled),
 }
 
 pub(super) struct EngineIter {
@@ -205,7 +205,7 @@ impl EngineIter {
         mem::take(&mut self.yielded)
     }
 
-    pub(super) fn resume(&mut self, mem: &Memtables) -> Poll {
+    pub(super) fn resume(&mut self, mem: &Memtables) -> Polled {
         self.refill();
         self.pump(mem)
     }
@@ -231,7 +231,7 @@ impl EngineIter {
         max_bytes: usize,
         forward: bool,
         mem: &Memtables,
-    ) -> Poll {
+    ) -> Polled {
         self.batch = Some(Batch {
             page: PageBuilder::new(),
             max_entries: max_entries.clamp(1, MAX_STEP_ENTRIES),
@@ -245,7 +245,7 @@ impl EngineIter {
         }
     }
 
-    pub(super) fn begin_single(&mut self, forward: bool, mem: &Memtables) -> Poll {
+    pub(super) fn begin_single(&mut self, forward: bool, mem: &Memtables) -> Polled {
         self.batch = None;
         if forward {
             self.poll_step_forward(mem)
@@ -326,7 +326,7 @@ impl EngineIter {
         }
     }
 
-    fn do_move(&mut self, mv: Move, mem: &Memtables) -> Poll {
+    fn do_move(&mut self, mv: Move, mem: &Memtables) -> Polled {
         match mv {
             Move::Advance => self.iter.advance_in(Some(mem)),
             Move::Prev => self.iter.prev_in(Some(mem)),
@@ -339,7 +339,7 @@ impl EngineIter {
         }
     }
 
-    fn start(&mut self, mode: Mode, first: Option<Move>, mem: &Memtables) -> Poll {
+    fn start(&mut self, mode: Mode, first: Option<Move>, mem: &Memtables) -> Polled {
         self.mode = mode;
         if let Some(mv) = first {
             self.do_move(mv, mem)?;
@@ -347,7 +347,7 @@ impl EngineIter {
         self.pump(mem)
     }
 
-    pub(super) fn poll_seek_ge(&mut self, to: &[u8], mem: &Memtables) -> Poll {
+    pub(super) fn poll_seek_ge(&mut self, to: &[u8], mem: &Memtables) -> Polled {
         if self.stopped() {
             return Ok(());
         }
@@ -368,7 +368,7 @@ impl EngineIter {
         )
     }
 
-    pub(super) fn poll_seek_first(&mut self, mem: &Memtables) -> Poll {
+    pub(super) fn poll_seek_first(&mut self, mem: &Memtables) -> Polled {
         if self.stopped() {
             return Ok(());
         }
@@ -376,7 +376,7 @@ impl EngineIter {
         self.start(Mode::Forward { skipping: false }, Some(first), mem)
     }
 
-    pub(super) fn poll_seek_last(&mut self, mem: &Memtables) -> Poll {
+    pub(super) fn poll_seek_last(&mut self, mem: &Memtables) -> Polled {
         if self.stopped() {
             return Ok(());
         }
@@ -398,7 +398,7 @@ impl EngineIter {
         self.start(Mode::backward(key, Vec::new()), Some(Move::Last), mem)
     }
 
-    pub(super) fn poll_step_forward(&mut self, mem: &Memtables) -> Poll {
+    pub(super) fn poll_step_forward(&mut self, mem: &Memtables) -> Polled {
         match mem::replace(&mut self.state, State::Exhausted) {
             State::BeforeFirst => {
                 let first = self.first_move();
@@ -428,7 +428,7 @@ impl EngineIter {
         }
     }
 
-    pub(super) fn poll_step_back(&mut self, mem: &Memtables) -> Poll {
+    pub(super) fn poll_step_back(&mut self, mem: &Memtables) -> Polled {
         match mem::replace(&mut self.state, State::Exhausted) {
             State::Forward => {
                 let Some(current) = self.iter.key() else {
@@ -447,12 +447,12 @@ impl EngineIter {
         }
     }
 
-    pub(super) fn supply(&mut self, supplied: Result<Supplied>, mem: &Memtables) -> Poll {
+    pub(super) fn supply(&mut self, supplied: Result<Supplied>, mem: &Memtables) -> Polled {
         self.iter.supply_in(Some(mem), supplied)?;
         self.pump(mem)
     }
 
-    fn pump(&mut self, mem: &Memtables) -> Poll {
+    fn pump(&mut self, mem: &Memtables) -> Polled {
         loop {
             if !matches!(self.mode, Mode::Idle) {
                 if self.budget == 0 {

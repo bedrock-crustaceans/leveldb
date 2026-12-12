@@ -1,8 +1,8 @@
 use super::*;
 
-use crate::engine::sansio::{Need, ReadRequest};
 use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::ErrorKind;
+use crate::util::poll_cursor::{Need, ReadRequest};
 use crate::util::test_util::{CursorIter, TestCursor, test_iterator_properties};
 use crate::util::types::FileNum;
 
@@ -355,7 +355,7 @@ impl EntryCursor for FaultyChild {
 }
 
 impl PollCursor for FaultyChild {
-    fn poll_step_forward(&mut self) -> Poll {
+    fn poll_step_forward(&mut self) -> Polled {
         if !self.spent {
             let next = self.pos.map_or(0, |p| p + 1);
             self.land(Some(next).filter(|&p| p < self.keys.len()));
@@ -363,25 +363,25 @@ impl PollCursor for FaultyChild {
         Ok(())
     }
 
-    fn poll_seek_ge(&mut self, key: &[u8]) -> Poll {
+    fn poll_seek_ge(&mut self, key: &[u8]) -> Polled {
         let pos = self.keys.iter().position(|k| k.as_slice() >= key);
         self.land(pos);
         Ok(())
     }
 
-    fn poll_step_back(&mut self) -> Poll {
+    fn poll_step_back(&mut self) -> Polled {
         if let Some(p) = self.pos {
             self.land(p.checked_sub(1));
         }
         Ok(())
     }
 
-    fn poll_seek_last(&mut self) -> Poll {
+    fn poll_seek_last(&mut self) -> Polled {
         self.land(self.keys.len().checked_sub(1));
         Ok(())
     }
 
-    fn supply(&mut self, _supplied: Result<Supplied>) -> Poll {
+    fn supply(&mut self, _supplied: Result<Supplied>) -> Polled {
         Ok(())
     }
 }
@@ -465,7 +465,7 @@ impl BlockingChild {
         })
     }
 
-    fn park(&mut self, op: Pending) -> Poll {
+    fn park(&mut self, op: Pending) -> Polled {
         self.pending = Some(op);
         Err(Need::Block {
             file: FileNum::of(1),
@@ -490,23 +490,23 @@ impl EntryCursor for BlockingChild {
 }
 
 impl PollCursor for BlockingChild {
-    fn poll_step_forward(&mut self) -> Poll {
+    fn poll_step_forward(&mut self) -> Polled {
         self.park(Pending::Advance)
     }
 
-    fn poll_seek_ge(&mut self, key: &[u8]) -> Poll {
+    fn poll_seek_ge(&mut self, key: &[u8]) -> Polled {
         self.park(Pending::Seek(key.to_vec()))
     }
 
-    fn poll_step_back(&mut self) -> Poll {
+    fn poll_step_back(&mut self) -> Polled {
         self.park(Pending::Prev)
     }
 
-    fn poll_seek_last(&mut self) -> Poll {
+    fn poll_seek_last(&mut self) -> Polled {
         self.park(Pending::Last)
     }
 
-    fn supply(&mut self, _supplied: Result<Supplied>) -> Poll {
+    fn supply(&mut self, _supplied: Result<Supplied>) -> Polled {
         match self.pending.take().expect("a read was requested") {
             Pending::Advance => {
                 self.inner.step_forward();
@@ -534,11 +534,11 @@ fn xorshift(state: &mut u64) -> u64 {
     *state
 }
 
-fn drive_to_completion(iter: &mut MergingIter, mut poll: Poll) -> usize {
+fn drive_to_completion(iter: &mut MergingIter, mut poll: Polled) -> usize {
     let mut reads = 0;
     while poll.is_err() {
         reads += 1;
-        poll = iter.supply(Err(crate::engine::sansio::mismatch()));
+        poll = iter.supply(Err(crate::util::error::mismatch()));
     }
     reads
 }

@@ -1,22 +1,24 @@
 use crate::engine::Time;
-use crate::engine::core::{Background, Core, Outbox, Output, Waiting};
+use crate::engine::core::{Background, Core, Output};
+use crate::engine::io::FileId;
 use crate::engine::io::{FileScript, IoDone, IoRequest, IoResult};
 use crate::engine::manifest::Committer;
 use crate::engine::needs::{Awaited, Waiter};
-use crate::engine::sansio::{Need, Supplied, mismatch};
+use crate::engine::outbox::{Outbox, Waiting};
 use crate::engine::work::{
     Job, JobData, JobOutput, JobRead, JobReport, ReadAhead, TableFile, TableOutput, UserKeyRange,
     WorkId,
 };
 use crate::options::{Options, ReadOptions};
 use crate::util::cmp::KeyOrder;
+use crate::util::error::mismatch;
 use crate::util::error::{Error, ErrorKind, Result, err};
 use crate::util::key_types::{UserKey, UserKeyBuf};
+use crate::util::poll_cursor::{Need, Supplied};
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::Staged;
 use crate::versions::compaction::Compaction;
 use crate::versions::edit::VersionEdit;
-use crate::versions::filename::ParsedName;
 use crate::versions::files::{FileMetaHandle, NewFile};
 use crate::versions::level::Level;
 use crate::versions::version::Version;
@@ -646,10 +648,7 @@ impl Core {
             self.reads.forget_table(ox, *number);
         }
         for number in dead {
-            ox.issue(
-                Waiting::Obsolete,
-                IoRequest::Remove(ParsedName::Table(number)),
-            );
+            ox.issue(Waiting::Obsolete, IoRequest::Remove(FileId::Table(number)));
         }
     }
 }
@@ -660,16 +659,17 @@ mod tests;
 #[cfg(test)]
 mod slowdown_tests {
     use crate::engine::Time;
-    use crate::engine::core::{Engine, Input, OpId, Output, Request, Response};
-    use crate::engine::driver::{MemHost, opts, put};
+    use crate::engine::core::{Input, OpId, Output, Request, Response};
+    use crate::engine::machine::Engine;
+    use crate::engine::test_host::{MemHost, opts, put};
     use crate::engine::work::JobKind;
 
-    fn drain(driver: &mut MemHost, engine: &mut Engine) -> (Vec<Output>, bool) {
+    fn drain(host: &mut MemHost, engine: &mut Engine) -> (Vec<Output>, bool) {
         let mut finished = Vec::new();
         while let Some(output) = engine.poll() {
             match output {
                 Output::Io(id, request, _) => {
-                    let result = driver.execute_for_test(request);
+                    let result = host.execute_for_test(request);
                     engine.handle(Time::ZERO, Input::Completed(id, result));
                 }
                 Output::Work(_, job) if job.kind() == JobKind::Compaction => {}
@@ -684,20 +684,20 @@ mod slowdown_tests {
 
     #[test]
     fn test_writes_are_delayed_once_level_zero_is_crowded() {
-        let mut driver = MemHost::new();
+        let mut host = MemHost::new();
         let mut engine = Engine::open(opts(), Time::ZERO).unwrap();
-        let _ = drain(&mut driver, &mut engine);
+        let _ = drain(&mut host, &mut engine);
         let mut id = 0_u64;
-        let mut request = |engine: &mut Engine, driver: &mut MemHost, request: Request| {
+        let mut request = |engine: &mut Engine, host: &mut MemHost, request: Request| {
             id += 1;
             engine.handle(Time::ZERO, Input::Request(OpId(id), request));
-            drain(driver, engine)
+            drain(host, engine)
         };
         for round in 0..30_u8 {
             for key in 0..4_u8 {
-                request(&mut engine, &mut driver, put(&[key], &[round; 8]));
+                request(&mut engine, &mut host, put(&[key], &[round; 8]));
             }
-            request(&mut engine, &mut driver, Request::Flush);
+            request(&mut engine, &mut host, Request::Flush);
             if engine.level_file_counts()[0] >= 8 {
                 break;
             }
@@ -707,7 +707,7 @@ mod slowdown_tests {
             "level 0 filled up without compaction"
         );
 
-        let (done, delayed) = request(&mut engine, &mut driver, put(b"slow", b"1"));
+        let (done, delayed) = request(&mut engine, &mut host, put(b"slow", b"1"));
         assert!(delayed, "the write is held back by a delay");
         assert!(
             done.is_empty(),
@@ -715,7 +715,7 @@ mod slowdown_tests {
         );
         let at = engine.deadline().unwrap();
         engine.handle(at, Input::Tick);
-        let (done, delayed) = drain(&mut driver, &mut engine);
+        let (done, delayed) = drain(&mut host, &mut engine);
         assert!(!delayed, "a write is delayed once, not twice");
         assert!(matches!(
             done.first(),

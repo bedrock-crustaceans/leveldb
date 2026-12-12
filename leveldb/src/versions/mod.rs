@@ -1,7 +1,6 @@
 pub(crate) mod builder;
 pub(crate) mod compaction;
 pub(crate) mod edit;
-pub(crate) mod filename;
 pub(crate) mod files;
 pub(crate) mod get;
 #[cfg(test)]

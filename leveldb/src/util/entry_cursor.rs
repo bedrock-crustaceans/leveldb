@@ -29,7 +29,7 @@ pub(crate) trait EntryCursor {
     }
 }
 
-/// A cursor that moves in one call. Every [`PollCursor`](crate::engine::sansio::PollCursor)
+/// A cursor that moves in one call. Every [`PollCursor`](crate::util::poll_cursor::PollCursor)
 /// is one by answering its own needs on the spot.
 pub(crate) trait BlockingCursor: EntryCursor {
     /// Moves to the next entry, or to the first one from the rewound position.

@@ -2,6 +2,7 @@ use crate::table::format::{FULL_FOOTER_LENGTH, TABLE_BLOCK_CKSUM_LEN, TABLE_BLOC
 use crate::table::table_builder::TableBuilder;
 use crate::table::{block, block_builder::BlockBuilder, filter::BloomPolicy};
 use crate::util::key_types::LookupKey;
+use crate::util::poll_cursor::{Polled, ReadRequest};
 use crate::util::test_util::{CursorIter, test_iterator_matches_model, test_iterator_properties};
 use crate::util::types::SequenceNumber;
 use crate::util::{
@@ -758,8 +759,8 @@ fn block_compression_choice_depends_on_payload() {
 
 #[test]
 fn iterator_agrees_with_a_btreemap_model() {
-    use crate::rand::rngs::StdRng;
-    use crate::rand::{Rng, SeedableRng};
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
     use std::collections::BTreeMap;
 
     let mut rng = StdRng::seed_from_u64(0x5eed_f00d);
@@ -793,7 +794,7 @@ fn run_open(
     file: &[u8],
     mut state: TableOpen,
     inject_failure_at: Option<usize>,
-) -> (Vec<table_block::ReadRequest>, Result<TableMeta>) {
+) -> (Vec<ReadRequest>, Result<TableMeta>) {
     let mut asked = Vec::new();
     loop {
         let req = state.request();
@@ -822,7 +823,7 @@ fn staged_open(
     file: &[u8],
     tail: usize,
     fail_at: Option<usize>,
-) -> (Vec<table_block::ReadRequest>, Result<TableMeta>) {
+) -> (Vec<ReadRequest>, Result<TableMeta>) {
     let state = TableOpen::start_with_tail(bloom_options().into(), file.len(), tail).unwrap();
     run_open(file, state, fail_at)
 }
@@ -905,7 +906,7 @@ fn planned_block_reads_match_get_with() {
     }
 }
 
-fn pump(it: &mut TableIterator, mut poll: Poll) -> usize {
+fn pump(it: &mut TableIterator, mut poll: Polled) -> usize {
     let mut rounds = 0;
     while let Err(need) = poll {
         rounds += 1;

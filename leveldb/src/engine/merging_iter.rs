@@ -1,9 +1,9 @@
 use crate::engine::memtable::MemCursor;
 use crate::engine::memtables::Memtables;
-use crate::engine::sansio::{BlockStart, Poll, PollCursor, Supplied};
 use crate::util::cmp::KeyOrder;
 use crate::util::entry_cursor::EntryCursor;
 use crate::util::error::{Error, ErrorKind, Result};
+use crate::util::poll_cursor::{BlockStart, PollCursor, Polled, Supplied};
 
 use std::cmp::Ordering;
 
@@ -53,7 +53,7 @@ impl Child {
         }
     }
 
-    fn poll_step_forward(&mut self, mem: Option<&Memtables>) -> Poll {
+    fn poll_step_forward(&mut self, mem: Option<&Memtables>) -> Polled {
         match self {
             Child::Mem(it) => {
                 it.step_forward(mem);
@@ -63,7 +63,7 @@ impl Child {
         }
     }
 
-    fn poll_seek_ge(&mut self, mem: Option<&Memtables>, key: &[u8]) -> Poll {
+    fn poll_seek_ge(&mut self, mem: Option<&Memtables>, key: &[u8]) -> Polled {
         match self {
             Child::Mem(it) => {
                 it.seek_ge(mem, key);
@@ -73,7 +73,7 @@ impl Child {
         }
     }
 
-    fn poll_step_back(&mut self, mem: Option<&Memtables>) -> Poll {
+    fn poll_step_back(&mut self, mem: Option<&Memtables>) -> Polled {
         match self {
             Child::Mem(it) => {
                 it.step_back(mem);
@@ -83,7 +83,7 @@ impl Child {
         }
     }
 
-    fn poll_seek_last(&mut self, mem: Option<&Memtables>) -> Poll {
+    fn poll_seek_last(&mut self, mem: Option<&Memtables>) -> Polled {
         match self {
             Child::Mem(it) => {
                 it.seek_last(mem);
@@ -315,7 +315,7 @@ impl MergingIter {
         }
     }
 
-    fn run(&mut self, mem: Option<&Memtables>) -> Poll {
+    fn run(&mut self, mem: Option<&Memtables>) -> Polled {
         while let Some((i, call)) = self.next_call() {
             let Some(it) = self.iters.get_mut(i) else {
                 continue;
@@ -354,7 +354,7 @@ impl MergingIter {
         Ok(())
     }
 
-    fn start(&mut self, motion: Motion, mem: Option<&Memtables>) -> Poll {
+    fn start(&mut self, motion: Motion, mem: Option<&Memtables>) -> Polled {
         self.motion = Some(motion);
         self.waiting = None;
         self.run(mem)
@@ -403,7 +403,7 @@ impl MergingIter {
 }
 
 impl MergingIter {
-    pub(super) fn advance_in(&mut self, mem: Option<&Memtables>) -> Poll {
+    pub(super) fn advance_in(&mut self, mem: Option<&Memtables>) -> Polled {
         self.motion = None;
         self.waiting = None;
         let motion = match self.pos {
@@ -418,7 +418,7 @@ impl MergingIter {
         self.start(motion, mem)
     }
 
-    pub(super) fn seek_in(&mut self, mem: Option<&Memtables>, key: &[u8]) -> Poll {
+    pub(super) fn seek_in(&mut self, mem: Option<&Memtables>, key: &[u8]) -> Polled {
         self.motion = None;
         self.waiting = None;
         if let Position::Failed(_) = self.pos {
@@ -427,7 +427,7 @@ impl MergingIter {
         self.start(Motion::new(Kind::Seek, key.to_vec(), true), mem)
     }
 
-    pub(super) fn prev_in(&mut self, mem: Option<&Memtables>) -> Poll {
+    pub(super) fn prev_in(&mut self, mem: Option<&Memtables>) -> Polled {
         self.motion = None;
         self.waiting = None;
         let motion = match self.pos {
@@ -441,7 +441,7 @@ impl MergingIter {
         self.start(motion, mem)
     }
 
-    pub(super) fn seek_to_last_in(&mut self, mem: Option<&Memtables>) -> Poll {
+    pub(super) fn seek_to_last_in(&mut self, mem: Option<&Memtables>) -> Polled {
         self.motion = None;
         self.waiting = None;
         if let Position::Failed(_) = self.pos {
@@ -454,7 +454,7 @@ impl MergingIter {
         &mut self,
         mem: Option<&Memtables>,
         supplied: Result<Supplied>,
-    ) -> Poll {
+    ) -> Polled {
         let Some(i) = self.waiting.take() else {
             return Ok(());
         };
@@ -502,23 +502,23 @@ impl EntryCursor for MergingIter {
 }
 
 impl PollCursor for MergingIter {
-    fn poll_step_forward(&mut self) -> Poll {
+    fn poll_step_forward(&mut self) -> Polled {
         self.advance_in(None)
     }
 
-    fn poll_seek_ge(&mut self, key: &[u8]) -> Poll {
+    fn poll_seek_ge(&mut self, key: &[u8]) -> Polled {
         self.seek_in(None, key)
     }
 
-    fn poll_step_back(&mut self) -> Poll {
+    fn poll_step_back(&mut self) -> Polled {
         self.prev_in(None)
     }
 
-    fn poll_seek_last(&mut self) -> Poll {
+    fn poll_seek_last(&mut self) -> Polled {
         self.seek_to_last_in(None)
     }
 
-    fn supply(&mut self, supplied: Result<Supplied>) -> Poll {
+    fn supply(&mut self, supplied: Result<Supplied>) -> Polled {
         self.supply_in(None, supplied)
     }
 }

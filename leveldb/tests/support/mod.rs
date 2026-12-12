@@ -6,10 +6,8 @@ use leveldb::engine::{
     Engine, FileId, FromResponse, Input, IoDone, IoId, IoRequest, IoResult, IterId, OpId, Output,
     Request, Response, Snapshot, Time,
 };
-use leveldb::{
-    Destroy, Error, ErrorKind, Maintenance, MaintenanceInput, MaintenanceOutput, Options,
-    ReadOptions, Repair, Result, WriteBatch,
-};
+use leveldb::maintenance::{Destroy, Maintenance, MaintenanceInput, MaintenanceOutput, Repair};
+use leveldb::{Error, ErrorKind, Options, ReadOptions, Result, WriteBatch};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::Instant;

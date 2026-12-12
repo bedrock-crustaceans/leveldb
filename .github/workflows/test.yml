@@ -124,5 +124,5 @@ jobs:
       - run: cargo llvm-cov nextest --workspace --all-features --lcov --output-path lcov.info
       - run: >-
           cargo crap -p leveldb -p leveldb-files -p leveldb-tokio -p bevy-leveldb
-          --exclude '**/tests.rs' --exclude '**/test_util.rs' --exclude '**/known_bugs/**'
+          --exclude '**/tests.rs' --exclude '**/test_util.rs' --exclude '**/regressions/**'
           --exclude 'src/fuzzing.rs' --lcov lcov.info --format github --fail-above

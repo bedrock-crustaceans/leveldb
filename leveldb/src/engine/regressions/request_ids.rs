@@ -1,21 +1,22 @@
 use super::{answer, key, small_buffer, submit};
 use crate::engine::Time;
-use crate::engine::core::{Engine, Output, Request, Response};
-use crate::engine::driver::{MemHost, call, get, open, opts, put};
+use crate::engine::core::{Output, Request, Response};
+use crate::engine::io::FileId;
 use crate::engine::io::IoRequest;
+use crate::engine::machine::Engine;
+use crate::engine::test_host::{MemHost, call, get, open, opts, put};
 use crate::engine::{OpId, Snapshot};
 use crate::util::error::ErrorKind;
-use crate::versions::filename::ParsedName;
 
 fn distinct_value(i: usize) -> Vec<u8> {
     format!("value-of-{i:05}-{}", "x".repeat(50)).into_bytes()
 }
 
-fn cold_distinct(driver: &mut MemHost, count: usize) -> Engine {
-    let mut engine = open(driver, small_buffer());
+fn cold_distinct(host: &mut MemHost, count: usize) -> Engine {
+    let mut engine = open(host, small_buffer());
     for i in 0..count {
         call(
-            driver,
+            host,
             &mut engine,
             i as u64,
             put(&key(i), &distinct_value(i)),
@@ -23,8 +24,8 @@ fn cold_distinct(driver: &mut MemHost, count: usize) -> Engine {
         .unwrap();
     }
     drop(engine);
-    driver.locked = false;
-    open(driver, small_buffer())
+    host.locked = false;
+    open(host, small_buffer())
 }
 
 fn answers_for(outputs: &[Output], id: u64) -> Vec<&crate::util::error::Result<Response>> {
@@ -37,8 +38,8 @@ fn answers_for(outputs: &[Output], id: u64) -> Vec<&crate::util::error::Result<R
         .collect()
 }
 
-fn snapshot_of(driver: &mut MemHost, engine: &mut Engine, id: u64) -> Snapshot {
-    match call(driver, engine, id, Request::snapshot(Default::default())).unwrap() {
+fn snapshot_of(host: &mut MemHost, engine: &mut Engine, id: u64) -> Snapshot {
+    match call(host, engine, id, Request::snapshot(Default::default())).unwrap() {
         Response::Snapshot(s) => s,
         o => panic!("{o:?}"),
     }
@@ -46,16 +47,16 @@ fn snapshot_of(driver: &mut MemHost, engine: &mut Engine, id: u64) -> Snapshot {
 
 #[test]
 fn regression_eng2_opid_reuse_after_cancel() {
-    let mut driver = MemHost::new();
-    let mut engine = cold_distinct(&mut driver, 400);
-    driver.defer = true;
+    let mut host = MemHost::new();
+    let mut engine = cold_distinct(&mut host, 400);
+    host.defer = true;
     submit(&mut engine, 1, get(&key(0)));
-    let mut outs = driver.run(&mut engine);
+    let mut outs = host.run(&mut engine);
     submit(&mut engine, 2, Request::Cancel(OpId(1)));
-    outs.extend(driver.run(&mut engine));
+    outs.extend(host.run(&mut engine));
     submit(&mut engine, 1, get(&key(399)));
-    outs.extend(driver.run(&mut engine));
-    outs.extend(driver.complete_all_deferred(&mut engine));
+    outs.extend(host.run(&mut engine));
+    outs.extend(host.complete_all_deferred(&mut engine));
     let values: Vec<_> = answers_for(&outs, 1)
         .into_iter()
         .filter_map(|r| match r {
@@ -73,13 +74,13 @@ fn regression_eng2_opid_reuse_after_cancel() {
 
 #[test]
 fn regression_eng2_dup_opid_concurrent_gets() {
-    let mut driver = MemHost::new();
-    let mut engine = cold_distinct(&mut driver, 400);
-    driver.defer = true;
+    let mut host = MemHost::new();
+    let mut engine = cold_distinct(&mut host, 400);
+    host.defer = true;
     submit(&mut engine, 1, get(&key(0)));
     submit(&mut engine, 1, get(&key(399)));
-    let mut outs = driver.run(&mut engine);
-    outs.extend(driver.complete_all_deferred(&mut engine));
+    let mut outs = host.run(&mut engine);
+    outs.extend(host.complete_all_deferred(&mut engine));
     let all = answers_for(&outs, 1);
     let rejected = all.iter().filter(|r| r.is_err()).count();
     let values: Vec<_> = all
@@ -99,14 +100,14 @@ fn regression_eng2_dup_opid_concurrent_gets() {
 
 #[test]
 fn regression_sem2_snapshot_double_release_unpins_other() {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, opts());
-    call(&mut driver, &mut engine, 1, put(b"k", b"1")).unwrap();
-    let a = snapshot_of(&mut driver, &mut engine, 2);
-    let _b = snapshot_of(&mut driver, &mut engine, 3);
-    call(&mut driver, &mut engine, 4, Request::ReleaseSnapshot(a)).unwrap();
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opts());
+    call(&mut host, &mut engine, 1, put(b"k", b"1")).unwrap();
+    let a = snapshot_of(&mut host, &mut engine, 2);
+    let _b = snapshot_of(&mut host, &mut engine, 3);
+    call(&mut host, &mut engine, 4, Request::ReleaseSnapshot(a)).unwrap();
     assert!(engine.has_snapshots());
-    let _ = call(&mut driver, &mut engine, 5, Request::ReleaseSnapshot(a));
+    let _ = call(&mut host, &mut engine, 5, Request::ReleaseSnapshot(a));
     assert!(
         engine.has_snapshots(),
         "releasing the same snapshot twice unpinned the other one"
@@ -115,16 +116,16 @@ fn regression_sem2_snapshot_double_release_unpins_other() {
 
 #[test]
 fn regression_sem2_read_at_released_snapshot_is_rejected() {
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, opts());
-    call(&mut driver, &mut engine, 1, put(b"k", b"1")).unwrap();
-    let a = snapshot_of(&mut driver, &mut engine, 2);
-    let _b = snapshot_of(&mut driver, &mut engine, 3);
-    call(&mut driver, &mut engine, 4, Request::ReleaseSnapshot(a)).unwrap();
-    let _ = call(&mut driver, &mut engine, 5, Request::ReleaseSnapshot(a));
-    call(&mut driver, &mut engine, 6, put(b"k", b"2")).unwrap();
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opts());
+    call(&mut host, &mut engine, 1, put(b"k", b"1")).unwrap();
+    let a = snapshot_of(&mut host, &mut engine, 2);
+    let _b = snapshot_of(&mut host, &mut engine, 3);
+    call(&mut host, &mut engine, 4, Request::ReleaseSnapshot(a)).unwrap();
+    let _ = call(&mut host, &mut engine, 5, Request::ReleaseSnapshot(a));
+    call(&mut host, &mut engine, 6, put(b"k", b"2")).unwrap();
     let r = call(
-        &mut driver,
+        &mut host,
         &mut engine,
         7,
         Request::get(b"k", Some(a), Default::default()),
@@ -136,21 +137,15 @@ fn open_failure_scenario(fail_first_open: bool) -> (usize, usize, usize) {
     let mut opt = small_buffer();
     opt.max_open_files = crate::options::NUM_NON_TABLE_CACHE_FILES + 2;
     opt.block_size = 256;
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, opt.clone());
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opt.clone());
     for i in 0..6000 {
-        call(
-            &mut driver,
-            &mut engine,
-            i as u64,
-            put(&key(i), &[b'v'; 64]),
-        )
-        .unwrap();
+        call(&mut host, &mut engine, i as u64, put(&key(i), &[b'v'; 64])).unwrap();
     }
     drop(engine);
-    driver.locked = false;
-    let mut engine = open(&mut driver, opt);
-    driver.defer = true;
+    host.locked = false;
+    let mut engine = open(&mut host, opt);
+    host.defer = true;
     let ids: Vec<(u64, usize)> = (0..70u64)
         .map(|i| (i + 1, (i as usize) * 80))
         .chain([(100u64, 0usize)])
@@ -158,14 +153,14 @@ fn open_failure_scenario(fail_first_open: bool) -> (usize, usize, usize) {
     for (id, k) in &ids {
         submit(&mut engine, *id, get(&key(*k)));
     }
-    let mut outs = driver.run(&mut engine);
+    let mut outs = host.run(&mut engine);
     if fail_first_open {
-        let idx = driver
+        let idx = host
             .deferred
             .iter()
-            .position(|(_, r)| matches!(r, IoRequest::Open(ParsedName::Table(_))))
+            .position(|(_, r)| matches!(r, IoRequest::Open(FileId::Table(_))))
             .unwrap();
-        let (id, _) = driver.deferred.remove(idx).unwrap();
+        let (id, _) = host.deferred.remove(idx).unwrap();
         engine.handle(
             Time::ZERO,
             crate::engine::Input::Completed(
@@ -173,22 +168,22 @@ fn open_failure_scenario(fail_first_open: bool) -> (usize, usize, usize) {
                 Err(crate::util::error::Error::new(ErrorKind::Io, "EMFILE")),
             ),
         );
-        outs.extend(driver.run(&mut engine));
+        outs.extend(host.run(&mut engine));
     }
-    outs.extend(driver.complete_all_deferred(&mut engine));
-    driver.defer = false;
+    outs.extend(host.complete_all_deferred(&mut engine));
+    host.defer = false;
     let unanswered = ids
         .iter()
         .filter(|(id, _)| answer(&outs, *id).is_none())
         .count();
-    let handles = driver
+    let handles = host
         .open
         .iter()
-        .filter(|f| matches!(f, ParsedName::Table(_)))
+        .filter(|f| matches!(f, FileId::Table(_)))
         .count();
     let mut later_failed = 0;
     for k in [0usize, 80, 160, 5000, 3000] {
-        let r = call(&mut driver, &mut engine, 1000 + k as u64, get(&key(k)));
+        let r = call(&mut host, &mut engine, 1000 + k as u64, get(&key(k)));
         if !matches!(r, Ok(Response::Value(Some(_)))) {
             later_failed += 1;
         }

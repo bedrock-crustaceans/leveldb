@@ -1,7 +1,7 @@
-use crate::engine::sansio::{Poll, PollCursor, Supplied};
 use crate::util::cmp::{BytewiseComparator, Comparator};
 use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::Result;
+use crate::util::poll_cursor::{PollCursor, Polled, Supplied};
 
 use std::collections::BTreeMap;
 
@@ -54,7 +54,7 @@ impl EntryCursor for TestCursor<'_> {
 }
 
 impl PollCursor for TestCursor<'_> {
-    fn poll_step_forward(&mut self) -> Poll {
+    fn poll_step_forward(&mut self) -> Polled {
         match self.cursor {
             Cursor::Fresh => self.land(Some(0)),
             Cursor::At(i) => self.land(i.checked_add(1)),
@@ -63,7 +63,7 @@ impl PollCursor for TestCursor<'_> {
         Ok(())
     }
 
-    fn poll_seek_ge(&mut self, key: &[u8]) -> Poll {
+    fn poll_seek_ge(&mut self, key: &[u8]) -> Polled {
         let index = self
             .entries
             .iter()
@@ -72,19 +72,19 @@ impl PollCursor for TestCursor<'_> {
         Ok(())
     }
 
-    fn poll_step_back(&mut self) -> Poll {
+    fn poll_step_back(&mut self) -> Polled {
         if let Cursor::At(i) = self.cursor {
             self.land(i.checked_sub(1));
         }
         Ok(())
     }
 
-    fn poll_seek_last(&mut self) -> Poll {
+    fn poll_seek_last(&mut self) -> Polled {
         self.land(self.entries.len().checked_sub(1));
         Ok(())
     }
 
-    fn supply(&mut self, _supplied: Result<Supplied>) -> Poll {
+    fn supply(&mut self, _supplied: Result<Supplied>) -> Polled {
         Ok(())
     }
 }
@@ -179,9 +179,9 @@ enum Step {
 pub fn test_iterator_matches_model<It: BlockingCursor>(
     model: &BTreeMap<Vec<u8>, Vec<u8>>,
     mut make_iter: impl FnMut() -> It,
-    rnd: &mut crate::rand::rngs::StdRng,
+    rnd: &mut rand::rngs::StdRng,
 ) {
-    use crate::rand::Rng;
+    use rand::Rng;
 
     let expected: Vec<Pair> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
 

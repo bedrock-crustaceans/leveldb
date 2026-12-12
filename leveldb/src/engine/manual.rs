@@ -1,4 +1,5 @@
-use crate::engine::core::{Core, OpId, Outbox, Response};
+use crate::engine::core::{Core, OpId, Response};
+use crate::engine::outbox::Outbox;
 use crate::util::error::{Error, ErrorKind};
 use crate::util::key_types::{InternalKeyBuf, UserKey, ValueType};
 use crate::util::types::SequenceNumber;
@@ -110,8 +111,9 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use crate::engine::Time;
-    use crate::engine::core::{Engine, Input, OpId, Output, Request, Response};
-    use crate::engine::driver::{MemHost, call, get, open, opts};
+    use crate::engine::core::{Input, OpId, Output, Request, Response};
+    use crate::engine::machine::Engine;
+    use crate::engine::test_host::{MemHost, call, get, open, opts};
     use crate::engine::write_batch::WriteBatch;
     use crate::options::Options;
 
@@ -125,16 +127,16 @@ mod tests {
         format!("key{i:05}").into_bytes()
     }
 
-    fn put_many(driver: &mut MemHost, engine: &mut Engine, op: u64, keys: std::ops::Range<usize>) {
+    fn put_many(host: &mut MemHost, engine: &mut Engine, op: u64, keys: std::ops::Range<usize>) {
         let mut batch = WriteBatch::new();
         for i in keys {
             batch.put(&key(i), &[b'v'; 100]);
         }
-        call(driver, engine, op, Request::Write { batch, sync: false }).unwrap();
+        call(host, engine, op, Request::Write { batch, sync: false }).unwrap();
     }
 
     fn compact(
-        driver: &mut MemHost,
+        host: &mut MemHost,
         engine: &mut Engine,
         op: u64,
         from: Option<usize>,
@@ -145,19 +147,15 @@ mod tests {
             to: to.map(key),
         };
         assert_eq!(
-            call(driver, engine, op, request).unwrap(),
+            call(host, engine, op, request).unwrap(),
             Response::Compacted
         );
     }
 
-    fn assert_all_readable(
-        driver: &mut MemHost,
-        engine: &mut Engine,
-        keys: std::ops::Range<usize>,
-    ) {
+    fn assert_all_readable(host: &mut MemHost, engine: &mut Engine, keys: std::ops::Range<usize>) {
         for i in keys {
             assert_eq!(
-                call(driver, engine, 1 << 30, get(&key(i))).unwrap(),
+                call(host, engine, 1 << 30, get(&key(i))).unwrap(),
                 Response::Value(Some(vec![b'v'; 100])),
                 "key {i}"
             );
@@ -166,62 +164,62 @@ mod tests {
 
     #[test]
     fn test_compacting_an_empty_database_answers_at_once() {
-        let mut driver = MemHost::new();
-        let mut engine = open(&mut driver, opts());
-        compact(&mut driver, &mut engine, 1, None, None);
+        let mut host = MemHost::new();
+        let mut engine = open(&mut host, opts());
+        compact(&mut host, &mut engine, 1, None, None);
         assert_eq!(engine.level_file_count(), 0);
     }
 
     #[test]
     fn test_a_manual_compaction_flushes_the_memtable_first() {
-        let mut driver = MemHost::new();
-        let mut engine = open(&mut driver, opts());
-        put_many(&mut driver, &mut engine, 1, 0..50);
+        let mut host = MemHost::new();
+        let mut engine = open(&mut host, opts());
+        put_many(&mut host, &mut engine, 1, 0..50);
         assert_eq!(engine.level_file_count(), 0);
-        compact(&mut driver, &mut engine, 2, None, None);
+        compact(&mut host, &mut engine, 2, None, None);
         assert!(engine.level_file_count() > 0);
-        assert_all_readable(&mut driver, &mut engine, 0..50);
+        assert_all_readable(&mut host, &mut engine, 0..50);
     }
 
     #[test]
     fn test_a_full_manual_compaction_empties_level_zero_and_keeps_every_key() {
-        let mut driver = MemHost::new();
-        let mut engine = open(&mut driver, small_buffer());
+        let mut host = MemHost::new();
+        let mut engine = open(&mut host, small_buffer());
         for round in 0..6 {
-            put_many(&mut driver, &mut engine, round, 0..300);
-            call(&mut driver, &mut engine, 100 + round, Request::Flush).unwrap();
+            put_many(&mut host, &mut engine, round, 0..300);
+            call(&mut host, &mut engine, 100 + round, Request::Flush).unwrap();
         }
-        compact(&mut driver, &mut engine, 200, None, None);
+        compact(&mut host, &mut engine, 200, None, None);
         let counts = engine.level_file_counts();
         assert_eq!(counts[0], 0, "{counts:?}");
         assert!(counts[1..].iter().any(|n| *n > 0), "{counts:?}");
-        assert_all_readable(&mut driver, &mut engine, 0..300);
+        assert_all_readable(&mut host, &mut engine, 0..300);
     }
 
     #[test]
     fn test_a_bounded_manual_compaction_leaves_tables_outside_the_range_alone() {
-        let mut driver = MemHost::new();
-        let mut engine = open(&mut driver, opts());
+        let mut host = MemHost::new();
+        let mut engine = open(&mut host, opts());
         for (round, keys) in [(0, 0..100), (1, 0..100), (2, 5000..5100)] {
-            put_many(&mut driver, &mut engine, round, keys);
-            call(&mut driver, &mut engine, 10 + round, Request::Flush).unwrap();
+            put_many(&mut host, &mut engine, round, keys);
+            call(&mut host, &mut engine, 10 + round, Request::Flush).unwrap();
         }
         let before = engine.version_files();
         let untouched = before.iter().copied().max().unwrap();
-        compact(&mut driver, &mut engine, 5, Some(0), Some(99));
+        compact(&mut host, &mut engine, 5, Some(0), Some(99));
         let after = engine.version_files();
         assert!(after.contains(&untouched), "{before:?} {after:?}");
         assert_ne!(after, before);
         assert_eq!(engine.level_file_counts()[0], 0);
-        assert_all_readable(&mut driver, &mut engine, 0..100);
-        assert_all_readable(&mut driver, &mut engine, 5000..5100);
+        assert_all_readable(&mut host, &mut engine, 0..100);
+        assert_all_readable(&mut host, &mut engine, 5000..5100);
     }
 
     #[test]
     fn test_queued_manual_compactions_are_all_answered_in_order() {
-        let mut driver = MemHost::new();
-        let mut engine = open(&mut driver, opts());
-        put_many(&mut driver, &mut engine, 1, 0..50);
+        let mut host = MemHost::new();
+        let mut engine = open(&mut host, opts());
+        put_many(&mut host, &mut engine, 1, 0..50);
         for op in [10, 11, 12] {
             let request = Request::CompactRange {
                 from: None,
@@ -229,7 +227,7 @@ mod tests {
             };
             engine.handle(Time::ZERO, Input::Request(OpId(op), request));
         }
-        let outputs = driver.run(&mut engine);
+        let outputs = host.run(&mut engine);
         let answered: Vec<u64> = outputs
             .iter()
             .filter_map(|output| match output {
@@ -242,12 +240,12 @@ mod tests {
 
     #[test]
     fn test_a_manual_compaction_over_a_range_with_no_data_does_nothing() {
-        let mut driver = MemHost::new();
-        let mut engine = open(&mut driver, opts());
-        put_many(&mut driver, &mut engine, 1, 0..50);
-        call(&mut driver, &mut engine, 2, Request::Flush).unwrap();
+        let mut host = MemHost::new();
+        let mut engine = open(&mut host, opts());
+        put_many(&mut host, &mut engine, 1, 0..50);
+        call(&mut host, &mut engine, 2, Request::Flush).unwrap();
         let before = engine.version_files();
-        compact(&mut driver, &mut engine, 3, Some(9000), Some(9100));
+        compact(&mut host, &mut engine, 3, Some(9000), Some(9100));
         assert_eq!(engine.version_files(), before);
     }
 }

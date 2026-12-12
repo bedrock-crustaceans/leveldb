@@ -6,13 +6,12 @@ use crate::table::blockhandle::BlockHandle;
 use crate::table::filter::SharedFilterPolicy;
 use crate::table::filter_block::FilterBlockReader;
 use crate::table::format::{FULL_FOOTER_LENGTH, Footer};
-use crate::table::table_block::{
-    ReadRequest, decode_block_contents, decode_table_block, plan_block_read,
-};
+use crate::table::table_block::{decode_block_contents, decode_table_block, plan_block_read};
 use crate::util::cmp::KeyOrder;
 use crate::util::compressor::Scratch;
 use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::{Error, ErrorKind, Result, err};
+use crate::util::poll_cursor::ReadRequest;
 use bytes::Bytes;
 use std::sync::Arc;
 

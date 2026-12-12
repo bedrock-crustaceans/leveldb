@@ -60,7 +60,7 @@ impl Inner {
     fn get_many(
         &self,
         keys: impl IntoIterator<Item = impl AsRef<[u8]>>,
-        snapshot: Option<leveldb::Snapshot>,
+        snapshot: Option<leveldb::engine::Snapshot>,
         options: ReadOptions,
     ) -> Pending<Vec<Option<Vec<u8>>>> {
         let mut keys = keys.into_iter().enumerate().collect::<Vec<_>>();
@@ -133,7 +133,7 @@ impl Drop for Answer {
 
 struct Lease {
     inner: Arc<Inner>,
-    snapshot: leveldb::Snapshot,
+    snapshot: leveldb::engine::Snapshot,
 }
 
 impl Drop for Lease {
@@ -552,7 +552,7 @@ impl Db {
         let inner = self.inner.clone();
         match self.inner.answer(Request::snapshot(options)) {
             Ok(answer) => Pending::single(answer, move |response| {
-                leveldb::Snapshot::from_response(response).map(|snapshot| Snapshot {
+                leveldb::engine::Snapshot::from_response(response).map(|snapshot| Snapshot {
                     lease: Arc::new(Lease { inner, snapshot }),
                 })
             }),

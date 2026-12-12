@@ -76,34 +76,29 @@
 //! assert_eq!(drive(&mut engine)[0].1, Response::Written);
 //! ```
 
-pub use self::core::{
-    Engine, Input, IterId, IterStep, MAX_STEP_ENTRIES, OpId, Output, Request, Response,
-};
-pub use self::io::{FileId, IoClass, IoDone, IoId, IoRequest, IoResult};
+pub use self::core::{Input, IterId, IterStep, MAX_STEP_ENTRIES, OpId, Output, Request, Response};
+pub use self::io::{FileId, IoClass, IoDone, IoId, IoRequest, IoResult, parse_file_name};
 pub use self::job_queue::{JobLane, JobQueue};
+pub use self::machine::Engine;
 pub use self::ops::{Ops, Routed};
 pub use self::reply::FromResponse;
 pub use self::snapshot::Snapshot;
 pub use self::time::Time;
 pub use self::urgency::Urgency;
 pub use self::work::{Job, JobKind, JobOutput, JobReport, JobStep, ReadAhead, TableOutput, WorkId};
-pub use crate::versions::filename::parse_file_name;
 pub use bytes::Bytes;
 
 mod close;
 mod compact;
 pub(crate) mod core;
-#[cfg(test)]
-mod driver;
 mod drop_filter;
 pub(crate) mod flush;
 mod get;
 pub(crate) mod io;
 mod iter;
-mod iter_driver;
+mod iter_requests;
 mod job_queue;
-#[cfg(test)]
-mod known_bugs;
+mod machine;
 pub(crate) mod manifest;
 mod manual;
 pub(crate) mod memtable;
@@ -112,14 +107,19 @@ mod merging_iter;
 mod needs;
 mod open;
 mod ops;
+mod outbox;
+mod parked;
 mod props;
 mod protocol;
+#[cfg(test)]
+mod regressions;
 mod reply;
 mod request;
 mod sampler;
-pub(crate) mod sansio;
 mod sizes;
 pub(crate) mod snapshot;
+#[cfg(test)]
+mod test_host;
 mod time;
 mod urgency;
 mod work;

@@ -187,8 +187,7 @@ impl Files for SpecialIo {
     fn append(&self, handle: &SpecialHandle, data: Vec<u8>) -> Result<Option<Vec<u8>>> {
         let faults = &self.faults;
         if let Some(file) = handle.file {
-            if Faults::raised(&faults.fail_manifest_append) && matches!(file, FileId::Descriptor(_))
-            {
+            if Faults::raised(&faults.fail_manifest_append) && matches!(file, FileId::Manifest(_)) {
                 return Err(io_error("injected: MANIFEST write error"));
             }
             if Faults::raised(&faults.table_write_error) && matches!(file, FileId::Table(_)) {
@@ -210,7 +209,7 @@ impl Files for SpecialIo {
             if Faults::raised(&faults.fail_data_sync) && is_data(file) {
                 return Err(io_error("injected: data sync error"));
             }
-            if Faults::raised(&faults.fail_manifest_sync) && matches!(file, FileId::Descriptor(_)) {
+            if Faults::raised(&faults.fail_manifest_sync) && matches!(file, FileId::Manifest(_)) {
                 return Err(io_error("injected: MANIFEST sync error"));
             }
         }

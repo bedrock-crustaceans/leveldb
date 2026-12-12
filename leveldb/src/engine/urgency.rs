@@ -1,4 +1,5 @@
-use crate::engine::core::{Core, Engine, State};
+use crate::engine::core::Core;
+use crate::engine::machine::{Engine, State};
 use crate::versions::level::Level;
 
 /// Why the database needs background work soon, from [`Engine::needs_progress`].

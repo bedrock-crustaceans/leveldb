@@ -4,13 +4,13 @@
     clippy::assert_is_empty
 )]
 
+use crate::engine::io::{FileId, parse_file_name};
 use crate::options::{self, Options};
 use crate::util::key_types::{InternalKeyBuf, UserKey, ValueType};
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::Versions;
 use crate::versions::compaction::{Compaction, OutputCursor};
 use crate::versions::edit::VersionEdit;
-use crate::versions::filename::{ParsedName, parse_file_name};
 use crate::versions::files::NewFile;
 use crate::versions::level::{Level, NUM_LEVELS};
 
@@ -280,36 +280,31 @@ const GOLDEN_DIGEST: u64 = 9_357_717_575_977_729_967;
 
 #[test]
 fn test_golden_file_names() {
-    let cases: &[(ParsedName, &str)] = &[
-        (ParsedName::Log(FileNum::of(7)), "000007.log"),
-        (ParsedName::Table(FileNum::of(12)), "000012.ldb"),
-        (ParsedName::Table(FileNum::of(1_234_567)), "1234567.ldb"),
-        (ParsedName::Temp(FileNum::of(3)), "000003.dbtmp"),
-        (ParsedName::Descriptor(FileNum::of(2)), "MANIFEST-000002"),
-        (
-            ParsedName::Descriptor(FileNum::of(9_999_999)),
-            "MANIFEST-9999999",
-        ),
-        (ParsedName::Current, "CURRENT"),
-        (ParsedName::Lock, "LOCK"),
-        (ParsedName::InfoLog, "LOG"),
+    let cases: &[(FileId, &str)] = &[
+        (FileId::Log(FileNum::of(7)), "000007.log"),
+        (FileId::Table(FileNum::of(12)), "000012.ldb"),
+        (FileId::Table(FileNum::of(1_234_567)), "1234567.ldb"),
+        (FileId::Temp(FileNum::of(3)), "000003.dbtmp"),
+        (FileId::Manifest(FileNum::of(2)), "MANIFEST-000002"),
+        (FileId::Manifest(FileNum::of(9_999_999)), "MANIFEST-9999999"),
+        (FileId::Current, "CURRENT"),
+        (FileId::Lock, "LOCK"),
+        (FileId::InfoLog, "LOG"),
     ];
     for (name, text) in cases {
         assert_eq!(name.file_name(), *text);
         assert_eq!(parse_file_name(text).unwrap(), *name);
     }
     assert_eq!(
-        ParsedName::Table(FileNum::of(12))
-            .legacy_file_name()
-            .as_deref(),
+        FileId::Table(FileNum::of(12)).legacy_file_name().as_deref(),
         Some("000012.sst")
     );
-    assert_eq!(ParsedName::Log(FileNum::of(12)).legacy_file_name(), None);
+    assert_eq!(FileId::Log(FileNum::of(12)).legacy_file_name(), None);
     assert_eq!(
         parse_file_name("000012.sst").unwrap(),
-        ParsedName::Table(FileNum::of(12))
+        FileId::Table(FileNum::of(12))
     );
-    assert_eq!(parse_file_name("LOG.old").unwrap(), ParsedName::InfoLog);
+    assert_eq!(parse_file_name("LOG.old").unwrap(), FileId::InfoLog);
 }
 
 #[test]

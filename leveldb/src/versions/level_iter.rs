@@ -1,9 +1,10 @@
-use crate::engine::sansio::{BlockStart, Need, Poll, PollCursor, Supplied, mismatch};
 use crate::table::table_reader::{Table, TableIterator};
 use crate::util::cmp::{InternalKeyComparator, KeyOrder};
 use crate::util::entry_cursor::EntryCursor;
+use crate::util::error::mismatch;
 use crate::util::error::{Error, ErrorKind, Result};
 use crate::util::key_types::InternalKey;
+use crate::util::poll_cursor::{BlockStart, Need, PollCursor, Polled, Supplied};
 use crate::versions::files::{FileMetaHandle, find_file};
 use crate::versions::level::Level;
 use crate::versions::version::Version;
@@ -139,7 +140,7 @@ impl LevelIter {
         mut iter: Box<TableIterator>,
         how: &How,
         toward: Toward,
-    ) -> Poll {
+    ) -> Polled {
         let poll = match how {
             How::Advance => iter.poll_step_forward(),
             How::Seek(key) => iter.poll_seek_ge(key),
@@ -153,8 +154,8 @@ impl LevelIter {
         ix: usize,
         iter: Box<TableIterator>,
         toward: Toward,
-        poll: Poll,
-    ) -> Poll {
+        poll: Polled,
+    ) -> Polled {
         match poll {
             Ok(()) => self.settle(ix, iter, toward),
             Err(need) => {
@@ -164,7 +165,7 @@ impl LevelIter {
         }
     }
 
-    fn poll_to(&mut self, ix: usize, how: How, toward: Toward) -> Poll {
+    fn poll_to(&mut self, ix: usize, how: How, toward: Toward) -> Polled {
         let Some(file) = self.files.as_slice().get(ix) else {
             self.pos = LevelIterPos::Failed(Error::new(
                 ErrorKind::Internal,
@@ -180,7 +181,7 @@ impl LevelIter {
         Err(need)
     }
 
-    fn settle(&mut self, ix: usize, iter: Box<TableIterator>, toward: Toward) -> Poll {
+    fn settle(&mut self, ix: usize, iter: Box<TableIterator>, toward: Toward) -> Polled {
         if iter.is_valid() {
             self.pos = LevelIterPos::At(ix, iter);
             return Ok(());
@@ -229,7 +230,7 @@ impl EntryCursor for LevelIter {
 }
 
 impl PollCursor for LevelIter {
-    fn poll_step_forward(&mut self) -> Poll {
+    fn poll_step_forward(&mut self) -> Polled {
         match std::mem::replace(&mut self.pos, LevelIterPos::Exhausted) {
             LevelIterPos::BeforeFirst if self.files.as_slice().is_empty() => Ok(()),
             LevelIterPos::BeforeFirst => self.poll_to(0, How::Advance, Toward::Next),
@@ -247,7 +248,7 @@ impl PollCursor for LevelIter {
         }
     }
 
-    fn poll_seek_ge(&mut self, key: &[u8]) -> Poll {
+    fn poll_seek_ge(&mut self, key: &[u8]) -> Polled {
         if self.failed() {
             return Ok(());
         }
@@ -263,7 +264,7 @@ impl PollCursor for LevelIter {
         }
     }
 
-    fn poll_step_back(&mut self) -> Poll {
+    fn poll_step_back(&mut self) -> Polled {
         match std::mem::replace(&mut self.pos, LevelIterPos::Exhausted) {
             LevelIterPos::At(ix, mut iter) => {
                 let poll = iter.poll_step_back();
@@ -279,7 +280,7 @@ impl PollCursor for LevelIter {
         }
     }
 
-    fn poll_seek_last(&mut self) -> Poll {
+    fn poll_seek_last(&mut self) -> Polled {
         if self.failed() {
             return Ok(());
         }
@@ -291,7 +292,7 @@ impl PollCursor for LevelIter {
         }
     }
 
-    fn supply(&mut self, supplied: Result<Supplied>) -> Poll {
+    fn supply(&mut self, supplied: Result<Supplied>) -> Polled {
         let LevelIterPos::Busy(busy) = std::mem::replace(&mut self.pos, LevelIterPos::Exhausted)
         else {
             return Ok(());

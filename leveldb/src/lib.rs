@@ -34,8 +34,8 @@
 //!
 //! # Repair
 //!
-//! [`Repair`] rebuilds a database whose manifest is lost or corrupt from the files that can
-//! still be read. [`Destroy`] deletes a database. Both are driven like the engine.
+//! [`Repair`](maintenance::Repair) rebuilds a database whose manifest is lost or corrupt from the files that can
+//! still be read. [`Destroy`](maintenance::Destroy) deletes a database. Both are driven like the engine.
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 #![warn(missing_docs, missing_debug_implementations)]
@@ -66,34 +66,27 @@
 #[doc = include_str!("../README.md")]
 struct CrateReadmeDoctests;
 
-extern crate integer_encoding;
-extern crate snap;
-
-#[cfg(test)]
-extern crate rand;
-
 pub mod cursor;
 pub mod engine;
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub mod fuzzing;
 mod log;
+/// State machines that repair and destroy a database.
+pub mod maintenance;
 mod options;
 mod property;
-mod repair;
 mod table;
 mod util;
 mod versions;
 
 pub use util::compressor;
 
-pub use engine::snapshot::Snapshot;
 pub use engine::write_batch::{BatchOp, WriteBatch};
 pub use util::compressor::Compressor;
 
 pub use options::{Durability, Options, ReadOptions, WriteOptions};
 pub use property::Property;
-pub use repair::{Destroy, Maintenance, MaintenanceInput, MaintenanceOutput, Repair};
 
 pub use table::filter::{BloomPolicy, FilterPolicy};
 pub use util::cmp::{BytewiseComparator, Comparator, SharedComparator};

@@ -1,10 +1,11 @@
 use super::*;
 use crate::engine::Time;
-use crate::engine::core::{Engine, Input, OpId, Request, Response};
-use crate::engine::driver::{MemHost, call, get, open, opts, put};
-use crate::options::NUM_NON_TABLE_CACHE_FILES;
+use crate::engine::core::{Input, OpId, Output, Request, Response};
+use crate::engine::machine::Engine;
+use crate::engine::test_host::{MemHost, call, get, open, opts, put};
+use crate::options::{NUM_NON_TABLE_CACHE_FILES, Options};
 use crate::util::types::FileNum;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 fn log(n: u64) -> FileId {
     FileId::Log(FileNum::of(n))
@@ -36,8 +37,7 @@ fn test_only_appends_closes_and_unlocks_are_inline_unless_reads_are_opted_in() {
         len: 1,
     };
     for inline_reads in [false, true] {
-        let mut gate = IoGate::<()>::new(8);
-        gate.set_inline_reads(inline_reads);
+        let mut gate = IoGate::<()>::new(8, inline_reads);
         let mut out = VecDeque::new();
         gate.issue(IoId(1), read(), (), &mut out);
         gate.issue(IoId(2), IoRequest::Append(log(2), vec![1]), (), &mut out);
@@ -84,7 +84,7 @@ fn test_engine_marks_reads_inline_when_the_options_ask() {
 
 #[test]
 fn test_gate_holds_conflicting_requests_in_order_and_overlaps_the_rest() {
-    let mut gate = IoGate::<()>::new(8);
+    let mut gate = IoGate::<()>::new(8, false);
     let mut out = VecDeque::new();
     gate.submit(
         IoId(1),
@@ -122,7 +122,7 @@ fn test_gate_holds_conflicting_requests_in_order_and_overlaps_the_rest() {
 
 #[test]
 fn test_a_failed_open_cancels_only_what_was_queued_before_a_reopen() {
-    let mut gate = IoGate::<()>::new(8);
+    let mut gate = IoGate::<()>::new(8, false);
     let mut out = VecDeque::new();
     let read = |n| IoRequest::Read {
         file: log(n),
@@ -154,7 +154,7 @@ fn test_a_failed_open_cancels_only_what_was_queued_before_a_reopen() {
 
 #[test]
 fn test_gate_releases_many_reads_queued_behind_one_open_in_order() {
-    let mut gate = IoGate::<()>::new(8);
+    let mut gate = IoGate::<()>::new(8, false);
     let mut out = VecDeque::new();
     gate.submit(IoId(1), IoRequest::Open(log(1)), ());
     for id in 2..=5001 {
@@ -182,7 +182,7 @@ fn test_gate_releases_many_reads_queued_behind_one_open_in_order() {
 
 #[test]
 fn test_gate_runs_a_barrier_alone_and_in_order() {
-    let mut gate = IoGate::<()>::new(8);
+    let mut gate = IoGate::<()>::new(8, false);
     let mut out = VecDeque::new();
     gate.submit(IoId(1), IoRequest::Append(log(1), vec![1]), ());
     gate.submit(IoId(2), IoRequest::List, ());
@@ -199,26 +199,22 @@ fn test_gate_runs_a_barrier_alone_and_in_order() {
 }
 
 fn settle(
-    driver: &mut MemHost,
+    host: &mut MemHost,
     engine: &mut Engine,
     done: &mut HashMap<OpId, Result<Response>>,
     reversed: bool,
 ) {
     loop {
-        for output in driver.run(engine) {
+        for output in host.run(engine) {
             if let Output::Done(op, result) = output {
                 done.insert(op, result);
             }
         }
-        if driver.deferred.is_empty() {
+        if host.deferred.is_empty() {
             return;
         }
-        let index = if reversed {
-            driver.deferred.len() - 1
-        } else {
-            0
-        };
-        for output in driver.complete_deferred(engine, index) {
+        let index = if reversed { host.deferred.len() - 1 } else { 0 };
+        for output in host.complete_deferred(engine, index) {
             if let Output::Done(op, result) = output {
                 done.insert(op, result);
             }
@@ -226,15 +222,15 @@ fn settle(
     }
 }
 
-fn open_reversed(driver: &mut MemHost, opt: Options) -> Engine {
+fn open_reversed(host: &mut MemHost, opt: Options) -> Engine {
     let mut engine = Engine::open(opt, Time::ZERO).unwrap();
     let mut done = HashMap::new();
-    settle(driver, &mut engine, &mut done, true);
+    settle(host, &mut engine, &mut done, true);
     engine
 }
 
 fn submit_all(
-    driver: &mut MemHost,
+    host: &mut MemHost,
     engine: &mut Engine,
     requests: Vec<(u64, Request)>,
 ) -> HashMap<OpId, Result<Response>> {
@@ -242,7 +238,7 @@ fn submit_all(
         engine.handle(Time::ZERO, Input::Request(OpId(id), request));
     }
     let mut done = HashMap::new();
-    settle(driver, engine, &mut done, true);
+    settle(host, engine, &mut done, true);
     done
 }
 
@@ -254,19 +250,19 @@ fn key(i: usize) -> Vec<u8> {
 fn test_everything_works_when_the_host_completes_requests_in_reverse() {
     let mut opt = opts();
     opt.write_buffer_size = 4096;
-    let mut driver = MemHost::new();
-    driver.defer = true;
-    let mut engine = open_reversed(&mut driver, opt.clone());
+    let mut host = MemHost::new();
+    host.defer = true;
+    let mut engine = open_reversed(&mut host, opt.clone());
     let writes = (0..300)
         .map(|i| (i as u64, put(&key(i), &[b'v'; 64])))
         .collect();
-    let done = submit_all(&mut driver, &mut engine, writes);
+    let done = submit_all(&mut host, &mut engine, writes);
     assert!(
         done.values()
             .all(|result| matches!(result, Ok(Response::Written)))
     );
     let done = submit_all(
-        &mut driver,
+        &mut host,
         &mut engine,
         vec![
             (1000, Request::Flush),
@@ -282,7 +278,7 @@ fn test_everything_works_when_the_host_completes_requests_in_reverse() {
     assert!(matches!(done[&OpId(1000)], Ok(Response::Flushed)));
     assert!(matches!(done[&OpId(1001)], Ok(Response::Compacted)));
     let reads = (0..300).map(|i| (2000 + i as u64, get(&key(i)))).collect();
-    let done = submit_all(&mut driver, &mut engine, reads);
+    let done = submit_all(&mut host, &mut engine, reads);
     for i in 0..300_u64 {
         assert!(
             matches!(&done[&OpId(2000 + i)], Ok(Response::Value(Some(v))) if v == &[b'v'; 64]),
@@ -290,15 +286,15 @@ fn test_everything_works_when_the_host_completes_requests_in_reverse() {
         );
     }
     let done = submit_all(
-        &mut driver,
+        &mut host,
         &mut engine,
         vec![(3000, Request::Close { flush: true })],
     );
     assert!(matches!(done[&OpId(3000)], Ok(Response::Closed)));
-    assert!(driver.open.is_empty());
-    let mut engine = open_reversed(&mut driver, opt);
+    assert!(host.open.is_empty());
+    let mut engine = open_reversed(&mut host, opt);
     let reads = (0..300).map(|i| (i as u64, get(&key(i)))).collect();
-    let done = submit_all(&mut driver, &mut engine, reads);
+    let done = submit_all(&mut host, &mut engine, reads);
     for i in 0..300_u64 {
         assert!(
             matches!(&done[&OpId(i)], Ok(Response::Value(Some(_)))),
@@ -306,12 +302,12 @@ fn test_everything_works_when_the_host_completes_requests_in_reverse() {
         );
     }
     let done = submit_all(
-        &mut driver,
+        &mut host,
         &mut engine,
         vec![(3000, Request::Close { flush: false })],
     );
     assert!(matches!(done[&OpId(3000)], Ok(Response::Closed)));
-    assert!(driver.open.is_empty());
+    assert!(host.open.is_empty());
 }
 
 #[test]
@@ -320,48 +316,38 @@ fn test_open_handles_stay_within_the_table_cache_and_are_balanced() {
     opt.write_buffer_size = 4096;
     opt.max_file_size = 4096;
     opt.max_open_files = NUM_NON_TABLE_CACHE_FILES + 64;
-    let mut driver = MemHost::new();
+    let mut host = MemHost::new();
     let mut engine = Engine::open(opt.clone(), Time::ZERO).unwrap();
     let mut done = HashMap::new();
-    settle(&mut driver, &mut engine, &mut done, false);
+    settle(&mut host, &mut engine, &mut done, false);
     for i in 0..3000 {
-        call(
-            &mut driver,
-            &mut engine,
-            i as u64,
-            put(&key(i), &[b'v'; 64]),
-        )
-        .unwrap();
+        call(&mut host, &mut engine, i as u64, put(&key(i), &[b'v'; 64])).unwrap();
     }
-    call(&mut driver, &mut engine, 1, Request::Close { flush: true }).unwrap();
-    driver.locked = false;
+    call(&mut host, &mut engine, 1, Request::Close { flush: true }).unwrap();
+    host.locked = false;
     let mut engine = Engine::open(opt.clone(), Time::ZERO).unwrap();
-    settle(&mut driver, &mut engine, &mut done, false);
+    settle(&mut host, &mut engine, &mut done, false);
     let reads = (0..3000).map(|i| (5000 + i as u64, get(&key(i)))).collect();
-    let done = submit_all(&mut driver, &mut engine, reads);
+    let done = submit_all(&mut host, &mut engine, reads);
     assert!(
         done.values()
             .all(|result| matches!(result, Ok(Response::Value(Some(_)))))
     );
     assert!(
-        driver.opens > 64,
+        host.opens > 64,
         "{} opens {} files",
-        driver.opens,
+        host.opens,
         engine.level_file_count()
     );
-    assert!(
-        driver.max_open <= 64,
-        "{} handles were open",
-        driver.max_open
-    );
+    assert!(host.max_open <= 64, "{} handles were open", host.max_open);
     let done = submit_all(
-        &mut driver,
+        &mut host,
         &mut engine,
         vec![(9000, Request::Close { flush: false })],
     );
     assert!(matches!(done[&OpId(9000)], Ok(Response::Closed)));
-    assert_eq!(driver.opens, driver.closes);
-    assert!(driver.open.is_empty());
+    assert_eq!(host.opens, host.closes);
+    assert!(host.open.is_empty());
 }
 
 #[test]
@@ -369,20 +355,14 @@ fn test_every_open_create_and_open_append_is_matched_by_a_close() {
     let mut opt = opts();
     opt.write_buffer_size = 4096;
     opt.max_file_size = 4096;
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, opt.clone());
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opt.clone());
     for i in 0..400 {
-        call(
-            &mut driver,
-            &mut engine,
-            i as u64,
-            put(&key(i), &[b'v'; 64]),
-        )
-        .unwrap();
+        call(&mut host, &mut engine, i as u64, put(&key(i), &[b'v'; 64])).unwrap();
     }
-    call(&mut driver, &mut engine, 1000, Request::Flush).unwrap();
+    call(&mut host, &mut engine, 1000, Request::Flush).unwrap();
     call(
-        &mut driver,
+        &mut host,
         &mut engine,
         1001,
         Request::CompactRange {
@@ -391,24 +371,17 @@ fn test_every_open_create_and_open_append_is_matched_by_a_close() {
         },
     )
     .unwrap();
-    assert!(driver.opens > 4);
+    assert!(host.opens > 4);
     assert!(
-        driver
-            .open
+        host.open
             .iter()
-            .all(|file| matches!(file, FileId::Log(_) | FileId::Descriptor(_))),
+            .all(|file| matches!(file, FileId::Log(_) | FileId::Manifest(_))),
         "{:?}",
-        driver.open
+        host.open
     );
-    call(
-        &mut driver,
-        &mut engine,
-        1002,
-        Request::Close { flush: true },
-    )
-    .unwrap();
-    assert!(driver.open.is_empty());
-    assert_eq!(driver.opens, driver.closes);
+    call(&mut host, &mut engine, 1002, Request::Close { flush: true }).unwrap();
+    assert!(host.open.is_empty());
+    assert_eq!(host.opens, host.closes);
 }
 
 #[test]
@@ -416,22 +389,22 @@ fn test_reused_logs_and_manifests_are_opened_for_appending_and_closed() {
     let mut opt = opts();
     opt.reuse_logs = true;
     opt.reuse_manifest = true;
-    let mut driver = MemHost::new();
-    let mut engine = open(&mut driver, opt.clone());
-    call(&mut driver, &mut engine, 1, put(b"a", b"1")).unwrap();
-    call(&mut driver, &mut engine, 2, Request::Close { flush: false }).unwrap();
-    let before = driver.opens;
-    let mut engine = open(&mut driver, opt);
-    assert!(driver.opens > before);
-    call(&mut driver, &mut engine, 3, put(b"b", b"2")).unwrap();
-    call(&mut driver, &mut engine, 4, Request::Close { flush: false }).unwrap();
-    assert!(driver.open.is_empty());
-    assert_eq!(driver.opens, driver.closes);
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opt.clone());
+    call(&mut host, &mut engine, 1, put(b"a", b"1")).unwrap();
+    call(&mut host, &mut engine, 2, Request::Close { flush: false }).unwrap();
+    let before = host.opens;
+    let mut engine = open(&mut host, opt);
+    assert!(host.opens > before);
+    call(&mut host, &mut engine, 3, put(b"b", b"2")).unwrap();
+    call(&mut host, &mut engine, 4, Request::Close { flush: false }).unwrap();
+    assert!(host.open.is_empty());
+    assert_eq!(host.opens, host.closes);
 }
 
 #[test]
 fn test_gate_counts_only_reading_handles_against_the_budget() {
-    let mut gate = IoGate::<()>::new(1);
+    let mut gate = IoGate::<()>::new(1, false);
     let mut out = VecDeque::new();
     gate.submit(IoId(1), IoRequest::Create(log(1)), ());
     gate.submit(IoId(2), IoRequest::Open(log(2)), ());
@@ -457,7 +430,7 @@ fn test_gate_counts_only_reading_handles_against_the_budget() {
 #[test]
 fn test_gate_work_stays_linear_for_many_held_requests_on_distinct_files() {
     let count = 5000u64;
-    let mut gate = IoGate::<()>::new(1);
+    let mut gate = IoGate::<()>::new(1, false);
     for n in 0..count {
         gate.submit(IoId(n), IoRequest::Open(log(n + 1)), ());
     }

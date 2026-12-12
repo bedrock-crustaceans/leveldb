@@ -54,7 +54,7 @@ fn kinds(io: &MemFiles) -> (usize, usize, usize) {
     (
         count(|f| matches!(f, FileId::Log(_))),
         count(|f| matches!(f, FileId::Table(_))),
-        count(|f| matches!(f, FileId::Descriptor(_))),
+        count(|f| matches!(f, FileId::Manifest(_))),
     )
 }
 
@@ -77,7 +77,7 @@ async fn test_repair_rebuilds_the_database_without_a_manifest() {
     let manifests: Vec<FileId> = io
         .files()
         .keys()
-        .filter(|f| matches!(f, FileId::Descriptor(_)))
+        .filter(|f| matches!(f, FileId::Manifest(_)))
         .copied()
         .collect();
     for manifest in manifests {
@@ -114,7 +114,7 @@ async fn test_repair_survives_a_corrupt_manifest() {
     let manifest = *io
         .files()
         .keys()
-        .find(|f| matches!(f, FileId::Descriptor(_)))
+        .find(|f| matches!(f, FileId::Manifest(_)))
         .unwrap();
     io.write_file(manifest, vec![0xff; 64]);
 

@@ -1,5 +1,6 @@
 use crate::files::{Files, StdFiles};
-use leveldb::{Destroy, Error, ErrorKind, Maintenance, Options, Repair, Result};
+use leveldb::maintenance::{Destroy, Maintenance, Repair};
+use leveldb::{Error, ErrorKind, Options, Result};
 
 use leveldb_files::{remove_db_dir, run_maintenance};
 use std::path::Path;

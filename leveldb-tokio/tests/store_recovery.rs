@@ -68,7 +68,7 @@ fn current_manifest(mem: &MemFiles) -> FileId {
     mem.files()
         .keys()
         .copied()
-        .find(|id| matches!(id, FileId::Descriptor(_)))
+        .find(|id| matches!(id, FileId::Manifest(_)))
         .expect("no manifest")
 }
 

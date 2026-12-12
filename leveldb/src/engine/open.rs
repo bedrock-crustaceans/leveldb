@@ -1,16 +1,17 @@
 use crate::engine::Time;
 use crate::engine::close::closed_status;
 use crate::engine::core::{
-    Background, Cont, Core, Engine, FlushState, OpId, Outbox, Output, ParkedQueue, Request,
-    Response, State, Waiting, WriteState,
+    Background, Core, FlushState, OpId, Output, Request, Response, WriteState,
 };
-use crate::engine::io::{
-    BufferPool, Chunks, FileId, FileScript, IO_CHUNK, IoDone, IoRequest, IoResult, Syncs,
-};
+use crate::engine::io::parse_file_name;
+use crate::engine::io::{Chunks, FileId, FileScript, IO_CHUNK, IoDone, IoRequest, IoResult, Syncs};
+use crate::engine::machine::{Engine, State};
 use crate::engine::manifest::ManifestCommit;
 use crate::engine::memtable::MemTable;
 use crate::engine::memtables::Memtables;
 use crate::engine::needs::Reads;
+use crate::engine::outbox::{Cont, Outbox, Waiting};
+use crate::engine::parked::ParkedQueue;
 use crate::engine::snapshot::SnapshotList;
 use crate::engine::work::{Job, JobOutput, WorkId};
 use crate::engine::write_batch::WriteBatch;
@@ -20,13 +21,12 @@ use crate::util::error::{Error, ErrorKind, Result, err};
 use crate::util::key_types::InternalKeyBuf;
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::edit::VersionEdit;
-use crate::versions::filename::{ParsedName, parse_file_name};
 use crate::versions::files::NewFile;
 use crate::versions::level::{Level, PerLevel};
 use crate::versions::{Recovery, Staged, Versions};
 
 use rustc_hash::FxHashSet;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -225,7 +225,7 @@ fn recover_manifest(open: &mut Open, mut replay: Replay) -> Result<bool> {
         .listing
         .iter()
         .filter_map(|file| match file {
-            ParsedName::Table(n) => Some(*n),
+            FileId::Table(n) => Some(*n),
             _ => None,
         })
         .collect();
@@ -248,7 +248,7 @@ fn recover_manifest(open: &mut Open, mut replay: Replay) -> Result<bool> {
         .listing
         .iter()
         .filter_map(|file| match file {
-            ParsedName::Log(n) if Some(*n) >= log_number || Some(*n) == prev => Some(*n),
+            FileId::Log(n) if Some(*n) >= log_number || Some(*n) == prev => Some(*n),
             _ => None,
         })
         .collect();
@@ -264,7 +264,7 @@ fn create_from_logs(open: &mut Open, opt: &Options) -> Result<()> {
         .listing
         .iter()
         .filter_map(|file| match file {
-            ParsedName::Log(n) => Some(*n),
+            FileId::Log(n) => Some(*n),
             _ => None,
         })
         .collect();
@@ -560,7 +560,7 @@ impl Engine {
                     self.fail_open(&internal("a manifest replay is not running"));
                     return;
                 };
-                let request = replay.next_read(ParsedName::Descriptor(number));
+                let request = replay.next_read(FileId::Manifest(number));
                 open.step = OpenStep::ReadManifest;
                 self.ox.issue(Waiting::Open, request);
             }
@@ -569,7 +569,7 @@ impl Engine {
                     self.fail_open(&internal("a log replay is not running"));
                     return;
                 };
-                let request = replay.next_read(ParsedName::Log(number));
+                let request = replay.next_read(FileId::Log(number));
                 open.step = OpenStep::ReadLog(number);
                 self.ox.issue(Waiting::Open, request);
             }
@@ -589,9 +589,9 @@ impl Engine {
             }
             OpenStep::List => {
                 let IoDone::Listing(listing) = done else {
-                    return err(ErrorKind::Corruption, "the driver did not return a listing");
+                    return err(ErrorKind::Corruption, "the host did not return a listing");
                 };
-                let has_current = listing.contains(&ParsedName::Current);
+                let has_current = listing.contains(&FileId::Current);
                 open.listing = listing;
                 if has_current {
                     if self.opt.error_if_exists {
@@ -599,7 +599,7 @@ impl Engine {
                     }
                     open.step = OpenStep::ReadCurrent;
                     self.ox
-                        .issue(Waiting::Open, IoRequest::ReadAll(ParsedName::Current));
+                        .issue(Waiting::Open, IoRequest::ReadAll(FileId::Current));
                 } else if self.opt.create_if_missing {
                     create_from_logs(open, &self.opt)?;
                     return self.next_log();
@@ -612,7 +612,7 @@ impl Engine {
             }
             OpenStep::ReadCurrent => {
                 let IoDone::Data(data) = done else {
-                    return err(ErrorKind::Corruption, "the driver did not return data");
+                    return err(ErrorKind::Corruption, "the host did not return data");
                 };
                 let text = String::from_utf8_lossy(&data);
                 let Some(name) = text.strip_suffix('\n') else {
@@ -621,16 +621,14 @@ impl Engine {
                         "CURRENT file does not end with newline",
                     );
                 };
-                let Ok(ParsedName::Descriptor(number)) = parse_file_name(name) else {
+                let Ok(FileId::Manifest(number)) = parse_file_name(name) else {
                     return err(ErrorKind::Corruption, "CURRENT does not name a MANIFEST");
                 };
                 open.manifest_number = Some(number);
                 open.step = OpenStep::OpenManifest;
                 open.replay = Some(Replay::new(Some(Recovery::new(&self.opt)), 0));
-                self.ox.issue(
-                    Waiting::Open,
-                    IoRequest::Open(ParsedName::Descriptor(number)),
-                );
+                self.ox
+                    .issue(Waiting::Open, IoRequest::Open(FileId::Manifest(number)));
             }
             OpenStep::OpenManifest | OpenStep::OpenLog(_) => {
                 self.opened();
@@ -639,13 +637,13 @@ impl Engine {
             OpenStep::CloseLog(number) => return self.finish_log(number),
             OpenStep::ReadManifest => {
                 let IoDone::Data(chunk) = done else {
-                    return err(ErrorKind::Corruption, "the driver did not return data");
+                    return err(ErrorKind::Corruption, "the host did not return data");
                 };
                 return self.replay_manifest_chunk(&chunk);
             }
             OpenStep::ReadLog(number) => {
                 let IoDone::Data(chunk) = done else {
-                    return err(ErrorKind::Corruption, "the driver did not return data");
+                    return err(ErrorKind::Corruption, "the host did not return data");
                 };
                 return self.replay_log_chunk(number, &chunk);
             }
@@ -682,7 +680,7 @@ impl Engine {
             let Some(number) = open.manifest_number else {
                 return err(ErrorKind::Internal, "the manifest is not named");
             };
-            let request = replay.next_read(ParsedName::Descriptor(number));
+            let request = replay.next_read(FileId::Manifest(number));
             open.replay = Some(replay);
             self.ox.issue(Waiting::Open, request);
             return Ok(());
@@ -696,10 +694,8 @@ impl Engine {
             return err(ErrorKind::Internal, "the manifest is not named");
         };
         open.step = OpenStep::CloseManifest;
-        self.ox.issue(
-            Waiting::Open,
-            IoRequest::Close(ParsedName::Descriptor(number)),
-        );
+        self.ox
+            .issue(Waiting::Open, IoRequest::Close(FileId::Manifest(number)));
         Ok(())
     }
 
@@ -773,7 +769,7 @@ impl Engine {
             return Ok(());
         }
         if !ended {
-            let request = replay.next_read(ParsedName::Log(number));
+            let request = replay.next_read(FileId::Log(number));
             open.replay = Some(replay);
             self.ox.issue(Waiting::Open, request);
             return Ok(());
@@ -781,7 +777,7 @@ impl Engine {
         open.replay = Some(replay);
         open.step = OpenStep::CloseLog(number);
         self.ox
-            .issue(Waiting::Open, IoRequest::Close(ParsedName::Log(number)));
+            .issue(Waiting::Open, IoRequest::Close(FileId::Log(number)));
         Ok(())
     }
 
@@ -824,8 +820,8 @@ impl Engine {
         let manifest = stage_open_edit(open, &self.opt)?;
         let bytes = std::mem::take(&mut open.manifest_bytes);
         let durable = self.opt.durability == Durability::Full;
-        let script = FileScript::new(ParsedName::Descriptor(manifest), bytes)
-            .syncing(Syncs::at_end(durable));
+        let script =
+            FileScript::new(FileId::Manifest(manifest), bytes).syncing(Syncs::at_end(durable));
         let script = if open.reuse_manifest.is_some() {
             script.appending().syncing_dir_first(durable)
         } else {
@@ -842,7 +838,7 @@ impl Engine {
             open.step = OpenStep::OpenLog(number);
             open.replay = Some(Replay::new(None, open.recovered_pending.len()));
             self.ox
-                .issue(Waiting::Open, IoRequest::Open(ParsedName::Log(number)));
+                .issue(Waiting::Open, IoRequest::Open(FileId::Log(number)));
             return Ok(());
         }
         let versions = open
@@ -872,19 +868,15 @@ impl Engine {
         if let Some((number, _)) = open.reuse_log {
             open.log_number = Some(number);
             open.step = OpenStep::OpenAppendLog;
-            self.ox.issue(
-                Waiting::Open,
-                IoRequest::OpenAppend(ParsedName::Log(number)),
-            );
+            self.ox
+                .issue(Waiting::Open, IoRequest::OpenAppend(FileId::Log(number)));
             return Ok(());
         }
         let log_number = versions.new_file_number()?;
         open.log_number = Some(log_number);
         open.step = OpenStep::CreateLog;
-        self.ox.issue(
-            Waiting::Open,
-            IoRequest::Create(ParsedName::Log(log_number)),
-        );
+        self.ox
+            .issue(Waiting::Open, IoRequest::Create(FileId::Log(log_number)));
         Ok(())
     }
 
@@ -914,11 +906,11 @@ impl Engine {
             .iter()
             .copied()
             .filter(|file| match file {
-                ParsedName::Log(n) => *n < wal_number,
-                ParsedName::Descriptor(n) => *n != manifest_number,
-                ParsedName::Temp(_) => true,
-                ParsedName::Table(n) => !live.contains(n),
-                ParsedName::Current | ParsedName::Lock | ParsedName::InfoLog => false,
+                FileId::Log(n) => *n < wal_number,
+                FileId::Manifest(n) => *n != manifest_number,
+                FileId::Temp(_) => true,
+                FileId::Table(n) => !live.contains(n),
+                FileId::Current | FileId::Lock | FileId::InfoLog => false,
             })
             .collect();
         let mem = std::mem::replace(&mut open.mem, MemTable::new(self.opt.cmp.clone()));
@@ -927,40 +919,15 @@ impl Engine {
             opt: self.opt.clone(),
             versions,
             memtables: Memtables::new(mem),
-            write: WriteState {
-                wal: match open.reuse_log {
+            write: WriteState::new(
+                match open.reuse_log {
                     Some((_, size)) => LogWriter::new_with_off(size),
                     None => LogWriter::new(),
                 },
                 wal_number,
-                buffers: BufferPool::default(),
-                queue: VecDeque::new(),
-                queued_bytes: 0,
-                accepted_writes: 0,
-                applied_writes: 0,
-                group: None,
-                spare_ops: Vec::new(),
-                delay_until: None,
-                head_slowed: false,
-                wal_dirty: false,
-                wal_dir_synced: true,
-                old_wal: None,
-                retired_wal: None,
-            },
-            flush: FlushState {
-                active: None,
-                frozen: 0,
-                flushed: 0,
-                force_flush: false,
-                flush_waiters: Vec::new(),
-            },
-            background: Background {
-                compaction: None,
-                manual: None,
-                manual_queue: VecDeque::new(),
-                obsolete: BTreeSet::new(),
-                removing: 0,
-            },
+            ),
+            flush: FlushState::default(),
+            background: Background::default(),
             commit: ManifestCommit::new(manifest),
             buffer_size,
             parked: ParkedQueue::default(),

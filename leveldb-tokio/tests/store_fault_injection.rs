@@ -54,7 +54,7 @@ impl Ledger {
                     e.durable = e.written;
                 }
                 self.born_since_sync.clear();
-                if matches!(id, FileId::Descriptor(_)) {
+                if matches!(id, FileId::Manifest(_)) {
                     let dirty = self
                         .extents
                         .iter()

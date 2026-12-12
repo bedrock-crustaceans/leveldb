@@ -146,6 +146,14 @@ pub fn err<T>(kind: ErrorKind, msg: &str) -> Result<T> {
     Err(Error::new(kind, msg))
 }
 
+/// The error for an answer that does not match the request that is outstanding.
+pub(crate) fn mismatch() -> Error {
+    Error::new(
+        ErrorKind::InvalidArgument,
+        "the supplied value does not answer the outstanding request",
+    )
+}
+
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Error {
         let kind = match e.kind() {

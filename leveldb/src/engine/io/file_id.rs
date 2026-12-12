@@ -11,25 +11,32 @@ const OLD_INFO_LOG_NAME: &str = "LOG.old";
 
 /// A file of a database directory, as recognised by [`parse_file_name`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ParsedName {
+pub enum FileId {
+    /// A write-ahead log, `NNNNNN.log`.
     Log(FileNum),
+    /// A table, `NNNNNN.ldb`.
     Table(FileNum),
+    /// A temporary file, `NNNNNN.dbtmp`.
     Temp(FileNum),
-    Descriptor(FileNum),
+    /// A MANIFEST, `MANIFEST-NNNNNN`.
+    Manifest(FileNum),
+    /// The `CURRENT` file naming the live MANIFEST.
     Current,
+    /// The `LOCK` file.
     Lock,
+    /// The `LOG` info log or its `LOG.old` predecessor.
     InfoLog,
 }
 
-impl ParsedName {
+impl FileId {
     /// The file's number, if its name has one.
+    #[must_use]
     pub fn number(self) -> Option<FileNum> {
         match self {
-            ParsedName::Log(num)
-            | ParsedName::Table(num)
-            | ParsedName::Temp(num)
-            | ParsedName::Descriptor(num) => Some(num),
-            ParsedName::Current | ParsedName::Lock | ParsedName::InfoLog => None,
+            FileId::Log(num) | FileId::Table(num) | FileId::Temp(num) | FileId::Manifest(num) => {
+                Some(num)
+            }
+            FileId::Current | FileId::Lock | FileId::InfoLog => None,
         }
     }
 
@@ -38,22 +45,22 @@ impl ParsedName {
     pub fn file_name(self) -> String {
         let numbered = |num: FileNum, extension: &str| format!("{num:06}.{extension}");
         match self {
-            ParsedName::Log(num) => numbered(num, "log"),
-            ParsedName::Table(num) => numbered(num, "ldb"),
-            ParsedName::Temp(num) => numbered(num, "dbtmp"),
-            ParsedName::Descriptor(num) => format!("{MANIFEST_PREFIX}{num:06}"),
-            ParsedName::Current => CURRENT_NAME.to_owned(),
-            ParsedName::Lock => LOCK_NAME.to_owned(),
-            ParsedName::InfoLog => INFO_LOG_NAME.to_owned(),
+            FileId::Log(num) => numbered(num, "log"),
+            FileId::Table(num) => numbered(num, "ldb"),
+            FileId::Temp(num) => numbered(num, "dbtmp"),
+            FileId::Manifest(num) => format!("{MANIFEST_PREFIX}{num:06}"),
+            FileId::Current => CURRENT_NAME.to_owned(),
+            FileId::Lock => LOCK_NAME.to_owned(),
+            FileId::InfoLog => INFO_LOG_NAME.to_owned(),
         }
     }
 
     /// The older name a table may have on disk, `NNNNNN.sst`. A host opening a table falls back
-    /// to it when [`file_name`](ParsedName::file_name) does not exist.
+    /// to it when [`file_name`](FileId::file_name) does not exist.
     #[must_use]
     pub fn legacy_file_name(self) -> Option<String> {
         match self {
-            ParsedName::Table(num) => Some(format!("{num:06}.sst")),
+            FileId::Table(num) => Some(format!("{num:06}.sst")),
             _ => None,
         }
     }
@@ -77,7 +84,7 @@ fn invalid(message: &str) -> Error {
 /// # Errors
 ///
 /// Fails with `InvalidArgument` if the name is not UTF-8 or is not the name of a database file.
-pub fn parse_file_name<P: AsRef<Path>>(path: P) -> Result<ParsedName> {
+pub fn parse_file_name<P: AsRef<Path>>(path: P) -> Result<FileId> {
     let name = path
         .as_ref()
         .to_str()
@@ -85,14 +92,14 @@ pub fn parse_file_name<P: AsRef<Path>>(path: P) -> Result<ParsedName> {
 
     if let Some(digits) = name.strip_prefix(MANIFEST_PREFIX) {
         return parse_number(digits)
-            .map(ParsedName::Descriptor)
+            .map(FileId::Manifest)
             .ok_or_else(|| invalid("manifest file number is invalid"));
     }
 
     let (digits, extension) = match name {
-        CURRENT_NAME => return Ok(ParsedName::Current),
-        LOCK_NAME => return Ok(ParsedName::Lock),
-        INFO_LOG_NAME | OLD_INFO_LOG_NAME => return Ok(ParsedName::InfoLog),
+        CURRENT_NAME => return Ok(FileId::Current),
+        LOCK_NAME => return Ok(FileId::Lock),
+        INFO_LOG_NAME | OLD_INFO_LOG_NAME => return Ok(FileId::InfoLog),
         _ => name
             .split_once('.')
             .ok_or_else(|| invalid("unknown file type"))?,
@@ -100,9 +107,9 @@ pub fn parse_file_name<P: AsRef<Path>>(path: P) -> Result<ParsedName> {
     let num = parse_number(digits)
         .ok_or_else(|| invalid("invalid file number for table or temp file"))?;
     match extension {
-        "log" => Ok(ParsedName::Log(num)),
-        "ldb" | "sst" => Ok(ParsedName::Table(num)),
-        "dbtmp" => Ok(ParsedName::Temp(num)),
+        "log" => Ok(FileId::Log(num)),
+        "ldb" | "sst" => Ok(FileId::Table(num)),
+        "dbtmp" => Ok(FileId::Temp(num)),
         _ => Err(invalid("unknown numbered file extension")),
     }
 }
@@ -118,20 +125,17 @@ mod tests {
     #[test]
     fn test_names_parse_to_their_kind() {
         let cases = [
-            ("CURRENT", ParsedName::Current),
-            ("LOCK", ParsedName::Lock),
-            ("LOG", ParsedName::InfoLog),
-            ("LOG.old", ParsedName::InfoLog),
-            ("MANIFEST-01234", ParsedName::Descriptor(num(1234))),
-            ("MANIFEST-2", ParsedName::Descriptor(num(2))),
-            ("100.log", ParsedName::Log(num(100))),
-            ("001122.sst", ParsedName::Table(num(1122))),
-            ("001122.ldb", ParsedName::Table(num(1122))),
-            ("001122.dbtmp", ParsedName::Temp(num(1122))),
-            (
-                "18446744073709551614.log",
-                ParsedName::Log(num(u64::MAX - 1)),
-            ),
+            ("CURRENT", FileId::Current),
+            ("LOCK", FileId::Lock),
+            ("LOG", FileId::InfoLog),
+            ("LOG.old", FileId::InfoLog),
+            ("MANIFEST-01234", FileId::Manifest(num(1234))),
+            ("MANIFEST-2", FileId::Manifest(num(2))),
+            ("100.log", FileId::Log(num(100))),
+            ("001122.sst", FileId::Table(num(1122))),
+            ("001122.ldb", FileId::Table(num(1122))),
+            ("001122.dbtmp", FileId::Temp(num(1122))),
+            ("18446744073709551614.log", FileId::Log(num(u64::MAX - 1))),
         ];
         for (name, expected) in cases {
             assert_eq!(parse_file_name(name).unwrap(), expected, "{name}");
@@ -198,24 +202,22 @@ mod tests {
     #[test]
     fn test_formatted_names_read_back_and_only_tables_have_a_legacy_name() {
         let names = [
-            ParsedName::Log(num(7)),
-            ParsedName::Table(num(1_234_567)),
-            ParsedName::Temp(num(12)),
-            ParsedName::Descriptor(num(3)),
-            ParsedName::Current,
-            ParsedName::Lock,
-            ParsedName::InfoLog,
+            FileId::Log(num(7)),
+            FileId::Table(num(1_234_567)),
+            FileId::Temp(num(12)),
+            FileId::Manifest(num(3)),
+            FileId::Current,
+            FileId::Lock,
+            FileId::InfoLog,
         ];
         for name in names {
             assert_eq!(parse_file_name(name.file_name()).unwrap(), name);
             assert_eq!(
                 name.number().is_some(),
-                name != ParsedName::Current
-                    && name != ParsedName::Lock
-                    && name != ParsedName::InfoLog
+                name != FileId::Current && name != FileId::Lock && name != FileId::InfoLog
             );
             match (name, name.legacy_file_name()) {
-                (ParsedName::Table(_), Some(legacy)) => {
+                (FileId::Table(_), Some(legacy)) => {
                     assert_eq!(parse_file_name(legacy).unwrap(), name);
                 }
                 (_, legacy) => assert_eq!(legacy, None),

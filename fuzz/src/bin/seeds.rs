@@ -82,7 +82,7 @@ fn main() {
         let mut current = vec![];
         for (id, bytes) in files {
             match id {
-                F::Descriptor(n) if n.get() >= manifest.0 => manifest = (n.get(), bytes),
+                F::Manifest(n) if n.get() >= manifest.0 => manifest = (n.get(), bytes),
                 F::Log(n) if n.get() >= log.0 => log = (n.get(), bytes),
                 F::Table(n) if n.get() >= table.0 => table = (n.get(), bytes),
                 F::Current => current = bytes,

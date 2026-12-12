@@ -1,7 +1,7 @@
 use crate::table::block::{Block, BlockContents};
 use crate::table::table_reader::Table;
 use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
-use crate::util::error::{Error, ErrorKind, Result};
+use crate::util::error::{Result, mismatch};
 use crate::util::types::FileNum;
 
 use std::sync::Arc;
@@ -33,7 +33,7 @@ pub enum Supplied {
 }
 
 /// `Ok` when the step finished, `Err` with the data it is waiting for.
-pub type Poll = std::result::Result<(), Need>;
+pub type Polled = std::result::Result<(), Need>;
 
 /// The data block an iterator just entered: it stands on the block's first entry.
 pub struct BlockStart {
@@ -44,21 +44,14 @@ pub struct BlockStart {
     pub entries: usize,
 }
 
-pub fn mismatch() -> Error {
-    Error::new(
-        ErrorKind::InvalidArgument,
-        "the supplied value does not answer the outstanding request",
-    )
-}
-
 /// A cursor that reports what it needs instead of reading it. [`PollCursor::drive`] feeds it
 /// from [`PollCursor::resolve`] for callers that can answer a need on the spot.
 pub trait PollCursor: EntryCursor {
-    fn poll_step_forward(&mut self) -> Poll;
-    fn poll_step_back(&mut self) -> Poll;
-    fn poll_seek_ge(&mut self, key: &[u8]) -> Poll;
-    fn poll_seek_last(&mut self) -> Poll;
-    fn supply(&mut self, supplied: Result<Supplied>) -> Poll;
+    fn poll_step_forward(&mut self) -> Polled;
+    fn poll_step_back(&mut self) -> Polled;
+    fn poll_seek_ge(&mut self, key: &[u8]) -> Polled;
+    fn poll_seek_last(&mut self) -> Polled;
+    fn supply(&mut self, supplied: Result<Supplied>) -> Polled;
     fn resolve(&self, _need: &Need) -> Result<Supplied> {
         Err(mismatch())
     }
@@ -66,7 +59,7 @@ pub trait PollCursor: EntryCursor {
         None
     }
 
-    fn drive(&mut self, mut poll: Poll) {
+    fn drive(&mut self, mut poll: Polled) {
         while let Err(need) = poll {
             let supplied = self.resolve(&need);
             poll = self.supply(supplied);

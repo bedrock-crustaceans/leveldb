@@ -5,11 +5,11 @@
 )]
 
 use super::*;
-use crate::engine::sansio::Need;
 use crate::options;
 use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::ErrorKind;
 use crate::util::key_types::InternalKeyBuf;
+use crate::util::poll_cursor::Need;
 use crate::util::test_util::{CursorIter, test_iterator_properties};
 use crate::util::types::FileNum;
 use crate::versions::files::*;

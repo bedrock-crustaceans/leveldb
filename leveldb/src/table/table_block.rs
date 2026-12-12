@@ -7,11 +7,10 @@ use crate::util::compressor::{NO_COMPRESSION, Scratch};
 use crate::util::crc;
 use crate::util::crc::unmask_crc;
 use crate::util::error::{Error, ErrorKind, Result, err};
+use crate::util::poll_cursor::ReadRequest;
 
 use bytes::Bytes;
 use integer_encoding::FixedInt;
-
-pub use crate::engine::sansio::ReadRequest;
 
 /// The read that fetches the block at `location` and its trailer. Fails with `Corruption` if it
 /// extends past `source_size`.

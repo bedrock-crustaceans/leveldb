@@ -1,6 +1,7 @@
 use super::{IterId, IterStep, Request};
 use crate::cursor::Bounds;
-use crate::{Property, ReadOptions, Snapshot, WriteBatch, WriteOptions};
+use crate::engine::Snapshot;
+use crate::{Property, ReadOptions, WriteBatch, WriteOptions};
 
 impl Request {
     /// Applies `batch` atomically.

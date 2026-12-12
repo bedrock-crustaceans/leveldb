@@ -2506,7 +2506,7 @@ impl Sim {
             match f.id {
                 FileId::Table(_) => tables += 1,
                 FileId::Log(_) => logs += 1,
-                FileId::Descriptor(_) => descs += 1,
+                FileId::Manifest(_) => descs += 1,
                 FileId::Temp(_) => temps += 1,
                 _ => {}
             }
@@ -3526,7 +3526,8 @@ fn regression_sim2_wait_idle_hangs_when_the_write_slowdown_delay_is_the_last_blo
 
 mod r2 {
     use super::*;
-    use leveldb::{Comparator, Maintenance, MaintenanceInput, MaintenanceOutput, Repair};
+    use leveldb::Comparator;
+    use leveldb::maintenance::{Maintenance, MaintenanceInput, MaintenanceOutput, Repair};
     use std::cmp::Ordering;
     use std::collections::BTreeSet;
     use std::ops::Bound;
@@ -5227,7 +5228,7 @@ mod r2 {
                     Ok(s) => s,
                     Err(e) => bad!("REOPEN-FAIL", "pre-damage open: {e}"),
                 };
-                let mut targets = names_where(&fs, |f| matches!(f, FileId::Descriptor(_)));
+                let mut targets = names_where(&fs, |f| matches!(f, FileId::Manifest(_)));
                 targets.extend(names_where(&fs, |f| matches!(f, FileId::Current)));
                 if targets.is_empty() {
                     return Ok(());
@@ -5237,7 +5238,7 @@ mod r2 {
                 tr(format!("v2 damage {t} {how:?}"));
                 damage(&mut fs, &t, how, &mut rrng);
                 if rrng.chance(300) {
-                    for t in names_where(&fs, |f| matches!(f, FileId::Descriptor(_))) {
+                    for t in names_where(&fs, |f| matches!(f, FileId::Manifest(_))) {
                         damage(&mut fs, &t, pick_dmg(&mut rrng), &mut rrng);
                     }
                 }
@@ -5428,7 +5429,7 @@ mod r2 {
                         "logs {} tables {} manifests {} current {}",
                         c(|f| matches!(f, FileId::Log(_))),
                         c(|f| matches!(f, FileId::Table(_))),
-                        c(|f| matches!(f, FileId::Descriptor(_))),
+                        c(|f| matches!(f, FileId::Manifest(_))),
                         c(|f| matches!(f, FileId::Current))
                     )
                 };
@@ -5436,7 +5437,7 @@ mod r2 {
                 let nothing_left = !fs.files.values().any(|f| {
                     matches!(
                         f.id,
-                        FileId::Log(_) | FileId::Table(_) | FileId::Descriptor(_) | FileId::Current
+                        FileId::Log(_) | FileId::Table(_) | FileId::Manifest(_) | FileId::Current
                     )
                 });
                 let mut budget = None;
@@ -5706,8 +5707,7 @@ mod r2 {
                         ]
                     }
                     1 => {
-                        flt.list_extra =
-                            vec![FileId::Descriptor(leveldb::FileNum::new(big).unwrap())]
+                        flt.list_extra = vec![FileId::Manifest(leveldb::FileNum::new(big).unwrap())]
                     }
                     2 => {
                         flt.list_extra = vec![
@@ -5744,7 +5744,7 @@ mod r2 {
                         );
                     }
                     _ => {
-                        let f = FileId::Descriptor(leveldb::FileNum::new(big - 1).unwrap());
+                        let f = FileId::Manifest(leveldb::FileNum::new(big - 1).unwrap());
                         fs.files.insert(
                             fname(f),
                             FileData {

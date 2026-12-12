@@ -1,9 +1,10 @@
-use crate::engine::sansio::{Need, Supplied, mismatch};
 use crate::table::block::Block;
 use crate::table::table_reader::Table;
 use crate::util::cmp::KeyOrder;
 use crate::util::error::Result;
+use crate::util::error::mismatch;
 use crate::util::key_types::{InternalKey, LookupKey, ValueType};
+use crate::util::poll_cursor::{Need, Supplied};
 use crate::versions::files::FileMetaHandle;
 use crate::versions::level::Level;
 use crate::versions::version::{GetStats, LookupCursor, Version};

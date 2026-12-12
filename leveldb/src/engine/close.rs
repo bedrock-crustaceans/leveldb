@@ -1,6 +1,7 @@
-use crate::engine::core::{Core, OpId, Outbox, Request, Response, Waiting};
+use crate::engine::core::{Core, OpId, Request, Response};
 use crate::engine::flush::Flush;
 use crate::engine::io::IoRequest;
+use crate::engine::outbox::{Outbox, Waiting};
 use crate::util::error::{Error, ErrorKind};
 use crate::versions::level::Level;
 

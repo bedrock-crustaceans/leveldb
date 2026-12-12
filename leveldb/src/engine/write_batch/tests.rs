@@ -1,8 +1,8 @@
 use super::*;
 use crate::engine::memtable::LookupResult;
-use crate::integer_encoding::VarIntWriter;
 use crate::util::key_types::{InternalKey, LookupKey, ParsedInternalKey};
 use crate::util::types::SequenceNumber;
+use integer_encoding::VarIntWriter;
 
 fn seq(n: u64) -> SequenceNumber {
     SequenceNumber::of(n)

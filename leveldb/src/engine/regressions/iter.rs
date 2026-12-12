@@ -1,37 +1,36 @@
 use super::{cold, key, submit};
 use crate::engine::IterId;
-use crate::engine::core::{Engine, IterStep, Output, Request, Response};
-use crate::engine::driver::{MemHost, call, open};
-use crate::versions::filename::ParsedName;
+use crate::engine::core::{IterStep, Output, Request, Response};
+use crate::engine::io::FileId;
+use crate::engine::machine::Engine;
+use crate::engine::test_host::{MemHost, call, open};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-fn new_iter(driver: &mut MemHost, engine: &mut Engine) -> IterId {
-    match call(driver, engine, 5000, Request::new_iterator(None)).unwrap() {
+fn new_iter(host: &mut MemHost, engine: &mut Engine) -> IterId {
+    match call(host, engine, 5000, Request::new_iterator(None)).unwrap() {
         Response::Iterator(id) => id,
         o => panic!("{o:?}"),
     }
 }
 
 fn fail_table_reads(
-    driver: &mut MemHost,
+    host: &mut MemHost,
     engine: &mut Engine,
     id: u64,
     request: Request,
 ) -> Vec<Output> {
-    driver.defer = true;
+    host.defer = true;
     submit(engine, id, request);
-    let mut outs = driver.run(engine);
-    let backup = driver.files.clone();
-    driver
-        .files
-        .retain(|f, _| !matches!(f, ParsedName::Table(_)));
-    outs.extend(driver.complete_all_deferred(engine));
-    driver.files = backup;
-    driver.defer = false;
+    let mut outs = host.run(engine);
+    let backup = host.files.clone();
+    host.files.retain(|f, _| !matches!(f, FileId::Table(_)));
+    outs.extend(host.complete_all_deferred(engine));
+    host.files = backup;
+    host.defer = false;
     outs
 }
 
-fn assert_next_is_error_or_page(driver: &mut MemHost, engine: &mut Engine, it: IterId, id: u64) {
+fn assert_next_is_error_or_page(host: &mut MemHost, engine: &mut Engine, it: IterId, id: u64) {
     let step = Request::step(
         it,
         IterStep::Next {
@@ -39,7 +38,7 @@ fn assert_next_is_error_or_page(driver: &mut MemHost, engine: &mut Engine, it: I
             max_bytes: 1 << 20,
         },
     );
-    let result = catch_unwind(AssertUnwindSafe(|| call(driver, engine, id, step)))
+    let result = catch_unwind(AssertUnwindSafe(|| call(host, engine, id, step)))
         .unwrap_or_else(|_| panic!("the step after a failed step panicked"));
     match result {
         Ok(Response::Entries(page)) => {
@@ -56,41 +55,41 @@ fn assert_next_is_error_or_page(driver: &mut MemHost, engine: &mut Engine, it: I
 
 #[test]
 fn regression_eng1_iter_io_error_then_next() {
-    let mut driver = MemHost::new();
-    let mut engine = cold(&mut driver, 200);
-    let it = new_iter(&mut driver, &mut engine);
+    let mut host = MemHost::new();
+    let mut engine = cold(&mut host, 200);
+    let it = new_iter(&mut host, &mut engine);
     let outs = fail_table_reads(
-        &mut driver,
+        &mut host,
         &mut engine,
         1,
         Request::step(it, IterStep::SeekFirst),
     );
     assert!(outs.iter().any(|o| matches!(o, Output::Done(_, Err(_)))));
-    assert_next_is_error_or_page(&mut driver, &mut engine, it, 3);
+    assert_next_is_error_or_page(&mut host, &mut engine, it, 3);
 }
 
 #[test]
 fn regression_sim1_iter_seek_error_then_next_from_forward() {
-    let mut driver = MemHost::new();
-    let mut engine = cold(&mut driver, 200);
-    let it = new_iter(&mut driver, &mut engine);
+    let mut host = MemHost::new();
+    let mut engine = cold(&mut host, 200);
+    let it = new_iter(&mut host, &mut engine);
     call(
-        &mut driver,
+        &mut host,
         &mut engine,
         2,
         Request::step(it, IterStep::SeekFirst),
     )
     .unwrap();
-    let outs = fail_table_reads(&mut driver, &mut engine, 3, Request::seek(it, key(150)));
+    let outs = fail_table_reads(&mut host, &mut engine, 3, Request::seek(it, key(150)));
     assert!(outs.iter().any(|o| matches!(o, Output::Done(_, Err(_)))));
-    assert_next_is_error_or_page(&mut driver, &mut engine, it, 4);
+    assert_next_is_error_or_page(&mut host, &mut engine, it, 4);
 }
 
 #[test]
 fn regression_sim3_iter_next_error_then_next() {
-    let mut driver = MemHost::new();
-    let mut engine = cold(&mut driver, 400);
-    let it = new_iter(&mut driver, &mut engine);
+    let mut host = MemHost::new();
+    let mut engine = cold(&mut host, 400);
+    let it = new_iter(&mut host, &mut engine);
     let first = Request::step(
         it,
         IterStep::Next {
@@ -98,16 +97,16 @@ fn regression_sim3_iter_next_error_then_next() {
             max_bytes: 1,
         },
     );
-    call(&mut driver, &mut engine, 2, first).unwrap();
+    call(&mut host, &mut engine, 2, first).unwrap();
     let outs = fail_table_reads(
-        &mut driver,
+        &mut host,
         &mut engine,
         3,
         Request::step(it, IterStep::Seek(key(150))),
     );
     assert!(outs.iter().any(|o| matches!(o, Output::Done(_, Err(_)))));
     for id in 10..13 {
-        assert_next_is_error_or_page(&mut driver, &mut engine, it, id);
+        assert_next_is_error_or_page(&mut host, &mut engine, it, id);
     }
 }
 
@@ -124,8 +123,8 @@ fn regression_fuzz_iterator_bounds_directions_tombstones() {
     for round in 0..6 {
         let mut opt = super::small_buffer();
         opt.write_buffer_size = 2048;
-        let mut driver = MemHost::new();
-        let mut engine = open(&mut driver, opt);
+        let mut host = MemHost::new();
+        let mut engine = open(&mut host, opt);
         let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         let mut op = 0u64;
         for _ in 0..1500 {
@@ -134,7 +133,7 @@ fn regression_fuzz_iterator_bounds_directions_tombstones() {
             if rnd(3) == 0 {
                 model.remove(&k);
                 call(
-                    &mut driver,
+                    &mut host,
                     &mut engine,
                     op,
                     Request::delete(&k, Default::default()),
@@ -144,7 +143,7 @@ fn regression_fuzz_iterator_bounds_directions_tombstones() {
                 let v = format!("v{op}").into_bytes();
                 model.insert(k.clone(), v.clone());
                 call(
-                    &mut driver,
+                    &mut host,
                     &mut engine,
                     op,
                     Request::put(&k, &v, Default::default()),
@@ -168,7 +167,7 @@ fn regression_fuzz_iterator_bounds_directions_tombstones() {
                 )),
                 options: Default::default(),
             };
-            let it = match call(&mut driver, &mut engine, op, request).unwrap() {
+            let it = match call(&mut host, &mut engine, op, request).unwrap() {
                 Response::Iterator(i) => i,
                 o => panic!("{o:?}"),
             };
@@ -209,7 +208,7 @@ fn regression_fuzz_iterator_bounds_directions_tombstones() {
                     ),
                 };
                 hist.push(format!("{step:?}"));
-                let r = call(&mut driver, &mut engine, op, Request::step(it, step)).unwrap();
+                let r = call(&mut host, &mut engine, op, Request::step(it, step)).unwrap();
                 let got = match r {
                     Response::Entry(e) => e.map(|(k, _)| k.to_vec()),
                     Response::Entries(p) => p.get(0).map(|(k, _)| k.to_vec()),
@@ -225,7 +224,7 @@ fn regression_fuzz_iterator_bounds_directions_tombstones() {
                 pos = expect;
             }
             op += 1;
-            call(&mut driver, &mut engine, op, Request::CloseIterator(it)).unwrap();
+            call(&mut host, &mut engine, op, Request::CloseIterator(it)).unwrap();
         }
     }
 }

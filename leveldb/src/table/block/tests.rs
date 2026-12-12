@@ -363,8 +363,8 @@ fn seek_to_last_is_independent_of_restart_interval() {
 
 #[test]
 fn randomized_blocks_agree_with_a_btreemap() {
-    use crate::rand::rngs::StdRng;
-    use crate::rand::{Rng, SeedableRng};
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
     use std::collections::BTreeMap;
 
     let mut rng = StdRng::seed_from_u64(0xb10c_5eed);
