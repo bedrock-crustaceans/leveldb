@@ -1,56 +1,40 @@
+use crate::support::common::create;
 use leveldb_tokio::compressor::SnappyCompressor;
 use leveldb_tokio::files::MemFiles;
 use leveldb_tokio::{Db, ErrorKind, Options};
 
-fn mem_opts() -> Options {
-    Options::default().create_if_missing(true)
-}
-
-async fn assert_usable(opt: Options) {
-    let store = Db::open_with(MemFiles::new(), opt).await.unwrap();
-    store.put(b"key", b"value").await.unwrap();
-    store.flush().await.unwrap();
-    assert_eq!(
-        store.get(b"key").await.unwrap().as_deref(),
-        Some(&b"value"[..])
-    );
-}
-
 #[tokio::test]
-async fn open_with_max_open_files_below_reserved_count() {
-    assert_usable(mem_opts().max_open_files(5)).await;
-}
-
-#[tokio::test]
-async fn open_with_max_open_files_equal_to_reserved_count() {
-    assert_usable(mem_opts().max_open_files(10)).await;
-}
-
-#[tokio::test]
-async fn open_with_zero_block_restart_interval() {
-    let store = Db::open_with(MemFiles::new(), mem_opts().block_restart_interval(0))
-        .await
-        .unwrap();
-    store.put(b"a", b"1").await.unwrap();
-    store.put(b"b", b"2").await.unwrap();
-    store.flush().await.unwrap();
-    assert_eq!(store.get(b"a").await.unwrap().as_deref(), Some(&b"1"[..]));
-    assert_eq!(store.get(b"b").await.unwrap().as_deref(), Some(&b"2"[..]));
-}
-
-#[tokio::test]
-async fn open_with_zero_byte_block_cache() {
-    assert_usable(mem_opts().block_cache_capacity(0)).await;
-}
-
-#[tokio::test]
-async fn open_without_filter_policy() {
-    assert_usable(mem_opts().no_filter()).await;
-}
-
-#[tokio::test]
-async fn open_with_snappy_compressor() {
-    assert_usable(mem_opts().compressor(SnappyCompressor)).await;
+async fn unusual_options_still_open_a_usable_database() {
+    let cases = [
+        (
+            "max_open_files below the reserved count",
+            create().max_open_files(5),
+        ),
+        (
+            "max_open_files at the reserved count",
+            create().max_open_files(10),
+        ),
+        (
+            "zero block restart interval",
+            create().block_restart_interval(0),
+        ),
+        ("zero byte block cache", create().block_cache_capacity(0)),
+        ("no filter policy", create().no_filter()),
+        ("snappy compressor", create().compressor(SnappyCompressor)),
+    ];
+    for (name, opt) in cases {
+        let store = Db::open_with(MemFiles::new(), opt).await.unwrap();
+        store.put(b"a", b"1").await.unwrap();
+        store.put(b"b", b"2").await.unwrap();
+        store.flush().await.unwrap();
+        for (key, value) in [(b"a", b"1"), (b"b", b"2")] {
+            assert_eq!(
+                store.get(key).await.unwrap().as_deref(),
+                Some(&value[..]),
+                "{name}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods)]
 
+use crate::support::common::until_unlocked;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
@@ -111,14 +112,7 @@ fn install_log(mem: &MemFiles, id: FileId, records: &[Vec<u8>]) {
 }
 
 async fn open_patiently(files: impl Files + Clone, opts: Options) -> Result<Db> {
-    loop {
-        match Db::open_with(files.clone(), opts.clone()).await {
-            Err(e) if e.kind() == ErrorKind::Locked => {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            res => return res,
-        }
-    }
+    until_unlocked(|| Db::open_with(files.clone(), opts.clone())).await
 }
 
 async fn lock_released(mem: &MemFiles) {

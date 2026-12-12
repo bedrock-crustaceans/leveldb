@@ -1,3 +1,4 @@
+use crate::support::common::{create, until_unlocked};
 use crate::support::forward::{Forward, Role, forward_files};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -5,7 +6,7 @@ use std::time::Duration;
 
 use crate::support::rng::SplitMix;
 use leveldb_tokio::files::{FileId, Files, MemFiles};
-use leveldb_tokio::{Db, ErrorKind, Options, Result};
+use leveldb_tokio::{Db, Options, Result};
 
 type MemHandle = <MemFiles as Files>::Handle;
 
@@ -187,14 +188,9 @@ impl CrashLab {
 
     async fn open(&self, opts: &Options) -> Db {
         self.recording(true);
-        loop {
-            match Db::open_with(self.files(), opts.clone()).await {
-                Err(e) if e.kind() == ErrorKind::Locked => {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-                res => return res.unwrap(),
-            }
-        }
+        until_unlocked(|| Db::open_with(self.files(), opts.clone()))
+            .await
+            .unwrap()
     }
 
     async fn crash(&self, db: Db, loss: PowerLoss) {
@@ -222,10 +218,6 @@ impl CrashLab {
             }
         }
     }
-}
-
-fn opts() -> Options {
-    Options::default().create_if_missing(true)
 }
 
 fn key(n: usize) -> Vec<u8> {
@@ -256,7 +248,7 @@ async fn wipe(db: &Db) {
 #[tokio::test]
 async fn tables_are_synced_before_the_manifest_commits_them() {
     let lab = CrashLab::new();
-    let db = Db::open_with(lab.files(), opts()).await.unwrap();
+    let db = Db::open_with(lab.files(), create()).await.unwrap();
 
     for generation in 0..2 {
         for n in 0..100 {
@@ -289,7 +281,7 @@ async fn crashes_keep_synced_data_and_discard_the_rest() {
     const MAX_KEYS: usize = 2000;
 
     let lab = CrashLab::new();
-    let opts = opts().paranoid_checks(true).block_cache_capacity(100);
+    let opts = create().paranoid_checks(true).block_cache_capacity(100);
     let mut rng = SplitMix::new(0);
     let mut db = lab.open(&opts).await;
 

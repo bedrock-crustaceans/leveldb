@@ -4,8 +4,9 @@ use leveldb_tokio::Property;
 use std::sync::Arc;
 
 use leveldb_tokio::files::{FileId, MemFiles};
-use leveldb_tokio::{Cursor, Db, Entry, ErrorKind, Options, Result};
+use leveldb_tokio::{Cursor, Db, Entry, Options, Result};
 
+use crate::support::common::until_unlocked;
 use crate::support::special_io::{Faults, SpecialIo};
 
 pub const LEVELS: usize = 7;
@@ -94,6 +95,32 @@ impl Iter {
     pub fn status(&self) -> String {
         status_of(self.current.as_ref())
     }
+
+    pub async fn walk(&mut self, steps: &[(&str, &str)]) {
+        for (index, (step, expected)) in steps.iter().enumerate() {
+            match *step {
+                "first" => self.seek_to_first().await,
+                "last" => self.seek_to_last().await,
+                "next" => self.next().await,
+                "prev" => self.prev().await,
+                seek => {
+                    let target = seek.strip_prefix("seek ").unwrap();
+                    self.seek(target.as_bytes()).await;
+                }
+            }
+            assert_eq!(self.status(), *expected, "step {index}: {step}");
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Op<'a> {
+    Put(&'a str, &'a str),
+    Del(&'a str),
+    Get(&'a str, &'a str),
+    CompactMem,
+    Compact(&'a str, &'a str),
+    Reopen,
 }
 
 pub struct Harness {
@@ -141,6 +168,25 @@ impl Harness {
         }
     }
 
+    pub async fn run(&mut self, case: &str, ops: &[Op<'_>]) {
+        for (index, op) in ops.iter().enumerate() {
+            match *op {
+                Op::Put(k, v) => self.put(k.as_bytes(), v.as_bytes()).await,
+                Op::Del(k) => self.delete(k.as_bytes()).await,
+                Op::Get(k, want) => {
+                    assert_eq!(
+                        self.get(k.as_bytes()).await,
+                        want,
+                        "{case}: op {index}: get {k:?}"
+                    );
+                }
+                Op::CompactMem => self.compact_mem().await,
+                Op::Compact(a, z) => self.compact(a.as_bytes(), z.as_bytes()).await,
+                Op::Reopen => self.reopen().await,
+            }
+        }
+    }
+
     pub async fn new_iter(&self) -> Iter {
         Iter::new(self.store().cursor().await.unwrap())
     }
@@ -152,18 +198,14 @@ impl Harness {
 
     pub async fn try_reopen(&mut self) -> Result<()> {
         self.store = None;
-        let store = loop {
+        let store = until_unlocked(|| {
             let special = SpecialIo {
                 base: self.io.clone(),
                 faults: self.faults.clone(),
             };
-            match Db::open_with(special, self.opts.clone()).await {
-                Err(e) if e.kind() == ErrorKind::Locked => {
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                }
-                other => break other?,
-            }
-        };
+            Db::open_with(special, self.opts.clone())
+        })
+        .await?;
         self.store = Some(store);
         Ok(())
     }

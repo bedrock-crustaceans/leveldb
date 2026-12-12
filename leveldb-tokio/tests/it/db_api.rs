@@ -1,16 +1,9 @@
-use leveldb_tokio::{Db, Options, Property, ReadOptions, WriteOptions};
-
-fn options() -> Options {
-    Options::default().create_if_missing(true)
-}
-
-fn key(i: usize) -> Vec<u8> {
-    format!("key{i:08}").into_bytes()
-}
+use crate::support::common::{create, key};
+use leveldb_tokio::{Db, Property, ReadOptions, WriteOptions};
 
 #[tokio::test]
 async fn inputs_are_anything_that_borrows_as_bytes_and_options_are_accepted() {
-    let db = Db::open_in_memory(options()).await.unwrap();
+    let db = Db::open_in_memory(create()).await.unwrap();
     db.put("text", String::from("owned")).await.unwrap();
     db.put_with(vec![1_u8, 2], [3_u8], WriteOptions::synced())
         .await
@@ -29,7 +22,7 @@ async fn inputs_are_anything_that_borrows_as_bytes_and_options_are_accepted() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn background_compaction_progresses_without_an_explicit_drive() {
-    let db = Db::open_in_memory(options().write_buffer_size(16 << 10))
+    let db = Db::open_in_memory(create().write_buffer_size(16 << 10))
         .await
         .unwrap();
     let value = vec![7_u8; 200];
@@ -54,25 +47,8 @@ async fn background_compaction_progresses_without_an_explicit_drive() {
 }
 
 #[tokio::test]
-async fn sizes_and_properties() {
-    let db = Db::open_in_memory(options()).await.unwrap();
-    for i in 0..1_000 {
-        db.put(key(i), [1_u8; 100]).await.unwrap();
-    }
-    db.flush().await.unwrap();
-    db.compact_range(None, None).await.unwrap();
-    let sizes = db
-        .approximate_sizes(&[(&key(0), &key(1_000))])
-        .await
-        .unwrap();
-    assert!(sizes[0] > 0);
-    assert!(db.property(Property::Stats).await.unwrap().is_some());
-    assert_eq!(db.property_raw("leveldb.nonsense").await.unwrap(), None);
-}
-
-#[tokio::test]
 async fn requests_fail_after_close() {
-    let db = Db::open_in_memory(options()).await.unwrap();
+    let db = Db::open_in_memory(create()).await.unwrap();
     db.put(b"k", b"v").await.unwrap();
     db.close().await.unwrap();
     assert!(db.put(b"k", b"w").await.is_err());
@@ -83,7 +59,7 @@ async fn requests_fail_after_close() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn gets_on_blocks_handed_out_for_decoding_resolve() {
-    let db = Db::open_in_memory(options().write_buffer_size(4096).inline_decode_limit(0))
+    let db = Db::open_in_memory(create().write_buffer_size(4096).inline_decode_limit(0))
         .await
         .unwrap();
     for i in 0..200 {

@@ -130,7 +130,7 @@ async fn file_counts_follow_flushes_then_compaction() {
 }
 
 #[tokio::test]
-async fn level_property_parses_digits_strictly() {
+async fn property_names_are_matched_strictly() {
     let p = Probe::new().await;
     p.flush_spanning_table().await;
 
@@ -143,7 +143,7 @@ async fn level_property_parses_digits_strictly() {
         assert_eq!(p.raw(name).await.as_deref(), Some(count), "{name}");
     }
 
-    let bad_suffixes = [
+    let bad_level_suffixes = [
         "",
         "7",
         "+2",
@@ -153,29 +153,24 @@ async fn level_property_parses_digits_strictly() {
         "2x",
         "99999999999999999999999",
     ];
-    let mut rejected: Vec<String> = bad_suffixes
+    let mut rejected: Vec<String> = bad_level_suffixes
         .iter()
         .map(|tail| format!("leveldb.num-files-at-level{tail}"))
         .collect();
     rejected.push("num-files-at-level2".into());
+    rejected.extend(
+        [
+            "",
+            "leveldb.",
+            "leveldb.foo",
+            "leveldb.stats ",
+            "leveldb.Stats",
+            "stats",
+            "rocksdb.stats",
+        ]
+        .map(String::from),
+    );
     for name in &rejected {
-        assert_eq!(p.raw(name).await, None, "{name}");
-    }
-}
-
-#[tokio::test]
-async fn unrecognised_property_names_yield_none() {
-    let p = Probe::new().await;
-    let names = [
-        "",
-        "leveldb.",
-        "leveldb.foo",
-        "leveldb.stats ",
-        "leveldb.Stats",
-        "stats",
-        "rocksdb.stats",
-    ];
-    for name in names.iter().copied() {
         assert_eq!(p.raw(name).await, None, "{name:?}");
     }
 }

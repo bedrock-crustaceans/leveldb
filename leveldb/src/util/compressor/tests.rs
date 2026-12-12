@@ -131,22 +131,22 @@ fn zlib_compressors_are_not_registered_by_default() {
 }
 
 #[test]
-fn snappy_decode_rejects_huge_declared_length() {
-    let block = [0xff, 0xff, 0xff, 0xff, 0x0f, 0x00];
-    let res = SnappyCompressor.decode(&block, DEFAULT_MAX_BLOCK_SIZE);
-    assert_eq!(
-        res.err().map(|e| e.kind()),
-        Some(crate::ErrorKind::Corruption)
-    );
-}
-
-#[test]
-fn snappy_decode_garbage_is_corruption() {
-    let res = SnappyCompressor.decode(&[0xff; 11], DEFAULT_MAX_BLOCK_SIZE);
-    assert_eq!(
-        res.err().map(|e| e.kind()),
-        Some(crate::ErrorKind::Corruption)
-    );
+fn snappy_decode_rejects_malformed_input() {
+    let cases: [(&str, &[u8]); 2] = [
+        (
+            "huge declared length",
+            &[0xff, 0xff, 0xff, 0xff, 0x0f, 0x00],
+        ),
+        ("garbage", &[0xff; 11]),
+    ];
+    for (name, block) in cases {
+        let res = SnappyCompressor.decode(block, DEFAULT_MAX_BLOCK_SIZE);
+        assert_eq!(
+            res.err().map(|e| e.kind()),
+            Some(crate::ErrorKind::Corruption),
+            "{name}"
+        );
+    }
 }
 
 #[cfg(feature = "zstd")]

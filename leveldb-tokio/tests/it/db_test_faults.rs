@@ -1,6 +1,6 @@
+use crate::support::common::until_unlocked;
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::time::Duration;
 
 use crate::support::store_db::{Harness, default_opts, dkey};
 use leveldb_tokio::files::MemFiles;
@@ -254,13 +254,8 @@ async fn reopening_with_a_different_comparator_is_rejected() {
     drop(first);
 
     let swapped: Options = default_opts().comparator(Reversed);
-    let failure = loop {
-        match Db::open_with(files.clone(), swapped.clone()).await {
-            Err(e) if e.kind() == ErrorKind::Locked => {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            res => break res.expect_err("comparator mismatch must fail the open"),
-        }
-    };
+    let failure = until_unlocked(|| Db::open_with(files.clone(), swapped.clone()))
+        .await
+        .expect_err("comparator mismatch must fail the open");
     assert_ne!(failure.kind(), ErrorKind::Locked);
 }

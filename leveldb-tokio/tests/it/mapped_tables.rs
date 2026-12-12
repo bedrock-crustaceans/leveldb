@@ -1,11 +1,8 @@
 #![cfg(feature = "mmap")]
+use crate::support::common::key;
 
 use leveldb_tokio::files::{FileId, Files, StdFiles};
 use leveldb_tokio::{Db, ErrorKind, FileNum, Options, Property};
-
-fn key(i: usize) -> Vec<u8> {
-    format!("key{i:06}").into_bytes()
-}
 
 fn value(i: usize, round: usize) -> Vec<u8> {
     format!("value-{i}-{round}-{}", "x".repeat(64)).into_bytes()

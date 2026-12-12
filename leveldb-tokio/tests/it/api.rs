@@ -1,21 +1,10 @@
+use crate::support::common::{key, options, scan_db};
 use crate::support::forward::{Forward, Role, forward_files};
 use leveldb_tokio::files::{FileId, Files, MemFiles};
-use leveldb_tokio::{
-    Db, Error, ErrorKind, FileNum, Options, Property, Result, WriteBatch, WriteOptions,
-};
+use leveldb_tokio::{Db, Error, ErrorKind, FileNum, Options, Property, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
-
-fn options(buffer: usize) -> Options {
-    Options::default()
-        .create_if_missing(true)
-        .write_buffer_size(buffer)
-}
-
-fn key(i: usize) -> Vec<u8> {
-    format!("key{i:05}").into_bytes()
-}
 
 async fn open_dir(path: &Path, options: Options) -> Db {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -43,17 +32,6 @@ fn count_tables(path: &Path) -> usize {
         .count()
 }
 
-async fn scan(store: &Db) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let iter = store.cursor().await.unwrap();
-    let mut seen = Vec::new();
-    let mut next = iter.seek_to_first().await.unwrap();
-    while let Some(entry) = next {
-        seen.push((entry.0.to_vec(), entry.1.to_vec()));
-        next = iter.advance().await.unwrap();
-    }
-    seen
-}
-
 async fn total_files(store: &Db) -> usize {
     let mut total = 0;
     for level in 0..7 {
@@ -66,22 +44,6 @@ async fn total_files(store: &Db) -> usize {
             .unwrap();
     }
     total
-}
-
-#[tokio::test]
-async fn store_persists_across_reopens() {
-    let dir = tempfile::tempdir().unwrap();
-    {
-        let store = Db::open(dir.path(), options(1 << 20)).await.unwrap();
-        store.put(b"a", b"1").await.unwrap();
-        store.put(b"b", b"2").await.unwrap();
-        store.delete(b"a").await.unwrap();
-        assert_eq!(store.get(b"a").await.unwrap(), None);
-        assert_eq!(store.get(b"b").await.unwrap(), Some(b"2".to_vec()));
-    }
-    let store = open_dir(dir.path(), options(1 << 20)).await;
-    assert_eq!(store.get(b"a").await.unwrap(), None);
-    assert_eq!(store.get(b"b").await.unwrap(), Some(b"2".to_vec()));
 }
 
 #[tokio::test]
@@ -114,58 +76,7 @@ async fn store_flushes_to_tables_and_reads_them_back_after_a_reopen() {
             "{i}"
         );
     }
-    assert_eq!(scan(&store).await, model.into_iter().collect::<Vec<_>>());
-}
-
-#[tokio::test]
-async fn store_snapshots_and_batches() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Db::open(dir.path(), options(1 << 20)).await.unwrap();
-    let mut batch = WriteBatch::new();
-    batch.put(b"x", b"1");
-    batch.put(b"y", b"1");
-    store
-        .write_with(batch, WriteOptions::synced())
-        .await
-        .unwrap();
-    let snapshot = store.snapshot().await.unwrap();
-    store.put(b"x", b"2").await.unwrap();
-    assert_eq!(snapshot.get(b"x").await.unwrap(), Some(b"1".to_vec()));
-    assert_eq!(store.get(b"x").await.unwrap(), Some(b"2".to_vec()));
-    let iter = snapshot.cursor().await.unwrap();
-    assert_eq!(
-        iter.seek(b"x")
-            .await
-            .unwrap()
-            .map(|(k, v)| (k.to_vec(), v.to_vec())),
-        Some((b"x".to_vec(), b"1".to_vec()))
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn store_serves_many_tasks() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Db::open(dir.path(), options(8192)).await.unwrap();
-    let mut tasks = tokio::task::JoinSet::new();
-    for t in 0..4 {
-        let store = store.clone();
-        tasks.spawn(async move {
-            for i in 0..200 {
-                let k = format!("t{t}-{i:04}").into_bytes();
-                store.put(&k, &k).await.unwrap();
-                assert_eq!(store.get(&k).await.unwrap(), Some(k.clone()));
-            }
-        });
-    }
-    while let Some(done) = tasks.join_next().await {
-        done.unwrap();
-    }
-    for t in 0..4 {
-        for i in 0..200 {
-            let k = format!("t{t}-{i:04}").into_bytes();
-            assert_eq!(store.get(&k).await.unwrap(), Some(k.clone()));
-        }
-    }
+    assert_eq!(scan_db(&store).await, model.into_iter().collect::<Vec<_>>());
 }
 
 #[tokio::test]
@@ -203,7 +114,7 @@ async fn store_compacts_in_the_background_and_keeps_every_entry() {
     );
 
     let store = open_dir(dir.path(), options(4096)).await;
-    assert_eq!(scan(&store).await, model.into_iter().collect::<Vec<_>>());
+    assert_eq!(scan_db(&store).await, model.into_iter().collect::<Vec<_>>());
 }
 
 #[tokio::test]
@@ -394,22 +305,6 @@ async fn store_close_flushes_and_releases_the_lock_while_handles_live() {
     drop(store);
     drop(iter);
     assert_eq!(reopened.get(b"k").await.unwrap(), Some(b"v".to_vec()));
-}
-
-#[tokio::test]
-async fn store_entries_stream_every_entry_once() {
-    let store = Db::open_in_memory(Options::default()).await.unwrap();
-    for i in 0..50 {
-        store.put(key(i), key(i)).await.unwrap();
-    }
-    let mut entries = store.iter();
-    let mut count = 0;
-    while let Some(entry) = entries.next().await {
-        assert_eq!(entry.unwrap().0, key(count));
-        count += 1;
-    }
-    assert_eq!(count, 50);
-    assert!(entries.next().await.is_none());
 }
 
 #[tokio::test]

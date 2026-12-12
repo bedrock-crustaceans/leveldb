@@ -1,64 +1,6 @@
-use crate::support::store_db::{Harness, Rnd, dkey};
+use crate::support::store_db::{Harness, Op, Rnd, dkey};
 use leveldb_tokio::files::MemFiles;
 use leveldb_tokio::{Db, Snapshot};
-
-#[tokio::test]
-async fn empty() {
-    let h = Harness::new().await;
-    assert_eq!(h.get(b"foo").await, "NOT_FOUND");
-}
-
-#[tokio::test]
-async fn empty_key() {
-    let h = Harness::new().await;
-    h.put(b"", b"v1").await;
-    assert_eq!(h.get(b"").await, "v1");
-    h.put(b"", b"v2").await;
-    assert_eq!(h.get(b"").await, "v2");
-}
-
-#[tokio::test]
-async fn empty_value() {
-    let h = Harness::new().await;
-    h.put(b"key", b"v1").await;
-    assert_eq!(h.get(b"key").await, "v1");
-    h.put(b"key", b"").await;
-    assert_eq!(h.get(b"key").await, "");
-    h.put(b"key", b"v2").await;
-    assert_eq!(h.get(b"key").await, "v2");
-}
-
-#[tokio::test]
-async fn read_write() {
-    let h = Harness::new().await;
-    h.put(b"foo", b"v1").await;
-    assert_eq!(h.get(b"foo").await, "v1");
-    h.put(b"bar", b"v2").await;
-    h.put(b"foo", b"v3").await;
-    assert_eq!(h.get(b"foo").await, "v3");
-    assert_eq!(h.get(b"bar").await, "v2");
-}
-
-#[tokio::test]
-async fn put_delete_get() {
-    let h = Harness::new().await;
-    h.put(b"foo", b"v1").await;
-    assert_eq!(h.get(b"foo").await, "v1");
-    h.put(b"foo", b"v2").await;
-    assert_eq!(h.get(b"foo").await, "v2");
-    h.delete(b"foo").await;
-    assert_eq!(h.get(b"foo").await, "NOT_FOUND");
-}
-
-#[tokio::test]
-async fn get_found_and_missing() {
-    let h = Harness::new().await;
-    h.put(b"foo", b"v1").await;
-    assert_eq!(h.store().get(b"foo").await.unwrap(), Some(b"v1".to_vec()));
-    assert_eq!(h.store().get(b"missing").await.unwrap(), None);
-    h.delete(b"foo").await;
-    assert_eq!(h.store().get(b"foo").await.unwrap(), None);
-}
 
 #[tokio::test]
 async fn get_from_immutable_layer() {
@@ -67,14 +9,6 @@ async fn get_from_immutable_layer() {
     assert_eq!(h.get(b"foo").await, "v1");
     h.put(b"k1", &vec![b'x'; 100_000]).await;
     h.put(b"k2", &vec![b'y'; 100_000]).await;
-    assert_eq!(h.get(b"foo").await, "v1");
-}
-
-#[tokio::test]
-async fn get_from_versions() {
-    let h = Harness::new().await;
-    h.put(b"foo", b"v1").await;
-    h.compact_mem().await;
     assert_eq!(h.get(b"foo").await, "v1");
 }
 
@@ -168,52 +102,12 @@ async fn iterate_over_empty_snapshot() {
 }
 
 #[tokio::test]
-async fn get_level0_ordering() {
-    let h = Harness::new().await;
-    h.put(b"bar", b"b").await;
-    h.put(b"foo", b"v1").await;
-    h.compact_mem().await;
-    h.put(b"foo", b"v2").await;
-    h.compact_mem().await;
-    assert_eq!(h.get(b"foo").await, "v2");
-}
-
-#[tokio::test]
-async fn get_ordered_by_levels() {
-    let h = Harness::new().await;
-    h.put(b"foo", b"v1").await;
-    h.compact(b"a", b"z").await;
-    assert_eq!(h.get(b"foo").await, "v1");
-    h.put(b"foo", b"v2").await;
-    assert_eq!(h.get(b"foo").await, "v2");
-    h.compact_mem().await;
-    assert_eq!(h.get(b"foo").await, "v2");
-}
-
-#[tokio::test]
-async fn get_picks_correct_file() {
-    let h = Harness::new().await;
-    h.put(b"a", b"va").await;
-    h.compact(b"a", b"b").await;
-    h.put(b"x", b"vx").await;
-    h.compact(b"x", b"y").await;
-    h.put(b"f", b"vf").await;
-    h.compact(b"f", b"g").await;
-    assert_eq!(h.get(b"a").await, "va");
-    assert_eq!(h.get(b"f").await, "vf");
-    assert_eq!(h.get(b"x").await, "vx");
-}
-
-#[tokio::test]
 async fn iter_empty() {
     let h = Harness::new().await;
     let mut iter = h.new_iter().await;
-    iter.seek_to_first().await;
-    assert_eq!(iter.status(), "(invalid)");
-    iter.seek_to_last().await;
-    assert_eq!(iter.status(), "(invalid)");
-    iter.seek(b"foo").await;
-    assert_eq!(iter.status(), "(invalid)");
+    let gone = "(invalid)";
+    iter.walk(&[("first", gone), ("last", gone), ("seek foo", gone)])
+        .await;
 }
 
 #[tokio::test]
@@ -221,117 +115,78 @@ async fn iter_single() {
     let h = Harness::new().await;
     h.put(b"a", b"va").await;
     let mut iter = h.new_iter().await;
-
-    iter.seek_to_first().await;
-    assert_eq!(iter.status(), "a->va");
-    iter.next().await;
-    assert_eq!(iter.status(), "(invalid)");
-    iter.seek_to_first().await;
-    assert_eq!(iter.status(), "a->va");
-    iter.prev().await;
-    assert_eq!(iter.status(), "(invalid)");
-
-    iter.seek_to_last().await;
-    assert_eq!(iter.status(), "a->va");
-    iter.next().await;
-    assert_eq!(iter.status(), "(invalid)");
-    iter.seek_to_last().await;
-    assert_eq!(iter.status(), "a->va");
-    iter.prev().await;
-    assert_eq!(iter.status(), "(invalid)");
-
-    iter.seek(b"").await;
-    assert_eq!(iter.status(), "a->va");
-    iter.next().await;
-    assert_eq!(iter.status(), "(invalid)");
-
-    iter.seek(b"a").await;
-    assert_eq!(iter.status(), "a->va");
-    iter.next().await;
-    assert_eq!(iter.status(), "(invalid)");
-
-    iter.seek(b"b").await;
-    assert_eq!(iter.status(), "(invalid)");
+    let (a, gone) = ("a->va", "(invalid)");
+    iter.walk(&[
+        ("first", a),
+        ("next", gone),
+        ("first", a),
+        ("prev", gone),
+        ("last", a),
+        ("next", gone),
+        ("last", a),
+        ("prev", gone),
+        ("seek ", a),
+        ("next", gone),
+        ("seek a", a),
+        ("next", gone),
+        ("seek b", gone),
+    ])
+    .await;
 }
 
 #[tokio::test]
 async fn iter_multi() {
     let h = Harness::new().await;
-    h.put(b"a", b"va").await;
-    h.put(b"b", b"vb").await;
-    h.put(b"c", b"vc").await;
+    for (k, v) in [(b"a", b"va"), (b"b", b"vb"), (b"c", b"vc")] {
+        h.put(k, v).await;
+    }
     let mut iter = h.new_iter().await;
-
-    iter.seek_to_first().await;
-    assert_eq!(iter.status(), "a->va");
-    iter.next().await;
-    assert_eq!(iter.status(), "b->vb");
-    iter.next().await;
-    assert_eq!(iter.status(), "c->vc");
-    iter.next().await;
-    assert_eq!(iter.status(), "(invalid)");
-    iter.seek_to_first().await;
-    assert_eq!(iter.status(), "a->va");
-    iter.prev().await;
-    assert_eq!(iter.status(), "(invalid)");
-
-    iter.seek_to_last().await;
-    assert_eq!(iter.status(), "c->vc");
-    iter.prev().await;
-    assert_eq!(iter.status(), "b->vb");
-    iter.prev().await;
-    assert_eq!(iter.status(), "a->va");
-    iter.prev().await;
-    assert_eq!(iter.status(), "(invalid)");
-    iter.seek_to_last().await;
-    assert_eq!(iter.status(), "c->vc");
-    iter.next().await;
-    assert_eq!(iter.status(), "(invalid)");
-
-    iter.seek(b"").await;
-    assert_eq!(iter.status(), "a->va");
-    iter.seek(b"a").await;
-    assert_eq!(iter.status(), "a->va");
-    iter.seek(b"ax").await;
-    assert_eq!(iter.status(), "b->vb");
-    iter.seek(b"b").await;
-    assert_eq!(iter.status(), "b->vb");
-    iter.seek(b"z").await;
-    assert_eq!(iter.status(), "(invalid)");
-
-    iter.seek_to_last().await;
-    iter.prev().await;
-    iter.prev().await;
-    iter.next().await;
-    assert_eq!(iter.status(), "b->vb");
-
-    iter.seek_to_first().await;
-    iter.next().await;
-    iter.next().await;
-    iter.prev().await;
-    assert_eq!(iter.status(), "b->vb");
+    let (a, b, c, gone) = ("a->va", "b->vb", "c->vc", "(invalid)");
+    iter.walk(&[
+        ("first", a),
+        ("next", b),
+        ("next", c),
+        ("next", gone),
+        ("first", a),
+        ("prev", gone),
+        ("last", c),
+        ("prev", b),
+        ("prev", a),
+        ("prev", gone),
+        ("last", c),
+        ("next", gone),
+        ("seek ", a),
+        ("seek a", a),
+        ("seek ax", b),
+        ("seek b", b),
+        ("seek z", gone),
+        ("last", c),
+        ("prev", b),
+        ("prev", a),
+        ("next", b),
+        ("first", a),
+        ("next", b),
+        ("next", c),
+        ("prev", b),
+    ])
+    .await;
 
     h.put(b"a", b"va2").await;
     h.put(b"a2", b"va3").await;
     h.put(b"b", b"vb2").await;
     h.put(b"c", b"vc2").await;
     h.delete(b"b").await;
-    iter.seek_to_first().await;
-    assert_eq!(iter.status(), "a->va");
-    iter.next().await;
-    assert_eq!(iter.status(), "b->vb");
-    iter.next().await;
-    assert_eq!(iter.status(), "c->vc");
-    iter.next().await;
-    assert_eq!(iter.status(), "(invalid)");
-    iter.seek_to_last().await;
-    assert_eq!(iter.status(), "c->vc");
-    iter.prev().await;
-    assert_eq!(iter.status(), "b->vb");
-    iter.prev().await;
-    assert_eq!(iter.status(), "a->va");
-    iter.prev().await;
-    assert_eq!(iter.status(), "(invalid)");
+    iter.walk(&[
+        ("first", a),
+        ("next", b),
+        ("next", c),
+        ("next", gone),
+        ("last", c),
+        ("prev", b),
+        ("prev", a),
+        ("prev", gone),
+    ])
+    .await;
 }
 
 #[tokio::test]
@@ -341,10 +196,7 @@ async fn iter_seek_between_blocks() {
     h.put(b"abz", b"v2").await;
     h.put(b"zzz", b"v3").await;
     h.compact_mem().await;
-
-    let mut iter = h.new_iter().await;
-    iter.seek(b"abzz").await;
-    assert_eq!(iter.status(), "zzz->v3");
+    h.new_iter().await.walk(&[("seek abzz", "zzz->v3")]).await;
 }
 
 #[tokio::test]
@@ -354,21 +206,17 @@ async fn iter_with_tiny_block_size() {
     h.put(b"f", b"vf").await;
     h.compact_mem().await;
     h.put(b"c", b"vc").await;
-
-    let mut iter = h.new_iter().await;
-    iter.seek_to_last().await;
-    assert_eq!(iter.status(), "f->vf");
-    iter.prev().await;
-    assert_eq!(iter.status(), "c->vc");
-    iter.next().await;
-    assert_eq!(iter.status(), "f->vf");
-
-    iter.seek_to_first().await;
-    assert_eq!(iter.status(), "b->vb");
-    iter.next().await;
-    assert_eq!(iter.status(), "c->vc");
-    iter.prev().await;
-    assert_eq!(iter.status(), "b->vb");
+    h.new_iter()
+        .await
+        .walk(&[
+            ("last", "f->vf"),
+            ("prev", "c->vc"),
+            ("next", "f->vf"),
+            ("first", "b->vb"),
+            ("next", "c->vc"),
+            ("prev", "b->vb"),
+        ])
+        .await;
 }
 
 #[tokio::test]
@@ -408,46 +256,41 @@ async fn read_after_flush_with_tiny_block_sizes() {
 #[tokio::test]
 async fn iter_small_and_large_mix() {
     let h = Harness::new().await;
-    h.put(b"a", b"va").await;
-    h.put(b"b", &vec![b'b'; 100_000]).await;
-    h.put(b"c", b"vc").await;
-    h.put(b"d", &vec![b'd'; 100_000]).await;
-    h.put(b"e", &vec![b'e'; 100_000]).await;
-
     let big = |c: u8| {
         format!(
-            "{}->{}",
-            (c as char),
-            String::from_utf8(vec![c; 100_000]).unwrap()
+            "{0}->{1}",
+            c as char,
+            (c as char).to_string().repeat(100_000)
         )
     };
-
+    let rows = [
+        (b'a', "a->va".to_string(), b"va".to_vec()),
+        (b'b', big(b'b'), vec![b'b'; 100_000]),
+        (b'c', "c->vc".to_string(), b"vc".to_vec()),
+        (b'd', big(b'd'), vec![b'd'; 100_000]),
+        (b'e', big(b'e'), vec![b'e'; 100_000]),
+    ];
+    for (key, _, value) in &rows {
+        h.put(&[*key], value).await;
+    }
+    let status = |i: usize| rows[i].1.as_str();
+    let gone = "(invalid)";
     let mut iter = h.new_iter().await;
-    iter.seek_to_first().await;
-    assert_eq!(iter.status(), "a->va");
-    iter.next().await;
-    assert_eq!(iter.status(), big(b'b'));
-    iter.next().await;
-    assert_eq!(iter.status(), "c->vc");
-    iter.next().await;
-    assert_eq!(iter.status(), big(b'd'));
-    iter.next().await;
-    assert_eq!(iter.status(), big(b'e'));
-    iter.next().await;
-    assert_eq!(iter.status(), "(invalid)");
-
-    iter.seek_to_last().await;
-    assert_eq!(iter.status(), big(b'e'));
-    iter.prev().await;
-    assert_eq!(iter.status(), big(b'd'));
-    iter.prev().await;
-    assert_eq!(iter.status(), "c->vc");
-    iter.prev().await;
-    assert_eq!(iter.status(), big(b'b'));
-    iter.prev().await;
-    assert_eq!(iter.status(), "a->va");
-    iter.prev().await;
-    assert_eq!(iter.status(), "(invalid)");
+    iter.walk(&[
+        ("first", status(0)),
+        ("next", status(1)),
+        ("next", status(2)),
+        ("next", status(3)),
+        ("next", status(4)),
+        ("next", gone),
+        ("last", status(4)),
+        ("prev", status(3)),
+        ("prev", status(2)),
+        ("prev", status(1)),
+        ("prev", status(0)),
+        ("prev", gone),
+    ])
+    .await;
 }
 
 #[tokio::test]
@@ -458,12 +301,10 @@ async fn iter_multi_with_delete() {
     h.put(b"c", b"vc").await;
     h.delete(b"b").await;
     assert_eq!(h.get(b"b").await, "NOT_FOUND");
-
-    let mut iter = h.new_iter().await;
-    iter.seek(b"c").await;
-    assert_eq!(iter.status(), "c->vc");
-    iter.prev().await;
-    assert_eq!(iter.status(), "a->va");
+    h.new_iter()
+        .await
+        .walk(&[("seek c", "c->vc"), ("prev", "a->va")])
+        .await;
 }
 
 #[tokio::test]
@@ -475,14 +316,10 @@ async fn iter_multi_with_delete_and_compaction() {
     h.compact_mem().await;
     h.delete(b"b").await;
     assert_eq!(h.get(b"b").await, "NOT_FOUND");
-
-    let mut iter = h.new_iter().await;
-    iter.seek(b"c").await;
-    assert_eq!(iter.status(), "c->vc");
-    iter.prev().await;
-    assert_eq!(iter.status(), "a->va");
-    iter.seek(b"b").await;
-    assert_eq!(iter.status(), "c->vc");
+    h.new_iter()
+        .await
+        .walk(&[("seek c", "c->vc"), ("prev", "a->va"), ("seek b", "c->vc")])
+        .await;
 }
 
 #[tokio::test]
@@ -506,38 +343,6 @@ async fn iterator_pins_ref() {
     assert_eq!(v, &b"hello"[..]);
     iter.next().await;
     assert!(!iter.valid());
-}
-
-#[tokio::test]
-async fn recover() {
-    let mut h = Harness::new().await;
-    h.put(b"foo", b"v1").await;
-    h.put(b"baz", b"v5").await;
-
-    h.reopen().await;
-    assert_eq!(h.get(b"foo").await, "v1");
-    assert_eq!(h.get(b"baz").await, "v5");
-    h.put(b"bar", b"v2").await;
-    h.put(b"foo", b"v3").await;
-
-    h.reopen().await;
-    assert_eq!(h.get(b"foo").await, "v3");
-    h.put(b"foo", b"v4").await;
-    assert_eq!(h.get(b"foo").await, "v4");
-    assert_eq!(h.get(b"bar").await, "v2");
-    assert_eq!(h.get(b"baz").await, "v5");
-}
-
-#[tokio::test]
-async fn recovery_with_empty_log() {
-    let mut h = Harness::new().await;
-    h.put(b"foo", b"v1").await;
-    h.put(b"foo", b"v2").await;
-    h.reopen().await;
-    h.reopen().await;
-    h.put(b"foo", b"v3").await;
-    h.reopen().await;
-    assert_eq!(h.get(b"foo").await, "v3");
 }
 
 #[tokio::test]
@@ -611,16 +416,6 @@ async fn flushed_values_survive_a_crash_image() {
     );
 }
 
-#[tokio::test]
-async fn recovered_writes_survive_a_second_reopen() {
-    let mut h = Harness::new().await;
-    h.put(b"foo", b"v1").await;
-    h.reopen().await;
-    assert_eq!(h.get(b"foo").await, "v1");
-    h.reopen().await;
-    assert_eq!(h.get(b"foo").await, "v1");
-}
-
 fn between(x: u64, lo: u64, hi: u64) -> bool {
     lo <= x && x <= hi
 }
@@ -664,5 +459,30 @@ async fn approximate_sizes_mix_of_small_and_large() {
         assert!(between(h.size(b"", &dkey(8)).await, 550_000, 560_000));
         assert!(between(h.size(&dkey(3), &dkey(5)).await, 110_000, 111_000));
         h.compact_all().await;
+    }
+}
+
+#[tokio::test]
+#[rustfmt::skip]
+#[allow(clippy::too_many_lines)]
+async fn scripted_sequences_read_what_was_written() {
+    use Op::*;
+    let cases: [(&str, &[Op]); 12] = [
+        ("empty", &[Get("foo", "NOT_FOUND")]),
+        ("empty key", &[Put("", "v1"), Get("", "v1"), Put("", "v2"), Get("", "v2")]),
+        ("empty value", &[Put("key", "v1"), Get("key", "v1"), Put("key", ""), Get("key", ""), Put("key", "v2"), Get("key", "v2")]),
+        ("read write", &[Put("foo", "v1"), Get("foo", "v1"), Put("bar", "v2"), Put("foo", "v3"), Get("foo", "v3"), Get("bar", "v2")]),
+        ("put delete get", &[Put("foo", "v1"), Put("foo", "v2"), Get("foo", "v2"), Del("foo"), Get("foo", "NOT_FOUND"), Get("missing", "NOT_FOUND")]),
+        ("from versions", &[Put("foo", "v1"), CompactMem, Get("foo", "v1")]),
+        ("level0 ordering", &[Put("bar", "b"), Put("foo", "v1"), CompactMem, Put("foo", "v2"), CompactMem, Get("foo", "v2")]),
+        ("ordered by levels", &[Put("foo", "v1"), Compact("a", "z"), Get("foo", "v1"), Put("foo", "v2"), Get("foo", "v2"), CompactMem, Get("foo", "v2")]),
+        ("picks correct file", &[Put("a", "va"), Compact("a", "b"), Put("x", "vx"), Compact("x", "y"), Put("f", "vf"), Compact("f", "g"), Get("a", "va"), Get("f", "vf"), Get("x", "vx")]),
+        ("recover", &[Put("foo", "v1"), Put("baz", "v5"), Reopen, Get("foo", "v1"), Get("baz", "v5"), Put("bar", "v2"), Put("foo", "v3"), Reopen, Get("foo", "v3"), Put("foo", "v4"), Get("foo", "v4"), Get("bar", "v2"), Get("baz", "v5")]),
+        ("recovery with empty log", &[Put("foo", "v1"), Put("foo", "v2"), Reopen, Reopen, Put("foo", "v3"), Reopen, Get("foo", "v3")]),
+        ("second reopen", &[Put("foo", "v1"), Reopen, Get("foo", "v1"), Reopen, Get("foo", "v1")]),
+    ];
+    for (name, ops) in cases {
+        let mut h = Harness::new().await;
+        h.run(name, ops).await;
     }
 }

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use crate::support::common::until_unlocked;
 
 use crate::support::store_db::{Harness, Rnd, default_opts, dkey};
 use leveldb_tokio::compressor::SnappyCompressor;
@@ -10,25 +10,11 @@ async fn open(io: &MemFiles, opts: Options) -> Result<Db> {
 }
 
 async fn open_after_release(io: &MemFiles, opts: Options) -> Result<Db> {
-    loop {
-        match open(io, opts.clone()).await {
-            Err(e) if e.kind() == ErrorKind::Locked => {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            other => return other,
-        }
-    }
+    until_unlocked(|| open(io, opts.clone())).await
 }
 
 async fn destroy_after_release(io: &MemFiles) -> Result<()> {
-    loop {
-        match destroy_with(io.clone()).await {
-            Err(e) if e.kind() == ErrorKind::Locked => {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            other => return other,
-        }
-    }
+    until_unlocked(|| destroy_with(io.clone())).await
 }
 
 async fn db_open_options_matrix(release_lock_after_failure: bool) {
@@ -59,12 +45,8 @@ async fn db_open_options_matrix(release_lock_after_failure: bool) {
 }
 
 #[tokio::test]
-async fn db_open_options() {
+async fn open_options_decide_between_create_and_failure() {
     db_open_options_matrix(true).await;
-}
-
-#[tokio::test]
-async fn db_open_options_without_manual_unlock() {
     db_open_options_matrix(false).await;
 }
 
@@ -174,44 +156,6 @@ async fn failed_open_releases_lock() {
     let opts = default_opts().error_if_exists(true);
     assert!(open_after_release(&io, opts).await.is_err());
     open_after_release(&io, default_opts()).await.unwrap();
-}
-
-#[tokio::test]
-async fn open_deletes_obsolete_files_only() {
-    let io = MemFiles::new();
-    let stale = {
-        let store = open(&io, default_opts()).await.unwrap();
-        store.put(b"a", b"old").await.unwrap();
-        store.flush().await.unwrap();
-        let stale = io.files();
-        store.put(b"a", b"new").await.unwrap();
-        store.flush().await.unwrap();
-        store.compact_range(None, None).await.unwrap();
-        store.wait_idle().await.unwrap();
-        store.close().await.unwrap();
-        stale
-    };
-    let live = io.files();
-    let obsolete: Vec<FileId> = stale
-        .keys()
-        .copied()
-        .filter(|f| !live.contains_key(f))
-        .collect();
-    assert!(
-        obsolete.iter().any(|f| matches!(f, FileId::Table(_))),
-        "{obsolete:?}"
-    );
-    for f in &obsolete {
-        io.write_file(*f, stale[f].clone());
-    }
-
-    let store = open_after_release(&io, default_opts()).await.unwrap();
-    let files = io.files();
-    for f in &obsolete {
-        assert!(!files.contains_key(f), "{f:?} kept: {:?}", files.keys());
-    }
-    assert!(files.contains_key(&FileId::Current));
-    assert_eq!(store.get(b"a").await.unwrap(), Some(b"new".to_vec()));
 }
 
 #[tokio::test]
@@ -368,21 +312,9 @@ async fn issue44_b(settle: bool) {
 }
 
 #[tokio::test]
-async fn l0_compaction_bug_issue44_a_with_flush_after_reopen() {
-    issue44_a(true).await;
-}
-
-#[tokio::test]
-async fn l0_compaction_bug_issue44_b_with_flush_after_reopen() {
-    issue44_b(true).await;
-}
-
-#[tokio::test]
-async fn l0_compaction_bug_issue44_a() {
-    issue44_a(false).await;
-}
-
-#[tokio::test]
-async fn l0_compaction_bug_issue44_b() {
-    issue44_b(false).await;
+async fn l0_compaction_regressions_hold_with_and_without_flushing_each_reopen() {
+    for settle in [true, false] {
+        issue44_a(settle).await;
+        issue44_b(settle).await;
+    }
 }

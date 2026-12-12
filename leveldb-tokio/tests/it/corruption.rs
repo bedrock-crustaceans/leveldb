@@ -528,13 +528,10 @@ async fn paranoid_compaction_poisons_db(verify: bool) {
 }
 
 #[tokio::test]
-async fn paranoid_db_rejects_writes_after_failed_compaction_unverified() {
-    paranoid_compaction_poisons_db(false).await;
-}
-
-#[tokio::test]
-async fn paranoid_db_rejects_writes_after_failed_compaction_verified() {
-    paranoid_compaction_poisons_db(true).await;
+async fn paranoid_db_rejects_writes_after_failed_compaction() {
+    for verify in [false, true] {
+        paranoid_compaction_poisons_db(verify).await;
+    }
 }
 
 #[tokio::test]

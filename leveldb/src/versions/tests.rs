@@ -195,3 +195,106 @@ fn install_drops_the_charges_and_candidate_of_a_moved_file() {
     assert!(!versions.charge_seek(&handle, Level::of(1)));
     assert!(!versions.needs_compaction());
 }
+
+fn recovery_error(edits: impl FnOnce(&mut VersionEdit)) -> Error {
+    let opt = options::for_test();
+    let mut recovery = Recovery::new(opt.level_options());
+    let mut edit = VersionEdit::new();
+    edit.set_comparator_name(opt.cmp.name());
+    edits(&mut edit);
+    recovery.feed(&edit.encode()).unwrap();
+    recovery.finish().err().unwrap()
+}
+
+#[test]
+fn recovery_names_the_first_missing_meta_entry() {
+    let e = recovery_error(|_| {});
+    assert!(e.message().contains("meta-lognumber"), "{e}");
+
+    let e = recovery_error(|edit| edit.set_log_num(Some(FileNum::of(3))));
+    assert_eq!(e.kind(), ErrorKind::Corruption);
+    assert!(e.message().contains("meta-next-file"), "{e}");
+
+    let e = recovery_error(|edit| {
+        edit.set_log_num(Some(FileNum::of(3)));
+        edit.set_next_file(FileNum::of(9));
+    });
+    assert_eq!(e.kind(), ErrorKind::Corruption);
+    assert!(e.message().contains("last-sequence"), "{e}");
+}
+
+#[test]
+fn recovery_marks_the_recorded_log_numbers_as_used() {
+    let opt = options::for_test();
+    let mut recovery = Recovery::new(opt.level_options());
+    let mut edit = VersionEdit::new();
+    edit.set_comparator_name(opt.cmp.name());
+    edit.set_log_num(Some(FileNum::of(12)));
+    edit.set_prev_log_num(Some(FileNum::of(15)));
+    edit.set_next_file(FileNum::of(4));
+    edit.set_last_seq(SequenceNumber::of(7));
+    recovery.feed(&edit.encode()).unwrap();
+    let mut versions = recovery.finish().unwrap();
+    assert!(versions.new_file_number().unwrap().get() > 15);
+}
+
+fn versions_with_log(log: u64) -> Versions {
+    let mut versions = Versions::new(options::for_test().level_options());
+    versions.mark_file_number_used(FileNum::of(log)).unwrap();
+    let mut edit = VersionEdit::new();
+    edit.set_log_num(Some(FileNum::of(log)));
+    let staged = versions.stage(edit).unwrap();
+    versions.install(staged);
+    versions
+}
+
+#[test]
+fn stage_rejects_a_log_number_below_the_live_one() {
+    let mut versions = versions_with_log(5);
+    let mut edit = VersionEdit::new();
+    edit.set_log_num(Some(FileNum::of(3)));
+    assert_eq!(
+        versions.stage(edit).err().map(|e| e.kind()),
+        Some(ErrorKind::Internal)
+    );
+}
+
+#[test]
+fn stage_rejects_a_log_number_that_was_never_allocated() {
+    let mut versions = versions_with_log(5);
+    let mut edit = VersionEdit::new();
+    edit.set_log_num(Some(versions.next_file_number()));
+    assert_eq!(
+        versions.stage(edit).err().map(|e| e.kind()),
+        Some(ErrorKind::Internal)
+    );
+}
+
+#[test]
+fn stage_accepts_the_live_log_number_and_newer_allocated_ones() {
+    let mut versions = versions_with_log(5);
+    for number in [5, versions.next_file_number().get() - 1] {
+        let mut edit = VersionEdit::new();
+        edit.set_log_num(Some(FileNum::of(number)));
+        let staged = versions.stage(edit).unwrap();
+        versions.install(staged);
+    }
+}
+
+#[test]
+fn a_file_may_be_sought_once_per_16_kib_but_never_fewer_than_100_times() {
+    let cases = [
+        (0, 100),
+        (1_000_000, 100),
+        (16 * 1024 * 100, 100),
+        (16 * 1024 * 250, 250),
+    ];
+    for (size, expected) in cases {
+        let meta: crate::versions::files::FileMetaData = NewFile {
+            size,
+            ..file(7, b"a", b"f")
+        }
+        .into();
+        assert_eq!(meta.allowed_seeks, expected, "size {size}");
+    }
+}

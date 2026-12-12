@@ -2,21 +2,15 @@ use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
+use crate::support::common::{Pairs, options, scan_down, scan_up};
 use crate::support::rng::SplitMix;
 use leveldb_tokio::files::{FileId, MemFiles};
-use leveldb_tokio::{Cursor, Db, Entry, Options};
+use leveldb_tokio::{Cursor, Db, Entry};
 
-type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
-fn with_buffer(bytes: usize) -> Options {
-    Options::default()
-        .create_if_missing(true)
-        .write_buffer_size(bytes)
-}
-
 async fn roomy_db() -> Db {
-    Db::open_with(MemFiles::new(), with_buffer(4 << 20))
+    Db::open_with(MemFiles::new(), options(4 << 20))
         .await
         .unwrap()
 }
@@ -27,27 +21,6 @@ fn just_key(entry: Option<Entry>) -> Option<Vec<u8>> {
 
 fn owned(entry: &Entry) -> (Vec<u8>, Vec<u8>) {
     (entry.0.to_vec(), entry.1.to_vec())
-}
-
-async fn scan_up(cursor: &Cursor) -> Pairs {
-    let mut found = Vec::new();
-    let mut at = cursor.seek_to_first().await.unwrap();
-    while let Some(entry) = at {
-        found.push(owned(&entry));
-        at = cursor.advance().await.unwrap();
-    }
-    found
-}
-
-async fn scan_down(cursor: &Cursor) -> Pairs {
-    let mut found = Vec::new();
-    let mut at = cursor.seek_to_last().await.unwrap();
-    while let Some(entry) = at {
-        found.push(owned(&entry));
-        at = cursor.prev().await.unwrap();
-    }
-    found.reverse();
-    found
 }
 
 fn table_ids(files: &MemFiles) -> HashSet<FileId> {
@@ -143,7 +116,7 @@ async fn snapshot_seek_ignores_newer_versions_whatever_the_layout() {
 #[tokio::test]
 async fn heavy_scanning_triggers_a_seek_compaction() {
     let files = MemFiles::new();
-    let db = Db::open_with(files.clone(), with_buffer(4 << 20))
+    let db = Db::open_with(files.clone(), options(4 << 20))
         .await
         .unwrap();
 
@@ -176,7 +149,7 @@ async fn heavy_scanning_triggers_a_seek_compaction() {
 
 #[tokio::test]
 async fn cursors_and_snapshots_are_immune_to_compaction() {
-    let db = Db::open_with(MemFiles::new(), with_buffer(4 * 1024))
+    let db = Db::open_with(MemFiles::new(), options(4 * 1024))
         .await
         .unwrap();
     let mut model = Model::new();
@@ -259,7 +232,7 @@ async fn scans_during_sequential_inserts_see_a_gapless_prefix() {
     const TOTAL: usize = 3000;
     let name = |n: usize| format!("k{n:08}").into_bytes();
 
-    let db = Db::open_with(MemFiles::new(), with_buffer(8 * 1024))
+    let db = Db::open_with(MemFiles::new(), options(8 * 1024))
         .await
         .unwrap();
     let producer = {
@@ -353,7 +326,7 @@ async fn random_walk(cur: &Cursor, model: &Model, rng: &mut SplitMix) {
 
 async fn compare_with_model(buffer: usize, seeds: Range<u64>) {
     for seed in seeds {
-        let db = Db::open_with(MemFiles::new(), with_buffer(buffer))
+        let db = Db::open_with(MemFiles::new(), options(buffer))
             .await
             .unwrap();
         let mut rng = SplitMix::new(seed);

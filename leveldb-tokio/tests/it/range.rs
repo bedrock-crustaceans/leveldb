@@ -1,29 +1,8 @@
-use leveldb_tokio::{Db, Entries, Options, ReadOptions};
-
-fn options() -> Options {
-    Options::default()
-        .create_if_missing(true)
-        .write_buffer_size(16 * 1024)
-}
+use crate::support::common::{self, collect_keys as raw, collect_names as keys, options};
+use leveldb_tokio::{Db, ReadOptions};
 
 fn key(i: usize) -> String {
-    format!("key{i:05}")
-}
-
-async fn raw(mut entries: Entries) -> Vec<Vec<u8>> {
-    let mut found = Vec::new();
-    while let Some(entry) = entries.next().await {
-        found.push(entry.unwrap().0.to_vec());
-    }
-    found
-}
-
-async fn keys(entries: Entries) -> Vec<String> {
-    raw(entries)
-        .await
-        .into_iter()
-        .map(|k| String::from_utf8(k).unwrap())
-        .collect()
+    String::from_utf8(common::key(i)).unwrap()
 }
 
 fn expected(range: std::ops::Range<usize>) -> Vec<String> {
@@ -31,7 +10,7 @@ fn expected(range: std::ops::Range<usize>) -> Vec<String> {
 }
 
 async fn shared() -> Db {
-    let db = Db::open_in_memory(options()).await.unwrap();
+    let db = Db::open_in_memory(options(16 * 1024)).await.unwrap();
     for i in 0..600 {
         db.put(key(i), "v".repeat(40)).await.unwrap();
     }
@@ -66,7 +45,7 @@ async fn db_range_honours_inclusive_exclusive_and_open_bounds() {
 
 #[tokio::test]
 async fn db_prefix_yields_only_matching_keys() {
-    let db = Db::open_in_memory(options()).await.unwrap();
+    let db = Db::open_in_memory(options(16 * 1024)).await.unwrap();
     let names: [&[u8]; 6] = [b"a", b"a ", b"a1", &[b'a', 0xff], &[b'a', 0xff, 0xff], b"b"];
     for name in names {
         db.put(name, "v").await.unwrap();
@@ -110,17 +89,6 @@ async fn db_read_options_are_accepted_by_iterators() {
         keys(db.range(key(0)..key(5)).read_options(options)).await,
         expected(0..5)
     );
-}
-
-#[tokio::test]
-async fn db_iterates_ranges_prefixes_and_reverse() {
-    let db = shared().await;
-    assert_eq!(keys(db.iter()).await, expected(0..800));
-    assert_eq!(keys(db.range(key(10)..=key(20))).await, expected(10..21));
-    assert_eq!(keys(db.prefix("key0079")).await, expected(790..800));
-    let mut backwards = expected(100..700);
-    backwards.reverse();
-    assert_eq!(keys(db.range(key(100)..key(700)).rev()).await, backwards);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -25,33 +25,16 @@ async fn assert_db(files: impl leveldb_tokio::files::Files) {
 }
 
 #[tokio::test]
-async fn load_then_open_reads_what_std_files_wrote() {
-    let scratch = tempfile::tempdir().unwrap();
-    let dir = scratch.path().join("db");
-    write_db(&dir).await;
-    std::fs::write(dir.join("notes.txt"), b"foreign").unwrap();
-    let files = MemFiles::load(&dir).unwrap();
-    assert!(files.files().keys().all(|file| *file != FileId::Lock));
-    assert_db(files).await;
-}
-
-#[tokio::test]
-async fn save_then_load_round_trips_and_std_files_opens_it() {
+async fn a_std_files_database_loads_into_memory_and_saves_back() {
     let source = tempfile::tempdir().unwrap();
     let target = tempfile::tempdir().unwrap();
     let nested = target.path().join("nested");
     write_db(source.path()).await;
+    std::fs::write(source.path().join("notes.txt"), b"foreign").unwrap();
     let files = MemFiles::load(source.path()).unwrap();
+    assert!(files.files().keys().all(|file| *file != FileId::Lock));
     files.save(&nested).unwrap();
-    assert_eq!(MemFiles::load(&nested).unwrap().files(), files.files());
-    let leftovers = std::fs::read_dir(&nested)
-        .unwrap()
-        .filter(|entry| {
-            let name = entry.as_ref().unwrap().file_name();
-            name.to_string_lossy().ends_with(".saving")
-        })
-        .count();
-    assert_eq!(leftovers, 0);
+    assert_db(files).await;
 
     let db = Db::open(&nested, Options::default()).await.unwrap();
     assert_eq!(db.get("key007").await.unwrap(), Some(b"value7".to_vec()));

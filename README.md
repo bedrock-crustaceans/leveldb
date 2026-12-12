@@ -164,7 +164,8 @@ Logging goes through `tracing` under the `leveldb` target.
 ### Development
 
 ```sh
-cargo test --workspace
+cargo nextest run --workspace
+cargo test --workspace --doc
 cargo clippy --workspace --all-targets
 cargo bench -p leveldb-tokio --bench db_bench
 ```

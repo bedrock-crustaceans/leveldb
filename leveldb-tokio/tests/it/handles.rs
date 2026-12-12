@@ -1,3 +1,4 @@
+use crate::support::common::key;
 use crate::support::forward::{Forward, Role, forward_files};
 
 use std::sync::Arc;
@@ -75,10 +76,6 @@ impl Forward for CountingFiles {
 }
 
 forward_files!(CountingFiles);
-
-fn key(i: usize) -> Vec<u8> {
-    format!("key{i:06}").into_bytes()
-}
 
 #[tokio::test]
 async fn no_table_write_handle_stays_open_after_flushes_and_compaction() {

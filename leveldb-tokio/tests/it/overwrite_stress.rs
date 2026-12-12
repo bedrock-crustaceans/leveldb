@@ -1,14 +1,9 @@
+use crate::support::common::options;
 use std::collections::BTreeMap;
 
 use crate::support::rng::SplitMix;
 use leveldb_tokio::files::MemFiles;
-use leveldb_tokio::{Db, Options, WriteBatch};
-
-fn on_disk_opts(buffer: usize) -> Options {
-    Options::default()
-        .create_if_missing(true)
-        .write_buffer_size(buffer)
-}
+use leveldb_tokio::{Db, WriteBatch};
 
 #[tokio::test]
 async fn random_overwrites_survive_background_compactions() {
@@ -17,7 +12,7 @@ async fn random_overwrites_survive_background_compactions() {
     let dir = tempfile::tempdir().unwrap();
     let payload = [b'x'; 100];
     let name = |n: usize| format!("{n:016}").into_bytes();
-    let db = Db::open(dir.path(), on_disk_opts(64 * 1024)).await.unwrap();
+    let db = Db::open(dir.path(), options(64 * 1024)).await.unwrap();
 
     let mut rng = SplitMix::new(11);
     for _ in 0..KEYSPACE / FILL_BATCH {
@@ -41,7 +36,7 @@ async fn random_overwrites_survive_background_compactions() {
 #[tokio::test]
 async fn flushed_memtable_overlapping_older_level0_file_reads_newest() {
     let files = MemFiles::new();
-    let reopen = || Db::open_with(files.clone(), on_disk_opts(1024));
+    let reopen = || Db::open_with(files.clone(), options(1024));
     let newest = [2u8; 30];
 
     let db = reopen().await.unwrap();
@@ -88,7 +83,7 @@ async fn open_cursor_keeps_its_snapshot_through_repeated_compaction() {
     const COUNT: usize = 4_000;
     let dir = tempfile::tempdir().unwrap();
     let name = |n: usize| format!("key{n:012}").into_bytes();
-    let opts = on_disk_opts(32 * 1024).max_file_size(16 * 1024);
+    let opts = options(32 * 1024).max_file_size(16 * 1024);
     let db = Db::open(dir.path(), opts).await.unwrap();
 
     let original = [b'a'; 100];

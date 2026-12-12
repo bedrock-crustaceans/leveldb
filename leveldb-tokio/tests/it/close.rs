@@ -1,7 +1,8 @@
+use crate::support::common::{key, options, value};
 use std::future::Future;
 use std::time::Duration;
 
-use leveldb_tokio::{Db, ErrorKind, Options};
+use leveldb_tokio::{Db, ErrorKind};
 
 const LIMIT: Duration = Duration::from_secs(60);
 
@@ -11,26 +12,12 @@ async fn within<T>(future: impl Future<Output = T>) -> T {
         .expect("the test hung")
 }
 
-fn options() -> Options {
-    Options::default()
-        .create_if_missing(true)
-        .write_buffer_size(8192)
-}
-
-fn key(i: usize) -> Vec<u8> {
-    format!("key-{i:06}").into_bytes()
-}
-
-fn value(i: usize) -> Vec<u8> {
-    format!("value-{i:06}-{}", "v".repeat(80)).into_bytes()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn close_releases_the_lock_for_an_immediate_reopen() {
     within(async {
         let scratch = tempfile::tempdir().unwrap();
         let dir = scratch.path().join("db");
-        let db = Db::open(&dir, options()).await.unwrap();
+        let db = Db::open(&dir, options(8192)).await.unwrap();
         for i in 0..400 {
             db.put(key(i), value(i)).await.unwrap();
         }
@@ -38,7 +25,7 @@ async fn close_releases_the_lock_for_an_immediate_reopen() {
         db.close().await.unwrap();
         let rejected = clone.put(b"late", b"1").await.unwrap_err();
         assert_eq!(rejected.kind(), ErrorKind::Closed);
-        let again = Db::open(&dir, options()).await.unwrap();
+        let again = Db::open(&dir, options(8192)).await.unwrap();
         for i in 0..400 {
             assert_eq!(again.get(key(i)).await.unwrap(), Some(value(i)));
         }
@@ -52,7 +39,7 @@ async fn close_with_work_pending_answers_everything_and_keeps_acknowledged_write
     within(async {
         let scratch = tempfile::tempdir().unwrap();
         let dir = scratch.path().join("db");
-        let db = Db::open(&dir, options()).await.unwrap();
+        let db = Db::open(&dir, options(8192)).await.unwrap();
         let mut writes = Vec::new();
         for i in 0..1500 {
             let db = db.clone();
@@ -80,7 +67,7 @@ async fn close_with_work_pending_answers_everything_and_keeps_acknowledged_write
                 assert_eq!(e.kind(), ErrorKind::Closed);
             }
         }
-        let again = Db::open(&dir, options()).await.unwrap();
+        let again = Db::open(&dir, options(8192)).await.unwrap();
         for i in acknowledged {
             assert_eq!(again.get(key(i)).await.unwrap(), Some(value(i)), "key {i}");
         }
@@ -94,7 +81,7 @@ async fn a_reopen_right_after_dropping_waits_for_the_lock() {
     within(async {
         let scratch = tempfile::tempdir().unwrap();
         let dir = scratch.path().join("db");
-        let reopen = options().lock_retry(Duration::from_secs(30));
+        let reopen = options(8192).lock_retry(Duration::from_secs(30));
         let mut db = Db::open(&dir, reopen.clone()).await.unwrap();
         for round in 0..20 {
             for i in 0..150 {

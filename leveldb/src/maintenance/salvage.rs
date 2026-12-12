@@ -295,3 +295,6 @@ impl RebuildJob {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

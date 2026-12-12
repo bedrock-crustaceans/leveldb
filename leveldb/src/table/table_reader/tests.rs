@@ -968,3 +968,115 @@ fn polled_iteration_equals_blocking_iteration() {
         );
     }
 }
+
+fn replace_index_with(table: &mut Arc<Table>, value: &[u8]) {
+    let mut cfg = options::for_test();
+    cfg.block_size = 32;
+    let mut bb = cfg.table_options().data_block_builder();
+    bb.add(b"zzz", value);
+    let block = block::Block::new(cfg.cmp, bb.finish().unwrap()).unwrap();
+    Arc::get_mut(table).unwrap().indexblock = block;
+}
+
+fn encoded_handle(offset: u64, size: u64) -> Vec<u8> {
+    let mut scratch = [0_u8; BlockHandle::MAX_ENCODED_LEN];
+    BlockHandle::new(offset, size)
+        .encode_to(&mut scratch)
+        .to_vec()
+}
+
+fn with_metaindex(bytes: &[u8], entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let cfg = options::for_test();
+    let body = bytes.len() - FULL_FOOTER_LENGTH;
+    let footer = read_footer(bytes, bytes.len()).unwrap();
+    let mut builder = cfg.table_options().data_block_builder();
+    for (key, value) in entries {
+        builder.add(key, value);
+    }
+    let payload = builder.finish().unwrap().to_vec();
+    let mut digest = crate::util::crc::digest();
+    digest.update(&payload);
+    digest.update(&[0]);
+    let crc = crate::util::crc::mask_crc(digest.finalize()).to_le_bytes();
+
+    let mut out = bytes[..body].to_vec();
+    let meta = BlockHandle::new(out.len() as u64, payload.len() as u64);
+    out.extend_from_slice(&payload);
+    out.push(0);
+    out.extend_from_slice(&crc);
+    out.extend_from_slice(&Footer::new(meta, footer.index).encode());
+    out
+}
+
+fn filter_key() -> Vec<u8> {
+    format!("filter.{}", bloom_options().filter_policy.unwrap().name()).into_bytes()
+}
+
+#[test]
+fn unusable_filter_metadata_falls_back_to_unfiltered_reads() {
+    let zoo = encode_zoo();
+    let mut moved_metaindex = zoo.clone();
+    let footer = read_footer(&moved_metaindex, moved_metaindex.len()).unwrap();
+    let start = moved_metaindex.len() - FULL_FOOTER_LENGTH;
+    let relocated = Footer::new(BlockHandle::new(zoo.len() as u64, 10), footer.index).encode();
+    moved_metaindex[start..].copy_from_slice(&relocated);
+
+    let cases = [
+        (
+            "undecodable filter handle",
+            with_metaindex(&zoo, &[(filter_key(), vec![0x80])]),
+        ),
+        (
+            "filter handle past the end of the file",
+            with_metaindex(
+                &zoo,
+                &[(filter_key(), encoded_handle(zoo.len() as u64, 10))],
+            ),
+        ),
+        (
+            "empty filter handle",
+            with_metaindex(&zoo, &[(filter_key(), encoded_handle(0, 0))]),
+        ),
+        (
+            "no filter entry in the metaindex",
+            with_metaindex(&zoo, &[(b"stats.other".to_vec(), encoded_handle(0, 1))]),
+        ),
+        ("metaindex handle past the end of the file", moved_metaindex),
+    ];
+    for (name, bytes) in cases {
+        let (_, meta) = staged_open(&bytes, FULL_FOOTER_LENGTH, None);
+        assert!(meta.unwrap().filters.is_none(), "{name}");
+        let table = open_with(bytes, bloom_options());
+        assert_unfiltered(&table);
+        expect_all_present(&table, &zoo_pairs());
+    }
+}
+
+#[test]
+fn open_reports_a_footer_read_that_comes_back_short() {
+    let bytes = encode_zoo();
+    let state = TableOpen::start(Arc::new(bloom_options().table_options()), bytes.len()).unwrap();
+    let short = Bytes::copy_from_slice(&bytes[bytes.len() - 5..]);
+    let e = state.supply(Ok(short)).err().unwrap();
+    assert_eq!(e.kind(), ErrorKind::Corruption);
+    assert!(e.message().contains("truncated table footer"), "{e}");
+}
+
+#[test]
+fn a_bad_index_handle_halts_iteration_and_lookups_on_corruption() {
+    for (name, value) in [
+        ("undecodable", vec![0x80]),
+        ("past the end", encoded_handle(1 << 30, 10)),
+    ] {
+        let mut table = open(encode_zoo());
+        replace_index_with(&mut table, &value);
+        let mut cur = table.iter();
+        cur.seek_first();
+        assert_halted_on_corruption(&cur);
+        cur.seek_ge(b"ant");
+        assert_halted_on_corruption(&cur);
+        cur.seek_last();
+        assert_halted_on_corruption(&cur);
+        assert!(fetch(&table, b"ant").is_err(), "{name}");
+    }
+}

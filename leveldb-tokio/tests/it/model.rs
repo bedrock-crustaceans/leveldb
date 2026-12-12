@@ -1,9 +1,9 @@
+use crate::support::common::{options, until_unlocked};
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::time::Duration;
 
 use leveldb_tokio::files::MemFiles;
-use leveldb_tokio::{Cursor, Db, ErrorKind, Options};
+use leveldb_tokio::{Cursor, Db};
 use proptest::prelude::*;
 
 const POOL_SIZE: usize = 16;
@@ -42,12 +42,6 @@ fn steps() -> impl Strategy<Value = Step> {
     ]
 }
 
-fn tiny_buffer() -> Options {
-    Options::default()
-        .create_if_missing(true)
-        .write_buffer_size(1024)
-}
-
 fn run<F: Future>(fut: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -57,14 +51,9 @@ fn run<F: Future>(fut: F) -> F::Output {
 }
 
 async fn open_waiting_for_lock(files: &MemFiles) -> Db {
-    loop {
-        match Db::open_with(files.clone(), tiny_buffer()).await {
-            Err(e) if e.kind() == ErrorKind::Locked => {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            res => return res.unwrap(),
-        }
-    }
+    until_unlocked(|| Db::open_with(files.clone(), options(1024)))
+        .await
+        .unwrap()
 }
 
 async fn dump(cursor: &Cursor) -> Model {
@@ -84,7 +73,7 @@ async fn compact_everything(db: &Db) {
 async fn replay_against_model(script: &[Step]) -> Result<(), TestCaseError> {
     let files = MemFiles::new();
     let mut model = Model::new();
-    let mut db = Db::open_with(files.clone(), tiny_buffer()).await.unwrap();
+    let mut db = Db::open_with(files.clone(), options(1024)).await.unwrap();
 
     for (pos, step) in script.iter().enumerate() {
         match step {
@@ -136,7 +125,7 @@ async fn check_snapshot_isolation(
     before: &[(usize, Vec<u8>)],
     after: &[(usize, Option<Vec<u8>>)],
 ) -> Result<(), TestCaseError> {
-    let db = Db::open_with(MemFiles::new(), tiny_buffer()).await.unwrap();
+    let db = Db::open_with(MemFiles::new(), options(1024)).await.unwrap();
     let mut frozen = Model::new();
     for (slot, value) in before {
         db.put(pool(*slot), value).await.unwrap();
@@ -185,7 +174,7 @@ proptest! {
 
 #[tokio::test]
 async fn unrelated_tombstones_do_not_shadow_compacted_key() {
-    let db = Db::open_with(MemFiles::new(), tiny_buffer()).await.unwrap();
+    let db = Db::open_with(MemFiles::new(), options(1024)).await.unwrap();
 
     db.put(pool(11), b"val").await.unwrap();
     db.flush().await.expect("flush");

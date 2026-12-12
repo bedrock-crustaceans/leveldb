@@ -303,3 +303,23 @@ fn a_compaction_into_the_last_level_has_no_grandparents_and_every_key_is_base() 
     let mut cursor = OutputSplitter::default();
     assert!(cursor.is_base_level_for(&picked, UserKey::from_bytes(b"m")));
 }
+
+fn inputs_after_widening(next_size: usize) -> Vec<u64> {
+    let mut versions = database(
+        &small_files(),
+        &[
+            (1, sized(3, b"a", b"c", 10_000)),
+            (1, sized(4, b"d", b"f", 9_000)),
+            (2, sized(5, b"b", b"e", next_size)),
+        ],
+    );
+    let picked = versions.compact_range(Level::of(1), None, None).unwrap();
+    numbers(&picked.inputs().level)
+}
+
+#[test]
+fn inputs_are_widened_only_while_the_combined_size_stays_under_the_limit() {
+    assert_eq!(inputs_after_widening(5_999), [3, 4]);
+    assert_eq!(inputs_after_widening(6_000), [3]);
+    assert_eq!(inputs_after_widening(6_001), [3]);
+}

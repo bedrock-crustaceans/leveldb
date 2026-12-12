@@ -150,3 +150,6 @@ impl Destroy {
         DestroyStage::Unlocking(self.io.issue(IoRequest::Unlock), outcome)
     }
 }
+
+#[cfg(test)]
+mod tests;

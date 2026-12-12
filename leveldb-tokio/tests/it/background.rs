@@ -1,26 +1,13 @@
+use crate::support::common::{key, options, value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use leveldb_tokio::Db;
 use leveldb_tokio::files::MemFiles;
-use leveldb_tokio::{Db, Options};
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
-
-fn options() -> Options {
-    Options::default()
-        .create_if_missing(true)
-        .write_buffer_size(16 * 1024)
-}
-
-fn key(i: usize) -> Vec<u8> {
-    format!("key{i:08}").into_bytes()
-}
-
-fn value(i: usize) -> Vec<u8> {
-    format!("value{i:08}-{}", "v".repeat(120)).into_bytes()
-}
 
 fn xorshift(state: &mut u64) -> u64 {
     *state ^= *state << 13;
@@ -65,7 +52,9 @@ async fn run_workload(db: &Db, rounds: usize) -> Model {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_heavy_workload_gives_the_contents_of_a_model() {
-    let db = Db::open_with(MemFiles::new(), options()).await.unwrap();
+    let db = Db::open_with(MemFiles::new(), options(16 * 1024))
+        .await
+        .unwrap();
     let model = run_workload(&db, 20_000).await;
     let entries = contents(&db).await;
     assert_eq!(entries, model.into_iter().collect::<Vec<_>>());
@@ -74,7 +63,9 @@ async fn a_write_heavy_workload_gives_the_contents_of_a_model() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn requests_stay_answerable_while_blocking_jobs_run() {
     const KEYS: usize = 30_000;
-    let db = Db::open_with(MemFiles::new(), options()).await.unwrap();
+    let db = Db::open_with(MemFiles::new(), options(16 * 1024))
+        .await
+        .unwrap();
     let published = Arc::new(AtomicUsize::new(0));
     let finished = Arc::new(AtomicBool::new(false));
     let reads = Arc::new(AtomicUsize::new(0));
@@ -126,7 +117,7 @@ async fn requests_stay_answerable_while_blocking_jobs_run() {
 async fn close_and_drop_with_jobs_in_flight_neither_hang_nor_lose_answered_writes() {
     let outcome = tokio::time::timeout(Duration::from_secs(60), async {
         let io = MemFiles::new();
-        let db = Db::open_with(io.clone(), options()).await.unwrap();
+        let db = Db::open_with(io.clone(), options(16 * 1024)).await.unwrap();
         let mut writes = Vec::new();
         for i in 0..20_000 {
             let db = db.clone();
@@ -139,7 +130,7 @@ async fn close_and_drop_with_jobs_in_flight_neither_hang_nor_lose_answered_write
         }
         drop(db);
 
-        let reopened = Db::open_with(io, options()).await.unwrap();
+        let reopened = Db::open_with(io, options(16 * 1024)).await.unwrap();
         for (i, ok) in answered.iter().enumerate() {
             if *ok {
                 assert_eq!(
@@ -150,7 +141,7 @@ async fn close_and_drop_with_jobs_in_flight_neither_hang_nor_lose_answered_write
             }
         }
 
-        let busy = Db::open_in_memory(options()).await.unwrap();
+        let busy = Db::open_in_memory(options(16 * 1024)).await.unwrap();
         for i in 0..30_000 {
             busy.put(key(i % 5000), value(i)).await.unwrap();
         }
@@ -181,7 +172,7 @@ impl leveldb_tokio::Compressor for PanickingCompressor {
 
 async fn assert_a_panicking_job_fails_the_database() {
     let outcome = tokio::time::timeout(Duration::from_secs(60), async {
-        let options = options().compressor(PanickingCompressor);
+        let options = options(16 * 1024).compressor(PanickingCompressor);
         let db = Db::open_in_memory(options).await.unwrap();
         let mut failed = false;
         for i in 0..20_000 {
@@ -230,7 +221,7 @@ impl leveldb_tokio::Compressor for StallingCompressor {
 async fn dropping_the_last_handle_releases_the_lock_while_a_job_runs() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path().join("db");
-    let options = options().compressor(StallingCompressor);
+    let options = options(16 * 1024).compressor(StallingCompressor);
     let db = Db::open(&dir, options.clone()).await.unwrap();
     let feeder = db.clone();
     let writes = tokio::spawn(async move {
@@ -251,7 +242,7 @@ async fn dropping_the_last_handle_releases_the_lock_while_a_job_runs() {
 
     let reopened = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            match Db::open(&dir, self::options()).await {
+            match Db::open(&dir, self::options(16 * 1024)).await {
                 Ok(db) => break db,
                 Err(status) => {
                     assert_eq!(status.kind(), leveldb_tokio::ErrorKind::Locked);

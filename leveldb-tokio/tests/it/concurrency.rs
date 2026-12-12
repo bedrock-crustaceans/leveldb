@@ -1,3 +1,4 @@
+use crate::support::common::options;
 use crate::support::forward::{Forward, Role, forward_files};
 use std::future::Future;
 use std::sync::Arc;
@@ -6,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::support::rng::SplitMix;
 use leveldb_tokio::files::{FileId, Files, MemFiles};
-use leveldb_tokio::{Db, ErrorKind, Options, Result, WriteBatch, WriteOptions};
+use leveldb_tokio::{Db, ErrorKind, Result, WriteBatch, WriteOptions};
 use tokio::task::JoinSet;
 
 type MemHandle = <MemFiles as Files>::Handle;
@@ -40,14 +41,8 @@ impl Flag {
     }
 }
 
-fn buffered(bytes: usize) -> Options {
-    Options::default()
-        .create_if_missing(true)
-        .write_buffer_size(bytes)
-}
-
 async fn fresh_db(bytes: usize) -> Db {
-    Db::open_with(MemFiles::new(), buffered(bytes))
+    Db::open_with(MemFiles::new(), options(bytes))
         .await
         .unwrap()
 }
@@ -136,7 +131,7 @@ async fn engine_panic_errors_out_callers_and_keeps_acked_writes() {
             mem: mem.clone(),
             trip: trip.clone(),
         };
-        let db = Db::open_with(files, buffered(8 * 1024)).await.unwrap();
+        let db = Db::open_with(files, options(8 * 1024)).await.unwrap();
         db.put(b"before", b"panic").await.unwrap();
         trip.raise();
 
@@ -160,7 +155,7 @@ async fn engine_panic_errors_out_callers_and_keeps_acked_writes() {
 
         trip.lower();
         let db = loop {
-            match Db::open_with(mem.clone(), buffered(8 * 1024)).await {
+            match Db::open_with(mem.clone(), options(8 * 1024)).await {
                 Err(e) if e.kind() == ErrorKind::Locked => {
                     mem.unlock();
                     tokio::time::sleep(Duration::from_millis(1)).await;

@@ -1,43 +1,24 @@
+use crate::support::common::{key, options, until_unlocked};
 use crate::support::forward::{Forward, Role, forward_files};
 use leveldb::engine::Bytes;
 use leveldb_tokio::files::{FileId, Files, MemFiles};
 use leveldb_tokio::{Db, ErrorKind, Options, Result};
 use std::time::Duration;
 
-fn key(i: usize) -> Vec<u8> {
-    format!("key{i:05}").into_bytes()
-}
-
-fn options() -> Options {
-    Options::default()
-        .create_if_missing(true)
-        .write_buffer_size(1 << 20)
-}
-
 async fn open(io: &MemFiles, options: Options) -> Db {
-    loop {
-        match Db::open_with(io.clone(), options.clone()).await {
-            Err(e) if e.kind() == ErrorKind::Locked => {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            other => return other.unwrap(),
-        }
-    }
+    until_unlocked(|| Db::open_with(io.clone(), options.clone()))
+        .await
+        .unwrap()
 }
 
 async fn repair(io: &MemFiles, options: Options) {
-    loop {
-        match leveldb_tokio::repair_with(io.clone(), options.clone()).await {
-            Err(e) if e.kind() == ErrorKind::Locked => {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            other => return other.unwrap(),
-        }
-    }
+    until_unlocked(|| leveldb_tokio::repair_with(io.clone(), options.clone()))
+        .await
+        .unwrap();
 }
 
 async fn populate(io: &MemFiles, flush_at: usize, total: usize) {
-    let store = open(io, options()).await;
+    let store = open(io, options(1 << 20)).await;
     for i in 0..total {
         store
             .put(key(i), format!("value-{i}").as_bytes())
@@ -85,8 +66,8 @@ async fn repair_rebuilds_the_database_without_a_manifest() {
         let _ = io.remove_file(manifest);
     }
 
-    repair(&io, options()).await;
-    let store = open(&io, options()).await;
+    repair(&io, options(1 << 20)).await;
+    let store = open(&io, options(1 << 20)).await;
     assert_all(&store, 150).await;
     let (_, tables, manifests) = kinds(&io);
     assert!(tables >= 1);
@@ -100,8 +81,8 @@ async fn repair_converts_logs_larger_than_one_build_slice() {
         populate(&io, usize::MAX, total).await;
         let _ = io.remove_file(FileId::Current);
 
-        repair(&io, options()).await;
-        let store = open(&io, options()).await;
+        repair(&io, options(1 << 20)).await;
+        let store = open(&io, options(1 << 20)).await;
         assert_all(&store, total).await;
         let (_, tables, _) = kinds(&io);
         assert_eq!(tables, 1, "{total}");
@@ -119,8 +100,8 @@ async fn repair_survives_a_corrupt_manifest() {
         .unwrap();
     io.write_file(manifest, vec![0xff; 64]);
 
-    repair(&io, options()).await;
-    let store = open(&io, options()).await;
+    repair(&io, options(1 << 20)).await;
+    let store = open(&io, options(1 << 20)).await;
     assert_all(&store, 150).await;
     assert!(!io.archived().is_empty(), "the old manifest was archived");
 }
@@ -129,7 +110,7 @@ async fn repair_survives_a_corrupt_manifest() {
 async fn repair_applies_logged_deletions_over_older_tables() {
     let io = MemFiles::new();
     {
-        let store = open(&io, options()).await;
+        let store = open(&io, options(1 << 20)).await;
         for i in 0..50 {
             store.put(key(i), b"old").await.unwrap();
         }
@@ -144,8 +125,8 @@ async fn repair_applies_logged_deletions_over_older_tables() {
     }
     let _ = io.remove_file(FileId::Current);
 
-    repair(&io, options()).await;
-    let store = open(&io, options()).await;
+    repair(&io, options(1 << 20)).await;
+    let store = open(&io, options(1 << 20)).await;
     for i in 0..50 {
         let expected = if i % 2 == 0 {
             None
@@ -160,7 +141,7 @@ async fn repair_applies_logged_deletions_over_older_tables() {
 async fn repair_rebuilds_a_table_with_a_damaged_block() {
     let io = MemFiles::new();
     {
-        let store = open(&io, options()).await;
+        let store = open(&io, options(1 << 20)).await;
         for i in 0..2000 {
             store
                 .put(key(i), format!("value-{i}-{}", "p".repeat(100)).as_bytes())
@@ -179,9 +160,9 @@ async fn repair_rebuilds_a_table_with_a_damaged_block() {
     bytes[2000] ^= 0xff;
     io.write_file(table, bytes);
 
-    let paranoid = options().paranoid_checks(true);
+    let paranoid = options(1 << 20).paranoid_checks(true);
     repair(&io, paranoid).await;
-    let store = open(&io, options()).await;
+    let store = open(&io, options(1 << 20)).await;
     let mut found = 0;
     for i in 0..2000 {
         if store.get(key(i)).await.unwrap().is_some() {
@@ -200,15 +181,15 @@ async fn repair_ignores_files_that_are_not_the_databases() {
     let io = MemFiles::new();
     populate(&io, 10, 20).await;
     let _ = io.remove_file(FileId::Current);
-    repair(&io, options()).await;
-    let store = open(&io, options()).await;
+    repair(&io, options(1 << 20)).await;
+    let store = open(&io, options(1 << 20)).await;
     assert_all(&store, 20).await;
 }
 
 #[tokio::test]
 async fn repair_of_an_empty_directory_fails() {
     assert!(
-        leveldb_tokio::repair_with(MemFiles::new(), options())
+        leveldb_tokio::repair_with(MemFiles::new(), options(1 << 20))
             .await
             .is_err()
     );
@@ -219,7 +200,7 @@ async fn repair_on_disk_directory() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path().join("db");
     {
-        let store = Db::open(&dir, options()).await.unwrap();
+        let store = Db::open(&dir, options(1 << 20)).await.unwrap();
         for i in 0..100 {
             store
                 .put(key(i), format!("value-{i}").as_bytes())
@@ -230,22 +211,12 @@ async fn repair_on_disk_directory() {
         store.put(key(100), b"value-100").await.unwrap();
     }
     std::fs::remove_file(dir.join("CURRENT")).unwrap();
-    loop {
-        match leveldb_tokio::repair(&dir, options()).await {
-            Err(e) if e.kind() == ErrorKind::Locked => {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            other => break other.unwrap(),
-        }
-    }
-    let store = loop {
-        match Db::open(&dir, options()).await {
-            Err(e) if e.kind() == ErrorKind::Locked => {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            other => break other.unwrap(),
-        }
-    };
+    until_unlocked(|| leveldb_tokio::repair(&dir, options(1 << 20)))
+        .await
+        .unwrap();
+    let store = until_unlocked(|| Db::open(&dir, options(1 << 20)))
+        .await
+        .unwrap();
     assert_all(&store, 100).await;
     assert_eq!(
         store.get(key(100)).await.unwrap(),
@@ -301,7 +272,7 @@ async fn repair_keeps_a_file_it_could_not_read() {
             inner: io.clone(),
             fail: log,
         };
-        match leveldb_tokio::repair_with(failing, options()).await {
+        match leveldb_tokio::repair_with(failing, options(1 << 20)).await {
             Err(e) if e.kind() == ErrorKind::Locked => {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -312,7 +283,7 @@ async fn repair_keeps_a_file_it_could_not_read() {
     assert!(io.files().contains_key(&log));
     assert_eq!(io.archived().len(), 0);
 
-    repair(&io, options()).await;
-    let store = open(&io, options()).await;
+    repair(&io, options(1 << 20)).await;
+    let store = open(&io, options(1 << 20)).await;
     assert_all(&store, 20).await;
 }

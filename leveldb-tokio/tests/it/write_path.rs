@@ -1,3 +1,4 @@
+use crate::support::common::{create, until_unlocked};
 use crate::support::forward::{Forward, Role, forward_files};
 
 use std::collections::HashMap;
@@ -10,19 +11,10 @@ use leveldb_tokio::files::{FileId, Files, MemFiles};
 use leveldb_tokio::{Db, ErrorKind, Options, Result, WriteBatch, WriteOptions};
 use tokio::task::JoinSet;
 
-fn options() -> Options {
-    Options::default().create_if_missing(true)
-}
-
 async fn reopen(files: impl Files + Clone, options: Options) -> Db {
-    loop {
-        match Db::open_with(files.clone(), options.clone()).await {
-            Err(e) if e.kind() == ErrorKind::Locked => {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            other => return other.unwrap(),
-        }
-    }
+    until_unlocked(|| Db::open_with(files.clone(), options.clone()))
+        .await
+        .unwrap()
 }
 
 fn wal_size(io: &MemFiles) -> usize {
@@ -113,7 +105,7 @@ async fn appended_batch_writes_both_batches_in_order() {
     assert_eq!(head.approximate_size(), merged_size);
     assert_eq!(tail.count(), 3, "append must not consume its argument");
 
-    let store = Db::open_with(MemFiles::new(), options()).await.unwrap();
+    let store = Db::open_with(MemFiles::new(), create()).await.unwrap();
     store.write(head).await.unwrap();
     assert_eq!(store.get(b"k").await.unwrap(), Some(b"from b".to_vec()));
     assert_eq!(store.get(b"only_a").await.unwrap(), None);
@@ -123,7 +115,7 @@ async fn appended_batch_writes_both_batches_in_order() {
 #[tokio::test]
 async fn non_sync_write_reaches_the_wal_file() {
     let io = MemFiles::new();
-    let store = Db::open_with(io.clone(), options()).await.unwrap();
+    let store = Db::open_with(io.clone(), create()).await.unwrap();
     let before = wal_size(&io);
     store.put(b"k", b"v").await.unwrap();
     assert!(wal_size(&io) > before);
@@ -132,7 +124,7 @@ async fn non_sync_write_reaches_the_wal_file() {
 #[tokio::test]
 async fn failed_sync_write_latches_and_drop_releases_the_lock() {
     let (mem, io, faults) = special();
-    let store = Db::open_with(io, options()).await.unwrap();
+    let store = Db::open_with(io, create()).await.unwrap();
     store.put(b"a", b"1").await.unwrap();
     faults.fail_data_sync.store(true, Ordering::SeqCst);
     let mut batch = WriteBatch::default();
@@ -146,7 +138,7 @@ async fn failed_sync_write_latches_and_drop_releases_the_lock() {
     assert!(store.put(b"c", b"3").await.is_err());
     drop(store);
 
-    let reopened = reopen(mem, options()).await;
+    let reopened = reopen(mem, create()).await;
     assert_eq!(reopened.get(b"a").await.unwrap(), Some(b"1".to_vec()));
     assert_eq!(reopened.get(b"c").await.unwrap(), None);
 }
@@ -154,16 +146,16 @@ async fn failed_sync_write_latches_and_drop_releases_the_lock() {
 #[tokio::test]
 async fn dropping_the_last_handle_releases_the_lock_for_a_reopen() {
     let io = MemFiles::new();
-    let store = Db::open_with(io.clone(), options()).await.unwrap();
+    let store = Db::open_with(io.clone(), create()).await.unwrap();
     store.put(b"a", b"1").await.unwrap();
-    assert!(Db::open_with(io.clone(), options()).await.is_err());
+    assert!(Db::open_with(io.clone(), create()).await.is_err());
     let clone = store.clone();
     drop(store);
     tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(Db::open_with(io.clone(), options()).await.is_err());
+    assert!(Db::open_with(io.clone(), create()).await.is_err());
     drop(clone);
 
-    let reopened = reopen(io, options()).await;
+    let reopened = reopen(io, create()).await;
     assert_eq!(reopened.get(b"a").await.unwrap(), Some(b"1".to_vec()));
 }
 
@@ -171,7 +163,7 @@ async fn dropping_the_last_handle_releases_the_lock_for_a_reopen() {
 async fn crash_image_during_concurrent_writers_keeps_acknowledged_writes() {
     for round in 0..20 {
         let io = MemFiles::new();
-        let opts = options().write_buffer_size(2048);
+        let opts = create().write_buffer_size(2048);
         let store = Db::open_with(io.clone(), opts.clone()).await.unwrap();
         let acked: Arc<Vec<AtomicUsize>> = Arc::new((0..4).map(|_| AtomicUsize::new(0)).collect());
         let mut writers = JoinSet::new();
@@ -226,7 +218,7 @@ async fn crash_image_during_concurrent_writers_keeps_acknowledged_writes() {
 #[tokio::test]
 async fn failed_write_still_consumes_its_sequence_numbers() {
     let (mem, io, faults) = special();
-    let store = Db::open_with(io, options()).await.unwrap();
+    let store = Db::open_with(io, create()).await.unwrap();
     store.put(b"a", b"1").await.unwrap();
     let before = store.snapshot().await.unwrap().sequence();
 
@@ -242,7 +234,7 @@ async fn failed_write_still_consumes_its_sequence_numbers() {
     );
     drop(store);
 
-    let store = reopen(mem, options()).await;
+    let store = reopen(mem, create()).await;
     store.put(b"c", b"3").await.unwrap();
     assert!(store.snapshot().await.unwrap().sequence() > before.checked_add(2).unwrap());
 }
@@ -250,7 +242,7 @@ async fn failed_write_still_consumes_its_sequence_numbers() {
 #[tokio::test]
 async fn failed_write_does_not_change_the_visible_sequence() {
     let (_mem, io, faults) = special();
-    let store = Db::open_with(io, options()).await.unwrap();
+    let store = Db::open_with(io, create()).await.unwrap();
     store.put(b"a", b"1").await.unwrap();
     let before = store.snapshot().await.unwrap().sequence();
     faults.log_write_error.store(true, Ordering::SeqCst);
@@ -262,7 +254,7 @@ async fn failed_write_does_not_change_the_visible_sequence() {
 #[tokio::test]
 async fn failed_wal_append_latches_the_store_and_keeps_the_log_recoverable() {
     let (mem, io, faults) = special();
-    let store = Db::open_with(io, options()).await.unwrap();
+    let store = Db::open_with(io, create()).await.unwrap();
     store.put(b"a", b"1").await.unwrap();
 
     let mut batch = WriteBatch::default();
@@ -273,12 +265,12 @@ async fn failed_wal_append_latches_the_store_and_keeps_the_log_recoverable() {
     assert!(store.put(b"after_failure", b"1").await.is_err());
     drop(store);
 
-    let store = reopen(mem.clone(), options()).await;
+    let store = reopen(mem.clone(), create()).await;
     store.put(b"after_reopen", b"1").await.unwrap();
     store.flush().await.unwrap();
     store.close().await.unwrap();
     drop(store);
-    let store = reopen(mem, options()).await;
+    let store = reopen(mem, create()).await;
 
     assert_eq!(store.get(b"a").await.unwrap(), Some(b"1".to_vec()));
     assert_eq!(
@@ -291,13 +283,13 @@ async fn failed_wal_append_latches_the_store_and_keeps_the_log_recoverable() {
 #[tokio::test]
 async fn writes_after_reopening_a_torn_wal_survive() {
     let (mem, io, tear) = tear_files();
-    let store = Db::open_with(io, options()).await.unwrap();
+    let store = Db::open_with(io, create()).await.unwrap();
     store.put(b"a", b"1").await.unwrap();
     tear.store(true, Ordering::SeqCst);
     assert!(store.put(b"torn", [b'y'; 1000]).await.is_err());
     drop(store);
 
-    let store = reopen(mem.clone(), options()).await;
+    let store = reopen(mem.clone(), create()).await;
     let keys: Vec<String> = (0..50).map(|i| format!("k{i:04}")).collect();
     for k in &keys {
         store.put(k.as_bytes(), [b'x'; 100]).await.unwrap();
@@ -306,7 +298,7 @@ async fn writes_after_reopening_a_torn_wal_survive() {
     store.close().await.unwrap();
     drop(store);
 
-    let store = reopen(mem, options()).await;
+    let store = reopen(mem, create()).await;
     assert_eq!(store.get(b"a").await.unwrap(), Some(b"1".to_vec()));
     assert_eq!(store.get(b"torn").await.unwrap(), None);
     for k in &keys {
@@ -317,7 +309,7 @@ async fn writes_after_reopening_a_torn_wal_survive() {
 #[tokio::test]
 async fn crash_image_of_a_torn_wal_recovers_and_accepts_writes() {
     let (mem, io, tear) = tear_files();
-    let store = Db::open_with(io, options()).await.unwrap();
+    let store = Db::open_with(io, create()).await.unwrap();
     store.put(b"a", b"1").await.unwrap();
     tear.store(true, Ordering::SeqCst);
     assert!(store.put(b"torn", [b'y'; 1000]).await.is_err());
@@ -325,7 +317,7 @@ async fn crash_image_of_a_torn_wal_recovers_and_accepts_writes() {
     drop(store);
 
     let image = MemFiles::from_files(files);
-    let store = Db::open_with(image, options()).await.unwrap();
+    let store = Db::open_with(image, create()).await.unwrap();
     assert_eq!(store.get(b"a").await.unwrap(), Some(b"1".to_vec()));
     assert_eq!(store.get(b"torn").await.unwrap(), None);
     store.put(b"b", b"2").await.unwrap();
@@ -335,11 +327,11 @@ async fn crash_image_of_a_torn_wal_recovers_and_accepts_writes() {
 #[tokio::test]
 async fn recovered_wal_records_survive_a_second_reopen() {
     let io = MemFiles::new();
-    let store = Db::open_with(io.clone(), options()).await.unwrap();
+    let store = Db::open_with(io.clone(), create()).await.unwrap();
     store.put(b"a", b"1").await.unwrap();
     drop(store);
-    let store = reopen(io.clone(), options()).await;
+    let store = reopen(io.clone(), create()).await;
     drop(store);
-    let store = reopen(io, options()).await;
+    let store = reopen(io, create()).await;
     assert_eq!(store.get(b"a").await.unwrap(), Some(b"1".to_vec()));
 }

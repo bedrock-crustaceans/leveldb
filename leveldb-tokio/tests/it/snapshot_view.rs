@@ -1,20 +1,9 @@
-use leveldb_tokio::{Db, Entries, Options};
-
-fn options() -> Options {
-    Options::default().create_if_missing(true)
-}
-
-async fn keys(mut entries: Entries) -> Vec<String> {
-    let mut found = Vec::new();
-    while let Some(entry) = entries.next().await {
-        found.push(String::from_utf8(entry.unwrap().0.to_vec()).unwrap());
-    }
-    found
-}
+use crate::support::common::{collect_names as keys, create};
+use leveldb_tokio::Db;
 
 #[tokio::test]
 async fn db_snapshot_reads_the_past_through_every_method() {
-    let db = Db::open_in_memory(options()).await.unwrap();
+    let db = Db::open_in_memory(create()).await.unwrap();
     for name in ["a1", "a2", "b1"] {
         db.put(name, "old").await.unwrap();
     }
@@ -41,7 +30,7 @@ async fn db_snapshot_reads_the_past_through_every_method() {
 
 #[tokio::test]
 async fn db_snapshot_leaves_the_database_writable_and_releases_on_drop() {
-    let db = Db::open_in_memory(options()).await.unwrap();
+    let db = Db::open_in_memory(create()).await.unwrap();
     db.put("k", "1").await.unwrap();
     let snapshot = db.snapshot().await.unwrap();
     let sequence = snapshot.sequence();
@@ -59,7 +48,7 @@ async fn db_snapshot_leaves_the_database_writable_and_releases_on_drop() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn db_snapshot_can_cross_tasks() {
-    let db = Db::open_in_memory(options()).await.unwrap();
+    let db = Db::open_in_memory(create()).await.unwrap();
     for name in ["a1", "a2", "b1"] {
         db.put(name, "old").await.unwrap();
     }
@@ -81,7 +70,7 @@ async fn db_snapshot_can_cross_tasks() {
 
 #[tokio::test]
 async fn db_snapshot_of_a_closed_database_is_an_error() {
-    let db = Db::open_in_memory(options()).await.unwrap();
+    let db = Db::open_in_memory(create()).await.unwrap();
     let snapshot = db.snapshot().await.unwrap();
     db.close().await.unwrap();
     assert!(snapshot.get("a").await.is_err());

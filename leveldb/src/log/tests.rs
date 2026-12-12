@@ -238,18 +238,9 @@ fn tiny_blocks_round_trip_with_fragmentation() {
     assert_eq!(scan_with_block(&log, SMALL_BLOCK).records, expected);
 }
 
-#[test]
-fn tiny_blocks_skip_a_record_with_a_bad_checksum() {
-    let payloads: [&[u8]; 3] = [b"abcdefghi", b"123456789012", b"0101010101010101010101"];
-    let mut log = frame_with_block(&payloads, SMALL_BLOCK);
-    log[2] += 1;
-    let outcome = scan_with_block(&log, SMALL_BLOCK);
-    assert_eq!(outcome.records, owned(&payloads[1..]));
-}
-
 struct TinyDamage {
     name: &'static str,
-    payloads: [&'static [u8]; 2],
+    payloads: &'static [&'static [u8]],
     apply: fn(&mut Vec<u8>),
     survivors: &'static [&'static [u8]],
 }
@@ -259,31 +250,37 @@ fn tiny_block_damage_is_skipped_without_looping() {
     let cases = [
         TinyDamage {
             name: "truncated tail",
-            payloads: [b"hello", b"world"],
+            payloads: &[b"hello", b"world"],
             apply: |b| b.truncate(b.len() - 3),
             survivors: &[b"hello"],
         },
         TinyDamage {
+            name: "bad checksum",
+            payloads: &[b"abcdefghi", b"123456789012", b"0101010101010101010101"],
+            apply: |b| b[2] += 1,
+            survivors: &[b"123456789012", b"0101010101010101010101"],
+        },
+        TinyDamage {
             name: "unknown type",
-            payloads: [b"abcdefghi", b"second"],
+            payloads: &[b"abcdefghi", b"second"],
             apply: |b| b[6] = 99,
             survivors: &[b"second"],
         },
         TinyDamage {
             name: "oversized length",
-            payloads: [b"abcdefghi", b"second"],
+            payloads: &[b"abcdefghi", b"second"],
             apply: |b| b[4..6].fill(0xff),
             survivors: &[b"second"],
         },
         TinyDamage {
             name: "zeroed header",
-            payloads: [b"abcdefghi", b"second"],
+            payloads: &[b"abcdefghi", b"second"],
             apply: |b| b[..HEADER_SIZE].fill(0),
             survivors: &[b"second"],
         },
     ];
     for case in cases {
-        let mut log = frame_with_block(&case.payloads, SMALL_BLOCK);
+        let mut log = frame_with_block(case.payloads, SMALL_BLOCK);
         (case.apply)(&mut log);
         let outcome = scan_with_block(&log, SMALL_BLOCK);
         assert_eq!(outcome.records, owned(case.survivors), "{}", case.name);
@@ -588,4 +585,84 @@ fn io_error_on_first_read_is_returned() {
         true,
     );
     assert!(reader.read(&mut Vec::new()).is_err());
+}
+
+#[test]
+fn a_block_with_exactly_a_header_left_takes_an_empty_first_fragment() {
+    let mut writer = LogWriter::new();
+    let big = vec![b'a'; BLOCK_SIZE - 2 * HEADER_SIZE];
+    writer.add_record(&big);
+    writer.add_record(b"xyz");
+    let bytes = writer.take_buffered();
+
+    assert_eq!(bytes.len(), BLOCK_SIZE + HEADER_SIZE + 3);
+    assert_eq!(bytes[BLOCK_SIZE - HEADER_SIZE + 4..BLOCK_SIZE - 1], [0, 0]);
+    assert_eq!(bytes[BLOCK_SIZE - 1], RecordType::First as u8);
+    assert_eq!(bytes[BLOCK_SIZE + HEADER_SIZE - 1], RecordType::Last as u8);
+    assert_eq!(records_of(&bytes), owned(&[&big, b"xyz"]));
+}
+
+#[test]
+fn a_block_with_less_than_a_header_left_is_zero_padded() {
+    let mut writer = LogWriter::new();
+    writer.add_record(&vec![b'a'; BLOCK_SIZE - HEADER_SIZE - 6]);
+    writer.add_record(b"xyz");
+    let bytes = writer.take_buffered();
+
+    assert_eq!(bytes.len(), BLOCK_SIZE + HEADER_SIZE + 3);
+    assert_eq!(bytes[BLOCK_SIZE - 6..BLOCK_SIZE], [0; 6]);
+    assert_eq!(bytes[BLOCK_SIZE + HEADER_SIZE - 1], RecordType::Full as u8);
+}
+
+fn empty_first_then(kind: RecordType) -> Vec<u8> {
+    let mut writer = LogWriter::new();
+    writer.add_record(&vec![b'a'; BLOCK_SIZE - 2 * HEADER_SIZE]);
+    writer.add_record(b"xyz");
+    let mut bytes = writer.take_buffered();
+    bytes[BLOCK_SIZE + 6] = kind as u8;
+    restamp(&mut bytes, BLOCK_SIZE, 3);
+    bytes
+}
+
+#[test]
+fn an_empty_first_fragment_followed_by_a_full_record_drops_nothing() {
+    let outcome = scan(&empty_first_then(RecordType::Full));
+    assert_eq!(outcome.records.len(), 2);
+    assert_eq!(outcome.records[1], b"xyz");
+    assert_eq!(outcome.dropped, 0);
+    assert_eq!(outcome.reasons, "");
+}
+
+#[test]
+fn an_empty_first_fragment_followed_by_another_first_reports_only_the_dangling_end() {
+    let outcome = scan(&empty_first_then(RecordType::First));
+    assert_eq!(outcome.records.len(), 1);
+    assert!(!outcome.reasons.contains("partial record without end(2)"));
+}
+
+fn drain_available(decoder: &mut LogDecoder, into: &mut Vec<Vec<u8>>) {
+    while let Next::Record(record) = decoder.next_record() {
+        into.push(record.to_vec());
+    }
+}
+
+#[test]
+fn a_feed_ending_inside_the_block_trailer_loses_no_bytes() {
+    let first = vec![b'y'; BLOCK_SIZE - HEADER_SIZE - 3];
+    let bytes = frame(&[&first, b"foo", b"bar"]);
+    for split in [BLOCK_SIZE - 3, BLOCK_SIZE - 2, BLOCK_SIZE - 1, BLOCK_SIZE] {
+        let mut decoder = LogDecoder::new(true);
+        let mut records = Vec::new();
+        decoder.feed(&bytes[..split]);
+        drain_available(&mut decoder, &mut records);
+        decoder.feed(&bytes[split..]);
+        decoder.finish();
+        drain_available(&mut decoder, &mut records);
+        assert_eq!(
+            records,
+            owned(&[&first, b"foo", b"bar"]),
+            "split at {split}"
+        );
+        assert!(decoder.take_dropped().is_empty(), "split at {split}");
+    }
 }
