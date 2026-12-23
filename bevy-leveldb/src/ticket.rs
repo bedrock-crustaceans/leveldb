@@ -35,7 +35,7 @@ impl Releases {
         self.0.is_empty()
     }
 
-    fn same(&self, other: &Releases) -> bool {
+    pub(crate) fn same(&self, other: &Releases) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }

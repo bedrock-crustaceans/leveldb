@@ -605,7 +605,7 @@ impl Core {
     }
 
     pub(super) fn compaction_committed(&mut self, ox: &mut Outbox, staged: Staged) {
-        let Some(mut c) = self.background.compaction.take() else {
+        let Some(c) = self.background.compaction.take() else {
             return;
         };
         if let Some(level) = c.output_level {
@@ -626,22 +626,16 @@ impl Core {
             .iter()
             .flat_map(|level| level.iter().map(|f| f.num))
             .collect();
-        for number in std::mem::take(&mut c.inputs) {
-            if !live.contains(&number) {
-                self.background.obsolete.insert(number);
-            }
-        }
-        drop(c);
-        self.collect_obsolete(ox);
+        let removed = c.inputs.into_iter().filter(|number| !live.contains(number));
+        self.background.obsolete.extend(removed);
         self.start_manifest(ox);
         self.advance_manual(ox);
         self.maybe_compact(ox);
         self.pump_writes(ox);
-        self.release_idle_waiters(ox);
     }
 
     pub(super) fn collect_obsolete(&mut self, ox: &mut Outbox) {
-        if self.background.obsolete.is_empty() {
+        if self.background.obsolete.is_empty() || !self.versions.has_released() {
             return;
         }
         let live = self.versions.live_files();

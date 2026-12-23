@@ -2,7 +2,7 @@
 
 The sans-io LevelDB engine. It does no IO, starts no threads and never reads the clock.
 
-Most users want a host crate instead: [`leveldb-tokio`](../leveldb-tokio) or [`bevy-leveldb`](../bevy-leveldb). Use this crate directly to run the database in a loop of your own.
+Most users want a host crate instead: [`leveldb-tokio`](https://crates.io/crates/leveldb-tokio) or [`bevy-leveldb`](https://crates.io/crates/bevy-leveldb). Use this crate directly to run the database in a loop of your own.
 
 ## What is in it
 

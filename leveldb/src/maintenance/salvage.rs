@@ -208,7 +208,6 @@ impl ScanJob {
 
 pub(super) struct RebuildJob {
     pub(super) number: FileNum,
-    pub(super) copy: FileNum,
     pub(super) builder: Option<TableBuilder<ChunkSink>>,
     pub(super) iter: TableCursor,
     pub(super) cmp: KeyOrder,
@@ -229,6 +228,18 @@ pub(super) fn unusable(e: &Error) -> Error {
 }
 
 impl RebuildJob {
+    pub(super) fn new(number: FileNum, table: &Arc<Table>, opt: &Arc<TableOptions>) -> RebuildJob {
+        RebuildJob {
+            number,
+            builder: Some(TableBuilder::new(opt.clone(), ChunkSink::new(IO_CHUNK))),
+            iter: table.salvage_iter(),
+            cmp: opt.cmp.clone(),
+            smallest: None,
+            largest: None,
+            max_sequence: SequenceNumber::ZERO,
+        }
+    }
+
     pub(super) fn step(&mut self) -> Option<Result<Rebuilt>> {
         for _ in 0..STEP_ENTRIES {
             let Some((k, v)) = self.iter.next_entry() else {
@@ -283,7 +294,7 @@ impl RebuildJob {
         Ok(Rebuilt {
             recovered: Recovered {
                 meta: NewFile {
-                    num: self.copy,
+                    num: self.number,
                     size,
                     smallest,
                     largest,

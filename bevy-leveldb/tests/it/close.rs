@@ -1,6 +1,9 @@
 use crate::support::*;
-use bevy_leveldb::{ErrorKind, LevelDb};
+use bevy_leveldb::{Compressor, ErrorKind, Lending, LevelDb, Options, Result};
+use std::num::NonZeroU8;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
@@ -113,5 +116,60 @@ fn drop_with_requests_and_jobs_in_flight_releases_the_lock_for_an_immediate_reop
         drop(db);
         let mut again = inline(dir.path());
         check(&mut again, (0..acknowledged).step_by(7));
+    });
+}
+
+#[derive(Clone, Default)]
+struct Stalling {
+    blocks: Arc<AtomicUsize>,
+    released: Arc<AtomicBool>,
+}
+
+impl Compressor for Stalling {
+    fn id(&self) -> NonZeroU8 {
+        NonZeroU8::new(78).unwrap()
+    }
+
+    fn encode(&self, block: &[u8]) -> Result<Vec<u8>> {
+        self.blocks.fetch_add(1, Ordering::AcqRel);
+        while !self.released.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(block.to_vec())
+    }
+
+    fn decode(&self, block: &[u8], _: usize) -> Result<Vec<u8>> {
+        Ok(block.to_vec())
+    }
+}
+
+#[test]
+fn a_lent_job_stops_after_the_step_in_which_the_database_abandoned_it() {
+    within(|| {
+        let stalling = Stalling::default();
+        let options = Options::default()
+            .compressor(stalling.clone())
+            .flush_parts(1);
+        let mut db = open_ready(LevelDb::open_in_memory(options).unwrap());
+        for i in 0..1000 {
+            put(&mut db, &key(i), &[b'v'; 1024]);
+        }
+        db.set_lending(Lending::Jobs);
+        let _flush = db.flush();
+        let runner = loop {
+            pump(&mut db);
+            if let Some(runner) = db.lend_job() {
+                break runner;
+            }
+        };
+        let running = std::thread::spawn(move || runner.run());
+        while stalling.blocks.load(Ordering::Acquire) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(db);
+        stalling.released.store(true, Ordering::Release);
+        running.join().unwrap();
+        let blocks = stalling.blocks.load(Ordering::Acquire);
+        assert!(blocks < 64, "{blocks} blocks were built");
     });
 }

@@ -3,7 +3,7 @@ use crate::snapshot::{Snapshot, SnapshotView};
 use crate::ticket::{Release, Releases, Ticket};
 use leveldb::cursor::{Bounds, Entry, Scan, ScanInput, Scanned};
 use leveldb::engine::Response;
-use leveldb::{ReadOptions, Result};
+use leveldb::{Error, ErrorKind, ReadOptions, Result};
 
 use std::ops::RangeBounds;
 use std::task::Poll;
@@ -66,7 +66,16 @@ impl Entries {
     /// Advances the scan. `Ready(Some(Ok(entry)))` is the next entry, `Ready(Some(Err(e)))` is the
     /// error that ended the scan, `Ready(None)` is the end, and `Pending` means the answer is not
     /// there yet. Poll again after driving the database.
+    ///
+    /// Polling with another database than the one the scan came from fails with
+    /// [`ErrorKind::InvalidArgument`] and leaves the scan as it was.
     pub fn poll(&mut self, db: &mut LevelDb) -> Poll<Option<Result<Entry>>> {
+        if !self.releases.same(db.releases()) {
+            return Poll::Ready(Some(Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "the scan belongs to another database",
+            ))));
+        }
         loop {
             let input = match self.flight.as_mut() {
                 None => ScanInput::Next,

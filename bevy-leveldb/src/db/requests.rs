@@ -155,9 +155,14 @@ impl LevelDb {
         self.request(Request::new_bounded_iterator(None, bounds, options))
     }
 
-    /// Releases `iter`. Its ticket resolves when the engine has closed it, and can be discarded.
+    /// Releases `iter`. Its ticket resolves when the engine has closed it, and can be discarded. It
+    /// fails with [`ErrorKind::InvalidArgument`](crate::ErrorKind::InvalidArgument) if another
+    /// database opened `iter`, which is then released there.
     #[allow(clippy::needless_pass_by_value)]
     pub fn close_iter(&mut self, iter: Cursor) -> Ticket<()> {
+        if !iter.is_from(self.releases()) {
+            return self.refuse("the cursor belongs to another database");
+        }
         self.request(Request::CloseIterator(iter.into_id()))
     }
 

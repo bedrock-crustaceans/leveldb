@@ -27,6 +27,10 @@ pub struct Completed<H, L> {
 /// [`run`](IoPool::run) queues a [`Work`] and passes the [`Completed`] to a callback on a pool
 /// thread, for example to send it on a channel. Dropping the pool finishes everything queued and
 /// joins the threads.
+///
+/// A database drops its own pool on a runtime thread. It has no operation in flight when it closes
+/// or its last handle is dropped, so that does not block. Shutting the runtime down under an open
+/// database waits for the operations in flight, after which its lock is free.
 #[derive(Debug)]
 pub struct IoPool {
     sender: Option<Sender<Task>>,

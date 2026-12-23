@@ -3,6 +3,7 @@ name = "bevy-leveldb"
 description = "A LevelDB database for Bevy that the caller drives, built on the sans-io leveldb engine"
 readme = "README.md"
 keywords = ["LevelDB", "key-value", "database", "bevy"]
+categories = ["database-implementations", "game-development"]
 publish = true
 version.workspace = true
 authors.workspace = true
@@ -10,7 +11,7 @@ repository.workspace = true
 license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-include = ["src/**/*", "Cargo.toml", "README.md"]
+include = ["src/**/*", "Cargo.toml", "README.md", "LICENSE"]
 
 [lib]
 name = "bevy_leveldb"

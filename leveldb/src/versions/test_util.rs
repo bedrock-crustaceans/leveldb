@@ -127,7 +127,7 @@ impl TableStore {
     ) -> Result<(Option<Vec<u8>>, GetStats)> {
         let parsed = key.parse()?;
         let owned = LookupKey::with_type(parsed.user_key, parsed.seq, parsed.value_type);
-        let mut op = GetOp::start(owned);
+        let mut op = GetOp::start(owned, FileNum::of(1));
         let mut step = op.poll(version);
         loop {
             match step {

@@ -122,6 +122,7 @@ fn finish_open(inst: Installing, sh: &mut Shared, cx: &mut Cx<'_>) -> OpenStep {
         ..
     } = inst;
     versions.install(staged);
+    versions.distrust_existing_file_order();
     let manifest_number = versions.manifest_number();
     let live: FxHashSet<FileNum> = versions
         .current()
@@ -142,13 +143,14 @@ fn finish_open(inst: Installing, sh: &mut Shared, cx: &mut Cx<'_>) -> OpenStep {
         })
         .collect();
     let mem = std::mem::replace(&mut sh.mem, MemTable::new(cx.opt.cmp.clone()));
-    let write = WriteState::new(
+    let mut write = WriteState::new(
         match reuse_log {
             Some((_, size)) => LogWriter::new_with_off(size),
             None => LogWriter::new(),
         },
         log_number,
     );
+    write.wal_dirty = reuse_log.is_some();
     let core = Box::new(Core::new(
         cx.opt,
         cx.table_opt,

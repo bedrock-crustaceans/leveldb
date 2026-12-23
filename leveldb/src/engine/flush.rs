@@ -185,7 +185,6 @@ impl Core {
         self.maybe_compact(ox);
         self.maybe_freeze(ox);
         self.pump_writes(ox);
-        self.release_idle_waiters(ox);
     }
 
     fn retire_wal(&mut self, ox: &mut Outbox, wal: FileNum) {

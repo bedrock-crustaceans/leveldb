@@ -34,7 +34,7 @@ app.update();
 - `Busy`: more work is ready, drive again soon.
 - `At(t)`: drive again at `t` (a writer delay or a lock retry).
 
-`drive_requests` only runs what pending requests need. `drive_jobs` only steps flushes and compactions. A cooperative scheduler can run them as two tasks with their own budgets; see [`examples/bevy-scheduler`](../examples/bevy-scheduler).
+`drive_requests` only runs what pending requests need. `drive_jobs` only steps flushes and compactions. A cooperative scheduler can run them as two tasks with their own budgets; see [`examples/bevy-scheduler`](https://github.com/bedrock-crustaceans/leveldb/tree/main/examples/bevy-scheduler).
 
 `LevelDb` is `Send`, so it can also be moved to a thread of your own:
 
@@ -65,13 +65,13 @@ By default everything runs inside `drive`. `set_lending` lets you take the slow 
 
 Results come back on the next `drive`. Give the database a `Waker` with `set_waker` to be woken when lent work finishes instead of polling.
 
-The simplest option is `LevelDbPlugin::default().with_offload(Offload::TaskPools)`, which lends everything to Bevy's `AsyncComputeTaskPool` and `IoTaskPool`. In the `frame_budget` example this cuts the median frame from about 1.7 ms to 0.1 ms, at the cost of disk reads arriving a frame or two later.
+The simplest option is `LevelDbPlugin::default().with_offload(Offload::TaskPools)`, which lends flushes, compactions and IO to Bevy's `AsyncComputeTaskPool` and `IoTaskPool`. Block decodes stay in the frame. In the `frame_budget` example this cuts the median frame from about 1.7 ms to 0.1 ms, at the cost of disk reads arriving a frame or two later.
 
 Work that has been lent but not started is taken back by `wait` and on drop, so an unrun runner never deadlocks.
 
 ## In-memory databases
 
-`MemFiles` keeps a database in memory; load and save it, build it from `(name, bytes)` pairs, or read it from a zip archive with the `zip` feature. See the [`leveldb-files` README](../leveldb-files/README.md).
+`MemFiles` keeps a database in memory; load and save it, build it from `(name, bytes)` pairs, or read it from a zip archive with the `zip` feature. See the [`leveldb-files` README](https://crates.io/crates/leveldb-files).
 
 ## Features
 
@@ -79,7 +79,7 @@ Work that has been lent but not started is taken back by `wait` and on drop, so 
 | --- | --- |
 | `zstd` | `ZstdCompressor` (id `2`). |
 | `zlib` | `ZlibCompressor` (id `2`) and `RawDeflateCompressor` (id `4`). Neither is registered by default. |
-| `mmap`, `zip`, `log-file` | Forwarded to [`leveldb-files`](../leveldb-files/README.md), which documents them. |
+| `mmap`, `zip`, `log-file` | Forwarded to [`leveldb-files`](https://crates.io/crates/leveldb-files), which documents them. |
 
 ## License
 

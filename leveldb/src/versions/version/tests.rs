@@ -213,7 +213,10 @@ fn get_resolves_values_across_levels() {
 #[test]
 fn get_op_asks_for_tables_then_blocks() {
     let (v, store) = make_version();
-    let mut op = GetOp::start(LookupKey::new(b"aab", SequenceNumber::of(100)));
+    let mut op = GetOp::start(
+        LookupKey::new(b"aab", SequenceNumber::of(100)),
+        FileNum::of(1),
+    );
     let (mut tables, mut blocks) = (0, 0);
     let mut step = op.poll(&v);
     let found = loop {

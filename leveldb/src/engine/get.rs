@@ -18,7 +18,7 @@ impl Core {
         read: ReadOptions,
     ) {
         let version = self.versions.current().clone();
-        let mut get = GetOp::start(lookup_key);
+        let mut get = GetOp::start(lookup_key, self.versions.l0_ordered_from());
         let step = Ok(get.poll(&version));
         let id = self.reads.next_read_id();
         let pending = PendingGet {

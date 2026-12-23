@@ -118,10 +118,13 @@ pub struct Run {
 
 impl Run {
     pub fn new(dir_model: bool) -> Run {
-        let opt = Options::default().create_if_missing(true);
+        let options = Options::default().create_if_missing(true);
+        Run::on(Disk::new(dir_model), options)
+    }
+    pub fn on(disk: Disk, options: Options) -> Run {
         let mut r = Run {
-            engine: Engine::open(opt, clock()).unwrap(),
-            disk: Disk::new(dir_model),
+            engine: Engine::open(options, clock()).unwrap(),
+            disk,
             held: Vec::new(),
             hold_work: false,
             answers: HashMap::new(),
@@ -190,6 +193,28 @@ pub fn reopen(image: Mem) -> Result<Host, String> {
 fn regression_dur2_sync_write_after_log_switch_covers_earlier_unsynced_writes() {
     let mut run = Run::new(false);
     run.put(b"a", b"1", false).unwrap();
+    run.hold_work = true;
+    let _ = run.call(Request::Flush);
+    assert!(!run.held.is_empty(), "flush job is held");
+    run.put(b"b", b"2", true).unwrap();
+    let mut host = reopen(run.disk.crash_image()).expect("reopens");
+    assert_eq!(host.get(b"b"), Some(b"2".to_vec()));
+    assert_eq!(
+        host.get(b"a"),
+        Some(b"1".to_vec()),
+        "a synced write must not survive while an earlier write is lost"
+    );
+}
+
+#[test]
+fn a_sync_write_after_a_log_switch_covers_the_unsynced_writes_of_a_reused_log() {
+    let options = Options::default().create_if_missing(true).reuse_logs(true);
+    let mut run = Run::on(Disk::new(false), options.clone());
+    run.put(b"a", b"1", false).unwrap();
+    let mut disk = run.disk;
+    disk.mem = disk.mem.unlocked();
+
+    let mut run = Run::on(disk, options);
     run.hold_work = true;
     let _ = run.call(Request::Flush);
     assert!(!run.held.is_empty(), "flush job is held");

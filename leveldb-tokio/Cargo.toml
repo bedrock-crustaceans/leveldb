@@ -3,6 +3,7 @@ name = "leveldb-tokio"
 description = "An async LevelDB database on tokio, built on the sans-io leveldb engine"
 readme = "README.md"
 keywords = ["LevelDB", "key-value", "database", "async", "tokio"]
+categories = ["database-implementations", "asynchronous"]
 publish = true
 version.workspace = true
 authors.workspace = true
@@ -10,7 +11,7 @@ repository.workspace = true
 license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-include = ["src/**/*", "Cargo.toml", "README.md"]
+include = ["src/**/*", "Cargo.toml", "README.md", "LICENSE"]
 
 [lib]
 name = "leveldb_tokio"

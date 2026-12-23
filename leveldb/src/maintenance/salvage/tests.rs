@@ -122,20 +122,8 @@ fn scan_job_counts_parsable_keys_and_tracks_the_highest_sequence() {
 }
 
 fn rebuild_job(table: &Arc<Table>) -> RebuildJob {
-    let opt = options::for_test();
-    RebuildJob {
-        number: FileNum::of(9),
-        copy: FileNum::of(10),
-        builder: Some(TableBuilder::new(
-            Arc::new(opt.table_options()),
-            ChunkSink::new(IO_CHUNK),
-        )),
-        iter: table.salvage_iter(),
-        cmp: opt.cmp.clone(),
-        smallest: None,
-        largest: None,
-        max_sequence: SequenceNumber::ZERO,
-    }
+    let opt = options::for_test().internal_table_options();
+    RebuildJob::new(FileNum::of(9), table, &opt)
 }
 
 #[test]
@@ -151,7 +139,7 @@ fn rebuild_skips_unparsable_and_out_of_order_keys() {
     let rebuilt = job.finish().unwrap();
     assert_eq!(rebuilt.entries, 2);
     assert_eq!(rebuilt.recovered.max_sequence, SequenceNumber::of(8));
-    assert_eq!(rebuilt.recovered.meta.num, FileNum::of(10));
+    assert_eq!(rebuilt.recovered.meta.num, FileNum::of(9));
 }
 
 #[test]

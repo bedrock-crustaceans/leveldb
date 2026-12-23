@@ -88,6 +88,7 @@ fn crash_drops_the_unsynced_tail_and_keeps_the_synced_prefix() {
     files.sync(&handle).unwrap();
     files.append(&handle, b"tail".to_vec()).unwrap();
     assert_eq!(files.read_file(name), Some(b"synced tail".to_vec()));
+    files.sync_dir().unwrap();
     let crashed = files.crash();
     assert_eq!(crashed.read_file(name), Some(b"synced ".to_vec()));
     assert_eq!(files.read_file(name), Some(b"synced tail".to_vec()));
@@ -101,6 +102,7 @@ fn crash_keeps_a_file_created_but_never_synced_empty() {
     let name = FileId::Table(FileNum::new(7).unwrap());
     let handle = files.create(name).unwrap();
     files.append(&handle, b"lost".to_vec()).unwrap();
+    files.sync_dir().unwrap();
     assert_eq!(files.crash().read_file(name), Some(Vec::new()));
 }
 
@@ -114,8 +116,33 @@ fn crash_keeps_the_durable_length_across_a_rename_and_frees_the_lock() {
     files.sync(&handle).unwrap();
     files.append(&handle, b"cd".to_vec()).unwrap();
     files.rename(name, FileId::Current).unwrap();
+    files.sync_dir().unwrap();
     let crashed = files.crash();
     assert_eq!(crashed.read_file(FileId::Current), Some(b"ab".to_vec()));
     assert_eq!(crashed.read_file(name), None);
     crashed.lock().unwrap();
+}
+
+#[test]
+fn crash_undoes_a_rename_and_a_creation_until_the_directory_is_synced() {
+    let current = FileId::Current;
+    let temp = FileId::Temp(FileNum::new(4).unwrap());
+    let table = FileId::Table(FileNum::new(5).unwrap());
+    let files = MemFiles::from_files(HashMap::from([(current, b"old".to_vec())]));
+    for (file, contents) in [(temp, b"new"), (table, b"tab")] {
+        let handle = files.create(file).unwrap();
+        files.append(&handle, contents.to_vec()).unwrap();
+        files.sync(&handle).unwrap();
+    }
+    assert_eq!(files.crash().read_file(temp), None);
+    files.rename(temp, current).unwrap();
+    let crashed = files.crash();
+    assert_eq!(crashed.read_file(current), Some(b"old".to_vec()));
+    assert_eq!(crashed.read_file(table), None);
+
+    files.sync_dir().unwrap();
+    assert_eq!(files.crash().files(), files.files());
+
+    files.remove(table).unwrap();
+    assert_eq!(files.crash().read_file(table), None);
 }

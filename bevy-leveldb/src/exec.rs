@@ -180,6 +180,10 @@ impl Executor {
         self.slots.len()
     }
 
+    pub(crate) fn is_idle(&self) -> bool {
+        self.in_flight() == 0 && !self.has_completed()
+    }
+
     pub(crate) fn lent(&self) -> usize {
         self.slots.len().saturating_sub(self.lendable.len())
     }

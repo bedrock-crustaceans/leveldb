@@ -1,6 +1,6 @@
 # leveldb-files
 
-The file backends shared by the `leveldb` hosts, [`leveldb-tokio`](../leveldb-tokio) and [`bevy-leveldb`](../bevy-leveldb). Both hosts re-export everything here under their `files` module, so most users never depend on this crate directly.
+The file backends shared by the `leveldb` hosts, [`leveldb-tokio`](https://crates.io/crates/leveldb-tokio) and [`bevy-leveldb`](https://crates.io/crates/bevy-leveldb). Both hosts re-export what their users need, mostly under their `files` module, so most users never depend on this crate directly.
 
 The engine asks for file operations as `IoRequest`s. A host carries them out through a `Files` implementation, with a `Handles` table keeping the open files and producing each `IoResult`.
 
@@ -11,7 +11,7 @@ The engine asks for file operations as `IoRequest`s. A host carries them out thr
 
 ## In-memory databases
 
-`MemFiles::load(dir)` reads a database from disk and `save(dir)` writes it back safely. `MemFiles::from_named` builds one from `(name, bytes)` pairs. Clones share the same files, and `crash()` models power loss, so a test can check what survives.
+`MemFiles::load(dir)` reads a database from disk and `save(dir)` writes it back safely. `MemFiles::from_named` builds one from `(name, bytes)` pairs. Clones share the same files, and `crash()` returns what a power loss would leave, without unsynced data, creations and renames, so a test can check what survives.
 
 With the `zip` feature, `MemFiles::from_zip` reads a database out of a zip archive, and `from_zip_with` does so within `ZipLimits` on how much is inflated:
 

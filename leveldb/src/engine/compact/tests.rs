@@ -8,11 +8,12 @@ use crate::engine::work::{JobKind, JobReport, JobStep};
 use crate::engine::write_batch::WriteBatch;
 use crate::options::Options;
 use crate::table::table_builder::TableBuilder;
-use crate::util::error::{ErrorKind, Result};
+use crate::util::error::{Error, ErrorKind, Result};
 use crate::util::types::FileNum;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Entries = Vec<(Vec<u8>, Vec<u8>)>;
+type Ending = fn(&mut MemHost, &mut Engine);
 
 fn small_buffer() -> Options {
     let mut opt = opts();
@@ -739,6 +740,110 @@ fn wait_idle_waits_for_the_obsolete_files_to_be_removed() {
     done.extend(host.complete_all_deferred(&mut engine));
     assert!(idle(&done));
 }
+
+#[test]
+fn a_table_pinned_by_a_read_is_removed_however_the_read_ends() {
+    let target = OpId(10);
+    let reads: [fn() -> Request; 2] = [
+        || get(&key(95)),
+        || Request::ApproximateSizes(vec![(key(95), key(99))]),
+    ];
+    let endings: [(&str, Ending); 4] = [
+        ("finish", |_, _| {}),
+        ("fail", |host, engine| {
+            let (id, _) = host.deferred.remove(0).unwrap();
+            let failure = Err(Error::new(ErrorKind::Io, "the read failed"));
+            engine.handle(Time::ZERO, Input::Completed(id, failure));
+        }),
+        ("cancel", |_, engine| {
+            let cancel = Request::Cancel(OpId(10));
+            engine.handle(Time::ZERO, Input::Request(OpId(11), cancel));
+        }),
+        ("close", |_, engine| {
+            let close = Request::Close { flush: false };
+            engine.handle(Time::ZERO, Input::Request(OpId(12), close));
+        }),
+    ];
+    for read in reads {
+        for (name, end) in endings {
+            let mut host = MemHost::new();
+            let mut engine = open(&mut host, opts());
+            for keys in [0..10, 0..10, 90..100] {
+                for i in keys {
+                    call(&mut host, &mut engine, 1, put(&key(i), b"value")).unwrap();
+                }
+                call(&mut host, &mut engine, 2, Request::Flush).unwrap();
+            }
+            call(&mut host, &mut engine, 3, Request::Close { flush: false }).unwrap();
+            let mut engine = open(&mut host, opts());
+
+            host.defer = true;
+            engine.handle(Time::ZERO, Input::Request(target, read()));
+            host.run(&mut engine);
+            host.complete_deferred(&mut engine, 0);
+            assert_eq!(host.deferred.len(), 1, "{name}: the read is outstanding");
+            let others = Request::CompactRange {
+                from: None,
+                to: Some(key(50)),
+            };
+            engine.handle(Time::ZERO, Input::Request(OpId(4), others));
+            host.run(&mut engine);
+            while host.deferred.len() > 1 {
+                host.complete_deferred(&mut engine, 1);
+            }
+            let live = engine.version_files();
+            assert!(
+                table_files(&host).len() > live.len(),
+                "{name}: a table is pinned"
+            );
+
+            end(&mut host, &mut engine);
+            host.run(&mut engine);
+            host.complete_all_deferred(&mut engine);
+            assert_eq!(table_files(&host), live, "{name}");
+        }
+    }
+}
+
+#[test]
+fn wait_idle_waits_for_a_table_released_by_a_read_to_be_removed() {
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opts());
+    call(&mut host, &mut engine, 1, put(b"a", b"1")).unwrap();
+    call(&mut host, &mut engine, 2, Request::Flush).unwrap();
+    call(&mut host, &mut engine, 3, put(b"a", b"2")).unwrap();
+    call(&mut host, &mut engine, 4, Request::Flush).unwrap();
+    let bounds = crate::cursor::Bounds::default();
+    let iterator = Request::NewIterator {
+        snapshot: None,
+        bounds,
+        options: crate::ReadOptions::default(),
+    };
+    let Ok(Response::Iterator(id)) = call(&mut host, &mut engine, 5, iterator) else {
+        panic!("no iterator");
+    };
+    let whole = Request::CompactRange {
+        from: None,
+        to: None,
+    };
+    call(&mut host, &mut engine, 6, whole).unwrap();
+    call(&mut host, &mut engine, 7, Request::WaitIdle).unwrap();
+
+    host.defer = true;
+    engine.handle(
+        Time::ZERO,
+        Input::Request(OpId(8), Request::CloseIterator(id)),
+    );
+    engine.handle(Time::ZERO, Input::Request(OpId(9), Request::WaitIdle));
+    let idle = |outputs: &[Output]| {
+        outputs
+            .iter()
+            .any(|output| matches!(output, Output::Done(OpId(9), Ok(Response::Idle))))
+    };
+    assert!(!idle(&host.run(&mut engine)));
+    assert!(idle(&host.complete_all_deferred(&mut engine)));
+}
+
 #[test]
 fn run_hands_back_each_output_table_before_writing_the_next() {
     let mut host = MemHost::new();

@@ -115,6 +115,7 @@ impl<F: Files> Task<F> {
         loop {
             self.pump();
             if self.finished() {
+                self.fail_unanswered();
                 break;
             }
             let deadline = self.engine.deadline();
@@ -152,8 +153,16 @@ impl<F: Files> Task<F> {
         matches!(self.engine.status(), Status::Failed(_) | Status::Closed) && self.exec.is_idle()
     }
 
+    fn fail_unanswered(&mut self) {
+        let error = self.engine.status().error().cloned().unwrap_or_else(closed);
+        for op in self.ops.unanswered() {
+            self.route(op, Err(error.clone()));
+        }
+        self.pump();
+    }
+
     fn handle(&mut self, input: Input) {
-        self.engine.handle(self.clock.now(), input);
+        self.engine.handle_caught(self.clock.now(), input);
     }
 
     fn pump(&mut self) {

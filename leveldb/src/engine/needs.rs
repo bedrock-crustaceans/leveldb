@@ -302,7 +302,6 @@ impl Core {
         for id in iters {
             self.drop_iterator(ox, id, e);
         }
-        self.collect_obsolete(ox);
     }
 
     fn fail_waiters(&mut self, ox: &mut Outbox, waiters: Vec<Waiter>, e: &Error) {

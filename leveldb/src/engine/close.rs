@@ -64,7 +64,6 @@ impl Core {
                 self.maybe_freeze(ox);
             }
         }
-        self.advance_close(ox);
     }
 
     pub(super) fn advance_close(&mut self, ox: &mut Outbox) {

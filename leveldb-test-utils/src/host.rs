@@ -217,6 +217,27 @@ pub fn run_repair(mem: &mut Mem, options: Options) -> Run {
     )
 }
 
+pub fn crash_repair(mem: &mut Mem, options: Options, after: usize) -> bool {
+    let mut machine = Repair::new(options).unwrap();
+    let mut done = 0;
+    loop {
+        match machine.poll().expect("the machine stalled") {
+            MaintenanceOutput::Io(id, request) => {
+                if done == after {
+                    return true;
+                }
+                done += 1;
+                machine.handle(MaintenanceInput::Completed(id, mem.execute(request)));
+            }
+            MaintenanceOutput::Working => {}
+            MaintenanceOutput::Finished(result) => {
+                result.unwrap();
+                return false;
+            }
+        }
+    }
+}
+
 pub fn run_destroy(mem: &mut Mem) -> Run {
     let machine = std::cell::RefCell::new(Destroy::new());
     drive_reversed(

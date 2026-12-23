@@ -1,9 +1,6 @@
-use crate::engine::io::{
-    ChunkSink, Chunks, FileId, FileScript, IO_CHUNK, IoDone, IoId, IoRequest, IoResult,
-};
+use crate::engine::io::{Chunks, FileId, FileScript, IoDone, IoId, IoRequest, IoResult};
 use crate::log::LogWriter;
 use crate::options::Options;
-use crate::table::table_builder::TableBuilder;
 use crate::table::table_options::TableOptions;
 use crate::table::table_reader::Table;
 use crate::util::error::{Error, ErrorKind, Result, err};
@@ -39,6 +36,7 @@ impl Numbers {
 enum RepairStage {
     Locking,
     Listing,
+    Adopting,
     ReadingLog(FileNum),
     Decoding(Box<LogJob>),
     WritingLog,
@@ -48,7 +46,6 @@ enum RepairStage {
     WritingRebuild {
         recovered: Recovered,
         entries: usize,
-        original: FileNum,
     },
     WritingManifest(FileNum),
     WritingCurrent,
@@ -63,6 +60,8 @@ enum RepairStage {
 struct RepairPlan {
     logs: VecDeque<FileNum>,
     tables: VecDeque<FileNum>,
+    adopted: VecDeque<FileNum>,
+    rebuilt: Vec<FileNum>,
     cleanup: VecDeque<FileId>,
     max_log: Option<FileNum>,
     recovered: Vec<Recovered>,
@@ -72,9 +71,13 @@ struct RepairPlan {
 ///
 /// Every log is converted into a table. Every table is recovered with checksums verified, and
 /// rebuilt from its readable entries if some blocks are damaged. A new MANIFEST then lists all
-/// recovered tables at level 0 and is installed as CURRENT. Only after that are the logs, damaged
-/// tables and old MANIFESTs moved aside, never deleted. A crash before CURRENT is installed
-/// leaves the old database intact. Data in irrecoverably damaged files is lost.
+/// recovered tables at level 0. A rebuilt table replaces the damaged one under the same number,
+/// because level 0 reads take the highest file number as the newest. Then the MANIFEST is
+/// installed as CURRENT, and the logs, unreadable tables and old MANIFESTs are moved aside.
+///
+/// Damaged files are moved aside, never deleted. A crash before CURRENT is installed leaves the
+/// old database as it was, except that damaged tables may be moved aside or replaced already. A
+/// second repair picks up from any crash. Data in irrecoverably damaged files is lost.
 ///
 /// Take messages with [`poll`](Maintenance::poll), report results with
 /// [`handle`](Maintenance::handle), and stop at [`MaintenanceOutput::Finished`]. CPU work runs in
@@ -220,13 +223,10 @@ impl Repair {
     fn script_drained(&mut self) {
         match std::mem::replace(&mut self.stage, RepairStage::Done) {
             RepairStage::WritingLog => self.next_log(),
-            RepairStage::WritingRebuild {
-                recovered,
-                entries,
-                original,
-            } => {
-                tracing::info!("Table #{}: {} entries repaired", original, entries);
-                self.plan.cleanup.push_back(FileId::Table(original));
+            RepairStage::WritingRebuild { recovered, entries } => {
+                let number = recovered.meta.num;
+                tracing::info!("Table #{}: {} entries repaired", number, entries);
+                self.plan.rebuilt.push(number);
                 self.plan.recovered.push(recovered);
                 self.next_table();
             }
@@ -250,6 +250,10 @@ impl Repair {
             },
             RepairStage::Listing => match result.and_then(IoDone::into_listing) {
                 Ok(listing) => self.plan_listing(&listing),
+                Err(e) => self.finish_unlocking(Err(e)),
+            },
+            RepairStage::Adopting => match result {
+                Ok(_) => self.next_adopted(),
                 Err(e) => self.finish_unlocking(Err(e)),
             },
             RepairStage::ReadingLog(number) => self.log_read(number, result),
@@ -281,9 +285,6 @@ impl Repair {
         }
         let mut logs = Vec::new();
         for file in listing {
-            if matches!(file, FileId::Manifest(_) | FileId::Log(_)) {
-                self.plan.cleanup.push_back(*file);
-            }
             if let Some(num) = file.number()
                 && let Err(e) = self.numbers.mark_used(num)
             {
@@ -293,13 +294,34 @@ impl Repair {
             match file {
                 FileId::Log(num) => logs.push(*num),
                 FileId::Table(num) => self.plan.tables.push_back(*num),
+                FileId::Temp(num) if !listing.contains(&FileId::Table(*num)) => {
+                    self.plan.adopted.push_back(*num);
+                }
+                FileId::Manifest(_) => self.plan.cleanup.push_back(*file),
                 _ => {}
             }
         }
-        logs.sort();
+        logs.sort_unstable();
+        self.plan
+            .cleanup
+            .extend(logs.iter().copied().map(FileId::Log));
         self.plan.max_log = logs.last().copied();
         self.plan.logs = logs.into();
-        self.next_log();
+        self.next_adopted();
+    }
+
+    fn next_adopted(&mut self) {
+        match self.plan.adopted.pop_front() {
+            Some(number) => {
+                self.plan.tables.push_back(number);
+                self.stage = RepairStage::Adopting;
+                self.issue(IoRequest::Rename {
+                    from: FileId::Temp(number),
+                    to: FileId::Table(number),
+                });
+            }
+            None => self.next_log(),
+        }
     }
 
     fn next_log(&mut self) {
@@ -400,7 +422,10 @@ impl Repair {
                             self.plan.recovered.push(recovered);
                             self.next_table();
                         }
-                        Ok(TableScan::Damaged(table)) => self.start_rebuild(number, &table),
+                        Ok(TableScan::Damaged(table)) => {
+                            let job = RebuildJob::new(number, &table, &self.tables);
+                            self.stage = RepairStage::Rebuilding(Box::new(job));
+                        }
                         Err(e) => self.table_failed(number, e),
                     }
                 } else {
@@ -415,39 +440,17 @@ impl Repair {
         }
     }
 
-    fn start_rebuild(&mut self, number: FileNum, table: &Arc<Table>) {
-        match self.numbers.allocate() {
-            Ok(copy) => {
-                self.stage = RepairStage::Rebuilding(Box::new(RebuildJob {
-                    number,
-                    copy,
-                    builder: Some(TableBuilder::new(
-                        self.tables.clone(),
-                        ChunkSink::new(IO_CHUNK),
-                    )),
-                    iter: table.salvage_iter(),
-                    cmp: self.tables.cmp.clone(),
-                    smallest: None,
-                    largest: None,
-                    max_sequence: SequenceNumber::ZERO,
-                }));
-            }
-            Err(e) => self.finish_unlocking(Err(e)),
-        }
-    }
-
     fn rebuilt(&mut self, job: &RebuildJob, built: Result<Rebuilt>) {
         let number = job.number;
         let built = match built {
             Ok(built) => built,
             Err(e) => return self.table_failed(number, e),
         };
-        let script = synced_script(FileId::Table(job.copy), built.bytes);
+        let script = synced_script(FileId::Temp(number), built.bytes);
         self.write(
             RepairStage::WritingRebuild {
                 recovered: built.recovered,
                 entries: built.entries,
-                original: number,
             },
             script,
         );
@@ -481,10 +484,21 @@ impl Repair {
         let mut writer = LogWriter::new();
         writer.add_record(&edit.encode());
         let temp = FileId::Temp(manifest);
-        let script = synced_script(temp, writer.take_buffered()).then(IoRequest::Rename {
-            from: temp,
-            to: FileId::Manifest(manifest),
-        });
+        let mut script = synced_script(temp, writer.take_buffered())
+            .then(IoRequest::Rename {
+                from: temp,
+                to: FileId::Manifest(manifest),
+            })
+            .then(IoRequest::SyncDir);
+        for number in std::mem::take(&mut self.plan.rebuilt) {
+            script =
+                script
+                    .then(IoRequest::Archive(FileId::Table(number)))
+                    .then(IoRequest::Rename {
+                        from: FileId::Temp(number),
+                        to: FileId::Table(number),
+                    });
+        }
         self.write(RepairStage::WritingManifest(manifest), script);
     }
 }

@@ -22,7 +22,7 @@ pub struct LevelDbBudget(pub Duration);
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Offload {
     /// Everything runs in the driving system within the frame budget. One fsync or disk read can
-    /// overrun it.
+    /// overrun it. Work that a policy set with [`LevelDb::set_lending`] lends is yours to run.
     #[default]
     Frame,
     /// Flushes and compactions run as tasks on the [`AsyncComputeTaskPool`], yielding after every
@@ -31,6 +31,9 @@ pub enum Offload {
     /// thread for one file operation. The frame keeps log and MANIFEST appends, closes and block
     /// decodes, so a disk read answers a frame or two later than with [`Frame`](Offload::Frame).
     /// Falls back to [`Frame`](Offload::Frame) while either pool is not initialized.
+    ///
+    /// This sets [`Lending::JobsAndIo`] on a database whose policy is [`Lending::Off`]. A policy you
+    /// set yourself stays, and the pools run what it lends.
     TaskPools,
 }
 
@@ -79,6 +82,7 @@ impl LevelDbPlugin {
         budget: Res<LevelDbBudget>,
         offload: Res<Offload>,
         mut warned: Local<bool>,
+        mut raised: Local<bool>,
     ) {
         let wanted = *offload == Offload::TaskPools;
         let pools = AsyncComputeTaskPool::try_get()
@@ -90,15 +94,23 @@ impl LevelDbPlugin {
                 "Offload::TaskPools is set but the AsyncComputeTaskPool or IoTaskPool is not initialized; everything runs in the frame"
             );
         }
-        db.set_lending(if pools.is_some() {
-            Lending::JobsAndIo
-        } else {
+        let mut policy = db.lending();
+        if pools.is_some() && policy == Lending::Off {
+            policy = Lending::JobsAndIo;
+            *raised = true;
+        } else if !wanted && std::mem::take(&mut *raised) && policy == Lending::JobsAndIo {
+            policy = Lending::Off;
+        }
+        db.set_lending(if wanted && pools.is_none() {
             Lending::Off
+        } else {
+            policy
         });
         lend(&mut db, pools);
         let now = Instant::now();
         db.drive(now.checked_add(budget.0).unwrap_or(now));
         lend(&mut db, pools);
+        db.set_lending(policy);
     }
 }
 

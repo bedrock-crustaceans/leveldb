@@ -36,6 +36,7 @@ pub struct Versions {
     current: Arc<Version>,
     compaction_ptrs: PerLevel<Option<InternalKeyBuf>>,
     next_file: FileNum,
+    l0_ordered_from: FileNum,
     manifest_number: FileNum,
     last_seq: SequenceNumber,
     log_number: Option<FileNum>,
@@ -74,6 +75,7 @@ impl Versions {
             current,
             compaction_ptrs: PerLevel::default(),
             next_file: SECOND_FILE,
+            l0_ordered_from: SECOND_FILE,
             manifest_number: FIRST_MANIFEST,
             last_seq: SequenceNumber::ZERO,
             log_number: None,
@@ -141,6 +143,17 @@ impl Versions {
         Ok(num)
     }
 
+    /// Stops trusting the numbers of the tables that exist now to tell which one is newer. After a
+    /// repair they need not agree, since tables of every level end up at level 0.
+    pub fn distrust_existing_file_order(&mut self) {
+        self.l0_ordered_from = self.next_file;
+    }
+
+    /// The first file number from which a level 0 table is newer than every lower numbered one.
+    pub fn l0_ordered_from(&self) -> FileNum {
+        self.l0_ordered_from
+    }
+
     pub fn needs_compaction(&self) -> bool {
         let v = &self.current;
         v.size_compaction.is_some_and(|(_, score)| score >= 1.0) || self.seek_candidate.is_some()
@@ -190,6 +203,11 @@ impl Versions {
             from,
             to,
         )
+    }
+
+    /// Whether a version was dropped since the last call to [`live_files`](Versions::live_files).
+    pub fn has_released(&self) -> bool {
+        self.live.iter().any(|version| version.strong_count() == 0)
     }
 
     pub fn live_files(&mut self) -> FxHashSet<FileNum> {

@@ -58,6 +58,7 @@ jobs:
       - run: cargo doc --workspace --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
+      - run: cargo package -p leveldb -p leveldb-files -p leveldb-tokio -p bevy-leveldb
 
   clippy-os:
     name: clippy (${{ matrix.os }})
@@ -110,6 +111,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
+      - run: cargo check --workspace --all-targets --all-features
 
   crap:
     name: coverage and CRAP

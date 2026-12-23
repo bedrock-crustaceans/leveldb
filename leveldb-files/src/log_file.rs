@@ -5,7 +5,8 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::files::db_label;
-use leveldb::Result;
+use crate::lock::lock_dir;
+use leveldb::{ErrorKind, Result};
 use tracing::field::{Field, Visit};
 use tracing::span::Attributes;
 use tracing::{Event, Id, Subscriber};
@@ -59,8 +60,12 @@ impl fmt::Debug for LogFile {
     }
 }
 
-/// Returns a layer that writes the events of the database in `path` to `<path>/LOG`. A previous
-/// `LOG` is renamed to `LOG.old`.
+/// Returns a layer that writes the events of the database in `path` to `<path>/LOG`, creating the
+/// directory if needed. A previous `LOG` is renamed to `LOG.old`.
+///
+/// Call it before opening the database. While this or another process has the database open, the
+/// `LOG` belongs to it, so it is not renamed and new lines are appended to it instead. To find out,
+/// this takes the database lock for a moment.
 ///
 /// Only events inside the `leveldb` span whose `db` field is [`db_label`] of `path` are recorded.
 /// That is the label the hosts' `open` uses unless [`Options::label`](leveldb::Options::label) is
@@ -69,14 +74,21 @@ impl fmt::Debug for LogFile {
 ///
 /// # Errors
 ///
-/// Fails if the `LOG` file cannot be created.
+/// Fails if the directory, the `LOCK` file or the `LOG` file cannot be created.
 pub fn log_file(path: impl AsRef<Path>) -> Result<LogFile> {
     let dir = path.as_ref();
     let current = dir.join("LOG");
-    let _ = std::fs::rename(&current, dir.join("LOG.old"));
+    let _lock = match lock_dir(dir) {
+        Ok(lock) => {
+            let _ = std::fs::rename(&current, dir.join("LOG.old"));
+            Some(lock)
+        }
+        Err(e) if e.kind() == ErrorKind::Locked => None,
+        Err(e) => return Err(e),
+    };
     Ok(LogFile {
         db: db_label(dir),
-        file: File::create(current)?,
+        file: File::options().append(true).create(true).open(current)?,
     })
 }
 

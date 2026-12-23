@@ -122,6 +122,15 @@ impl<P> Ops<P> {
         }
     }
 
+    /// The requests that have no answer yet, in no particular order.
+    ///
+    /// An engine that panicked under [`handle_caught`](crate::engine::Engine::handle_caught)
+    /// leaves its requests here once it has no more outputs and I/O.
+    #[must_use]
+    pub fn unanswered(&self) -> Vec<OpId> {
+        self.pending.keys().copied().collect()
+    }
+
     /// Whether no tracked request is pending.
     #[must_use]
     pub fn is_empty(&self) -> bool {

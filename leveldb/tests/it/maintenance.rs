@@ -1,6 +1,6 @@
-use leveldb::engine::{FileId, IoRequest};
-use leveldb::{ErrorKind, Options};
-use leveldb_test_utils::{Host, Mem, Order, key, run_destroy, run_repair, value};
+use leveldb::engine::{FileId, IoRequest, Request};
+use leveldb::{ErrorKind, FileNum, Options, WriteBatch};
+use leveldb_test_utils::{Host, Mem, Order, crash_repair, key, run_destroy, run_repair, value};
 
 fn options() -> Options {
     Options::default().create_if_missing(true)
@@ -90,6 +90,121 @@ fn repair_machine_writes_a_large_recovered_table_as_several_appends() {
     let mut host = Host::open(mem, options(), Order::Reverse);
     for i in 0..400 {
         assert_eq!(host.get(&key(i)), Some(big(i)), "{i}");
+    }
+}
+
+fn largest_table(mem: &Mem) -> FileId {
+    mem.files
+        .iter()
+        .filter(|(file, _)| matches!(file, FileId::Table(_)))
+        .max_by_key(|(_, data)| data.len())
+        .map(|(file, _)| *file)
+        .unwrap()
+}
+
+fn table_and_logs(damage_table: bool) -> Mem {
+    let logs = |mem: &Mem| -> Vec<(FileId, Vec<u8>)> {
+        mem.files
+            .iter()
+            .filter(|(file, _)| matches!(file, FileId::Log(_)))
+            .map(|(file, data)| (*file, data.clone()))
+            .collect()
+    };
+    let mut host = Host::open(Mem::new(), options(), Order::Forward);
+    for i in 0..300 {
+        host.put(&key(i), &[b'o'; 100]).unwrap();
+    }
+    host.flush();
+    host.put(&key(5), b"mid").unwrap();
+    let flushed_log = logs(&host.mem);
+    host.flush();
+    host.put(&key(5), b"new").unwrap();
+    let mut mem = host.mem.unlocked();
+    mem.files.extend(flushed_log);
+    assert_eq!(logs(&mem).len(), 2);
+    if damage_table {
+        let damaged = largest_table(&mem);
+        let table = mem.files.get_mut(&damaged).unwrap();
+        let middle = table.len() / 2;
+        table[middle] ^= 0xff;
+    }
+    mem
+}
+
+#[test]
+fn a_rebuilt_table_does_not_shadow_newer_data_from_a_log() {
+    let mut mem = table_and_logs(true);
+    let damaged = largest_table(&mem);
+    let run = run_repair(&mut mem, options());
+    assert!(matches!(run.finished, Some(Ok(()))), "{:?}", run.finished);
+    assert!(mem.archived().iter().any(|(file, _)| *file == damaged));
+    let mut host = Host::open(mem, options(), Order::Forward);
+    assert_eq!(host.get(&key(5)), Some(b"new".to_vec()));
+    assert_eq!(host.get(&key(6)), Some(vec![b'o'; 100]));
+}
+
+fn table_number(file: &FileId) -> Option<FileNum> {
+    match file {
+        FileId::Table(number) => Some(*number),
+        _ => None,
+    }
+}
+
+#[test]
+fn repaired_tables_are_read_by_sequence_even_if_their_numbers_disagree() {
+    let mut host = Host::open(Mem::new(), options(), Order::Forward);
+    host.put(&key(1), b"old").unwrap();
+    host.put(&key(2), b"old").unwrap();
+    host.flush();
+    host.put(&key(1), b"new").unwrap();
+    let mut batch = WriteBatch::new();
+    batch.delete(&key(2));
+    host.call(Request::Write { batch, sync: true }).unwrap();
+    host.flush();
+    let mut mem = host.mem.unlocked();
+    let mut tables: Vec<FileNum> = mem.files.keys().filter_map(table_number).collect();
+    tables.sort_unstable();
+    let [older, newer] = tables[..] else {
+        panic!("{tables:?}");
+    };
+    let old_data = mem.files.remove(&FileId::Table(older)).unwrap();
+    let new_data = mem.files.insert(FileId::Table(newer), old_data).unwrap();
+    mem.files.insert(FileId::Table(older), new_data);
+
+    let run = run_repair(&mut mem, options());
+    assert!(matches!(run.finished, Some(Ok(()))), "{:?}", run.finished);
+    let mut host = Host::open(mem, options(), Order::Forward);
+    assert_eq!(host.get(&key(1)), Some(b"new".to_vec()));
+    assert_eq!(host.get(&key(2)), None);
+    host.put(&key(1), b"newest").unwrap();
+    host.flush();
+    assert_eq!(host.get(&key(1)), Some(b"newest".to_vec()));
+}
+
+#[test]
+fn a_repair_after_a_repair_that_crashed_recovers_the_newest_data() {
+    let uncompacted = options()
+        .l0_stop_writes_trigger(100)
+        .l0_slowdown_writes_trigger(100)
+        .l0_compaction_trigger(100);
+    for damage_table in [false, true] {
+        let image = table_and_logs(damage_table);
+        for after in 0.. {
+            let mut crashed = false;
+            for _ in 0..4 {
+                let mut mem = Mem::from_files(image.files.clone().into_iter().collect());
+                crashed = crash_repair(&mut mem, options(), after);
+                let mut mem = Mem::from_files(mem.files.into_iter().collect());
+                let run = run_repair(&mut mem, options());
+                assert!(matches!(run.finished, Some(Ok(()))), "{:?}", run.finished);
+                let mut host = Host::open(mem, uncompacted.clone(), Order::Forward);
+                assert_eq!(host.get(&key(5)), Some(b"new".to_vec()), "{after}");
+                assert_eq!(host.get(&key(6)), Some(vec![b'o'; 100]), "{after}");
+            }
+            if !crashed {
+                break;
+            }
+        }
     }
 }
 

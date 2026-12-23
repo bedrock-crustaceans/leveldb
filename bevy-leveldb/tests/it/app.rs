@@ -1,7 +1,7 @@
 use crate::support::*;
 use bevy_app::App;
 use bevy_ecs::prelude::*;
-use bevy_leveldb::{LevelDb, LevelDbPlugin, LevelDbSet, Offload, Ticket};
+use bevy_leveldb::{Lending, LevelDb, LevelDbPlugin, LevelDbSet, Offload, Ticket};
 use bevy_tasks::{AsyncComputeTaskPool, IoTaskPool, TaskPool};
 use std::time::{Duration, Instant};
 
@@ -95,5 +95,34 @@ fn jobs_run_on_the_async_compute_pool() {
     let mut db = app.world_mut().resource_mut::<LevelDb>();
     for i in [0, 199, 399] {
         assert_eq!(get(&mut db, &key(i)), Some(value(i)));
+    }
+}
+
+#[test]
+fn the_plugin_keeps_the_lending_policy_the_user_set() {
+    for (offload, set, kept) in [
+        (Offload::Frame, Lending::Off, Lending::Off),
+        (Offload::Frame, Lending::Jobs, Lending::Jobs),
+        (Offload::TaskPools, Lending::Off, Lending::JobsAndIo),
+        (Offload::TaskPools, Lending::Jobs, Lending::Jobs),
+        (Offload::TaskPools, Lending::Everything, Lending::Everything),
+    ] {
+        AsyncComputeTaskPool::get_or_init(TaskPool::new);
+        IoTaskPool::get_or_init(TaskPool::new);
+        let mut db = open_ready(LevelDb::open_in_memory(small_options()).unwrap());
+        db.set_lending(set);
+        let _write = db.put(b"k", b"v");
+        let mut app = App::new();
+        app.add_plugins(LevelDbPlugin::default().with_offload(offload));
+        app.insert_resource(db);
+        app.update();
+        let mut db = app.world_mut().resource_mut::<LevelDb>();
+        assert_eq!(db.lending(), kept, "{offload:?} {set:?}");
+
+        let _write = db.put(b"k", b"v");
+        app.insert_resource(Offload::Frame);
+        app.update();
+        let after = app.world().resource::<LevelDb>().lending();
+        assert_eq!(after, set, "{offload:?} {set:?} back in the frame");
     }
 }

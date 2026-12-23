@@ -190,7 +190,8 @@ pub enum Request {
     /// Reads a property, answered with [`Response::Property`]. `None` stands for a name that is
     /// not a property and is answered with `None`.
     Property(Option<Property>),
-    /// Waits until no compaction is pending, answered with [`Response::Idle`].
+    /// Waits until no compaction or file removal is pending, answered with [`Response::Idle`]. A
+    /// table that a read still uses is removed after the read ends and is not waited for.
     WaitIdle,
     /// Estimates the file space used by each `(start, limit)` key range, answered with
     /// [`Response::Sizes`] in the same order. More than 1024 ranges fail with

@@ -21,7 +21,7 @@ db.close().await?;
 # }
 ```
 
-A full program is in [`examples/basic`](../examples/basic).
+A full program is in [`examples/basic`](https://github.com/bedrock-crustaceans/leveldb/tree/main/examples/basic).
 
 - `Db` is a cheap, cloneable handle.
 - Methods return a `Pending<T>` future. The request is sent when the method is called, not when the future is polled, so calls reach the database in the order they were made.
@@ -37,7 +37,7 @@ One task owns the engine. Cheap file operations run in that task; the rest run o
 
 ## In-memory databases
 
-`MemFiles` keeps a database in memory; load and save it, build it from `(name, bytes)` pairs, or read it from a zip archive with the `zip` feature. See the [`leveldb-files` README](../leveldb-files/README.md).
+`MemFiles` keeps a database in memory; load and save it, build it from `(name, bytes)` pairs, or read it from a zip archive with the `zip` feature. See the [`leveldb-files` README](https://crates.io/crates/leveldb-files).
 
 ## Features
 
@@ -45,7 +45,7 @@ One task owns the engine. Cheap file operations run in that task; the rest run o
 | --- | --- |
 | `zstd` | `ZstdCompressor` (id `2`). |
 | `zlib` | `ZlibCompressor` (id `2`) and `RawDeflateCompressor` (id `4`). Neither is registered by default. |
-| `mmap`, `zip`, `log-file` | Forwarded to [`leveldb-files`](../leveldb-files/README.md), which documents them. |
+| `mmap`, `zip`, `log-file` | Forwarded to [`leveldb-files`](https://crates.io/crates/leveldb-files), which documents them. |
 
 ## License
 

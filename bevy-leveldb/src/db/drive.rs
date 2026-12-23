@@ -278,7 +278,8 @@ impl LevelDb {
             .deadline()
             .and_then(|at| self.clock.instant_of(at));
         if self.has_outstanding() && !self.waker.is_set() {
-            let poll = Instant::now() + OUTSTANDING_HINT;
+            let now = Instant::now();
+            let poll = now.checked_add(OUTSTANDING_HINT).unwrap_or(now);
             return Drive::At(deadline.map_or(poll, |at| at.min(poll)));
         }
         deadline.map_or(Drive::Idle, Drive::At)

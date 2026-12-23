@@ -3,6 +3,7 @@ name = "leveldb"
 description = "A sans-io LevelDB engine in pure Rust"
 readme = "README.md"
 keywords = ["LevelDB", "key-value", "database", "sans-io", "storage"]
+categories = ["database-implementations"]
 publish = true
 version.workspace = true
 authors.workspace = true
@@ -10,7 +11,7 @@ repository.workspace = true
 license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-include = ["src/**/*", "Cargo.toml", "README.md"]
+include = ["src/**/*", "Cargo.toml", "README.md", "LICENSE"]
 
 [dependencies]
 bytes = "1.9"

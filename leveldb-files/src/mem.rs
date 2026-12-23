@@ -88,9 +88,12 @@ impl MemFile {
     }
 }
 
+type Names = HashMap<FileId, Arc<MemFile>>;
+
 #[derive(Default)]
 struct Shared {
-    files: ArcSwap<HashMap<FileId, Arc<MemFile>>>,
+    files: ArcSwap<Names>,
+    durable: ArcSwap<Names>,
     lost: boxcar::Vec<(FileId, Vec<u8>)>,
     holder: AtomicU64,
     issued: AtomicU64,
@@ -159,8 +162,8 @@ impl Drop for MemHandle {
 /// or change what the database wrote.
 ///
 /// It models power loss, see [`crash`](MemFiles::crash): a file is durable up to its length at the
-/// last [`sync`](Files::sync). File names are durable as soon as they change, so
-/// [`sync_dir`](Files::sync_dir) does nothing.
+/// last [`sync`](Files::sync). A created or renamed file is durable under its name from the next
+/// [`sync_dir`](Files::sync_dir). A removal is durable at once.
 #[derive(Clone, Default)]
 pub struct MemFiles {
     shared: Arc<Shared>,
@@ -186,6 +189,18 @@ fn missing(file: FileId) -> Error {
     Error::new(ErrorKind::NotFound, format!("{file:?} does not exist"))
 }
 
+fn update<R>(names: &ArcSwap<Names>, mut change: impl FnMut(&mut Names) -> R) -> R {
+    loop {
+        let current = names.load_full();
+        let mut next = Names::clone(&current);
+        let result = change(&mut next);
+        let previous = names.compare_and_swap(&current, Arc::new(next));
+        if Arc::ptr_eq(&previous, &current) {
+            return result;
+        }
+    }
+}
+
 impl MemFiles {
     /// Creates empty files.
     #[must_use]
@@ -196,12 +211,14 @@ impl MemFiles {
     /// Creates files holding `files`, such as a copy taken with [`files`](MemFiles::files).
     #[must_use]
     pub fn from_files(files: HashMap<FileId, Vec<u8>>) -> MemFiles {
-        let files = files
+        let files: Names = files
             .into_iter()
             .map(|(id, contents)| (id, Arc::new(MemFile::with(contents))))
             .collect();
+        let files = Arc::new(files);
         let memory = MemFiles::new();
-        memory.shared.files.store(Arc::new(files));
+        memory.shared.durable.store(files.clone());
+        memory.shared.files.store(files);
         memory
     }
 
@@ -284,16 +301,16 @@ impl MemFiles {
         crate::files::sync_dir(dir)
     }
 
-    fn update<R>(&self, mut change: impl FnMut(&mut HashMap<FileId, Arc<MemFile>>) -> R) -> R {
-        loop {
-            let current = self.shared.files.load_full();
-            let mut next = HashMap::clone(&current);
-            let result = change(&mut next);
-            let previous = self.shared.files.compare_and_swap(&current, Arc::new(next));
-            if Arc::ptr_eq(&previous, &current) {
-                return result;
-            }
+    fn update<R>(&self, change: impl FnMut(&mut Names) -> R) -> R {
+        update(&self.shared.files, change)
+    }
+
+    fn take(&self, file: FileId) -> Option<Arc<MemFile>> {
+        let taken = self.update(|files| files.remove(&file));
+        if self.shared.durable.load().contains_key(&file) {
+            update(&self.shared.durable, |files| files.remove(&file));
         }
+        taken
     }
 
     fn get(&self, file: FileId) -> Option<Arc<MemFile>> {
@@ -322,13 +339,15 @@ impl MemFiles {
     pub fn write_file(&self, file: FileId, contents: Vec<u8>) {
         let replacement = Arc::new(MemFile::with(contents));
         self.update(|files| files.insert(file, replacement.clone()));
+        update(&self.shared.durable, |files| {
+            files.insert(file, replacement.clone())
+        });
     }
 
     /// Removes `file`, returning its contents if it existed.
     #[must_use]
     pub fn remove_file(&self, file: FileId) -> Option<Vec<u8>> {
-        self.update(|files| files.remove(&file))
-            .map(|file| file.contents())
+        self.take(file).map(|file| file.contents())
     }
 
     /// Returns the files that were archived instead of deleted, with their former names.
@@ -352,13 +371,16 @@ impl MemFiles {
         self.shared.holder.store(0, Ordering::Release);
     }
 
-    /// Returns the files as a power loss at this moment would leave them: the names that exist,
-    /// each holding only what was synced. Nothing is open and the lock is free.
+    /// Returns the files as a power loss at this moment would leave them: the names that existed at
+    /// the last [`sync_dir`](Files::sync_dir) and were not removed since, each holding only what was
+    /// synced. Nothing is open and the lock is free.
+    ///
+    /// Call it while no other thread works on the files, or the copy can mix several moments.
     #[must_use]
     pub fn crash(&self) -> MemFiles {
         let files = self
             .shared
-            .files
+            .durable
             .load()
             .iter()
             .map(|(id, file)| (*id, file.durable_contents()))
@@ -439,20 +461,17 @@ impl Files for MemFiles {
     }
 
     fn remove(&self, file: FileId) -> Result<()> {
-        self.update(|files| files.remove(&file))
-            .map(drop)
-            .ok_or_else(|| missing(file))
+        self.take(file).map(drop).ok_or_else(|| missing(file))
     }
 
     fn archive(&self, file: FileId) -> Result<()> {
-        let data = self
-            .update(|files| files.remove(&file))
-            .ok_or_else(|| missing(file))?;
+        let data = self.take(file).ok_or_else(|| missing(file))?;
         self.shared.lost.push((file, data.contents()));
         Ok(())
     }
 
     fn sync_dir(&self) -> Result<()> {
+        self.shared.durable.rcu(|_| self.shared.files.load_full());
         Ok(())
     }
 }

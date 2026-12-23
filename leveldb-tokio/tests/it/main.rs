@@ -22,6 +22,7 @@ mod model;
 mod open_options;
 mod overwrite_stress;
 mod paged_iteration;
+mod panics;
 mod properties;
 mod range;
 mod recovery;

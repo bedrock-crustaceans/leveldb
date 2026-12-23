@@ -144,7 +144,6 @@ impl Core {
                     tracing::warn!("Could not remove an obsolete file: {}", e);
                 }
                 self.background.removing -= 1;
-                self.release_idle_waiters(ox);
             }
             Waiting::TableOpen(file) => {
                 if let Err(e) = result {
@@ -179,6 +178,7 @@ impl Core {
         self.maybe_freeze(ox);
         self.pump_writes(ox);
         self.release_parked(ox, false);
+        self.collect_obsolete(ox);
         self.release_idle_waiters(ox);
     }
 
@@ -258,11 +258,6 @@ impl Core {
                 ox.respond(step_op, Err(step_error.clone()));
             }
         }
-    }
-
-    fn remove_iterator(&mut self, ox: &mut Outbox, id: IterId, step_error: &Error) {
-        self.drop_iterator(ox, id, step_error);
-        self.collect_obsolete(ox);
     }
 
     pub(super) fn flush_target(&mut self) -> u64 {
@@ -345,7 +340,6 @@ impl Core {
                 }
                 self.idle_waiters.push(op);
                 self.maybe_compact(ox);
-                self.release_idle_waiters(ox);
             }
             Request::Property(property) => {
                 let value = property.and_then(|property| self.property(property));
@@ -354,7 +348,7 @@ impl Core {
             Request::Close { flush } => self.begin_close(ox, op, flush),
             Request::CloseIterator(id) => {
                 let closed = Error::new(ErrorKind::InvalidArgument, "iterator closed");
-                self.remove_iterator(ox, id, &closed);
+                self.drop_iterator(ox, id, &closed);
                 ox.respond(op, Ok(Response::Closed));
             }
             Request::ReleaseSnapshot(snapshot) => {
@@ -390,13 +384,14 @@ impl Core {
         }
     }
 
-    pub(super) fn release_idle_waiters(&mut self, ox: &mut Outbox) {
+    fn release_idle_waiters(&mut self, ox: &mut Outbox) {
         let idle = self.flush.active.is_none()
             && self.memtables.immutable().is_none()
             && self.background.compaction.is_none()
             && self.background.manual.is_none()
             && self.background.manual_queue.is_empty()
             && self.background.removing == 0
+            && self.write.retired_wal.is_none()
             && !self.versions.needs_compaction()
             && !self.writes_blocked();
         if !idle {

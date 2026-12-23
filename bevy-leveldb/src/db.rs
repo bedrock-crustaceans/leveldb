@@ -149,7 +149,8 @@ impl LevelDb {
         matches!(self.engine.status(), Status::Ready)
     }
 
-    /// The error that stopped the open, if it failed.
+    /// The error that stopped the open, if it failed, or [`ErrorKind::Internal`] if user code such as
+    /// a comparator panicked since.
     #[must_use]
     pub fn open_error(&self) -> Option<&Error> {
         self.engine.status().error()
@@ -170,13 +171,27 @@ impl LevelDb {
     }
 
     fn handle(&mut self, now: Instant, input: Input) {
-        self.engine.handle(self.clock.time_of(now), input);
+        self.engine.handle_caught(self.clock.time_of(now), input);
         self.accept_outputs();
     }
 
     fn accept_outputs(&mut self) {
         while let Some(output) = self.engine.poll() {
             self.accept(output);
+        }
+        self.fail_unanswered();
+    }
+
+    fn fail_unanswered(&mut self) {
+        let Status::Failed(error) = self.engine.status() else {
+            return;
+        };
+        if self.ops.is_empty() || !self.io.is_empty() || !self.exec.is_idle() {
+            return;
+        }
+        let error = error.clone();
+        for op in self.ops.unanswered() {
+            self.route(op, Err(error.clone()));
         }
     }
 
@@ -202,8 +217,6 @@ impl LevelDb {
     }
 
     fn route(&mut self, op: OpId, result: Result<Response>) {
-        self.gate.complete(op);
-        self.admit_held();
         match self.ops.route(op, result) {
             Routed::Deliver((), result) => {
                 self.results.insert(op, result);
@@ -211,6 +224,8 @@ impl LevelDb {
             Routed::Release(request) => self.releases.push(Release::Request(request)),
             Routed::Dropped => {}
         }
+        self.gate.complete(op);
+        self.admit_held();
     }
 
     fn submit(&mut self, request: Request, tracked: bool) -> OpId {
@@ -255,6 +270,13 @@ impl LevelDb {
 
     pub(crate) fn request<T>(&mut self, request: Request) -> Ticket<T> {
         let op = self.track(request);
+        Ticket::new(Kind::One(op), &self.releases)
+    }
+
+    pub(crate) fn refuse<T>(&mut self, reason: &'static str) -> Ticket<T> {
+        let op = self.ops.untracked();
+        self.results
+            .insert(op, Err(Error::new(ErrorKind::InvalidArgument, reason)));
         Ticket::new(Kind::One(op), &self.releases)
     }
 

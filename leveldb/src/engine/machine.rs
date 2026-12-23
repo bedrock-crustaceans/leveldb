@@ -9,13 +9,14 @@ use crate::engine::protocol::{Input, OpId, Output, Request, Response};
 use crate::engine::work::JobReport;
 use crate::options::Options;
 use crate::table::table_options::TableOptions;
-use crate::util::error::{Error, Result};
+use crate::util::error::{Error, ErrorKind, Result};
 
 #[cfg(test)]
 use crate::util::types::FileNum;
 #[cfg(test)]
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 pub(super) enum State {
@@ -34,7 +35,8 @@ pub enum Status<'a> {
     /// The database is open, from a successful open until a close or failure ends it. A close
     /// still under way counts as open but refuses requests.
     Ready,
-    /// The open failed with this error, or a close ended it early. Every request fails with it.
+    /// The open failed with this error, a close ended it early, or the engine panicked under
+    /// [`Engine::handle_caught`]. Every request fails with it.
     Failed(&'a Error),
     /// A [`Request::Close`] finished and the database lock is released.
     Closed,
@@ -117,6 +119,9 @@ impl Engine {
     }
 
     /// Feeds the engine an input. Call [`poll`](Engine::poll) afterwards until it returns `None`.
+    ///
+    /// A panic in user code, such as a [`Comparator`](crate::Comparator), unwinds into the caller
+    /// and leaves the engine unusable. See [`handle_caught`](Engine::handle_caught).
     pub fn handle(&mut self, now: Time, input: Input) {
         self.ox.clock = now;
         if self.span.is_disabled() {
@@ -126,6 +131,38 @@ impl Engine {
             let _entered = span.enter();
             self.apply(input);
         }
+    }
+
+    /// Like [`handle`](Engine::handle), and a panic fails the engine with
+    /// [`ErrorKind::Internal`] instead of unwinding into the caller.
+    ///
+    /// The engine then releases the lock and is [`Status::Failed`]. Requests it was working on get
+    /// no answer, so once it has no more outputs and I/O the host fails those left in
+    /// [`Ops::unanswered`](crate::engine::Ops::unanswered).
+    pub fn handle_caught(&mut self, now: Time, input: Input) {
+        let opening = matches!(self.state, State::Opening(_));
+        let live = opening || matches!(self.state, State::Ready(_));
+        let handled = catch_unwind(AssertUnwindSafe(|| self.handle(now, input)));
+        if handled.is_err() && live {
+            self.fail_panicked(opening);
+        }
+    }
+
+    fn fail_panicked(&mut self, opening: bool) {
+        let e = Error::new(ErrorKind::Internal, "the engine panicked");
+        if let State::Ready(core) = &mut self.state {
+            core.abandon_flush_job(&mut self.ox);
+            core.background.abandon_compaction_job(&mut self.ox);
+        }
+        let announced = self.ox.out.iter().any(|o| matches!(o, Output::Ready(_)));
+        if opening && !announced {
+            self.ox.out.push_back(Output::Ready(Err(e.clone())));
+        }
+        self.state = State::Failed(e);
+        self.ox.close_open_handles();
+        self.ox.issue(Waiting::Ignore, IoRequest::Unlock);
+        self.fail_stranded_backlog();
+        self.ox.release_io();
     }
 
     fn apply(&mut self, input: Input) {

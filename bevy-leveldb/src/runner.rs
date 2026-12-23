@@ -4,6 +4,8 @@ use crate::waker::SharedWaker;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use rustc_hash::FxHashMap;
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) enum Report {
     Job(WorkId, JobReport),
@@ -25,6 +27,7 @@ pub struct JobRunner {
     kind: JobKind,
     put: Sender<Job>,
     take: Receiver<Job>,
+    stop: Arc<AtomicBool>,
     sink: Sender<Report>,
     waker: SharedWaker,
 }
@@ -42,6 +45,9 @@ impl JobRunner {
         let Ok(mut job) = self.take.try_recv() else {
             return false;
         };
+        if self.stop.load(Ordering::Acquire) {
+            return false;
+        }
         match job.step() {
             JobStep::More => {}
             JobStep::Wait => {
@@ -92,8 +98,13 @@ impl fmt::Debug for JobRunner {
     }
 }
 
+struct Slot {
+    job: Receiver<Job>,
+    stop: Arc<AtomicBool>,
+}
+
 pub(crate) struct Lent {
-    slots: FxHashMap<WorkId, Receiver<Job>>,
+    slots: FxHashMap<WorkId, Slot>,
     sink: Sender<Report>,
     reports: Receiver<Report>,
     waker: SharedWaker,
@@ -114,12 +125,18 @@ impl Lent {
         let kind = job.kind();
         let (put, take) = bounded(1);
         let _ = put.send(job);
-        self.slots.insert(id, take.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let slot = Slot {
+            job: take.clone(),
+            stop: stop.clone(),
+        };
+        self.slots.insert(id, slot);
         JobRunner {
             id,
             kind,
             put,
             take,
+            stop,
             sink: self.sink.clone(),
             waker: self.waker.clone(),
         }
@@ -144,7 +161,8 @@ impl Lent {
     pub(crate) fn abandon(&mut self, id: WorkId) -> bool {
         match self.slots.remove(&id) {
             Some(slot) => {
-                let _ = slot.try_recv();
+                slot.stop.store(true, Ordering::Release);
+                let _ = slot.job.try_recv();
                 true
             }
             None => false,
@@ -167,7 +185,7 @@ impl Lent {
                     let Some(slot) = self.slots.get(&id) else {
                         continue;
                     };
-                    if let Ok(job) = slot.try_recv() {
+                    if let Ok(job) = slot.job.try_recv() {
                         self.slots.remove(&id);
                         return Some((id, Err(job)));
                     }
@@ -179,7 +197,7 @@ impl Lent {
     pub(crate) fn reclaim(&mut self) -> Vec<(WorkId, Job)> {
         self.slots
             .iter()
-            .filter_map(|(id, slot)| slot.try_recv().ok().map(|job| (*id, job)))
+            .filter_map(|(id, slot)| slot.job.try_recv().ok().map(|job| (*id, job)))
             .collect()
     }
 
