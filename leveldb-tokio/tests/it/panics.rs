@@ -4,6 +4,7 @@ use leveldb_tokio::{
 use std::cmp::Ordering;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as Atomic};
+use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
 #[derive(Clone, Default)]
@@ -95,4 +96,29 @@ async fn a_panicking_comparator_fails_the_database_and_releases_the_lock() {
     assert_eq!(failure(failed_open).await.kind(), ErrorKind::Internal);
     let again = Db::open_with(files, options).await.unwrap();
     assert_eq!(again.get(b"a").await.unwrap(), Some(b"1".to_vec()));
+}
+
+struct PanickingWaker;
+
+impl Wake for PanickingWaker {
+    fn wake(self: Arc<Self>) {
+        panic!("the waker of one caller");
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_waker_of_one_caller_leaves_the_database_working() {
+    let options = Options::default().create_if_missing(true);
+    let db = Db::open_with(MemFiles::new(), options).await.unwrap();
+    let waker = Waker::from(Arc::new(PanickingWaker));
+    let mut put = std::pin::pin!(db.put(b"a", b"1"));
+    assert!(
+        put.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    db.put(b"b", b"2").await.unwrap();
+    put.await.unwrap();
+    assert_eq!(db.get(b"a").await.unwrap(), Some(b"1".to_vec()));
+    db.close().await.unwrap();
 }

@@ -226,6 +226,61 @@ async fn repair_on_disk_directory() {
     assert!(dir.join("lost").exists());
 }
 
+#[tokio::test]
+async fn a_repaired_database_that_holds_entries_twice_can_be_compacted() {
+    let io = MemFiles::new();
+    let store = open(&io, options(1 << 20)).await;
+    for i in 0..3 {
+        store.put(key(i), vec![7; 5000]).await.unwrap();
+    }
+    let logs: Vec<_> = io
+        .files()
+        .into_iter()
+        .filter(|(file, _)| matches!(file, FileId::Log(_)))
+        .collect();
+    store.close().await.unwrap();
+    for (file, contents) in logs {
+        io.write_file(file, contents);
+    }
+    repair(&io, options(1 << 20)).await;
+    assert_eq!(kinds(&io).1, 2);
+    let store = open(&io, options(1 << 20)).await;
+    store.compact_all().await.unwrap();
+    store.put(key(3), b"new").await.unwrap();
+    for i in 0..3 {
+        assert_eq!(store.get(key(i)).await.unwrap(), Some(vec![7; 5000]));
+    }
+    store.close().await.unwrap();
+}
+
+fn set_tables_read_only(dir: &std::path::Path, read_only: bool) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|extension| extension == "ldb") {
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            permissions.set_readonly(read_only);
+            std::fs::set_permissions(&path, permissions).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn repair_keeps_read_only_tables() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path().to_path_buf();
+    let store = Db::open(&dir, options(1 << 20)).await.unwrap();
+    store.put(key(1), b"value-1").await.unwrap();
+    store.flush().await.unwrap();
+    store.close().await.unwrap();
+    set_tables_read_only(&dir, true);
+    let repaired = until_unlocked(|| leveldb_tokio::repair(&dir, options(1 << 20))).await;
+    set_tables_read_only(&dir, false);
+    repaired.unwrap();
+    let store = Db::open(&dir, options(1 << 20)).await.unwrap();
+    assert_eq!(store.get(key(1)).await.unwrap(), Some(b"value-1".to_vec()));
+    store.close().await.unwrap();
+}
+
 struct FailingReads {
     inner: MemFiles,
     fail: FileId,

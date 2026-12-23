@@ -50,7 +50,7 @@ impl GetOp {
     /// A level 0 table numbered `l0_ordered_from` or higher is newer than all lower numbered ones, so
     /// a hit in it ends the search. Hits in the others are compared by sequence number.
     ///
-    /// If the search consulted at least two files, its `GetStats` records the first one.
+    /// If the search consulted at least two files before a hit, its `GetStats` records the first one.
     pub fn start(key: LookupKey, l0_ordered_from: FileNum) -> GetOp {
         GetOp {
             key,
@@ -73,7 +73,7 @@ impl GetOp {
             return self.finish();
         };
         self.order_trusted = level != Level::ZERO || f.num >= self.l0_ordered_from;
-        if self.stats.file.is_none() {
+        if self.stats.file.is_none() && self.newest.is_none() {
             if let Some(first) = self.first_file.take() {
                 self.stats.file = Some(first);
             } else {

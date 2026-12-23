@@ -160,3 +160,46 @@ fn rebuild_without_salvageable_entries_is_corruption() {
     let e = rebuild(&[(b"short".to_vec(), b"v")]).err().unwrap();
     assert_eq!(e.kind(), ErrorKind::Corruption);
 }
+
+fn stored_with_unknown_codec(contents: &[u8]) -> Vec<u8> {
+    let mut stored = contents.to_vec();
+    stored.push(50);
+    let crc = crate::util::crc::mask_crc(crate::util::crc::crc32(&stored));
+    stored.extend(crc.to_le_bytes());
+    stored
+}
+
+#[test]
+fn a_chance_checksum_match_in_a_table_without_index_does_not_stop_the_repair() {
+    let opt = options::for_test();
+    let check_file = |file: Vec<u8>| {
+        let walk = BlockWalk::open(file.into(), opt.internal_table_options()).unwrap();
+        let mut job = scan_job(walk);
+        while !job.step().unwrap() {}
+        job.take_codecs().check()
+    };
+    let check = |blocks: &[&[u8]]| {
+        let file: Vec<u8> = blocks
+            .iter()
+            .flat_map(|contents| stored_with_unknown_codec(contents))
+            .chain([0; 100])
+            .collect();
+        check_file(file)
+    };
+    check(&[b"garbage"]).unwrap();
+    let mut metaindex = [0, 0, 0, 0, 1, 0, 0, 0, 0].to_vec();
+    let crc = crate::util::crc::mask_crc(crate::util::crc::crc32(&metaindex));
+    metaindex.extend(crc.to_le_bytes());
+    let followed = [
+        stored_with_unknown_codec(b"only block"),
+        metaindex,
+        vec![0; 100],
+    ]
+    .concat();
+    assert_eq!(
+        check_file(followed).unwrap_err().kind(),
+        ErrorKind::NotSupported
+    );
+    let error = check(&[b"one block", b"another block"]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotSupported);
+}

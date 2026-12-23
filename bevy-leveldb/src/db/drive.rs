@@ -72,6 +72,7 @@ impl LevelDb {
             || self.lent.has_reports()
             || self.engine.deadline().is_some()
             || !self.releases.is_empty()
+            || self.gate.can_release()
     }
 
     pub(super) fn has_outstanding(&self) -> bool {
@@ -232,7 +233,7 @@ impl LevelDb {
     }
 
     pub(super) fn step(&mut self, mode: JobLane, lending: Lending, now: Instant) -> bool {
-        if self.release_dropped() {
+        if self.release_dropped() || self.admit_held(now) {
             return true;
         }
         if self.deadline_due(now) {
@@ -263,6 +264,7 @@ impl LevelDb {
 
     pub(super) fn status(&self, mode: JobLane, lending: Lending) -> Drive {
         if !self.releases.is_empty()
+            || self.gate.can_release()
             || !self.io.is_empty()
             || self.continuing
             || self.lent.has_reports()
@@ -299,8 +301,9 @@ impl LevelDb {
     /// tickets, snapshots and iterators, ends due writer delays, runs the file operations the engine
     /// asked for and steps block decodes, then flushes and compactions.
     ///
-    /// Work is taken one item at a time, a file operation or a job step of at most 64 KiB or about 64
-    /// entries, and the clock is read before each. A call overruns the deadline by at most one item.
+    /// Work is taken one item at a time, a release, a held request, a file operation or a job
+    /// step of at most 64 KiB or about 64 entries, and the clock is read before each. A call overruns
+    /// the deadline by at most one item.
     /// See [`Drive`] for the return value. [`drive_requests`](LevelDb::drive_requests) and
     /// [`drive_jobs`](LevelDb::drive_jobs) split the work for hosts with two priorities. Use both, or
     /// this.

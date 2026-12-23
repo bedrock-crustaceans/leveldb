@@ -290,7 +290,7 @@ impl MemFiles {
     /// # Errors
     ///
     /// Fails with `InvalidArgument` if `dir` already holds database files, and with an I/O error
-    /// if writing fails.
+    /// if writing fails, after removing what was written.
     pub fn save(&self, dir: impl AsRef<Path>) -> Result<()> {
         let dir = dir.as_ref();
         std::fs::create_dir_all(dir)?;
@@ -305,16 +305,15 @@ impl MemFiles {
         }
         let mut files: Vec<_> = self.files().into_iter().collect();
         files.sort_by_key(|(file, _)| *file == FileId::Current);
-        for (file, contents) in files {
-            let name = file.file_name();
-            let temporary = dir.join(format!("{name}.saving"));
-            let mut out = std::fs::File::create(&temporary)?;
-            out.write_all(&contents)?;
-            out.sync_all()?;
-            drop(out);
-            std::fs::rename(&temporary, dir.join(&name))?;
+        let saved = save_files(dir, &files);
+        if saved.is_err() {
+            for (file, _) in files.iter().rev() {
+                let name = file.file_name();
+                let _ = std::fs::remove_file(dir.join(&name));
+                let _ = std::fs::remove_file(dir.join(format!("{name}.saving")));
+            }
         }
-        crate::files::sync_dir(dir)
+        saved
     }
 
     fn update<R>(&self, change: impl FnMut(&mut Names) -> R) -> R {
@@ -323,7 +322,7 @@ impl MemFiles {
 
     fn take(&self, file: FileId) -> Option<Arc<MemFile>> {
         let taken = self.update(|files| files.remove(&file));
-        if self.shared.durable.load().contains_key(&file) {
+        if taken.is_some() && self.shared.durable.load().contains_key(&file) {
             update(&self.shared.durable, |files| files.remove(&file));
         }
         taken
@@ -490,6 +489,22 @@ impl Files for MemFiles {
         self.shared.durable.rcu(|_| self.shared.files.load_full());
         Ok(())
     }
+}
+
+fn save_files(dir: &Path, files: &[(FileId, Vec<u8>)]) -> Result<()> {
+    for (file, contents) in files {
+        if *file == FileId::Current {
+            crate::files::sync_dir(dir)?;
+        }
+        let name = file.file_name();
+        let temporary = dir.join(format!("{name}.saving"));
+        let mut out = std::fs::File::create(&temporary)?;
+        out.write_all(contents)?;
+        out.sync_all()?;
+        drop(out);
+        std::fs::rename(&temporary, dir.join(&name))?;
+    }
+    crate::files::sync_dir(dir)
 }
 
 #[cfg(test)]

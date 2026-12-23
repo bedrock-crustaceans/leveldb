@@ -35,6 +35,11 @@ impl Footer {
         if footer.last_chunk::<{ MAGIC_FOOTER_ENCODED.len() }>()? != &MAGIC_FOOTER_ENCODED {
             return None;
         }
+        Footer::decode_handles(handles)
+    }
+
+    /// Decodes the handles at the start of a footer without a look at the magic number.
+    pub fn decode_handles(handles: &[u8]) -> Option<Footer> {
         let (meta_index, used) = BlockHandle::decode(handles)?;
         let (index, _) = BlockHandle::decode(handles.get(used..)?)?;
         Some(Footer { meta_index, index })

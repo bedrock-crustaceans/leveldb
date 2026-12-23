@@ -33,7 +33,11 @@ impl Host {
     }
 
     fn run_until_done(&mut self, wanted: OpId) -> Result<Response> {
-        while let Some(output) = self.engine.poll() {
+        loop {
+            let Some(output) = self.engine.poll() else {
+                self.wait_for_deadline()?;
+                continue;
+            };
             let now = self.now();
             match output {
                 Output::Io(id, request, _class) => {
@@ -46,10 +50,18 @@ impl Host {
                 Output::Done(..) | Output::Abandon(_) | Output::Ready(_) => {}
             }
         }
-        Err(Error::new(
-            ErrorKind::Internal,
-            "the engine went quiet without answering",
-        ))
+    }
+
+    fn wait_for_deadline(&mut self) -> Result<()> {
+        let Some(deadline) = self.engine.deadline() else {
+            return Err(Error::new(
+                ErrorKind::Internal,
+                "the engine went quiet without answering",
+            ));
+        };
+        std::thread::sleep(deadline.saturating_since(self.now()));
+        self.engine.handle(self.now(), Input::Tick);
+        Ok(())
     }
 }
 

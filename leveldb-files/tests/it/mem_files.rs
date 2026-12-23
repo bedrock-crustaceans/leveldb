@@ -85,3 +85,20 @@ fn save_refuses_a_directory_that_holds_a_database() {
     let error = MemFiles::new().save(dir.path()).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
 }
+
+#[test]
+fn a_failed_save_can_be_tried_again() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    database_dir(source.path());
+    let files = MemFiles::load(source.path()).unwrap();
+    let in_the_way = target.path().join("CURRENT.saving");
+    std::fs::create_dir(&in_the_way).unwrap();
+    files.save(target.path()).unwrap_err();
+    std::fs::remove_dir(&in_the_way).unwrap();
+    files.save(target.path()).unwrap();
+    assert_eq!(
+        MemFiles::load(target.path()).unwrap().files(),
+        files.files()
+    );
+}

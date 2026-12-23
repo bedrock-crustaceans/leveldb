@@ -132,6 +132,10 @@ fn list_rename_remove_and_archive_work_on_the_directory() {
     files.archive(log).unwrap();
     assert!(dir.join("lost").join("000006.log").exists());
     assert!(!files.list().unwrap().contains(&log));
+    files.create(log).unwrap();
+    files.archive(log).unwrap();
+    assert_eq!(std::fs::read(dir.join("lost/000006.log")).unwrap(), b"data");
+    assert_eq!(std::fs::read(dir.join("lost/000006.log.1")).unwrap(), b"");
     files.remove(table).unwrap();
     assert!(files.read_all(table).is_err());
     assert!(files.remove(table).is_err());

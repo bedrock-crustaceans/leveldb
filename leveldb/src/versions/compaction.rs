@@ -159,7 +159,7 @@ impl OutputSplitter {
             && c.icmp.compare_keys(k, grandparent.largest.as_key()).is_gt()
         {
             if self.seen_key {
-                self.overlapped_bytes += grandparent.size;
+                self.overlapped_bytes = self.overlapped_bytes.saturating_add(grandparent.size);
             }
             self.grandparent_ix += 1;
         }

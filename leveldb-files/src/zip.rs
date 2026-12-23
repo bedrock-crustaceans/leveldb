@@ -27,8 +27,8 @@ impl Default for ZipLimits {
 
 impl MemFiles {
     /// Reads the database stored in the directory `prefix` of the zip archive `bytes`, such as
-    /// `"db"` or `"worlds/db/"`; an empty prefix means the archive root. Only files directly in that directory whose
-    /// names are database files are read, within [`ZipLimits::default`].
+    /// `"db"` or `"worlds/db/"`; an empty prefix means the archive root. Only files directly in that
+    /// directory whose names are database files are read, within [`ZipLimits::default`].
     ///
     /// ```ignore
     /// let files = MemFiles::from_zip(include_bytes!("archive.zip"), "db")?;
@@ -52,6 +52,8 @@ impl MemFiles {
         use std::io::Read;
         let corrupt =
             |e: rawzip::Error| Error::new(ErrorKind::Corruption, format!("bad zip archive: {e}"));
+        let unreadable =
+            |e: std::io::Error| Error::new(ErrorKind::Corruption, format!("bad zip archive: {e}"));
         let prefix = prefix.trim_matches('/');
         let archive = rawzip::ZipArchive::from_slice(bytes).map_err(corrupt)?;
         let mut listing = archive.entries();
@@ -77,11 +79,13 @@ impl MemFiles {
                 rawzip::CompressionMethod::STORE => local
                     .verifying_reader(local.data())
                     .take(cap)
-                    .read_to_end(&mut contents)?,
+                    .read_to_end(&mut contents)
+                    .map_err(unreadable)?,
                 rawzip::CompressionMethod::DEFLATE => local
                     .verifying_reader(flate2::bufread::DeflateDecoder::new(local.data()))
                     .take(cap)
-                    .read_to_end(&mut contents)?,
+                    .read_to_end(&mut contents)
+                    .map_err(unreadable)?,
                 other => {
                     return Err(Error::new(
                         ErrorKind::Corruption,

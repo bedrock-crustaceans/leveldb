@@ -43,7 +43,7 @@ fn reads_pass_while_nothing_is_held() {
 }
 
 #[test]
-fn a_held_request_can_be_cancelled_and_the_limit_turned_off() {
+fn a_held_request_can_be_cancelled_and_holding_turned_off() {
     let mut gate = gate(0);
     assert!(gate.submit(OpId(1), write(5), ()).is_some());
     assert!(gate.submit(OpId(2), write(5), ()).is_none());
@@ -51,5 +51,11 @@ fn a_held_request_can_be_cancelled_and_the_limit_turned_off() {
     assert!(gate.cancel(OpId(2)));
     assert!(!gate.cancel(OpId(2)));
     gate.set_enabled(false);
+    assert!(!gate.can_release());
+    assert!(gate.submit(OpId(4), write(5), ()).is_none());
+    gate.complete(OpId(1));
     assert_eq!(gate.release().map(|(op, _, ())| op), Some(OpId(3)));
+    gate.complete(OpId(3));
+    assert_eq!(gate.release().map(|(op, _, ())| op), Some(OpId(4)));
+    assert!(gate.submit(OpId(5), write(5), ()).is_some());
 }

@@ -55,3 +55,45 @@ fn a_dropped_held_read_is_cancelled_and_a_dropped_held_write_still_runs() {
     let get = db.get(b"kept");
     assert_eq!(db.wait(get).unwrap().as_deref(), Some(&b"v"[..]));
 }
+
+#[test]
+fn many_held_requests_are_answered_without_nesting() {
+    let mut db = open(Options::default());
+    db.set_queue_writes(true);
+    let writes = puts(&mut db, 64);
+    let reads: Vec<_> = (0..20_000).map(|_| db.get(b"missing")).collect();
+    for write in writes {
+        db.wait(write).unwrap();
+    }
+    for read in reads {
+        assert_eq!(db.wait(read).unwrap(), None);
+    }
+}
+
+#[test]
+fn held_writes_go_on_after_the_queue_is_turned_off() {
+    let mut db = open(Options::default());
+    db.set_queue_writes(true);
+    let writes = puts(&mut db, 64);
+    db.set_queue_writes(false);
+    assert!(db.wants_drive());
+    for write in writes {
+        db.wait(write).unwrap();
+    }
+}
+
+#[test]
+fn can_write_tells_whether_a_write_is_refused_while_opening() {
+    let options = Options::default().max_queued_write_bytes(4096);
+    let mut db = LevelDb::open_in_memory(options).unwrap();
+    let mut accepted = Vec::new();
+    while db.can_write() {
+        accepted.push(db.put(b"k", [1; 100]));
+    }
+    let refused = db.put(b"k", [1; 100]);
+    assert_eq!(db.wait(refused).unwrap_err().kind(), ErrorKind::Busy);
+    for write in accepted {
+        db.wait(write).unwrap();
+    }
+    assert!(db.can_write());
+}

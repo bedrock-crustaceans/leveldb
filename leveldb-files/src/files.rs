@@ -112,7 +112,8 @@ pub trait Files: Send + Sync + 'static {
     /// Fails if the file cannot be deleted.
     fn remove(&self, file: FileId) -> Result<()>;
 
-    /// Moves a file out of the way into a `lost` directory instead of deleting it.
+    /// Moves a file out of the way into a `lost` directory instead of deleting it, without
+    /// replacing a file already there.
     ///
     /// # Errors
     ///
@@ -235,6 +236,18 @@ fn file_path(dir: &Path, file: FileId) -> PathBuf {
         }
     }
     path
+}
+
+fn free_path(wanted: &Path) -> io::Result<PathBuf> {
+    let mut path = wanted.to_path_buf();
+    let mut copy = 0_u32;
+    while path.try_exists()? {
+        copy += 1;
+        let mut name = wanted.as_os_str().to_owned();
+        name.push(format!(".{copy}"));
+        path = name.into();
+    }
+    Ok(path)
 }
 
 #[cfg(unix)]
@@ -363,7 +376,7 @@ impl Files for StdFiles {
         let lost = self.dir.join("lost");
         fs::create_dir_all(&lost)?;
         if let Some(name) = source.file_name() {
-            fs::rename(&source, lost.join(name))?;
+            fs::rename(&source, free_path(&lost.join(name))?)?;
         }
         Ok(())
     }

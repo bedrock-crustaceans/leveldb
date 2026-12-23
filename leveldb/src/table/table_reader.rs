@@ -44,6 +44,7 @@ pub struct Table {
 
     footer: Footer,
     indexblock: Block,
+    index_intact: bool,
     filters: Option<FilterBlockReader>,
 }
 
@@ -84,6 +85,7 @@ impl Table {
             footer: meta.footer,
             filters: meta.filters,
             indexblock: meta.index,
+            index_intact: meta.index_intact,
         })
     }
 
@@ -93,6 +95,10 @@ impl Table {
 
     pub fn size(&self) -> usize {
         self.file_size
+    }
+
+    pub fn has_intact_index(&self) -> bool {
+        self.index_intact
     }
 
     pub fn verifies_checksums(&self) -> bool {

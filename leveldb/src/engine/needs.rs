@@ -505,9 +505,6 @@ impl Core {
                 if fill {
                     self.reads.blocks.insert(&key, block.clone(), block.len());
                 }
-                for waiter in waiters.list {
-                    self.resume(ox, waiter, Ok(Supplied::Block(block.clone())));
-                }
                 if !unverified_waiters.list.is_empty() {
                     self.reads.reading.insert(
                         key,
@@ -527,6 +524,9 @@ impl Core {
                         request,
                         true,
                     );
+                }
+                for waiter in waiters.list {
+                    self.resume(ox, waiter, Ok(Supplied::Block(block.clone())));
                 }
             }
             Err(e) => {

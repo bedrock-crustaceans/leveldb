@@ -1,5 +1,6 @@
 use crate::engine::Time;
 use crate::engine::core::{Input, OpId, Output, Request, Response};
+use crate::engine::io::FileId;
 use crate::engine::machine::Engine;
 use crate::engine::test_host::{MemHost, call, get, open, opts};
 use crate::engine::write_batch::WriteBatch;
@@ -197,4 +198,55 @@ fn regression_a_manual_compaction_ends_and_lets_writes_through_while_writes_keep
     host.complete_all_deferred(&mut engine);
     host.defer = false;
     assert_all_readable(&mut host, &mut engine, 0..1500);
+}
+
+#[test]
+fn a_compaction_refuses_a_table_whose_index_checksum_does_not_match() {
+    for verify in [true, false] {
+        let opt = opts().verify_checksums(false).verify_compactions(verify);
+        let mut host = MemHost::new();
+        let mut engine = open(&mut host, opt.clone());
+        for _ in 0..2 {
+            put_many(&mut host, &mut engine, 1, 0..40);
+            call(&mut host, &mut engine, 2, Request::Flush).unwrap();
+        }
+        let newest = engine.version_files().into_iter().max().unwrap();
+        call(&mut host, &mut engine, 3, Request::Close { flush: true }).unwrap();
+        let table = host.files.get_mut(&FileId::Table(newest)).unwrap();
+        let index_checksum = table.len() - 48 - 1;
+        table[index_checksum] ^= 1;
+
+        let mut engine = open(&mut host, opt);
+        assert_all_readable(&mut host, &mut engine, 0..40);
+        let result = call(
+            &mut host,
+            &mut engine,
+            5,
+            Request::CompactRange {
+                from: None,
+                to: None,
+            },
+        );
+        assert_eq!(result.is_err(), verify);
+    }
+}
+
+#[test]
+fn reads_of_overlapping_tables_after_a_reopen_do_not_start_a_compaction() {
+    let mut opt = opts();
+    opt.block_cache_capacity = 0;
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opt.clone());
+    for _ in 0..3 {
+        put_many(&mut host, &mut engine, 1, 0..100);
+        call(&mut host, &mut engine, 2, Request::Flush).unwrap();
+    }
+    call(&mut host, &mut engine, 3, Request::Close { flush: true }).unwrap();
+    let mut engine = open(&mut host, opt);
+    let before = engine.level_file_counts();
+    for i in 0..300 {
+        call(&mut host, &mut engine, 4, get(&key(i % 100))).unwrap();
+    }
+    call(&mut host, &mut engine, 5, Request::WaitIdle).unwrap();
+    assert_eq!(engine.level_file_counts(), before);
 }

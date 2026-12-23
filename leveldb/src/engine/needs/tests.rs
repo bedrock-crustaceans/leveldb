@@ -751,3 +751,46 @@ fn regression_cancelled_reads_do_not_pile_up_behind_a_slow_one() {
     let kept = waiters.list.iter().filter(|w| is_waiting(w)).count();
     assert_eq!(kept, 10);
 }
+
+#[test]
+fn a_queued_step_on_a_block_that_is_read_again_to_verify_it_is_answered() {
+    let mut host = MemHost::new();
+    let mut opt = snappy(0);
+    opt.verify_checksums = false;
+    let mut engine = open(&mut host, opt);
+    call(&mut host, &mut engine, 0, put(&key(0), &[7; 2000])).unwrap();
+    call(&mut host, &mut engine, 0, Request::Flush).unwrap();
+    let plain = crate::ReadOptions::default().fill_cache(false);
+    let mut out = pumped();
+    let iterator = Request::NewIterator {
+        bounds: crate::cursor::Bounds::all(),
+        snapshot: None,
+        options: plain,
+    };
+    engine.handle(Time::ZERO, Input::Request(OpId(1), iterator));
+    pump(&mut engine, &mut host, &mut out);
+    let Some((_, Ok(Response::Iterator(iter)))) = out.done.pop() else {
+        panic!("no iterator");
+    };
+    for op in [2, 3] {
+        let step = Request::Iter {
+            id: iter,
+            step: crate::engine::IterStep::SeekFirst,
+        };
+        engine.handle(Time::ZERO, Input::Request(OpId(op), step));
+    }
+    let verified = Request::Get {
+        key: key(0),
+        snapshot: None,
+        options: plain.verify_checksums(true),
+    };
+    pump(&mut engine, &mut host, &mut out);
+    engine.handle(Time::ZERO, Input::Request(OpId(4), verified));
+    pump(&mut engine, &mut host, &mut out);
+    while !out.jobs.is_empty() {
+        run_jobs(&mut engine, &mut host, &mut out);
+    }
+    let mut answered: Vec<u64> = out.done.iter().map(|(op, _)| op.0).collect();
+    answered.sort_unstable();
+    assert_eq!(answered, [2, 3, 4]);
+}

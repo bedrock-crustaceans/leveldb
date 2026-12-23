@@ -17,17 +17,20 @@ impl Engine {
             }
             return;
         }
-        let control = matches!(
+        let uncounted = matches!(
             request,
-            Request::Close { .. } | Request::CloseIterator(_) | Request::ReleaseSnapshot(_)
+            Request::Close { .. }
+                | Request::CloseIterator(_)
+                | Request::ReleaseSnapshot(_)
+                | Request::Write { .. }
         );
-        if !control && self.backlog.len() >= MAX_BACKLOG {
+        if !uncounted && self.backlog.len() >= MAX_BACKLOG {
             let busy = Error::new(ErrorKind::Busy, "too many requests are queued");
             self.ox.respond(op, Err(busy));
             return;
         }
         if let Request::Write { batch, .. } = &request {
-            if self.backlog_bytes > self.opt.max_queued_write_bytes {
+            if self.backlog_full() {
                 let busy = Error::new(ErrorKind::Busy, "too many writes are queued");
                 self.ox.respond(op, Err(busy));
                 return;
@@ -35,6 +38,10 @@ impl Engine {
             self.backlog_bytes += batch.approximate_size();
         }
         self.backlog.push(op, request);
+    }
+
+    pub(super) fn backlog_full(&self) -> bool {
+        self.backlog_bytes > self.opt.max_queued_write_bytes
     }
 
     fn cancel_backlogged(&mut self, target: OpId) {

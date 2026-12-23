@@ -592,7 +592,7 @@ fn requests_queued_while_opening_are_served_in_slices_and_capped() {
             _ => None,
         })
         .collect();
-    assert_eq!(busy, [OpId(queued), OpId(queued + 1)]);
+    assert_eq!(busy, [OpId(queued)]);
     let answered = outputs
         .iter()
         .filter(|o| matches!(o, Output::Done(_, Ok(Response::Value(None)))))

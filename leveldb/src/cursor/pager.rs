@@ -305,6 +305,9 @@ impl Scan {
 
     /// The request that closes the engine iterator, once, if the scan opened one. Submit it when
     /// the scan ends, fails or is dropped.
+    ///
+    /// `None` while the open request is unanswered. A host that drops the scan then has to close
+    /// the iterator in the late answer itself, with [`Request::CloseIterator`], or it stays open.
     pub fn close_request(&mut self) -> Option<Request> {
         match std::mem::replace(&mut self.opening, Opening::Closed) {
             Opening::Open(id) => {

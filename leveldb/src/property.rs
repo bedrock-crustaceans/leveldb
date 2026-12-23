@@ -19,7 +19,8 @@ pub enum Property {
     SsTables,
     /// Hits, misses and hit rate of the block cache (`block-cache`).
     BlockCache,
-    /// Bytes of memory held by memtables and the block cache (`approximate-memory-usage`).
+    /// Bytes of memory held by memtables and the block cache (`approximate-memory-usage`). A
+    /// flushed memtable that only an open iterator still uses is not counted.
     ApproximateMemoryUsage,
     /// The number of open iterators (`num-iterators`).
     NumIterators,

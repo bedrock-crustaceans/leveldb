@@ -110,3 +110,11 @@ fn an_unparseable_key_resets_the_shadow_state() {
     filter.should_drop(&cmp, short, |_| false).unwrap();
     assert!(!decide(&mut filter, b"a", 80, PUT, false));
 }
+
+#[test]
+fn a_repeated_entry_is_dropped_even_if_a_snapshot_needs_the_first_one() {
+    let mut filter = DropFilter::new(seq(20), false);
+    assert!(!decide(&mut filter, b"a", 50, PUT, false));
+    assert!(decide(&mut filter, b"a", 50, PUT, false));
+    assert!(!decide(&mut filter, b"a", 40, PUT, false));
+}

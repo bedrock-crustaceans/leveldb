@@ -61,13 +61,13 @@ fn offset_of(
     for (level, files) in version.files.iter_levels() {
         for f in files {
             if cmp.compare_keys(f.largest.as_key(), key) <= Ordering::Equal {
-                offset += f.size as u64;
+                offset = offset.saturating_add(f.size as u64);
             } else if cmp.compare_keys(f.smallest.as_key(), key) == Ordering::Greater {
                 if level > Level::ZERO {
                     break;
                 }
             } else if let Some(table) = tables.get(&f.num) {
-                offset += table.approx_offset_of(key.as_bytes()) as u64;
+                offset = offset.saturating_add(table.approx_offset_of(key.as_bytes()) as u64);
             }
         }
     }

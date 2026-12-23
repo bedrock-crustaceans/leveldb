@@ -56,15 +56,18 @@ impl Engine {
     }
 
     /// Whether a [`Request::Write`](crate::engine::Request::Write) submitted now would be accepted
-    /// instead of failing with [`ErrorKind::Busy`](crate::ErrorKind::Busy). `true` while opening.
+    /// instead of failing with [`ErrorKind::Busy`](crate::ErrorKind::Busy). Writes made while the
+    /// database opens are queued up to the same limit.
     ///
     /// `false` passes once queued writes are applied, except on a [`Status::Degraded`] or
     /// [`Status::Failed`] engine and a closed one, which never accept a write again.
     #[must_use]
     pub fn can_write(&self) -> bool {
         match &self.state {
-            State::Ready(core) => core.failed.is_none() && !core.write_queue_full(),
-            State::Opening(_) => true,
+            State::Ready(core) => {
+                core.failed.is_none() && !core.write_queue_full() && !self.backlog_full()
+            }
+            State::Opening(_) => !self.backlog_full(),
             State::Failed(_) | State::Closed => false,
         }
     }

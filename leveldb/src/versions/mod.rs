@@ -298,12 +298,11 @@ impl Versions {
         {
             self.seek_candidate = None;
         }
-        self.seeks_charged.retain(|_, (file, _)| {
-            version
-                .files
-                .iter()
-                .any(|files| files.iter().any(|f| Arc::ptr_eq(f, file)))
-        });
+        if !self.seeks_charged.is_empty() {
+            let live: FxHashSet<_> = version.files.iter().flatten().map(Arc::as_ptr).collect();
+            self.seeks_charged
+                .retain(|_, (file, _)| live.contains(&Arc::as_ptr(file)));
+        }
         let known = self.live.len();
         self.live.retain(|version| !is_released(version));
         self.released |= self.live.len() < known;

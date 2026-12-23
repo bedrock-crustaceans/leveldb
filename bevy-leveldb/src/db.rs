@@ -234,7 +234,6 @@ impl LevelDb {
             Routed::Dropped => {}
         }
         self.gate.complete(op);
-        self.admit_held();
     }
 
     fn submit(&mut self, request: Request, tracked: bool) -> OpId {
@@ -249,19 +248,21 @@ impl LevelDb {
         op
     }
 
-    fn admit_held(&mut self) {
-        while let Some((op, request, ())) = self.gate.release() {
-            self.handle(Instant::now(), Input::Request(op, request));
-        }
+    fn admit_held(&mut self, now: Instant) -> bool {
+        let Some((op, request, ())) = self.gate.release() else {
+            return false;
+        };
+        self.handle(now, Input::Request(op, request));
+        true
     }
 
     /// Chooses what happens to a write while more than
     /// [`max_queued_write_bytes`](Options::max_queued_write_bytes) of writes wait. With `false`,
     /// the default, it fails with [`ErrorKind::Busy`]. With `true` it is held here, in order with
-    /// every request behind it, until earlier writes are answered, as the tokio host does.
+    /// every request behind it, until earlier writes are answered, as the tokio host does. Requests
+    /// still held when this is turned off keep their turn.
     pub fn set_queue_writes(&mut self, queue: bool) {
         self.gate.set_enabled(queue);
-        self.admit_held();
     }
 
     fn track(&mut self, request: Request) -> OpId {
@@ -289,15 +290,12 @@ impl LevelDb {
     }
 
     fn release_dropped(&mut self) -> bool {
-        let mut progressed = false;
-        while let Some(item) = self.releases.pop() {
-            progressed = true;
-            match item {
-                Release::Op(op) => self.abandon(op),
-                Release::Request(request) => self.fire(request),
-            }
+        match self.releases.pop() {
+            Some(Release::Op(op)) => self.abandon(op),
+            Some(Release::Request(request)) => self.fire(request),
+            None => return false,
         }
-        progressed
+        true
     }
 
     fn abandon_pending(&mut self, op: OpId) -> Option<Request> {
@@ -413,6 +411,6 @@ impl LevelDb {
     #[allow(clippy::needless_pass_by_value)]
     pub fn discard<T>(&mut self, ticket: Ticket<T>) {
         drop(ticket);
-        self.release_dropped();
+        while self.release_dropped() {}
     }
 }

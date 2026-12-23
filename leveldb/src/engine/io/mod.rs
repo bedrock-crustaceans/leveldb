@@ -34,11 +34,16 @@ impl IoClass {
 /// overlap, such as an append and the sync after it, are emitted only after the previous one
 /// completed.
 ///
+/// Every request for a [`FileId::Table`] that does not create one applies to the file under its
+/// [`legacy_file_name`](FileId::legacy_file_name) if there is none under its
+/// [`file_name`](FileId::file_name).
+///
 /// This enum is exhaustive on purpose: a host has to handle every variant.
 #[derive(Debug)]
 pub enum IoRequest {
-    /// Takes the exclusive lock on the database, creating the directory if needed. Fails if
-    /// another process or handle holds it.
+    /// Takes the exclusive lock on the database, creating the directory if needed. Fails with
+    /// [`ErrorKind::Locked`](crate::ErrorKind::Locked) if another process or handle holds it. Only
+    /// that kind is retried under [`Options::lock_retry`](crate::Options::lock_retry).
     Lock,
     /// Releases the lock taken by [`IoRequest::Lock`].
     Unlock,

@@ -13,6 +13,7 @@ use crate::util::poll_cursor::ReadRequest;
 
 use bytes::Bytes;
 use rustc_hash::FxHashSet;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -20,27 +21,47 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(super) struct Codecs {
     decoded: FxHashSet<u8>,
-    failed: BTreeMap<u8, Error>,
+    failed: BTreeMap<u8, Failure>,
+}
+
+struct Failure {
+    error: Error,
+    /// Whether the block was named by an index, another block starts right behind it, or there was
+    /// more than one. A single block found by its checksum alone may be a chance match in damaged
+    /// data.
+    certain: bool,
 }
 
 impl Codecs {
     pub(super) fn merge(&mut self, other: Codecs) {
         self.decoded.extend(other.decoded);
-        for (id, e) in other.failed {
-            self.failed.entry(id).or_insert(e);
+        for (id, failure) in other.failed {
+            self.failed(id, failure);
+        }
+    }
+
+    fn failed(&mut self, id: u8, failure: Failure) {
+        match self.failed.entry(id) {
+            Entry::Occupied(mut known) => known.get_mut().certain = true,
+            Entry::Vacant(unknown) => {
+                unknown.insert(failure);
+            }
         }
     }
 
     /// Fails if a compressor decoded none of the intact blocks stored with its id. The blocks were
     /// then most likely written by another compressor with the same id.
     pub(super) fn check(&self) -> Result<()> {
-        let Some((id, e)) = self
+        let Some((id, Failure { error: e, .. })) = self
             .failed
             .iter()
-            .find(|(id, _)| !self.decoded.contains(id))
+            .find(|(id, failure)| failure.certain && !self.decoded.contains(id))
         else {
             return Ok(());
         };
+        if e.kind() == ErrorKind::NotSupported {
+            return Err(e.clone());
+        }
         Err(Error::new(
             ErrorKind::NotSupported,
             format!(
@@ -145,6 +166,7 @@ pub(super) struct BlockWalk {
     current: Option<BlockCursor>,
     damage: Option<Error>,
     codecs: Codecs,
+    unconfirmed: Option<(usize, u8)>,
 }
 
 impl BlockWalk {
@@ -163,6 +185,7 @@ impl BlockWalk {
             current: None,
             damage: None,
             codecs: Codecs::default(),
+            unconfirmed: None,
         };
         let footer = walk.read_footer();
         let footer = walk.note(footer)?;
@@ -180,7 +203,7 @@ impl BlockWalk {
                 let checked = walk.check_metadata(&footer);
                 walk.note(checked)?;
             }
-            (footer, _) => walk.search_blocks(footer.as_ref()),
+            _ => walk.search_blocks(),
         }
         Ok(walk)
     }
@@ -211,15 +234,28 @@ impl BlockWalk {
             self.current = None;
             self.note(failure)?;
         }
+        let named = self.blocks.len();
         let request = match self.next_block() {
             Link::Found(request) => request,
             Link::Searching => return Ok(Step::Working),
             Link::Missing => return Ok(Step::End),
         };
-        let block = self.read(request);
+        if let Some((end, id)) = self.unconfirmed.take()
+            && end == start_of(request)
+            && let Some(failure) = self.codecs.failed.get_mut(&id)
+        {
+            failure.certain = true;
+        }
+        let block = if self.blocks.len() == named {
+            self.read_found(request)
+        } else {
+            self.read(request)
+        };
         let block = self.note(block)?;
         if let Some(block) = block {
-            if self.chain.is_none() || holds_entries(&block) {
+            if self.chain.is_none()
+                || (holds_entries(&block) && !self.may_be_index(request, &block))
+            {
                 self.current = Some(block.iter());
             } else if self.blocks.is_empty() {
                 self.chain = None;
@@ -252,16 +288,46 @@ impl BlockWalk {
         named.map_or(Link::Missing, Link::Found)
     }
 
+    fn index_end(&self) -> usize {
+        self.file.len().saturating_sub(FULL_FOOTER_LENGTH)
+    }
+
+    /// Whether a block at the end of the file is the index, whose entries look like data but hold
+    /// the handles of all blocks in order.
+    fn may_be_index(&self, request: ReadRequest, block: &Block) -> bool {
+        if end_of(request) < self.index_end() {
+            return false;
+        }
+        let mut entries = block.iter();
+        let mut next = 0;
+        while entries.step_forward() {
+            let Some(value) = entries.value() else {
+                return false;
+            };
+            match BlockHandle::decode(value) {
+                Some((handle, used)) if used == value.len() && handle.offset() == next => {
+                    let len = handle.size().saturating_add(BLOCK_TRAILER_LEN as u64);
+                    next = handle.offset().saturating_add(len);
+                }
+                _ => return false,
+            }
+        }
+        next <= request.offset
+    }
+
     /// Collects the blocks named by a damaged index whose checksums match, and lets the chain find
-    /// the ones between them. The index itself, which ends right before the footer, is out of
-    /// reach of the chain, because its entries look like data.
-    fn search_blocks(&mut self, footer: Option<&Footer>) {
+    /// the ones between them. The index is taken from the footer even if its magic number is
+    /// damaged, as long as the index is intact and ends right before the footer.
+    fn search_blocks(&mut self) {
         let size = self.file.len();
-        let index_end = size.saturating_sub(FULL_FOOTER_LENGTH);
-        let index = footer
+        let index_end = self.index_end();
+        let footer = self.file.get(index_end..).unwrap_or_default();
+        let marked = Footer::decode(footer).is_some();
+        let index = Footer::decode_handles(footer)
             .and_then(|footer| plan_block_read(&footer.index, size).ok())
-            .filter(|&index| end_of(index) == index_end);
-        let limit = index.map_or(index_end.saturating_sub(1), start_of);
+            .filter(|&index| end_of(index) == index_end)
+            .filter(|&index| marked || stored_checksum_matches(&fetch(&self.file, index)));
+        let limit = index.map_or(size, start_of);
         self.chain = Some(Chain::new(limit));
         let Some(index) = index else {
             return;
@@ -340,6 +406,22 @@ impl BlockWalk {
     }
 
     fn read(&mut self, request: ReadRequest) -> Result<Block> {
+        self.read_as(request, true)
+    }
+
+    /// Reads a block that only its checksum gives away, so an unknown compressor is noted instead
+    /// of failing at once.
+    fn read_found(&mut self, request: ReadRequest) -> Result<Block> {
+        self.read_as(request, false).map_err(|e| {
+            if e.kind() == ErrorKind::NotSupported {
+                Error::new(ErrorKind::Corruption, e.message())
+            } else {
+                e
+            }
+        })
+    }
+
+    fn read_as(&mut self, request: ReadRequest, certain: bool) -> Result<Block> {
         let stored = fetch(&self.file, request);
         let id = stored
             .len()
@@ -354,8 +436,13 @@ impl BlockWalk {
                 Ok(_) => {
                     self.codecs.decoded.insert(id);
                 }
-                Err(e) if e.kind() == ErrorKind::Corruption && stored_checksum_matches(&stored) => {
-                    self.codecs.failed.entry(id).or_insert_with(|| e.clone());
+                Err(e)
+                    if matches!(e.kind(), ErrorKind::Corruption | ErrorKind::NotSupported)
+                        && stored_checksum_matches(&stored) =>
+                {
+                    let error = e.clone();
+                    self.codecs.failed(id, Failure { error, certain });
+                    self.unconfirmed = Some((end_of(request), id));
                 }
                 Err(_) => {}
             }
@@ -363,3 +450,6 @@ impl BlockWalk {
         block
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,7 +1,7 @@
 #![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
 
 use crate::table::block::{Block, BlockContents};
-use crate::table::block_io::plan_block_read;
+use crate::table::block_io::{plan_block_read, stored_checksum_matches};
 use crate::table::blockhandle::BlockHandle;
 use crate::table::filter::SharedFilterPolicy;
 use crate::table::filter_block::FilterBlockReader;
@@ -18,6 +18,7 @@ use std::sync::Arc;
 pub struct TableMeta {
     pub footer: Footer,
     pub index: Block,
+    pub index_intact: bool,
     pub filters: Option<FilterBlockReader>,
 }
 
@@ -53,6 +54,7 @@ enum Stage {
 pub struct TableOpen {
     opt: Arc<TableOptions>,
     file_size: usize,
+    index_intact: bool,
     stage: Stage,
     request: ReadRequest,
     tail: Option<Tail>,
@@ -86,6 +88,7 @@ impl TableOpen {
         Ok(TableOpen {
             opt,
             file_size,
+            index_intact: false,
             stage: Stage::Tail,
             request: ReadRequest {
                 offset: file_size.saturating_sub(len) as u64,
@@ -146,7 +149,8 @@ impl TableOpen {
         self.pending(Stage::Index { footer }, request)
     }
 
-    fn index(self, footer: Footer, data: Bytes) -> Result<Opening> {
+    fn index(mut self, footer: Footer, data: Bytes) -> Result<Opening> {
+        self.index_intact = stored_checksum_matches(&data);
         let index = self.opt.decode(
             self.request,
             data,
@@ -154,21 +158,17 @@ impl TableOpen {
             &mut Scratch::default(),
         )?;
         if self.opt.filter_policy.is_none() {
-            return Ok(Self::done(footer, index, None));
+            return Ok(self.done(footer, index, None));
         }
         match plan_block_read(&footer.meta_index, self.file_size) {
             Ok(request) => self.pending(Stage::Metaindex { footer, index }, request),
-            Err(e) => Ok(Self::without_filter(
-                footer,
-                index,
-                &e.annotate("metaindex block"),
-            )),
+            Err(e) => Ok(self.without_filter(footer, index, &e.annotate("metaindex block"))),
         }
     }
 
     fn metaindex(self, footer: Footer, index: Block, data: Result<Bytes>) -> Result<Opening> {
         let Some(policy) = self.opt.filter_policy.clone() else {
-            return Ok(Self::done(footer, index, None));
+            return Ok(self.done(footer, index, None));
         };
         let decoded = data.and_then(|data| {
             self.opt
@@ -177,11 +177,7 @@ impl TableOpen {
         let meta_block = match decoded {
             Ok(block) => block,
             Err(e) => {
-                return Ok(Self::without_filter(
-                    footer,
-                    index,
-                    &e.annotate("metaindex block"),
-                ));
+                return Ok(self.without_filter(footer, index, &e.annotate("metaindex block")));
             }
         };
         let filter_name = format!("filter.{}", policy.name()).into_bytes();
@@ -191,12 +187,12 @@ impl TableOpen {
 
         let Some((_, val)) = meta_iter.entry().filter(|(key, _)| *key == filter_name) else {
             return Ok(match meta_iter.failure() {
-                Ok(()) => Self::done(footer, index, None),
-                Err(e) => Self::without_filter(footer, index, &e.annotate("metaindex block")),
+                Ok(()) => self.done(footer, index, None),
+                Err(e) => self.without_filter(footer, index, &e.annotate("metaindex block")),
             });
         };
         match BlockHandle::decode(val) {
-            Some((location, _)) if location.size() == 0 => Ok(Self::done(footer, index, None)),
+            Some((location, _)) if location.size() == 0 => Ok(self.done(footer, index, None)),
             Some((location, _)) => match plan_block_read(&location, self.file_size) {
                 Ok(request) => self.pending(
                     Stage::Filter {
@@ -206,18 +202,14 @@ impl TableOpen {
                     },
                     request,
                 ),
-                Err(e) => Ok(Self::without_filter(
-                    footer,
-                    index,
-                    &e.annotate("filter block"),
-                )),
+                Err(e) => Ok(self.without_filter(footer, index, &e.annotate("filter block"))),
             },
             None => {
                 let status = Error::new(
                     ErrorKind::Corruption,
                     "metaindex block: couldn't decode the filter block handle",
                 );
-                Ok(Self::without_filter(footer, index, &status))
+                Ok(self.without_filter(footer, index, &status))
             }
         }
     }
@@ -236,21 +228,22 @@ impl TableOpen {
         match contents {
             Ok(contents) => {
                 let reader = FilterBlockReader::new(policy, BlockContents::from_bytes(contents));
-                Self::done(footer, index, Some(reader))
+                self.done(footer, index, Some(reader))
             }
-            Err(e) => Self::without_filter(footer, index, &e.annotate("filter block")),
+            Err(e) => self.without_filter(footer, index, &e.annotate("filter block")),
         }
     }
 
-    fn without_filter(footer: Footer, index: Block, reason: &Error) -> Opening {
+    fn without_filter(&self, footer: Footer, index: Block, reason: &Error) -> Opening {
         tracing::warn!("Ignoring the table's filter: {reason}");
-        Self::done(footer, index, None)
+        self.done(footer, index, None)
     }
 
-    fn done(footer: Footer, index: Block, filters: Option<FilterBlockReader>) -> Opening {
+    fn done(&self, footer: Footer, index: Block, filters: Option<FilterBlockReader>) -> Opening {
         Opening::Done(TableMeta {
             footer,
             index,
+            index_intact: self.index_intact,
             filters,
         })
     }

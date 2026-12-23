@@ -149,9 +149,13 @@ fn input_files(compaction: &Compaction) -> impl Iterator<Item = &FileMetaHandle>
     inputs.level.iter().chain(&inputs.next)
 }
 
+fn summed_size<'a>(files: impl Iterator<Item = &'a FileMetaHandle>) -> usize {
+    files.fold(0, |sum, f| sum.saturating_add(f.size))
+}
+
 fn part_ranges(opt: &Options, compaction: &Compaction) -> Vec<UserKeyRange> {
     let files = || input_files(compaction);
-    let total: usize = files().map(|f| f.size).sum();
+    let total = summed_size(files());
     let wanted = opt
         .compaction_parts
         .min(total / opt.max_file_size.max(1))
@@ -358,6 +362,9 @@ impl Core {
     pub(super) fn work_wait(&mut self, ox: &mut Outbox, id: WorkId, mut job: Job) {
         for file in job.take_held() {
             self.accept_output(ox, id, file);
+        }
+        if self.failed.is_some() {
+            return;
         }
         if self.background.runs_work(id) {
             self.park_work(ox, id, job);
@@ -647,7 +654,7 @@ impl Core {
         c.read_bytes = if trivial {
             0
         } else {
-            input_files(&compaction).map(|f| f.size).sum()
+            summed_size(input_files(&compaction))
         };
         c.output_level = Some(output_level);
         c.inputs = input_files(&compaction).map(|f| f.num).collect();

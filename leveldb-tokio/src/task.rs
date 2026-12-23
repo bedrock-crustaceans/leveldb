@@ -10,6 +10,7 @@ use leveldb::{Error, ErrorKind, Options, Result};
 use crate::pool::IoPool;
 use leveldb_files::Clock;
 use rustc_hash::FxHashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::runtime::Handle;
@@ -182,7 +183,7 @@ impl<F: Files> Task<F> {
 
     fn ready(&mut self, result: Result<()>) {
         if let Some(opened) = self.opened.take() {
-            let _ = opened.send(result);
+            let _ = answer(opened, result);
         }
     }
 
@@ -190,7 +191,7 @@ impl<F: Files> Task<F> {
         self.gate.complete(op);
         self.admit_held();
         let release = match self.ops.route(op, result) {
-            Routed::Deliver(waiter, result) => match waiter.send(result) {
+            Routed::Deliver(waiter, result) => match answer(waiter, result) {
                 Err(Ok(response)) => response.release(),
                 _ => None,
             },
@@ -272,6 +273,11 @@ impl<F: Files> Task<F> {
             run_job(id, job, &stop, &reports);
         }));
     }
+}
+
+/// Sends an answer. A waker of the caller that panics does not reach the database.
+fn answer<T>(waiter: oneshot::Sender<T>, value: T) -> std::result::Result<(), T> {
+    catch_unwind(AssertUnwindSafe(|| waiter.send(value))).unwrap_or(Ok(()))
 }
 
 fn run_job(id: WorkId, mut job: Job, stop: &AtomicBool, reports: &mpsc::Sender<JobEvent>) {

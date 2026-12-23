@@ -40,8 +40,8 @@ impl<T> WriteGate<T> {
         }
     }
 
-    /// Turns the limit on or off. While it is off every write is admitted. Call
-    /// [`release`](WriteGate::release) after turning it off.
+    /// Turns holding on or off. While it is off a write is admitted even over the limit, except
+    /// behind requests that are still held. Those are released within the limit as before.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
     }
@@ -49,7 +49,7 @@ impl<T> WriteGate<T> {
     /// Offers a request. Returns it if the host may feed it to the engine now, or keeps it until a
     /// [`release`](WriteGate::release) hands it back.
     pub fn submit(&mut self, op: OpId, request: Request, payload: T) -> Option<Admitted<T>> {
-        let over = matches!(request, Request::Write { .. }) && !self.admissible();
+        let over = matches!(request, Request::Write { .. }) && self.enabled && self.full();
         if !self.held.is_empty() || over {
             self.held.push(op, (request, payload));
             return None;
@@ -67,12 +67,19 @@ impl<T> WriteGate<T> {
     /// Takes the next held request that may go now, if any. Call it until it returns `None` after
     /// every [`complete`](WriteGate::complete).
     pub fn release(&mut self) -> Option<Admitted<T>> {
-        let (front, _) = self.held.front()?;
-        if matches!(front, Request::Write { .. }) && !self.admissible() {
+        if !self.can_release() {
             return None;
         }
         let (op, (request, payload)) = self.held.pop()?;
         Some(self.admit(op, request, payload))
+    }
+
+    /// Whether [`release`](WriteGate::release) would hand a request back.
+    #[must_use]
+    pub fn can_release(&self) -> bool {
+        self.held
+            .front()
+            .is_some_and(|(front, _)| !matches!(front, Request::Write { .. }) || !self.full())
     }
 
     /// Drops the held request `op`, if it is held. Returns whether it was.
@@ -86,8 +93,8 @@ impl<T> WriteGate<T> {
         self.held.is_empty()
     }
 
-    fn admissible(&self) -> bool {
-        !self.enabled || self.bytes <= self.limit
+    fn full(&self) -> bool {
+        self.bytes > self.limit
     }
 
     fn admit(&mut self, op: OpId, request: Request, payload: T) -> Admitted<T> {

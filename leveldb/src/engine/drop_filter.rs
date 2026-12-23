@@ -53,7 +53,9 @@ impl DropFilter {
             current.extend_from_slice(user_key.as_bytes());
             self.last_seq_for_key = SequenceNumber::MAX;
         }
-        let drop = self.last_seq_for_key <= self.smallest_seq
+        let repeated = same && seq == self.last_seq_for_key;
+        let drop = repeated
+            || self.last_seq_for_key <= self.smallest_seq
             || (value_type == ValueType::Deletion
                 && seq <= self.smallest_seq
                 && is_base_level(user_key));

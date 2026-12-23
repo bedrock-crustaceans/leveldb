@@ -255,7 +255,12 @@ impl Source {
             (JobRead::Table { file, .. }, Ok(JobData::Table(table)))
                 if table.file_num() == file =>
             {
-                self.tables.insert(file, table);
+                if self.opt.compactions_verify() && !table.has_intact_index() {
+                    let message = format!("the index of table #{file} is damaged");
+                    self.failed = Some(Error::new(ErrorKind::Corruption, message));
+                } else {
+                    self.tables.insert(file, table);
+                }
             }
             (JobRead::Range { file, request }, Ok(JobData::Bytes(bytes))) => {
                 self.windows.push_back(Window {

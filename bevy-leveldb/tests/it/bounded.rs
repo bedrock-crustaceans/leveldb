@@ -1,83 +1,75 @@
-use bevy_leveldb::{Drive, LevelDb, MemFiles, Options};
+use bevy_leveldb::{Compressor, Drive, LevelDb, MemFiles, Options, Result};
+use std::num::NonZeroU8;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const BUDGET: Duration = Duration::from_micros(100);
-const BOUND: Duration = Duration::from_millis(5);
+const PAST_THE_BUDGET: Duration = Duration::from_micros(150);
 const VALUE: usize = 48 * 1024;
+const JOB_STEP: usize = 64 * 1024;
 const KEYS: usize = 600;
 
-fn percentile(sorted: &[Duration], per_cent: usize) -> Duration {
-    sorted[(sorted.len() * per_cent / 100).min(sorted.len() - 1)]
-}
+#[derive(Clone, Default)]
+struct SlowEncode(Arc<AtomicUsize>);
 
-const ATTEMPTS: usize = 3;
-
-fn measure_p99_overrun() -> Duration {
-    let options = Options::default()
-        .create_if_missing(true)
-        .write_buffer_size(256 * 1024)
-        .sync_each_chunk(true);
-    let mut db = LevelDb::open_with(MemFiles::new(), options).unwrap();
-    let mut overruns = Vec::new();
-    let mut measure = |db: &mut LevelDb| -> Drive {
-        let deadline = Instant::now() + BUDGET;
-        let state = db.drive(deadline);
-        overruns.push(Instant::now().saturating_duration_since(deadline));
-        state
-    };
-    while !db.is_ready() {
-        assert!(db.error().is_none());
-        measure(&mut db);
+impl Compressor for SlowEncode {
+    fn id(&self) -> NonZeroU8 {
+        NonZeroU8::new(9).unwrap()
     }
 
-    let mut tickets = Vec::new();
-    for i in 0..KEYS {
-        let key = format!("key-{:06}", (i * 7919) % KEYS);
-        let value = vec![u8::try_from(i % 251).unwrap(); VALUE];
-        tickets.push(db.put(key.as_bytes(), &value));
-        for _ in 0..4 {
-            measure(&mut db);
-        }
-    }
-    let started = Instant::now();
-    loop {
-        let state = measure(&mut db);
-        let idle = db.wait_idle();
-        if state == Drive::Idle && db.is_done(&idle) {
-            break;
-        }
-        drop(idle);
-        assert!(
-            started.elapsed() < Duration::from_secs(120),
-            "the database never went idle"
-        );
-    }
-    for mut ticket in tickets {
-        assert!(db.take(&mut ticket).expect("answered").is_ok());
+    fn encode(&self, block: &[u8]) -> Result<Vec<u8>> {
+        std::thread::sleep(PAST_THE_BUDGET);
+        self.0.fetch_add(block.len(), Ordering::Relaxed);
+        Ok(block.to_vec())
     }
 
-    overruns.sort();
-    let p50 = percentile(&overruns, 50);
-    let p99 = percentile(&overruns, 99);
-    let max = *overruns.last().unwrap();
-    println!(
-        "{} drive calls, overrun p50 {p50:?} p99 {p99:?} max {max:?}",
-        overruns.len()
-    );
-    p99
+    fn decode(&self, block: &[u8], _: usize) -> Result<Vec<u8>> {
+        Ok(block.to_vec())
+    }
 }
 
 #[test]
-fn drive_overruns_a_100_microsecond_budget_by_little() {
-    let mut p99s = Vec::new();
-    for _ in 0..ATTEMPTS {
-        let p99 = measure_p99_overrun();
-        if p99 < BOUND {
-            return;
+fn a_drive_past_its_deadline_starts_no_other_item() {
+    let encode = SlowEncode::default();
+    let options = Options::default()
+        .create_if_missing(true)
+        .write_buffer_size(256 * 1024)
+        .sync_each_chunk(true)
+        .compressor(encode.clone());
+    let mut db = LevelDb::open_with(MemFiles::new(), options).unwrap();
+    let drive = |db: &mut LevelDb| {
+        let before = encode.0.load(Ordering::Relaxed);
+        db.drive(Instant::now() + BUDGET);
+        let encoded = encode.0.load(Ordering::Relaxed) - before;
+        assert!(encoded <= JOB_STEP + 2 * VALUE + 4096, "{encoded}");
+    };
+    let mut writes = Vec::new();
+    for i in 0..KEYS {
+        writes.push(db.put(format!("key-{:06}", (i * 7919) % KEYS), vec![7; VALUE]));
+        for _ in 0..4 {
+            drive(&mut db);
         }
-        p99s.push(p99);
     }
-    panic!("p99 overrun was not under {BOUND:?} in {ATTEMPTS} attempts: {p99s:?}");
+    let idle = db.wait_idle();
+    while !db.is_done(&idle) {
+        drive(&mut db);
+    }
+    assert!(encode.0.load(Ordering::Relaxed) > 0);
+    for write in writes {
+        db.wait(write).unwrap();
+    }
+}
+
+#[test]
+fn dropped_tickets_are_released_one_at_a_time() {
+    let mut db = LevelDb::open_in_memory(Options::default()).unwrap();
+    let idle = db.wait_idle();
+    db.wait(idle).unwrap();
+    let tickets: Vec<_> = (0..100_000).map(|_| db.get(b"a")).collect();
+    drop(tickets);
+    assert_eq!(db.drive(Instant::now() + BUDGET), Drive::Busy);
+    while db.drive(Instant::now() + Duration::from_millis(5)) != Drive::Idle {}
 }
 
 #[test]

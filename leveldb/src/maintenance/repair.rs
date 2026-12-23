@@ -52,7 +52,7 @@ enum RepairStage {
         recovered: Recovered,
         entries: usize,
     },
-    SyncingKept,
+    SyncingKept(FileNum),
     WritingManifest(FileNum),
     WritingCurrent,
     Cleaning,
@@ -70,9 +70,9 @@ struct RepairPlan {
     manifests: VecDeque<FileId>,
     tables: VecDeque<(FileId, FileNum)>,
     adopted: VecDeque<FileNum>,
+    kept: VecDeque<FileNum>,
     logs: VecDeque<FileNum>,
     damaged: VecDeque<FileNum>,
-    kept: VecDeque<FileNum>,
     comparator_confirmed: bool,
     codecs: Codecs,
     rebuilt: Vec<FileNum>,
@@ -95,7 +95,8 @@ impl RepairPlan {
 /// Every log is converted into a table. Every table is recovered with checksums verified, and
 /// rebuilt from its readable entries if some blocks, its index and filter included, are damaged. A
 /// new MANIFEST then lists all recovered tables at level 0. The tables that are kept are synced,
-/// because the session that wrote them may have crashed before it did. A rebuilt table replaces
+/// because the session that wrote them may have crashed before it did. A table that may not be
+/// written to, such as a read-only file, is kept as it is. A rebuilt table replaces
 /// the damaged one under the same number, because level 0 reads take the highest file number as
 /// the newest. Then the MANIFEST is installed as CURRENT, and the logs, unreadable tables and old
 /// MANIFESTs are moved aside.
@@ -103,6 +104,9 @@ impl RepairPlan {
 /// Damaged files are moved aside, never deleted. A crash before CURRENT is installed leaves the
 /// old database as it was, except that damaged tables may be moved aside or replaced already. A
 /// second repair picks up from any crash. Data in irrecoverably damaged files is lost.
+///
+/// After an I/O error, restart the machine before repairing again: the operating system can keep
+/// returning bytes that never reached the disk, and the second repair would trust them.
 ///
 /// After a crash or an error, finish the repair before opening the database. If the new CURRENT
 /// was installed already, opening succeeds and deletes the damaged files that were not moved aside
@@ -245,8 +249,27 @@ impl Repair {
         }
     }
 
+    fn sync_failed(&mut self, number: FileNum, e: Error) {
+        let close = self.abort_script();
+        if close.is_none() && e.kind() == ErrorKind::PermissionDenied {
+            tracing::warn!("Table #{number}: kept without a sync: {e}");
+            self.advance();
+        } else {
+            self.finish_aborting(close, e.annotate(format!("table #{number}")));
+        }
+    }
+
     fn abort_write(&mut self, e: Error) {
-        match self.script.take().and_then(|mut script| script.abort()) {
+        let close = self.abort_script();
+        self.finish_aborting(close, e);
+    }
+
+    fn abort_script(&mut self) -> Option<IoRequest> {
+        self.script.take().and_then(|mut script| script.abort())
+    }
+
+    fn finish_aborting(&mut self, close: Option<IoRequest>, e: Error) {
+        match close {
             Some(close) => {
                 self.stage = RepairStage::Aborting(e);
                 self.issue(close);
@@ -257,7 +280,7 @@ impl Repair {
 
     fn script_drained(&mut self) {
         match std::mem::replace(&mut self.stage, RepairStage::Done) {
-            RepairStage::WritingLog | RepairStage::SyncingKept => self.advance(),
+            RepairStage::WritingLog | RepairStage::SyncingKept(_) => self.advance(),
             RepairStage::WritingRebuild { recovered, entries } => {
                 let number = recovered.meta.num;
                 tracing::info!("Table #{}: {} entries repaired", number, entries);
@@ -297,7 +320,6 @@ impl Repair {
             RepairStage::ReadingDamaged(number) => self.damaged_read(number, result),
             stage @ (RepairStage::WritingLog
             | RepairStage::WritingRebuild { .. }
-            | RepairStage::SyncingKept
             | RepairStage::WritingManifest(_)
             | RepairStage::WritingCurrent) => match result {
                 Ok(_) => {
@@ -305,6 +327,13 @@ impl Repair {
                     self.next_scripted();
                 }
                 Err(e) => self.abort_write(e),
+            },
+            RepairStage::SyncingKept(number) => match result {
+                Ok(_) => {
+                    self.stage = RepairStage::SyncingKept(number);
+                    self.next_scripted();
+                }
+                Err(e) => self.sync_failed(number, e),
             },
             RepairStage::Cleaning => match result {
                 Ok(_) => self.next_cleanup(),
@@ -371,15 +400,15 @@ impl Repair {
                 from: FileId::Temp(number),
                 to: FileId::Table(number),
             });
+        } else if let Some(number) = self.plan.kept.pop_front() {
+            let script = FileScript::sync_existing(FileId::Table(number));
+            self.write(RepairStage::SyncingKept(number), script);
         } else if let Some(number) = self.plan.logs.pop_front() {
             self.stage = RepairStage::ReadingLog(number);
             self.issue(IoRequest::ReadAll(FileId::Log(number)));
         } else if let Some(number) = self.plan.damaged.pop_front() {
             self.stage = RepairStage::ReadingDamaged(number);
             self.issue(IoRequest::ReadAll(FileId::Table(number)));
-        } else if let Some(number) = self.plan.kept.pop_front() {
-            let script = FileScript::sync_existing(FileId::Table(number));
-            self.write(RepairStage::SyncingKept, script);
         } else {
             self.write_descriptor();
         }

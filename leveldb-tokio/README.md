@@ -24,7 +24,7 @@ db.close().await?;
 A full program is in [`examples/basic`](https://github.com/bedrock-crustaceans/leveldb/tree/main/examples/basic).
 
 - `Db` is a cheap, cloneable handle.
-- Methods return a `Pending<T>` future. The request is sent when the method is called, not when the future is polled, so calls reach the database in the order they were made.
+- Methods return a `Pending<T>` future. The request is sent when the method is called, not when the future is polled, so writes are applied in the order they were made. A read sees the writes that were awaited before it; `ReadOptions::wait_for_pending_writes` makes it wait for the others too.
 - `iter()`, `range(..)` and `prefix(..)` return `Entries`, a `Stream` that fetches a page at a time. Entries are `(Bytes, Bytes)` slices of the page, so no copies are made.
 - `snapshot()` gives a read-only view with the same read methods. `cursor()` and `cursor_with(bounds, options)` give a seekable `Cursor` with `seek`, `seek_to_first`, `seek_to_last`, `advance`, `prev`, `next_page`, `prev_page` and the raw `step`.
 - After a failed flush, compaction or log write, reads still work but every write fails until the database is opened again. `error()` returns the cause.
@@ -32,7 +32,10 @@ A full program is in [`examples/basic`](https://github.com/bedrock-crustaceans/l
 
 ## How it runs
 
-One task owns the engine. Cheap file operations run in that task; the rest run on a small pool of IO threads (`HostOptions::io_threads` sets the count, `HostOptions::io_pool` shares one pool between databases). Flushes and compactions run on tokio's blocking pool, so the runtime is never blocked.
+One task owns the engine. Cheap file operations run in that task; the rest run on a small pool of IO threads (`HostOptions::io_threads` sets the count, `HostOptions::io_pool` shares one pool between databases). Flushes, compactions and the decoding of large blocks run on tokio's blocking pool, so the runtime is never blocked.
+
+- Do not fill every thread of the blocking pool with `block_on` calls that wait for the database. Large reads, and writes that wait for a flush, need a free one.
+- With tokio's paused test clock, a `timeout` around a request can fire at once, because tokio does not see the work on the IO threads and skips ahead.
 
 `Db::open_with` takes any `Files` implementation: `StdFiles` for a directory, `MemFiles` for memory, or your own.
 

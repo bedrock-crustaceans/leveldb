@@ -226,15 +226,6 @@ impl CompactJob {
                 return Ok(Merge::Finished);
             }
             let compaction = &*self.compaction;
-            if self.passing.is_none()
-                && let Some(start) = self.input.clear_block_start()
-            {
-                let left = start.entries;
-                if let Some(block) = self.source.stored_block(start) {
-                    self.out.cut_before(key)?;
-                    self.passing = Some(Passing { block, left });
-                }
-            }
             if self.cursor.should_stop_before(compaction, key) {
                 self.out.finish()?;
             }
@@ -243,6 +234,16 @@ impl CompactJob {
             let drop = self.filter.should_drop(&self.source.opt.cmp, key, |ukey| {
                 cursor.is_base_level_for(compaction, ukey)
             })?;
+            if !drop
+                && self.passing.is_none()
+                && let Some(start) = self.input.clear_block_start()
+            {
+                let left = start.entries;
+                if let Some(block) = self.source.stored_block(start) {
+                    self.out.cut_before(key)?;
+                    self.passing = Some(Passing { block, left });
+                }
+            }
             let bytes = key.as_bytes().len() + val.len();
             if !drop {
                 self.out.add(key, val)?;
