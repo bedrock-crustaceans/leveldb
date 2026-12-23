@@ -26,7 +26,7 @@ fn measure_p99_overrun() -> Duration {
         state
     };
     while !db.is_ready() {
-        assert!(db.open_error().is_none());
+        assert!(db.error().is_none());
         measure(&mut db);
     }
 

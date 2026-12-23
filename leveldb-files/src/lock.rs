@@ -103,7 +103,14 @@ fn lock_file(file: &File) -> Result<()> {
 }
 
 pub(crate) fn lock_dir(dir: &Path) -> Result<StdLock> {
-    fs::create_dir_all(dir)?;
+    fs::create_dir_all(dir).map_err(|e| {
+        if fs::metadata(dir).is_ok_and(|found| !found.is_dir()) {
+            let message = format!("{} is not a directory", dir.display());
+            Error::with_source(ErrorKind::InvalidArgument, message, e)
+        } else {
+            Error::from(e)
+        }
+    })?;
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     let entry = ProcessEntry::claim(dir)?;
     let file = OpenOptions::new()

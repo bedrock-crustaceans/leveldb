@@ -6,10 +6,19 @@ pub fn drive_repair(
     opts: &Options,
     budget: &mut Option<u64>,
 ) -> Option<Result<(), Error>> {
-    let mut rep = match Repair::new(opts.clone()) {
-        Ok(r) => r,
-        Err(e) => return Some(Err(e)),
-    };
+    match Repair::new(opts.clone()) {
+        Ok(repair) => drive(fs, rng, repair, budget, 0),
+        Err(e) => Some(Err(e)),
+    }
+}
+
+pub fn drive(
+    fs: &mut Fs,
+    rng: &mut Rng,
+    mut machine: impl Maintenance,
+    budget: &mut Option<u64>,
+    fail_rate: u32,
+) -> Option<Result<(), Error>> {
     let mut pending: Vec<(IoId, IoRequest)> = Vec::new();
     let mut steps = 0usize;
     loop {
@@ -17,16 +26,16 @@ pub fn drive_repair(
         if steps > 2_000_000 {
             return Some(Err(Error::new(
                 ErrorKind::Internal,
-                "repair did not finish (harness step cap)",
+                "maintenance did not finish (harness step cap)",
             )));
         }
-        match rep.poll() {
+        match machine.poll() {
             Some(MaintenanceOutput::Io(id, req)) => pending.push((id, req)),
             Some(MaintenanceOutput::Working) => {}
             Some(MaintenanceOutput::Finished(r)) => {
                 if !pending.is_empty() {
                     fs.note(
-                        "REPAIR-IO-AFTER-FINISH-PENDING",
+                        "MAINTENANCE-IO-AFTER-FINISH-PENDING",
                         format!("{} outstanding", pending.len()),
                     );
                 }
@@ -36,7 +45,7 @@ pub fn drive_repair(
                 if pending.is_empty() {
                     return Some(Err(Error::new(
                         ErrorKind::Internal,
-                        "repair stalled: no output and no IO outstanding",
+                        "maintenance stalled: no output and no IO outstanding",
                     )));
                 }
                 let i = rng.below(pending.len());
@@ -44,14 +53,15 @@ pub fn drive_repair(
                 if *budget == Some(0) {
                     return None;
                 }
-                let r = fs.execute(req, false, rng);
+                let fail = fail_rate > 0 && rng.chance(fail_rate);
+                let r = fs.execute(req, fail, rng);
                 if let Some(b) = budget {
                     *b -= 1;
                     if *b == 0 && rng.chance(500) {
                         return None;
                     }
                 }
-                rep.handle(MaintenanceInput::Completed(id, r));
+                machine.handle(MaintenanceInput::Completed(id, r));
             }
         }
     }
@@ -111,17 +121,10 @@ pub fn damage(fs: &mut Fs, name: &str, how: Dmg, rng: &mut Rng) {
 }
 
 pub fn clone_fs(fs: &Fs) -> Fs {
-    let mut n = Fs::new();
-    for (k, f) in &fs.files {
-        n.files.insert(
-            k.clone(),
-            FileData {
-                id: f.id,
-                data: f.data.clone(),
-                synced: f.synced,
-            },
-        );
-    }
+    let mut n = fs.clone();
+    n.handles.clear();
+    n.locked = false;
+    n.notes.clear();
     n
 }
 
@@ -160,11 +163,7 @@ pub fn repair_inner(life: &mut Life, _seed: u64) -> Verdict {
     }
     let hi = life.states.len() - 1;
     let lo = life.lo;
-    let opts = if env_flag("SIM2_REPAIR_NO_VERIFY") {
-        life.p.opts.clone()
-    } else {
-        life.p.opts.clone().verify_checksums(true)
-    };
+    let opts = life.p.opts.clone().verify_checksums(true);
     let mut rrng = Rng::new(life.rng.next());
     let variant = life.rng.below(100);
     trace_line(format!("repair variant {variant} lo {lo} hi {hi}"));
@@ -182,10 +181,14 @@ pub fn repair_inner(life: &mut Life, _seed: u64) -> Verdict {
             if let Some((c, m)) = fs.notes.first().cloned() {
                 bad!(c, "{m}");
             }
-            let (_, rec) = open_scan(fs, &opts, &mut rrng);
+            let mut lost = Rng::new(rrng.0);
+            if lost.chance(500) {
+                fs.crash(true, false, &mut lost);
+            }
+            let (_, rec) = open_scan_get(fs, life, &opts, &mut rrng);
             match rec {
                 Ok(rec) if find_prefix(&life.states, lo, hi, &rec).is_none() => {
-                    let (mut gc, normal) = open_scan(orig, &opts, &mut rrng);
+                    let (mut gc, normal) = open_scan_get(orig, life, &opts, &mut rrng);
                     let normal_exact =
                         matches!(&normal, Ok(n) if find_prefix(&life.states, lo, hi, n).is_some());
                     if !normal_exact {
@@ -201,7 +204,7 @@ pub fn repair_inner(life: &mut Life, _seed: u64) -> Verdict {
                             bad!("REPAIR-FAILED", "v1 repair after normal open: {other:?}")
                         }
                     }
-                    let (_, rec2) = open_scan(gc, &opts, &mut rrng);
+                    let (_, rec2) = open_scan_get(gc, life, &opts, &mut rrng);
                     match rec2 {
                         Ok(rec2) if find_prefix(&life.states, lo, hi, &rec2).is_some() => {
                             life.stat("v1.resurrect-explained-by-obsolete-files");
@@ -249,7 +252,7 @@ pub fn repair_inner(life: &mut Life, _seed: u64) -> Verdict {
                 Some(Err(e)) => bad!("REPAIR-FAILED", "v2 repair after {how:?} of {t}: {e}"),
                 None => unreachable!(),
             }
-            let (_, rec) = open_scan(fs, &opts, &mut rrng);
+            let (_, rec) = open_scan_get(fs, life, &opts, &mut rrng);
             match rec {
                 Ok(rec) if rec == s => {
                     life.stat("v2.manifest-damage.exact");
@@ -285,19 +288,9 @@ pub fn repair_inner(life: &mut Life, _seed: u64) -> Verdict {
             if matches!(how, Dmg::Delete) {
                 return Ok(());
             }
-            let mut fx = Fs::new();
-            let mut fy = Fs::new();
-            for (n, f) in &fs.files {
-                let copy = || FileData {
-                    id: f.id,
-                    data: f.data.clone(),
-                    synced: f.synced,
-                };
-                fx.files.insert(n.clone(), copy());
-                if *n != t {
-                    fy.files.insert(n.clone(), copy());
-                }
-            }
+            let mut fx = clone_fs(&fs);
+            let mut fy = clone_fs(&fs);
+            fy.files.remove(&t);
             damage(&mut fx, &t, how, &mut rrng);
             let mut got = Vec::new();
             for (label, mut f) in [("x-damaged", fx), ("y-deleted", fy)] {
@@ -310,7 +303,7 @@ pub fn repair_inner(life: &mut Life, _seed: u64) -> Verdict {
                 if let Some((c, m)) = f.notes.first().cloned() {
                     bad!(c, "{m}");
                 }
-                let (_, rec) = open_scan(f, &opts, &mut rrng);
+                let (_, rec) = open_scan_get(f, life, &opts, &mut rrng);
                 match rec {
                     Ok(rec) => got.push(rec),
                     Err(e) => bad!("REPAIR-REOPEN-FAIL", "v3 {label} {how:?} of {t}: {e}"),
@@ -352,15 +345,8 @@ pub fn repair_inner(life: &mut Life, _seed: u64) -> Verdict {
             trace_line(format!(
                 "v4 crash during repair at io {k}: crashed={crashed}"
             ));
-            let mut h = match Harness::boot(fs, opts.clone(), Rng::new(1), Some(0)) {
-                Ok(h) => h,
-                Err(e) => bad!("OPEN-REJECTED", "{e}"),
-            };
-            h.crashed = true;
-            if crashed {
-                h.power_loss(!life.p.paranoid && rrng.chance(300));
-            }
-            let mut fs = h.into_fs();
+            let lo = if crashed { life.acked_sync } else { lo };
+            fs.crash(crashed, !life.p.paranoid && rrng.chance(300), &mut rrng);
             trace_line(format!(
                 "v4 files after crash: {:?}",
                 fs.files
@@ -370,28 +356,7 @@ pub fn repair_inner(life: &mut Life, _seed: u64) -> Verdict {
             ));
             let normal_open_first = rrng.chance(400);
             if normal_open_first {
-                let snapshot: Vec<(String, FileData)> = fs
-                    .files
-                    .iter()
-                    .map(|(n, f)| {
-                        (
-                            n.clone(),
-                            FileData {
-                                id: f.id,
-                                data: f.data.clone(),
-                                synced: f.synced,
-                            },
-                        )
-                    })
-                    .collect();
-                let (_, rec) = open_scan(
-                    Fs {
-                        files: snapshot.into_iter().collect(),
-                        ..Fs::new()
-                    },
-                    &opts,
-                    &mut rrng,
-                );
+                let (_, rec) = open_scan_get(clone_fs(&fs), life, &opts, &mut rrng);
                 match rec {
                     Ok(rec) => judge(life, hi, lo, &rec, "v4-normal-open-after-repair-crash")?,
                     Err(e) => bad!("REPAIR-CRASH-OPEN-FAIL", "v4 normal open: {e}"),
@@ -406,7 +371,7 @@ pub fn repair_inner(life: &mut Life, _seed: u64) -> Verdict {
                 ),
                 None => unreachable!(),
             }
-            let (_, rec) = open_scan(fs, &opts, &mut rrng);
+            let (_, rec) = open_scan_get(fs, life, &opts, &mut rrng);
             match rec {
                 Ok(rec) => judge(life, hi, lo, &rec, "v4-second-repair"),
                 Err(e) => bad!("REPAIR-REOPEN-FAIL", "v4: {e}"),
@@ -456,7 +421,7 @@ pub fn repair_inner(life: &mut Life, _seed: u64) -> Verdict {
                         Some(Err(e)) => format!("second repair fails again: {e}"),
                         None => String::new(),
                     };
-                    let (_, rec) = open_scan(fs, &opts, &mut rrng);
+                    let (_, rec) = open_scan_get(fs, life, &opts, &mut rrng);
                     let reopen = match rec {
                         Ok(v) => format!(
                             "normal open ok with {} keys (model lo state has {})",
@@ -472,7 +437,7 @@ pub fn repair_inner(life: &mut Life, _seed: u64) -> Verdict {
                 }
                 None => unreachable!(),
             }
-            let (_, rec) = open_scan(fs, &opts, &mut rrng);
+            let (_, rec) = open_scan_get(fs, life, &opts, &mut rrng);
             match rec {
                 Ok(rec) => {
                     for kv in &rec {

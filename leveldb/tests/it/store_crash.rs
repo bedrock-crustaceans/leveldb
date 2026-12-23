@@ -200,8 +200,8 @@ fn run(
             } => {
                 let mut batch = WriteBatch::new();
                 match value {
-                    Some(value) => batch.put(&key(*k), value),
-                    None => batch.delete(&key(*k)),
+                    Some(value) => batch.put(key(*k), value),
+                    None => batch.delete(key(*k)),
                 }
                 Request::Write { batch, sync: *sync }
             }

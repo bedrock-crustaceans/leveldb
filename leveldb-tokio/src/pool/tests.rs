@@ -15,9 +15,13 @@ fn work(request: IoRequest) -> Work<<MemFiles as Files>::Handle> {
 fn work_completes_through_the_sink() {
     let pool = IoPool::new(2).unwrap();
     let (sender, receiver) = mpsc::channel();
-    pool.run(Arc::new(MemFiles::new()), work(IoRequest::List), move |c| {
-        sender.send(c.result).unwrap();
-    });
+    pool.run(
+        Arc::new(MemFiles::new()),
+        work(IoRequest::List),
+        move |result, _| {
+            sender.send(result).unwrap();
+        },
+    );
     assert!(receiver.recv().unwrap().is_ok());
 }
 
@@ -30,7 +34,7 @@ fn dropping_the_pool_finishes_everything_queued() {
         pool.run(
             Arc::new(MemFiles::new()),
             work(IoRequest::List),
-            move |_| {
+            move |_, _| {
                 finished.fetch_add(1, Ordering::SeqCst);
             },
         );
@@ -42,14 +46,14 @@ fn dropping_the_pool_finishes_everything_queued() {
 #[test]
 fn a_panicking_sink_does_not_kill_the_thread() {
     let pool = IoPool::new(1).unwrap();
-    pool.run(Arc::new(MemFiles::new()), work(IoRequest::List), |_| {
+    pool.run(Arc::new(MemFiles::new()), work(IoRequest::List), |_, _| {
         std::panic::resume_unwind(Box::new("sink"));
     });
     let (sender, receiver) = mpsc::channel();
     pool.run(
         Arc::new(MemFiles::new()),
         work(IoRequest::List),
-        move |_| {
+        move |_, _| {
             sender.send(()).unwrap();
         },
     );

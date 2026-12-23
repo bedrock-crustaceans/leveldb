@@ -56,6 +56,7 @@ The engine decides, the host executes. A host needs the engine, a clock and some
 5. **Time.** After polling, if `engine.deadline()` is `Some(t)`, send `Input::Tick` at `t`. This is how writers are slowed and a held lock is retried. Early ticks are ignored.
 6. **Answers.** `Output::Done(op, result)` answers a request. A write is applied once it is answered. Send `Request::ReleaseSnapshot` and `Request::CloseIterator` when the caller drops a snapshot or iterator.
 7. **Close.** Send `Request::Close { flush }` and keep running file operations until it is answered. The lock is released by then.
+8. **Failures.** After a failed flush, compaction or log write, `engine.status()` is `Status::Degraded(error)`: reads still work, but every write fails until the database is opened again. Show this to your callers, since `engine.can_write()` alone looks like a full write queue.
 
 `Repair` and `Destroy` use the same file operations: feed them `MaintenanceInput::Completed(id, result)` and poll `MaintenanceOutput::{Io, Working, Finished}`.
 
@@ -63,7 +64,7 @@ The engine decides, the host executes. A host needs the engine, a clock and some
 
 ## Notes
 
-- `Options::create_if_missing` is `false` by default, as in LevelDB.
+- `Options::create_if_missing` is `false` by default, as in LevelDB. Opening a missing database then fails with `ErrorKind::NotFound`.
 - `Durability::Full` (the default) syncs tables, the MANIFEST and `CURRENT` before using them, and the log for writes that ask for it. `Durability::None` never syncs.
 - Logging goes through `tracing` under the `leveldb` target.
 

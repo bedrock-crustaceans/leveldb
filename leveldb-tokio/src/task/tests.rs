@@ -14,7 +14,7 @@ fn task() -> Task<MemFiles> {
         received,
         opened,
         pool,
-        Arc::new(AtomicU64::new(0)),
+        Arc::new(Shared::default()),
     )
     .unwrap()
 }
@@ -54,7 +54,7 @@ fn an_answered_read_is_delivered_under_its_caller_assigned_id() {
 #[test]
 fn ids_the_task_picks_do_not_collide_with_the_handles() {
     let task = task();
-    let first = task.next_op();
-    let second = task.next_op();
+    let first = task.shared.next_op();
+    let second = task.shared.next_op();
     assert_ne!(first, second);
 }

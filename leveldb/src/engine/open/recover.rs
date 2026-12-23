@@ -107,7 +107,7 @@ pub(super) fn listed(sh: &mut Shared, cx: &mut Cx<'_>, listing: Vec<FileId>) -> 
         next_log(rec, sh, cx)
     } else {
         err(
-            ErrorKind::InvalidArgument,
+            ErrorKind::NotFound,
             "database does not exist and create_if_missing is false",
         )
     }

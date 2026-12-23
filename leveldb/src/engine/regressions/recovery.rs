@@ -4,7 +4,7 @@ use super::{
 };
 use crate::engine::OpId;
 use crate::engine::Time;
-use crate::engine::core::{Request, Response};
+use crate::engine::core::{Output, Request, Response};
 use crate::engine::io::FileId;
 use crate::engine::io::IoRequest;
 use crate::engine::machine::Engine;
@@ -192,7 +192,7 @@ fn regression_eng4_a_write_group_is_capped() {
     host.defer = true;
     let batch_of = |i: u64| {
         let mut b = WriteBatch::new();
-        b.put(format!("key{i:010}").as_bytes(), &[b'v'; 100]);
+        b.put(format!("key{i:010}").as_bytes(), [b'v'; 100]);
         b
     };
     submit(
@@ -271,6 +271,57 @@ fn regression_sem1_flush_during_manual_compaction_does_not_overlap_its_output() 
     );
     let r = call(&mut host, &mut engine, 77, get(b"m"));
     assert!(matches!(r, Ok(Response::Value(Some(_)))), "{r:?}");
+    let r = call(&mut host, &mut engine, 78, put(b"q", b"v"));
+    assert!(r.is_ok(), "{r:?}");
+}
+
+fn settle_all_but_manifest(host: &mut MemHost, engine: &mut Engine) -> Vec<Output> {
+    let mut outs = host.run(engine);
+    while let Some(at) = host.deferred.iter().position(|(_, request)| {
+        !matches!(
+            request,
+            IoRequest::Append(FileId::Manifest(_), _) | IoRequest::Sync(FileId::Manifest(_))
+        )
+    }) {
+        outs.extend(host.complete_deferred(engine, at));
+    }
+    outs
+}
+
+#[test]
+fn regression_flush_between_manual_compaction_pieces_does_not_overlap_the_next_output() {
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opts());
+    flush_keys(&mut host, &mut engine, 1, &[b"a", b"b"]);
+    flush_keys(&mut host, &mut engine, 2, &[b"y", b"z"]);
+    flush_keys(&mut host, &mut engine, 3, &[b"a", b"c"]);
+    flush_keys(&mut host, &mut engine, 4, &[b"y", b"z"]);
+    flush_keys(&mut host, &mut engine, 5, &[b"a", b"d"]);
+    host.defer = true;
+    let compact = Request::CompactRange {
+        from: None,
+        to: None,
+    };
+    engine.handle(Time::ZERO, crate::engine::Input::Request(OpId(50), compact));
+    let mut outs = settle_all_but_manifest(&mut host, &mut engine);
+    assert_eq!(host.deferred.len(), 1, "the first piece is committing");
+    let mut batch = WriteBatch::new();
+    batch.put(b"m", b"v");
+    batch.put(b"n", b"v");
+    let write = Request::Write { batch, sync: false };
+    engine.handle(Time::ZERO, crate::engine::Input::Request(OpId(60), write));
+    outs.extend(settle_all_but_manifest(&mut host, &mut engine));
+    engine.handle(
+        Time::ZERO,
+        crate::engine::Input::Request(OpId(61), Request::Flush),
+    );
+    outs.extend(settle_all_but_manifest(&mut host, &mut engine));
+    host.defer = false;
+    outs.extend(host.complete_all_deferred(&mut engine));
+    for op in [50, 60, 61] {
+        let result = answer(&outs, op);
+        assert!(matches!(result, Some(Ok(_))), "{op}: {result:?}");
+    }
     let r = call(&mut host, &mut engine, 78, put(b"q", b"v"));
     assert!(r.is_ok(), "{r:?}");
 }

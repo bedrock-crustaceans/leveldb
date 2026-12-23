@@ -138,7 +138,7 @@ impl Snapshot {
     ///
     /// Fails if the database is closed.
     pub fn cursor(&self) -> Pending<Cursor> {
-        self.cursor_with(&Bounds::all(), ReadOptions::default())
+        self.cursor_with(Bounds::all(), ReadOptions::default())
     }
 
     /// Like [`cursor`](Snapshot::cursor), for a cursor that only yields the keys in `bounds`, read
@@ -147,7 +147,7 @@ impl Snapshot {
     /// # Errors
     ///
     /// Fails if the database is closed.
-    pub fn cursor_with(&self, bounds: &Bounds, options: ReadOptions) -> Pending<Cursor> {
+    pub fn cursor_with(&self, bounds: Bounds, options: ReadOptions) -> Pending<Cursor> {
         self.reads().cursor(bounds, options)
     }
 }

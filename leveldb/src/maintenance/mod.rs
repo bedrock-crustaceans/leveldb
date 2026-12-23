@@ -15,6 +15,8 @@ pub enum MaintenanceInput {
 }
 
 /// A message from a [`Repair`] or [`Destroy`], taken with `poll`.
+///
+/// This enum is exhaustive on purpose: a host has to handle every variant.
 #[derive(Debug)]
 pub enum MaintenanceOutput {
     /// Asks the caller to carry out a file operation and report it with
@@ -104,6 +106,7 @@ impl SerialIo {
     }
 }
 
+mod block_walk;
 mod destroy;
 mod repair;
 mod salvage;

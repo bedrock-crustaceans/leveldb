@@ -6,18 +6,32 @@ pub enum HandleKind {
     Write,
 }
 
+#[derive(Clone)]
 pub struct FileData {
     pub id: FileId,
     pub data: Vec<u8>,
     pub synced: usize,
 }
 
+#[derive(Clone)]
 pub struct Fs {
     pub files: BTreeMap<String, FileData>,
     pub handles: BTreeMap<String, HandleKind>,
     pub locked: bool,
     pub unlock_failed: bool,
     pub notes: Vec<(String, String)>,
+    pub strict_dir: bool,
+    pub born: BTreeSet<String>,
+    pub grave: BTreeMap<String, FileData>,
+    pub renamed: Vec<(FileId, String, Option<FileData>)>,
+}
+
+enum DirChange {
+    Born(String),
+    Kept(String),
+    Gone(String, FileData),
+    Renamed(FileId, String, Option<FileData>),
+    Synced,
 }
 
 pub fn fname(id: FileId) -> String {
@@ -36,6 +50,10 @@ impl Fs {
             locked: false,
             unlock_failed: false,
             notes: Vec::new(),
+            strict_dir: !env_flag("SIM2_DIR_LENIENT") || env_flag("SIM2_DIR_EXT4"),
+            born: BTreeSet::new(),
+            grave: BTreeMap::new(),
+            renamed: Vec::new(),
         }
     }
 
@@ -47,32 +65,105 @@ impl Fs {
         self.handles.clear();
         self.locked = false;
         self.unlock_failed = false;
+        if power_loss {
+            self.lose_power(garbage_logs, rng);
+        }
+    }
+
+    fn lose_power(&mut self, garbage_logs: bool, rng: &mut Rng) {
+        self.lose_directory_changes(rng);
         for f in self.files.values_mut() {
-            if power_loss {
-                let len = f.data.len();
-                let keep = match rng.below(3) {
-                    0 => f.synced,
-                    1 => len,
-                    _ => f.synced + rng.below(len - f.synced + 1),
-                };
-                f.data.truncate(keep.max(f.synced.min(len)));
-                if garbage_logs
-                    && matches!(f.id, FileId::Log(_))
-                    && f.data.len() > f.synced
-                    && rng.chance(350)
-                {
-                    let from = f.synced;
-                    let zeros = rng.chance(500);
-                    for b in &mut f.data[from..] {
-                        *b = if zeros { 0 } else { rng.next() as u8 };
-                    }
+            let len = f.data.len();
+            let keep = match rng.below(3) {
+                0 => f.synced,
+                1 => len,
+                _ => f.synced + rng.below(len - f.synced + 1),
+            };
+            f.data.truncate(keep.max(f.synced.min(len)));
+            if garbage_logs
+                && matches!(f.id, FileId::Log(_))
+                && f.data.len() > f.synced
+                && rng.chance(350)
+            {
+                let from = f.synced;
+                let zeros = rng.chance(500);
+                for b in &mut f.data[from..] {
+                    *b = if zeros { 0 } else { rng.next() as u8 };
                 }
             }
             f.synced = f.data.len();
         }
     }
 
+    fn lose_directory_changes(&mut self, rng: &mut Rng) {
+        let renamed = std::mem::take(&mut self.renamed);
+        let born = std::mem::take(&mut self.born);
+        let grave = std::mem::take(&mut self.grave);
+        if !self.strict_dir {
+            return;
+        }
+        for (from, to, replaced) in renamed.into_iter().rev() {
+            if !rng.chance(500) {
+                continue;
+            }
+            if let Some(mut moved) = self.files.remove(&to) {
+                moved.id = from;
+                self.files.insert(fname(from), moved);
+            }
+            if let Some(old) = replaced {
+                self.files.insert(to, old);
+            }
+        }
+        for n in born {
+            if rng.chance(500) {
+                self.files.remove(&n);
+            }
+        }
+        for (n, d) in grave {
+            if !self.files.contains_key(&n) && rng.chance(500) {
+                self.files.insert(n, d);
+            }
+        }
+    }
+
     pub fn execute(&mut self, req: IoRequest, fail: bool, rng: &mut Rng) -> IoResult {
+        let held = |f: &FileId| self.files.get(&fname(*f)).cloned();
+        let change = match &req {
+            IoRequest::Create(f) => Some(DirChange::Born(fname(*f))),
+            IoRequest::Sync(f) if env_flag("SIM2_DIR_EXT4") => Some(DirChange::Kept(fname(*f))),
+            IoRequest::Remove(f) | IoRequest::Archive(f) => {
+                held(f).map(|old| DirChange::Gone(fname(*f), old))
+            }
+            IoRequest::Rename { from, to } => Some(DirChange::Renamed(*from, fname(*to), held(to))),
+            IoRequest::SyncDir => Some(DirChange::Synced),
+            _ => None,
+        };
+        let done = self.apply(req, fail, rng)?;
+        match change {
+            Some(DirChange::Born(n)) => {
+                self.born.insert(n);
+            }
+            Some(DirChange::Kept(n)) => {
+                self.born.remove(&n);
+            }
+            Some(DirChange::Gone(n, old)) => {
+                self.born.remove(&n);
+                self.grave.insert(n, old);
+            }
+            Some(DirChange::Renamed(from, to, replaced)) => {
+                self.renamed.push((from, to, replaced));
+            }
+            Some(DirChange::Synced) => {
+                self.born.clear();
+                self.grave.clear();
+                self.renamed.clear();
+            }
+            None => {}
+        }
+        Ok(done)
+    }
+
+    fn apply(&mut self, req: IoRequest, fail: bool, rng: &mut Rng) -> IoResult {
         match req {
             IoRequest::Lock => {
                 if fail {

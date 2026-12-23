@@ -19,9 +19,9 @@ async fn main() -> Result<()> {
     db.put("account:bob", "50").await?;
 
     let mut transfer = WriteBatch::new();
-    transfer.put(b"account:alice", b"70");
-    transfer.put(b"account:bob", b"80");
-    transfer.put(b"transfer:1", b"alice->bob:30");
+    transfer.put("account:alice", "70");
+    transfer.put("account:bob", "80");
+    transfer.put("transfer:1", "alice->bob:30");
     db.write(transfer).await?;
     for key in ["account:alice", "account:bob", "transfer:1"] {
         let value = db.get(key).await?.unwrap_or_default();
@@ -29,8 +29,8 @@ async fn main() -> Result<()> {
     }
 
     let mut cleanup = WriteBatch::new();
-    cleanup.delete(b"transfer:1");
-    cleanup.put(b"account:alice", b"70");
+    cleanup.delete("transfer:1");
+    cleanup.put("account:alice", "70");
     db.write(cleanup).await?;
     println!(
         "transfer:1 after cleanup = {:?}",
@@ -52,10 +52,9 @@ async fn main() -> Result<()> {
     report("one synced write at a time", writes, started);
 
     let started = Instant::now();
-    let mut batch = WriteBatch::new();
-    for i in 0..writes {
-        batch.put(format!("batched:{i}").as_bytes(), b"value");
-    }
+    let batch: WriteBatch = (0..writes)
+        .map(|i| (format!("batched:{i}"), "value"))
+        .collect();
     db.write_with(batch, WriteOptions::synced()).await?;
     report("one synced batch", writes, started);
 

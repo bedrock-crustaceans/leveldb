@@ -32,7 +32,7 @@ pub struct Compaction {
     max_file_size: usize,
     base: Arc<Version>,
     icmp: InternalKeyComparator,
-    manual: bool,
+    rewrite: bool,
     inputs: Inputs,
     grandparents: Vec<FileMetaHandle>,
     edit: VersionEdit,
@@ -110,7 +110,7 @@ impl Compaction {
 
     /// Whether the single input file can move to the next level as it is.
     pub fn is_trivial_move(&self) -> bool {
-        !self.manual
+        !self.rewrite
             && self.inputs.level.len() == 1
             && self.inputs.next.is_empty()
             && total_size(&self.grandparents) <= max_grandparent_overlap_bytes(self.max_file_size)
@@ -180,21 +180,51 @@ pub(crate) fn pick_compaction_in(
     compaction_ptrs: &mut PerLevel<Option<InternalKeyBuf>>,
     charged: Option<&(FileMetaHandle, Level)>,
 ) -> Option<Compaction> {
-    let (level, seed) =
-        if let Some((due, _)) = current.size_compaction.filter(|&(_, score)| score >= 1.0) {
-            due.next()?;
-            let files = &current.files[due];
-            let after_pointer = files.iter().find(|f| {
-                compaction_ptrs[due]
-                    .as_ref()
-                    .is_none_or(|ptr| cmp.compare_keys(f.largest.as_key(), ptr.as_key()).is_gt())
-            });
-            (due, after_pointer.or(files.first())?.clone())
-        } else {
-            let (file, charged_level) = charged?;
-            (*charged_level, file.clone())
-        };
+    if let Some((due, _)) = current.size_compaction.filter(|&(_, score)| score >= 1.0) {
+        return pick_size_compaction_in(opt, cmp, current, compaction_ptrs, due, false);
+    }
+    let (file, level) = charged?;
+    plan_from_seed(
+        opt,
+        cmp,
+        current,
+        compaction_ptrs,
+        *level,
+        file.clone(),
+        false,
+    )
+}
 
+/// A compaction of the file at `level` after the last one compacted there. With `rewrite` it never
+/// moves a file down unread.
+pub(crate) fn pick_size_compaction_in(
+    opt: &LevelOptions,
+    cmp: &InternalKeyComparator,
+    current: &Arc<Version>,
+    compaction_ptrs: &mut PerLevel<Option<InternalKeyBuf>>,
+    level: Level,
+    rewrite: bool,
+) -> Option<Compaction> {
+    level.next()?;
+    let files = &current.files[level];
+    let after_pointer = files.iter().find(|f| {
+        compaction_ptrs[level]
+            .as_ref()
+            .is_none_or(|ptr| cmp.compare_keys(f.largest.as_key(), ptr.as_key()).is_gt())
+    });
+    let seed = after_pointer.or(files.first())?.clone();
+    plan_from_seed(opt, cmp, current, compaction_ptrs, level, seed, rewrite)
+}
+
+fn plan_from_seed(
+    opt: &LevelOptions,
+    cmp: &InternalKeyComparator,
+    current: &Arc<Version>,
+    compaction_ptrs: &mut PerLevel<Option<InternalKeyBuf>>,
+    level: Level,
+    seed: FileMetaHandle,
+    rewrite: bool,
+) -> Option<Compaction> {
     let inputs = if level == Level::ZERO {
         let (smallest, largest) = key_span(cmp, [&seed])?;
         let overlapping = current.overlapping_inputs(level, Some(smallest), Some(largest));
@@ -205,28 +235,39 @@ pub(crate) fn pick_compaction_in(
     } else {
         vec![seed]
     };
-    plan_inputs(opt, cmp, current, compaction_ptrs, level, inputs, false)
+    plan_inputs(opt, cmp, current, compaction_ptrs, level, inputs, rewrite)
 }
 
+/// A range of keys to compact in at most `pieces` compactions.
+#[derive(Clone, Copy)]
+pub struct Stretch<'a> {
+    pub from: Option<InternalKey<'a>>,
+    pub to: Option<InternalKey<'a>>,
+    pub pieces: usize,
+}
+
+/// The first of the compactions that take everything in `stretch` down one level. Level 0 always
+/// goes in one piece.
 pub(crate) fn compact_range_in(
     opt: &LevelOptions,
     cmp: &InternalKeyComparator,
     current: &Arc<Version>,
     compaction_ptrs: &mut PerLevel<Option<InternalKeyBuf>>,
     level: Level,
-    from: Option<InternalKey<'_>>,
-    to: Option<InternalKey<'_>>,
+    stretch: Stretch<'_>,
 ) -> Option<Compaction> {
-    let mut inputs = current.overlapping_inputs(level, from, to);
+    let mut inputs = current.overlapping_inputs(level, stretch.from, stretch.to);
     if inputs.is_empty() {
         return None;
     }
 
     if level > Level::ZERO {
+        let share = total_size(&inputs).div_ceil(stretch.pieces.max(1));
+        let wanted = share.max(opt.max_file_size);
         let mut bytes = 0usize;
         let cutoff = inputs.iter().position(|f| {
             bytes = bytes.saturating_add(f.size);
-            bytes >= opt.max_file_size
+            bytes >= wanted
         });
         if let Some(ix) = cutoff {
             inputs.truncate(ix.saturating_add(1));
@@ -242,7 +283,7 @@ fn plan_inputs(
     compaction_ptrs: &mut PerLevel<Option<InternalKeyBuf>>,
     level: Level,
     mut level_inputs: Vec<FileMetaHandle>,
-    manual: bool,
+    rewrite: bool,
 ) -> Option<Compaction> {
     let output_level = level.next()?;
     let overlapping_next = |files: &[FileMetaHandle]| -> Option<Vec<FileMetaHandle>> {
@@ -307,7 +348,7 @@ fn plan_inputs(
         max_file_size: opt.max_file_size,
         base: Arc::clone(current),
         icmp: cmp.clone(),
-        manual,
+        rewrite,
         inputs,
         grandparents,
         edit,

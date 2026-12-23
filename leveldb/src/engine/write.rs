@@ -12,7 +12,7 @@ use crate::util::types::{FileNum, SequenceNumber};
 use std::collections::VecDeque;
 use std::time::Duration;
 
-const WRITE_SLOWDOWN: Duration = Duration::from_millis(1);
+pub(super) const WRITE_SLOWDOWN: Duration = Duration::from_millis(1);
 const MAX_GROUP_BYTES: usize = 1 << 20;
 const SMALL_LEADER_BYTES: usize = 128 << 10;
 const MAX_GROUP_RECORDS: u64 = 4096;

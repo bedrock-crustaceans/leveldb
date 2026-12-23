@@ -33,6 +33,8 @@ impl IoClass {
 /// Outstanding requests may be carried out in any order and concurrently. Requests that must not
 /// overlap, such as an append and the sync after it, are emitted only after the previous one
 /// completed.
+///
+/// This enum is exhaustive on purpose: a host has to handle every variant.
 #[derive(Debug)]
 pub enum IoRequest {
     /// Takes the exclusive lock on the database, creating the directory if needed. Fails if
@@ -54,7 +56,7 @@ pub enum IoRequest {
     /// limit and are closed as soon as the engine is done with them.
     Open(FileId),
     /// Opens an existing file for appending and keeps the handle until [`IoRequest::Close`]. Used
-    /// to continue a reused log or MANIFEST.
+    /// to continue a reused log or MANIFEST, and by a repair to sync a table it keeps.
     OpenAppend(FileId),
     /// Drops the handle held for a file, however it was opened ([`IoRequest::Open`],
     /// [`IoRequest::OpenAppend`] or [`IoRequest::Create`]).

@@ -3,6 +3,7 @@ use crate::engine::core::{Input, OpId, Output, Request, Response};
 use crate::engine::io::FileId;
 use crate::engine::io::IoRequest;
 use crate::engine::machine::Engine;
+use crate::engine::needs::{ReadId, Waiter, Waiters};
 use crate::engine::test_host::{MemHost, call, get, open, opts, put};
 use crate::engine::write_batch::WriteBatch;
 use crate::options::Options;
@@ -445,7 +446,7 @@ fn newer_memtable_entries_shadow_older_table_entries() {
     let mut engine = cold(&mut host, 200);
     call(&mut host, &mut engine, 1, put(&key(0), b"new")).unwrap();
     let mut batch = WriteBatch::new();
-    batch.delete(&key(1));
+    batch.delete(key(1));
     let delete = Request::Write { batch, sync: false };
     call(&mut host, &mut engine, 2, delete).unwrap();
     assert_eq!(
@@ -737,4 +738,16 @@ fn a_verifying_get_joining_an_unverified_decode_gets_corruption_alone() {
     assert!(first.1.is_ok());
     let second = out.done.iter().find(|(op, _)| *op == OpId(2)).unwrap();
     assert_eq!(second.1.as_ref().unwrap_err().kind(), ErrorKind::Corruption);
+}
+
+#[test]
+fn regression_cancelled_reads_do_not_pile_up_behind_a_slow_one() {
+    let mut waiters = Waiters::of(Waiter::Get(OpId(0), ReadId(0)));
+    let is_waiting = |waiter: &Waiter| matches!(waiter, Waiter::Get(OpId(op), _) if op % 1000 == 0);
+    for i in 1..10_000 {
+        waiters.push(Waiter::Get(OpId(i), ReadId(i)), is_waiting);
+        assert!(waiters.list.len() <= 64);
+    }
+    let kept = waiters.list.iter().filter(|w| is_waiting(w)).count();
+    assert_eq!(kept, 10);
 }

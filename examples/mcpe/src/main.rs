@@ -44,7 +44,7 @@ async fn check_world(world_db: &std::path::Path) {
     let before = count_entries(&store).await;
     println!("entries {} bytes {}", before.0, before.1);
     let started = std::time::Instant::now();
-    store.compact_range(None, None).await.unwrap();
+    store.compact_all().await.unwrap();
     println!("compaction took {:.1} s", started.elapsed().as_secs_f64());
     let after = count_entries(&store).await;
     assert_eq!(before, after);

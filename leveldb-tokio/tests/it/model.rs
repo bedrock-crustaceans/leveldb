@@ -1,6 +1,7 @@
 use crate::support::common::{options, until_unlocked};
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::ops::RangeInclusive;
 
 use leveldb_tokio::files::MemFiles;
 use leveldb_tokio::{Cursor, Db};
@@ -12,7 +13,7 @@ fn pool(slot: usize) -> Vec<u8> {
     vec![b'a' + u8::try_from(slot).unwrap()]
 }
 
-const FULL_RANGE: (Option<&[u8]>, Option<&[u8]>) = (Some(b"\x00"), Some(b"\xff"));
+const FULL_RANGE: RangeInclusive<&[u8]> = b"\x00"..=b"\xff";
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -67,7 +68,7 @@ async fn dump(cursor: &Cursor) -> Model {
 }
 
 async fn compact_everything(db: &Db) {
-    db.compact_range(FULL_RANGE.0, FULL_RANGE.1).await.unwrap();
+    db.compact_range(FULL_RANGE).await.unwrap();
 }
 
 async fn replay_against_model(script: &[Step]) -> Result<(), TestCaseError> {

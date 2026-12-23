@@ -12,14 +12,19 @@
 //! ldb <db> properties
 //! ```
 //!
+//! Tables compressed with Snappy, zstd, zlib or raw deflate can be read and repaired. New tables
+//! are written with Snappy.
+//!
 //! Keys and values are text. Bytes outside printable ASCII are shown as `\xNN`, and the same
 //! escape is accepted in arguments. `dump` writes every entry as a hex key and hex value.
 //!
 //! Try it with `cargo run -p ldb -- /tmp/demo put hello world` and then
 //! `cargo run -p ldb -- /tmp/demo scan`.
 
-use leveldb_tokio::{Db, Options, Property, Result, repair};
+use leveldb_tokio::compressor::{RawDeflateCompressor, ZlibCompressor, ZstdCompressor};
+use leveldb_tokio::{Compressor, Db, Options, Property, Result, repair};
 use std::fmt::Write as _;
+use std::num::NonZeroU8;
 use std::ops::Bound;
 use std::process::ExitCode;
 
@@ -65,8 +70,35 @@ async fn run(args: &[String]) -> std::result::Result<(), String> {
     outcome.map_err(|e| e.to_string())
 }
 
+/// Zstd and zlib share id 2, so this tells them apart by the magic number of a zstd frame.
+struct ZstdOrZlib;
+
+impl Compressor for ZstdOrZlib {
+    fn id(&self) -> NonZeroU8 {
+        ZstdCompressor.id()
+    }
+
+    fn encode(&self, block: &[u8]) -> Result<Vec<u8>> {
+        ZstdCompressor.encode(block)
+    }
+
+    fn decode(&self, block: &[u8], limit: usize) -> Result<Vec<u8>> {
+        if block.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+            ZstdCompressor.decode(block, limit)
+        } else {
+            ZlibCompressor::default().decode(block, limit)
+        }
+    }
+}
+
+fn options() -> Options {
+    Options::default()
+        .register_compressor(ZstdOrZlib)
+        .register_compressor(RawDeflateCompressor::default())
+}
+
 async fn open(path: &str, create: bool) -> Result<Db> {
-    Db::open(path, Options::default().create_if_missing(create)).await
+    Db::open(path, options().create_if_missing(create)).await
 }
 
 fn usage(line: &str) -> leveldb_tokio::Error {
@@ -187,8 +219,9 @@ async fn compact(path: &str, args: &[String]) -> Result<()> {
     let parsed = parse_scan(args)?;
     let db = open(path, false).await?;
     let before = db.property(Property::Stats).await?;
-    db.compact_range(parsed.from.as_deref(), parsed.to.as_deref())
-        .await?;
+    let from = parsed.from.map_or(Bound::Unbounded, Bound::Included);
+    let to = parsed.to.map_or(Bound::Unbounded, Bound::Included);
+    db.compact_range((from, to)).await?;
     println!("before:\n{}", before.unwrap_or_default());
     println!(
         "after:\n{}",
@@ -201,7 +234,7 @@ async fn repair_db(path: &str, args: &[String]) -> Result<()> {
     if !args.is_empty() {
         return Err(usage("usage: repair"));
     }
-    repair(path, Options::default()).await?;
+    repair(path, options()).await?;
     println!("repaired {path}");
     Ok(())
 }

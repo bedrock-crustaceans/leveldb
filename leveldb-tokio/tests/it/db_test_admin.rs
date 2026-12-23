@@ -101,11 +101,11 @@ async fn error_if_exists_only_checks_that_current_exists() {
 }
 
 #[tokio::test]
-async fn db_open_missing_without_create_is_invalid_argument() {
+async fn db_open_missing_without_create_is_not_found() {
     let io = MemFiles::new();
     let opts = default_opts().create_if_missing(false);
     let e = open(&io, opts).await.err().unwrap();
-    assert_eq!(e.kind(), ErrorKind::InvalidArgument, "{e:?}");
+    assert_eq!(e.kind(), ErrorKind::NotFound, "{e:?}");
 }
 
 #[tokio::test]

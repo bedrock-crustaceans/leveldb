@@ -1,6 +1,6 @@
 use crate::engine::Time;
 use crate::engine::core::{Input, IterId, IterStep, OpId, Output, Request, Response};
-use crate::engine::io::FileId;
+use crate::engine::io::{FileId, IoRequest};
 use crate::engine::machine::{Engine, Status};
 use crate::engine::test_host::{MemHost, call, get, open, opts, put};
 use crate::engine::work::JobKind;
@@ -428,6 +428,33 @@ fn a_failed_open_needs_no_close_and_keeps_its_error() {
     assert!(matches!(answer(&host.run(&mut engine), 1), Some(Err(e)) if *e == error));
 }
 
+#[test]
+fn regression_a_failed_open_is_reported_after_the_lock_is_released() {
+    let mut host = MemHost::new();
+    let mut engine = Engine::open(Options::default(), Time::ZERO).unwrap();
+    submit(&mut engine, 1, Request::Flush);
+    let mut unlock = None;
+    while let Some(output) = engine.poll() {
+        match output {
+            Output::Io(id, IoRequest::Unlock, _) => unlock = Some(id),
+            Output::Io(id, request, _) => {
+                let result = host.execute_for_test(request);
+                engine.handle(Time::ZERO, Input::Completed(id, result));
+            }
+            other => panic!("{other:?} before the lock was released"),
+        }
+    }
+    submit(&mut engine, 2, Request::Close { flush: true });
+    assert!(engine.poll().is_none());
+    let result = host.execute_for_test(IoRequest::Unlock);
+    engine.handle(Time::ZERO, Input::Completed(unlock.unwrap(), result));
+    let outputs = host.run(&mut engine);
+    assert!(matches!(outputs[0], Output::Ready(Err(_))));
+    assert!(matches!(answer(&outputs, 1), Some(Err(_))));
+    assert!(matches!(answer(&outputs, 2), Some(Err(_))));
+    assert_eq!(outputs.len(), 3);
+}
+
 fn assert_open_aborted(outputs: &[Output], close: u64) {
     assert!(
         outputs
@@ -537,4 +564,77 @@ fn a_close_made_while_waiting_to_retry_the_lock_ends_without_unlocking() {
     assert_open_aborted(&outputs, 1);
     assert!(matches!(engine.status(), Status::Closed) && engine.deadline().is_none());
     assert!(host.locked);
+}
+
+fn poll_without_continuing(host: &mut MemHost, engine: &mut Engine) -> (Vec<u64>, usize) {
+    let (mut answered, mut continues) = (Vec::new(), 0);
+    while let Some(output) = engine.poll() {
+        match output {
+            Output::Io(id, request, _) => {
+                let result = host.execute_for_test(request);
+                engine.handle(Time::ZERO, Input::Completed(id, result));
+            }
+            Output::Done(op, _) => answered.push(op.0),
+            Output::Continue => continues += 1,
+            _ => {}
+        }
+    }
+    (answered, continues)
+}
+
+#[test]
+fn regression_nothing_is_answered_after_the_close() {
+    let mut host = MemHost::new();
+    let mut engine = Engine::open(opts(), Time::ZERO).unwrap();
+    for id in 0..100 {
+        submit(&mut engine, id, get(b"k"));
+    }
+    let (mut answered, continues) = poll_without_continuing(&mut host, &mut engine);
+    assert_eq!(continues, 1);
+    submit(&mut engine, 500, Request::Close { flush: false });
+    for id in 501..601 {
+        submit(&mut engine, id, get(b"k"));
+    }
+    engine.handle(Time::ZERO, Input::Continue);
+    answered.extend(poll_without_continuing(&mut host, &mut engine).0);
+    assert_eq!(answered.len(), 201);
+    assert_eq!(answered.last(), Some(&500));
+}
+
+#[test]
+fn regression_a_closed_engine_asks_for_no_more_continues() {
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opts());
+    let mut batch = WriteBatch::new();
+    for i in 0..5000 {
+        batch.delete(format!("k{i:05}"));
+    }
+    call(
+        &mut host,
+        &mut engine,
+        1,
+        Request::Write { batch, sync: false },
+    )
+    .unwrap();
+    let iterators: Vec<IterId> = (2..5)
+        .map(|op| {
+            let request = Request::new_iterator(None);
+            match call(&mut host, &mut engine, op, request).unwrap() {
+                Response::Iterator(id) => id,
+                other => panic!("unexpected {other:?}"),
+            }
+        })
+        .collect();
+    for (op, id) in (10..).zip(iterators) {
+        let step = IterStep::SeekFirst;
+        submit(&mut engine, op, Request::Iter { id, step });
+    }
+    assert_eq!(poll_without_continuing(&mut host, &mut engine).1, 1);
+    submit(&mut engine, 20, Request::Close { flush: false });
+    poll_without_continuing(&mut host, &mut engine);
+    assert!(matches!(engine.status(), Status::Closed));
+    for _ in 0..3 {
+        engine.handle(Time::ZERO, Input::Continue);
+        assert!(engine.poll().is_none());
+    }
 }

@@ -74,7 +74,7 @@ fn close_with_work_pending_answers_everything_and_keeps_acknowledged_writes() {
         let mut db = inline(dir.path());
         let writes: Vec<_> = (0..1500).map(|i| db.put(key(i), value(i))).collect();
         let flush = db.flush();
-        let compact = db.compact_range(None, None);
+        let compact = db.compact_all();
         let idle = db.wait_idle();
         let close = db.close();
         wait(&mut db, close).unwrap();

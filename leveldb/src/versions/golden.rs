@@ -9,7 +9,7 @@ use crate::options::{self, Options};
 use crate::util::key_types::{InternalKeyBuf, UserKey, ValueType};
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::Versions;
-use crate::versions::compaction::{Compaction, OutputSplitter};
+use crate::versions::compaction::{Compaction, OutputSplitter, Stretch};
 use crate::versions::edit::VersionEdit;
 use crate::versions::files::NewFile;
 use crate::versions::level::{Level, NUM_LEVELS};
@@ -138,7 +138,7 @@ fn drive_output(c: &Compaction, rng: &mut Rng, log: &mut String) {
             stops,
             "{}{}",
             u8::from(stop.should_stop_before(c, key.as_key())),
-            u8::from(base.is_base_level_for(c, UserKey::from_bytes(&user(at)))),
+            u8::from(base.is_base_level_for(c, UserKey::from(&user(at)))),
         );
     }
     let _ = writeln!(log, "out {stops}");
@@ -176,8 +176,8 @@ fn run_scenario(seed: u64, log: &mut String) {
             overlaps.iter().map(|f| f.num.get()).collect::<Vec<_>>(),
             version.overlap_in_level(
                 level,
-                Some(UserKey::from_bytes(&user(low))),
-                Some(UserKey::from_bytes(&user(high)))
+                Some(UserKey::from(&user(low))),
+                Some(UserKey::from(&user(high)))
             ),
         );
         let busy = Level::new(usize::try_from(rng.below(4)).unwrap());
@@ -193,7 +193,12 @@ fn run_scenario(seed: u64, log: &mut String) {
                 .sample_read(ikey(low, 40).as_key())
                 .map(|(f, l)| (f.num.get(), l.as_usize()))
         );
-        match versions.compact_range(level, Some(a.as_key()), Some(b.as_key())) {
+        let stretch = Stretch {
+            from: Some(a.as_key()),
+            to: Some(b.as_key()),
+            pieces: usize::MAX,
+        };
+        match versions.compact_range(level, stretch) {
             Some(c) => describe(&c, log),
             None => log.push_str("range none\n"),
         }

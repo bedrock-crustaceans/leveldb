@@ -22,6 +22,8 @@ use crate::versions::version::Version;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
+const MIN_WAITERS_TO_PRUNE: usize = 32;
+
 #[derive(Clone, Copy)]
 pub(super) enum Waiter {
     Get(OpId, ReadId),
@@ -45,18 +47,43 @@ pub(super) enum Awaited {
     Parked,
 }
 
+/// The requests waiting for one read. Those that ended without it are dropped each time the list
+/// doubles, so a read that takes long does not collect them.
+#[derive(Default)]
+struct Waiters {
+    list: Vec<Waiter>,
+    prune_at: usize,
+}
+
+impl Waiters {
+    fn of(waiter: Waiter) -> Waiters {
+        Waiters {
+            list: vec![waiter],
+            prune_at: MIN_WAITERS_TO_PRUNE,
+        }
+    }
+
+    fn push(&mut self, waiter: Waiter, is_waiting: impl Fn(&Waiter) -> bool) {
+        if self.list.len() >= self.prune_at.max(MIN_WAITERS_TO_PRUNE) {
+            self.list.retain(is_waiting);
+            self.prune_at = self.list.len() * 2;
+        }
+        self.list.push(waiter);
+    }
+}
+
 pub(super) struct TableOpening {
     open: TableOpen,
     size: usize,
-    waiters: Vec<Waiter>,
+    waiters: Waiters,
 }
 
 pub(super) struct BlockReading {
     request: ReadRequest,
     verify: bool,
     fill: bool,
-    waiters: Vec<Waiter>,
-    unverified_waiters: Vec<Waiter>,
+    waiters: Waiters,
+    unverified_waiters: Waiters,
     work: Option<WorkId>,
 }
 
@@ -227,10 +254,24 @@ impl Core {
         need: &Need,
         read: ReadOptions,
     ) -> Result<()> {
+        let Reads {
+            gets,
+            iters,
+            sizes,
+            opening,
+            reading,
+            ..
+        } = &mut self.reads;
+        let is_waiting = |waiter: &Waiter| match waiter {
+            Waiter::Get(op, id) => gets.get(op).is_some_and(|get| get.id == *id),
+            Waiter::Iter(id) => iters.contains_key(id),
+            Waiter::Sizes(op, id) => sizes.get(op).is_some_and(|sizes| sizes.id == *id),
+            Waiter::Work(..) => true,
+        };
         match *need {
             Need::Table { file, size } => {
-                if let Some(opening) = self.reads.opening.get_mut(&file) {
-                    opening.waiters.push(waiter);
+                if let Some(opening) = opening.get_mut(&file) {
+                    opening.waiters.push(waiter, is_waiting);
                     return Ok(());
                 }
                 let open = TableOpen::start(self.reads.table_opt.clone(), size)?;
@@ -240,7 +281,7 @@ impl Core {
                     TableOpening {
                         open,
                         size,
-                        waiters: vec![waiter],
+                        waiters: Waiters::of(waiter),
                     },
                 );
                 self.reads
@@ -253,11 +294,11 @@ impl Core {
             } => {
                 let key = (file, request.offset);
                 let verify = verify || read.verify_checksums;
-                if let Some(reading) = self.reads.reading.get_mut(&key) {
+                if let Some(reading) = reading.get_mut(&key) {
                     if verify && !reading.verify && reading.work.is_some() {
-                        reading.unverified_waiters.push(waiter);
+                        reading.unverified_waiters.push(waiter, is_waiting);
                     } else {
-                        reading.waiters.push(waiter);
+                        reading.waiters.push(waiter, is_waiting);
                         reading.verify |= verify;
                     }
                     reading.fill |= read.fill_cache;
@@ -269,8 +310,8 @@ impl Core {
                         request,
                         verify,
                         fill: read.fill_cache,
-                        waiters: vec![waiter],
-                        unverified_waiters: Vec::new(),
+                        waiters: Waiters::of(waiter),
+                        unverified_waiters: Waiters::default(),
                         work: None,
                     },
                 );
@@ -304,7 +345,12 @@ impl Core {
         }
     }
 
-    fn fail_waiters(&mut self, ox: &mut Outbox, waiters: Vec<Waiter>, e: &Error) {
+    fn fail_waiters(
+        &mut self,
+        ox: &mut Outbox,
+        waiters: impl IntoIterator<Item = Waiter>,
+        e: &Error,
+    ) {
         for waiter in waiters {
             match waiter {
                 Waiter::Get(op, id) => {
@@ -370,7 +416,7 @@ impl Core {
         } = opening;
         let data = result.and_then(IoDone::into_data);
         match open.supply(data) {
-            Err(e) => self.fail_waiters(ox, waiters, &e),
+            Err(e) => self.fail_waiters(ox, waiters.list, &e),
             Ok(Opening::Pending(next)) => {
                 let request = next.request();
                 self.reads.opening.insert(
@@ -387,7 +433,7 @@ impl Core {
             Ok(Opening::Done(meta)) => {
                 let table = Table::from_open(file, self.reads.table_opt.clone(), size, meta, None);
                 self.reads.tables.replace(&file, Some(table.clone()));
-                for waiter in waiters {
+                for waiter in waiters.list {
                     self.resume(ox, waiter, Ok(Supplied::Table(table.clone())));
                 }
             }
@@ -450,7 +496,7 @@ impl Core {
         let BlockReading {
             request,
             fill,
-            mut waiters,
+            waiters,
             unverified_waiters,
             ..
         } = reading;
@@ -459,10 +505,10 @@ impl Core {
                 if fill {
                     self.reads.blocks.insert(&key, block.clone(), block.len());
                 }
-                for waiter in waiters {
+                for waiter in waiters.list {
                     self.resume(ox, waiter, Ok(Supplied::Block(block.clone())));
                 }
-                if !unverified_waiters.is_empty() {
+                if !unverified_waiters.list.is_empty() {
                     self.reads.reading.insert(
                         key,
                         BlockReading {
@@ -470,7 +516,7 @@ impl Core {
                             verify: true,
                             fill,
                             waiters: unverified_waiters,
-                            unverified_waiters: Vec::new(),
+                            unverified_waiters: Waiters::default(),
                             work: None,
                         },
                     );
@@ -484,7 +530,7 @@ impl Core {
                 }
             }
             Err(e) => {
-                waiters.extend(unverified_waiters);
+                let waiters = waiters.list.into_iter().chain(unverified_waiters.list);
                 self.fail_waiters(ox, waiters, &e);
             }
         }

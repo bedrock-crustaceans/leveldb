@@ -256,7 +256,7 @@ async fn tables_are_synced_before_the_manifest_commits_them() {
         }
         db.flush().await.unwrap();
     }
-    db.compact_range(None, None).await.unwrap();
+    db.compact_all().await.unwrap();
     db.wait_idle().await.unwrap();
 
     let tables: Vec<FileId> = lab
@@ -293,7 +293,7 @@ async fn crashes_keep_synced_data_and_discard_the_rest() {
             for n in 0..durable {
                 db.put(key(n), value(n)).await.unwrap();
             }
-            db.compact_range(None, None).await.unwrap();
+            db.compact_all().await.unwrap();
             db.wait_idle().await.unwrap();
             for n in durable..durable + volatile {
                 db.put(key(n), value(n)).await.unwrap();

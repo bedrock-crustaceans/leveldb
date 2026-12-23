@@ -76,7 +76,7 @@ fn jobs_run_on_the_async_compute_pool() {
         let ticket = db.put(key(i), value(i));
         db.discard(ticket);
     }
-    let mut compact = db.compact_range(None, None);
+    let mut compact = db.compact_all();
     app.insert_resource(db);
 
     let mut lent = false;

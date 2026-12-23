@@ -71,11 +71,6 @@ macro_rules! borrowed_key {
         pub struct $name<'a>(&'a [u8]);
 
         impl<'a> $name<'a> {
-            /// Views `bytes` as this kind of key without checking its format.
-            pub fn from_bytes(bytes: &'a [u8]) -> $name<'a> {
-                $name(bytes)
-            }
-
             pub fn as_bytes(self) -> &'a [u8] {
                 self.0
             }
@@ -148,6 +143,11 @@ pub struct ParsedInternalKey<'a> {
 }
 
 impl<'a> InternalKey<'a> {
+    /// Views `bytes` as an internal key without checking its format.
+    pub fn from_bytes(bytes: &'a [u8]) -> InternalKey<'a> {
+        InternalKey(bytes)
+    }
+
     pub fn len(self) -> usize {
         self.0.len()
     }

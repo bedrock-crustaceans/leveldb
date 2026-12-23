@@ -86,9 +86,6 @@ pub fn table(data: &[u8]) {
     let mut it = t.verifying_iter();
     while it.step_forward() {}
     let _ = it.failure();
-    let mut it = t.salvage_iter();
-    while it.step_forward() {}
-    let _ = it.failure();
     let mut it = t.iter();
     it.seek_last();
     let mut n = 0usize;

@@ -12,21 +12,9 @@ type Task = Box<dyn FnOnce() + Send>;
 const MIN_THREADS: usize = 4;
 const MAX_THREADS: usize = 16;
 
-/// What a finished [`Work`] produced: its result and the handle to keep with
-/// [`Handles::absorb`](leveldb_files::Handles::absorb).
-#[derive(Debug)]
-pub struct Completed<H, L> {
-    /// The result to hand back to the engine.
-    pub result: IoResult,
-    /// The handle the operation gained.
-    pub gained: Gained<H, L>,
-}
-
-/// Long-lived threads that run file operations.
-///
-/// [`run`](IoPool::run) queues a [`Work`] and passes the [`Completed`] to a callback on a pool
-/// thread, for example to send it on a channel. Dropping the pool finishes everything queued and
-/// joins the threads.
+/// Long-lived threads that run the file operations of one or more databases, given to them with
+/// [`HostOptions::io_pool`](crate::HostOptions::io_pool). Dropping the pool finishes everything
+/// queued and joins the threads.
 ///
 /// A database drops its own pool on a runtime thread. It has no operation in flight when it closes
 /// or its last handle is dropped, so that does not block. Shutting the runtime down under an open
@@ -79,18 +67,15 @@ impl IoPool {
         self.threads.len()
     }
 
-    /// Queues `work` to run on `files`, then calls `done` with the result. A panic in the file
-    /// operation becomes an [`ErrorKind::Internal`] result. `done` runs on a pool thread and must
-    /// not panic, or the completion is lost and the engine waits for it forever.
-    pub fn run<F: Files>(
+    pub(crate) fn run<F: Files>(
         &self,
         files: Arc<F>,
         work: Work<F::Handle>,
-        done: impl FnOnce(Completed<F::Handle, F::Lock>) + Send + 'static,
+        done: impl FnOnce(IoResult, Gained<F::Handle, F::Lock>) + Send + 'static,
     ) {
         let task: Task = Box::new(move || {
-            let (result, gained) = work.run_caught(&*files);
-            done(Completed { result, gained });
+            let (result, gained) = work.run(&*files);
+            done(result, gained);
         });
         if let Some(Err(returned)) = self.sender.as_ref().map(|sender| sender.send(task)) {
             (returned.0)();

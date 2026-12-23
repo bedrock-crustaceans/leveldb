@@ -21,7 +21,7 @@ fn golden_mixed_batch() {
 #[test]
 fn golden_wide_varint_lengths() {
     let mut batch = WriteBatch::new();
-    batch.put(&[7; 200], &[9; 300]);
+    batch.put([7; 200], [9; 300]);
     batch.set_sequence(SequenceNumber::of(5));
     let bytes = batch.as_bytes();
     assert_eq!(bytes.len(), 12 + 1 + 2 + 200 + 2 + 300);

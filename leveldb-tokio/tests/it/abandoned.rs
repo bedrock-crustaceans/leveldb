@@ -18,7 +18,7 @@ async fn rewrite_everything(db: &Db) {
             .unwrap();
     }
     db.flush().await.unwrap();
-    db.compact_range(None, None).await.unwrap();
+    db.compact_all().await.unwrap();
     db.wait_idle().await.unwrap();
 }
 

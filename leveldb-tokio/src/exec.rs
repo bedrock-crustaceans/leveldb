@@ -1,13 +1,17 @@
 use crate::files::Files;
-use crate::pool::{Completed, IoPool};
+use crate::pool::IoPool;
 use leveldb::engine::{IoClass, IoId, IoRequest, IoResult};
-use leveldb_files::{Dispatched, Handles};
+use leveldb_files::{Gained, Handles, Prepared};
 
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::mpsc;
 
-type Finished<F> = (IoId, Completed<<F as Files>::Handle, <F as Files>::Lock>);
+type Finished<F> = (
+    IoId,
+    IoResult,
+    Gained<<F as Files>::Handle, <F as Files>::Lock>,
+);
 
 pub(crate) struct Executor<F: Files> {
     pool: Arc<IoPool>,
@@ -40,17 +44,22 @@ impl<F: Files> Executor<F> {
     }
 
     pub(crate) fn submit(&mut self, id: IoId, request: IoRequest, class: IoClass) {
-        let inline = class == IoClass::Inline;
-        match self.handles.dispatch(&*self.files, request, inline) {
-            Dispatched::Done(result) => self.ready.push_back((id, result)),
-            Dispatched::Deferred(work) => {
+        let prepared = if class == IoClass::Inline {
+            Prepared::Answered(self.handles.execute(&*self.files, request))
+        } else {
+            self.handles.prepare(request)
+        };
+        match prepared {
+            Prepared::Answered(result) => self.ready.push_back((id, result)),
+            Prepared::Run(work) => {
                 self.in_flight = self.in_flight.saturating_add(1);
                 let sink = self.completions.clone();
                 let retained = self.retained.clone();
-                self.pool.run(self.files.clone(), work, move |completed| {
-                    let _ = sink.send((id, completed));
-                    drop(retained);
-                });
+                self.pool
+                    .run(self.files.clone(), work, move |result, gained| {
+                        let _ = sink.send((id, result, gained));
+                        drop(retained);
+                    });
             }
         }
     }
@@ -59,10 +68,10 @@ impl<F: Files> Executor<F> {
         if let Some(done) = self.ready.pop_front() {
             return Some(done);
         }
-        let (id, completed) = self.finished.recv().await?;
+        let (id, result, gained) = self.finished.recv().await?;
         self.in_flight = self.in_flight.saturating_sub(1);
-        self.handles.absorb(completed.gained);
-        Some((id, completed.result))
+        self.handles.absorb(gained);
+        Some((id, result))
     }
 }
 

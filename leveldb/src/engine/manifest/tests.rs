@@ -1,6 +1,6 @@
 use crate::engine::Time;
-use crate::engine::core::{Input, OpId, Output, Request};
-use crate::engine::machine::Engine;
+use crate::engine::core::{Input, OpId, Output, Request, Response};
+use crate::engine::machine::{Engine, Status};
 use crate::engine::test_host::{MemHost, call, open, opts, put};
 use crate::options::Durability;
 use crate::util::error::ErrorKind;
@@ -62,10 +62,10 @@ fn a_failed_directory_sync_latches_the_engine() {
     call(&mut host, &mut engine, 1, put(b"k", b"v")).unwrap();
     let flushed = call(&mut host, &mut engine, 2, Request::Flush);
     assert_eq!(flushed.unwrap_err().kind(), ErrorKind::Io);
-    assert_eq!(
-        engine.failure().map(crate::util::error::Error::kind),
-        Some(ErrorKind::Io)
-    );
+    assert!(matches!(engine.status(), Status::Degraded(e) if e.kind() == ErrorKind::Io));
+    let read = Request::get(b"k", None, crate::ReadOptions::default());
+    let value = call(&mut host, &mut engine, 4, read).unwrap();
+    assert_eq!(value, Response::Value(Some(b"v".to_vec())));
     let put = call(&mut host, &mut engine, 3, put(b"k", b"w"));
     assert_eq!(put.unwrap_err().kind(), ErrorKind::Io);
 }

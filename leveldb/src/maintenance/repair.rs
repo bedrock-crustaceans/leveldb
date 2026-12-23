@@ -2,17 +2,20 @@ use crate::engine::io::{Chunks, FileId, FileScript, IoDone, IoId, IoRequest, IoR
 use crate::log::LogWriter;
 use crate::options::Options;
 use crate::table::table_options::TableOptions;
-use crate::table::table_reader::Table;
 use crate::util::error::{Error, ErrorKind, Result, err};
 use crate::util::types::{FileNum, SequenceNumber};
 use crate::versions::builder::FIRST_MANIFEST;
 use crate::versions::edit::VersionEdit;
 use crate::versions::level::Level;
 
+use rustc_hash::FxHashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use super::salvage::{LogJob, RebuildJob, Rebuilt, Recovered, ScanJob, TableScan, synced_script};
+use super::block_walk::{BlockWalk, Codecs};
+use super::salvage::{
+    LogJob, RebuildJob, Rebuilt, Recovered, ScanJob, TableScan, recorded_comparator, synced_script,
+};
 use super::{Emitter, Maintenance, MaintenanceInput, MaintenanceOutput};
 
 /// Hands out file numbers above every number seen so far.
@@ -36,17 +39,20 @@ impl Numbers {
 enum RepairStage {
     Locking,
     Listing,
+    ReadingManifest(FileId),
+    ReadingTable(FileId, FileNum),
+    Scanning(Box<ScanJob>),
     Adopting,
     ReadingLog(FileNum),
     Decoding(Box<LogJob>),
     WritingLog,
-    ReadingTable(FileNum),
-    Scanning(Box<ScanJob>),
+    ReadingDamaged(FileNum),
     Rebuilding(Box<RebuildJob>),
     WritingRebuild {
         recovered: Recovered,
         entries: usize,
     },
+    SyncingKept,
     WritingManifest(FileNum),
     WritingCurrent,
     Cleaning,
@@ -56,41 +62,74 @@ enum RepairStage {
 }
 
 /// The files a repair still has to process, and the tables recovered so far.
+///
+/// The queues are worked off in the order of the fields, so everything that can refuse the repair
+/// is read before anything is changed.
 #[derive(Default)]
 struct RepairPlan {
-    logs: VecDeque<FileNum>,
-    tables: VecDeque<FileNum>,
+    manifests: VecDeque<FileId>,
+    tables: VecDeque<(FileId, FileNum)>,
     adopted: VecDeque<FileNum>,
+    logs: VecDeque<FileNum>,
+    damaged: VecDeque<FileNum>,
+    kept: VecDeque<FileNum>,
+    comparator_confirmed: bool,
+    codecs: Codecs,
     rebuilt: Vec<FileNum>,
+    /// Tables stored under both of their file names, which the storage lists twice.
+    repeated: Vec<FileId>,
     cleanup: VecDeque<FileId>,
     max_log: Option<FileNum>,
     recovered: Vec<Recovered>,
 }
 
+impl RepairPlan {
+    fn copies(&self, file: FileId) -> impl Iterator<Item = FileId> + use<> {
+        let count = if self.repeated.contains(&file) { 2 } else { 1 };
+        std::iter::repeat_n(file, count)
+    }
+}
+
 /// Repairs a database, recovering as much data as possible.
 ///
 /// Every log is converted into a table. Every table is recovered with checksums verified, and
-/// rebuilt from its readable entries if some blocks are damaged. A new MANIFEST then lists all
-/// recovered tables at level 0. A rebuilt table replaces the damaged one under the same number,
-/// because level 0 reads take the highest file number as the newest. Then the MANIFEST is
-/// installed as CURRENT, and the logs, unreadable tables and old MANIFESTs are moved aside.
+/// rebuilt from its readable entries if some blocks, its index and filter included, are damaged. A
+/// new MANIFEST then lists all recovered tables at level 0. The tables that are kept are synced,
+/// because the session that wrote them may have crashed before it did. A rebuilt table replaces
+/// the damaged one under the same number, because level 0 reads take the highest file number as
+/// the newest. Then the MANIFEST is installed as CURRENT, and the logs, unreadable tables and old
+/// MANIFESTs are moved aside.
 ///
 /// Damaged files are moved aside, never deleted. A crash before CURRENT is installed leaves the
 /// old database as it was, except that damaged tables may be moved aside or replaced already. A
 /// second repair picks up from any crash. Data in irrecoverably damaged files is lost.
 ///
+/// After a crash or an error, finish the repair before opening the database. If the new CURRENT
+/// was installed already, opening succeeds and deletes the damaged files that were not moved aside
+/// yet.
+///
+/// The options must have the comparator the database was created with, and every codec its tables
+/// use registered. A wrong comparator fails the repair before any file is changed:
+/// if an old MANIFEST names another one, or if no MANIFEST names one and a table is in another
+/// order. It goes unnoticed if no MANIFEST is readable and no table contradicts it, for example if
+/// only logs are left.
+///
 /// Take messages with [`poll`](Maintenance::poll), report results with
 /// [`handle`](Maintenance::handle), and stop at [`MaintenanceOutput::Finished`]. CPU work runs in
 /// units of 64 entries, one per `poll` that answers [`MaintenanceOutput::Working`].
 ///
-/// The result fails with `Io` if the storage holds no files, `Corruption` if a file is numbered
-/// `u64::MAX`, or the error of listing, reading or archiving files or of installing the new
-/// MANIFEST. Logs and tables that fail with `Corruption` are skipped or archived. Any other
-/// error aborts the repair.
+/// The result fails with `Io` if the storage holds no files, `ComparatorMismatch` for a wrong
+/// comparator, `Corruption` if a file is numbered `u64::MAX`, or the error of listing, reading or
+/// archiving files or of installing the new MANIFEST. Logs and tables that fail with `Corruption`
+/// are skipped or archived. Any other error aborts the repair, such as `NotSupported` for a block
+/// whose compressor is not registered in the options.
+///
+/// Compressors are told apart by their id only, and two databases can use one id for different
+/// ones. If the registered compressor decodes none of the blocks with its id whose checksums are
+/// valid, the repair fails with `NotSupported` before any file is changed.
 pub struct Repair {
     opt: Options,
     tables: Arc<TableOptions>,
-    scan_tables: Arc<TableOptions>,
     span: tracing::Span,
     emit: Emitter,
     stage: RepairStage,
@@ -107,24 +146,20 @@ impl std::fmt::Debug for Repair {
 }
 
 impl Repair {
-    /// Starts repairing the database described by `options`.
+    /// Starts repairing the database described by `options`, which must have its comparator and
+    /// codecs.
     ///
     /// # Errors
     ///
-    /// Fails with `InvalidArgument` if `options` names a compressor missing from its
-    /// `compressor_list`.
+    /// Fails with `InvalidArgument` if `options` names a compressor that is not
+    /// registered.
     pub fn new(options: Options) -> Result<Repair> {
         let opt = options.sanitized()?;
         let tables = opt.internal_table_options();
-        let scan_tables = Arc::new(TableOptions {
-            verify_checksums: true,
-            ..(*tables).clone()
-        });
         let span = crate::options::database_span(&opt);
         let mut repair = Repair {
             opt,
             tables,
-            scan_tables,
             span,
             emit: Emitter::new(),
             stage: RepairStage::Locking,
@@ -222,13 +257,13 @@ impl Repair {
 
     fn script_drained(&mut self) {
         match std::mem::replace(&mut self.stage, RepairStage::Done) {
-            RepairStage::WritingLog => self.next_log(),
+            RepairStage::WritingLog | RepairStage::SyncingKept => self.advance(),
             RepairStage::WritingRebuild { recovered, entries } => {
                 let number = recovered.meta.num;
                 tracing::info!("Table #{}: {} entries repaired", number, entries);
                 self.plan.rebuilt.push(number);
                 self.plan.recovered.push(recovered);
-                self.next_table();
+                self.advance();
             }
             RepairStage::WritingManifest(manifest) => {
                 let script = FileScript::current(manifest, true);
@@ -252,14 +287,17 @@ impl Repair {
                 Ok(listing) => self.plan_listing(&listing),
                 Err(e) => self.finish_unlocking(Err(e)),
             },
+            RepairStage::ReadingManifest(file) => self.manifest_read(file, result),
+            RepairStage::ReadingTable(file, number) => self.table_read(file, number, result),
             RepairStage::Adopting => match result {
-                Ok(_) => self.next_adopted(),
+                Ok(_) => self.advance(),
                 Err(e) => self.finish_unlocking(Err(e)),
             },
             RepairStage::ReadingLog(number) => self.log_read(number, result),
-            RepairStage::ReadingTable(number) => self.table_read(number, result),
+            RepairStage::ReadingDamaged(number) => self.damaged_read(number, result),
             stage @ (RepairStage::WritingLog
             | RepairStage::WritingRebuild { .. }
+            | RepairStage::SyncingKept
             | RepairStage::WritingManifest(_)
             | RepairStage::WritingCurrent) => match result {
                 Ok(_) => {
@@ -284,7 +322,12 @@ impl Repair {
             return;
         }
         let mut logs = Vec::new();
+        let mut seen = FxHashSet::default();
         for file in listing {
+            if !seen.insert(*file) {
+                self.plan.repeated.push(*file);
+                continue;
+            }
             if let Some(num) = file.number()
                 && let Err(e) = self.numbers.mark_used(num)
             {
@@ -293,11 +336,14 @@ impl Repair {
             }
             match file {
                 FileId::Log(num) => logs.push(*num),
-                FileId::Table(num) => self.plan.tables.push_back(*num),
+                FileId::Table(num) => self.plan.tables.push_back((*file, *num)),
                 FileId::Temp(num) if !listing.contains(&FileId::Table(*num)) => {
-                    self.plan.adopted.push_back(*num);
+                    self.plan.tables.push_back((*file, *num));
                 }
-                FileId::Manifest(_) => self.plan.cleanup.push_back(*file),
+                FileId::Manifest(_) => {
+                    self.plan.manifests.push_back(*file);
+                    self.plan.cleanup.push_back(*file);
+                }
                 _ => {}
             }
         }
@@ -307,31 +353,57 @@ impl Repair {
             .extend(logs.iter().copied().map(FileId::Log));
         self.plan.max_log = logs.last().copied();
         self.plan.logs = logs.into();
-        self.next_adopted();
+        self.advance();
     }
 
-    fn next_adopted(&mut self) {
-        match self.plan.adopted.pop_front() {
-            Some(number) => {
-                self.plan.tables.push_back(number);
-                self.stage = RepairStage::Adopting;
-                self.issue(IoRequest::Rename {
-                    from: FileId::Temp(number),
-                    to: FileId::Table(number),
-                });
-            }
-            None => self.next_log(),
+    fn advance(&mut self) {
+        if let Some(file) = self.plan.manifests.pop_front() {
+            self.stage = RepairStage::ReadingManifest(file);
+            self.issue(IoRequest::ReadAll(file));
+        } else if let Some((file, number)) = self.plan.tables.pop_front() {
+            self.stage = RepairStage::ReadingTable(file, number);
+            self.issue(IoRequest::ReadAll(file));
+        } else if let Err(e) = self.plan.codecs.check() {
+            self.finish_unlocking(Err(e));
+        } else if let Some(number) = self.plan.adopted.pop_front() {
+            self.stage = RepairStage::Adopting;
+            self.issue(IoRequest::Rename {
+                from: FileId::Temp(number),
+                to: FileId::Table(number),
+            });
+        } else if let Some(number) = self.plan.logs.pop_front() {
+            self.stage = RepairStage::ReadingLog(number);
+            self.issue(IoRequest::ReadAll(FileId::Log(number)));
+        } else if let Some(number) = self.plan.damaged.pop_front() {
+            self.stage = RepairStage::ReadingDamaged(number);
+            self.issue(IoRequest::ReadAll(FileId::Table(number)));
+        } else if let Some(number) = self.plan.kept.pop_front() {
+            let script = FileScript::sync_existing(FileId::Table(number));
+            self.write(RepairStage::SyncingKept, script);
+        } else {
+            self.write_descriptor();
         }
     }
 
-    fn next_log(&mut self) {
-        match self.plan.logs.pop_front() {
-            Some(number) => {
-                self.stage = RepairStage::ReadingLog(number);
-                self.issue(IoRequest::ReadAll(FileId::Log(number)));
+    fn manifest_read(&mut self, file: FileId, result: IoResult) {
+        let name = result
+            .and_then(IoDone::into_data)
+            .map(|data| recorded_comparator(&data));
+        match name {
+            Ok(Some(name)) if name != self.opt.cmp.name() => {
+                return self.finish_unlocking(err(
+                    ErrorKind::ComparatorMismatch,
+                    format!(
+                        "{file:?} was written with comparator '{name}', not with '{}'",
+                        self.opt.cmp.name()
+                    ),
+                ));
             }
-            None => self.next_table(),
+            Ok(Some(_)) => self.plan.comparator_confirmed = true,
+            Ok(None) => tracing::warn!("{file:?}: no readable record names a comparator"),
+            Err(e) => tracing::warn!("{file:?}: could not be read: {e}"),
         }
+        self.advance();
     }
 
     fn next_cleanup(&mut self) {
@@ -349,7 +421,7 @@ impl Repair {
             Err(e) if e.kind() != ErrorKind::Corruption => self.finish_unlocking(Err(e)),
             Err(_) => {
                 tracing::warn!("Log #{}: ignoring conversion error", number);
-                self.next_log();
+                self.advance();
             }
         }
     }
@@ -364,47 +436,77 @@ impl Repair {
             Err(e) => return self.finish_unlocking(Err(e)),
         };
         let Some(bytes) = bytes else {
-            return self.next_log();
+            return self.advance();
         };
         let table = match self.numbers.allocate() {
             Ok(table) => table,
             Err(e) => return self.finish_unlocking(Err(e)),
         };
-        self.plan.tables.push_back(table);
-        let script = synced_script(FileId::Table(table), bytes);
+        let file = FileId::Table(table);
+        self.plan.tables.push_back((file, table));
+        let script = synced_script(file, bytes);
         self.write(RepairStage::WritingLog, script);
     }
 
-    fn next_table(&mut self) {
-        match self.plan.tables.pop_front() {
-            Some(number) => {
-                self.stage = RepairStage::ReadingTable(number);
-                self.issue(IoRequest::ReadAll(FileId::Table(number)));
-            }
-            None => self.write_descriptor(),
-        }
-    }
-
-    fn table_failed(&mut self, number: FileNum, e: Error) {
+    fn table_failed(&mut self, file: FileId, e: Error) {
         if e.kind() != ErrorKind::Corruption {
             return self.finish_unlocking(Err(e));
         }
-        tracing::warn!("Table #{}: dropped: {}", number, e);
-        self.plan.cleanup.push_back(FileId::Table(number));
-        self.next_table();
+        tracing::warn!("{:?}: dropped: {}", file, e);
+        let copies = self.plan.copies(file);
+        self.plan.cleanup.extend(copies);
+        self.advance();
     }
 
-    fn table_read(&mut self, number: FileNum, result: IoResult) {
-        let bytes = match result.and_then(IoDone::into_data) {
-            Ok(bytes) => bytes,
-            Err(e) => return self.table_failed(number, e),
-        };
-        let size = bytes.len();
-        match Table::new(number, self.scan_tables.clone(), bytes, size) {
-            Ok(table) => {
-                self.stage = RepairStage::Scanning(Box::new(ScanJob::new(number, size, table)));
+    fn open_table(&self, result: IoResult) -> Result<BlockWalk> {
+        let bytes = result.and_then(IoDone::into_data)?;
+        BlockWalk::open(bytes, self.tables.clone())
+    }
+
+    fn table_read(&mut self, file: FileId, number: FileNum, result: IoResult) {
+        match self.open_table(result) {
+            Ok(walk) => {
+                let job = ScanJob::new(file, number, walk, self.tables.cmp.clone());
+                self.stage = RepairStage::Scanning(Box::new(job));
             }
-            Err(e) => self.table_failed(number, e),
+            Err(e) => self.table_failed(file, e),
+        }
+    }
+
+    fn table_scanned(&mut self, mut job: ScanJob) {
+        let (file, number) = (job.file, job.number);
+        self.plan.codecs.merge(job.take_codecs());
+        let adopted = file == FileId::Temp(number);
+        match job.finish() {
+            Ok(TableScan::Whole(recovered)) => {
+                self.plan.recovered.push(recovered);
+                self.plan.kept.push_back(number);
+            }
+            Ok(TableScan::Disordered) if !self.plan.comparator_confirmed => {
+                return self.finish_unlocking(err(
+                    ErrorKind::ComparatorMismatch,
+                    format!(
+                        "the keys of {file:?} are not in the order of comparator '{}'",
+                        self.opt.cmp.name()
+                    ),
+                ));
+            }
+            Ok(TableScan::Damaged | TableScan::Disordered) => self.plan.damaged.push_back(number),
+            Err(e) => return self.table_failed(file, e),
+        }
+        if adopted {
+            self.plan.adopted.push_back(number);
+        }
+        self.advance();
+    }
+
+    fn damaged_read(&mut self, number: FileNum, result: IoResult) {
+        match self.open_table(result) {
+            Ok(walk) => {
+                let job = RebuildJob::new(number, walk, &self.tables, self.opt.cmp.clone());
+                self.stage = RepairStage::Rebuilding(Box::new(job));
+            }
+            Err(e) => self.table_failed(FileId::Table(number), e),
         }
     }
 
@@ -414,38 +516,21 @@ impl Repair {
                 Some(built) => self.log_decoded(job.number, built),
                 None => self.stage = RepairStage::Decoding(job),
             },
-            RepairStage::Scanning(mut job) => {
-                if job.step() {
-                    let number = job.number;
-                    match job.finish() {
-                        Ok(TableScan::Whole(recovered)) => {
-                            self.plan.recovered.push(recovered);
-                            self.next_table();
-                        }
-                        Ok(TableScan::Damaged(table)) => {
-                            let job = RebuildJob::new(number, &table, &self.tables);
-                            self.stage = RepairStage::Rebuilding(Box::new(job));
-                        }
-                        Err(e) => self.table_failed(number, e),
-                    }
-                } else {
-                    self.stage = RepairStage::Scanning(job);
-                }
-            }
+            RepairStage::Scanning(mut job) => match job.step() {
+                Ok(true) => self.table_scanned(*job),
+                Ok(false) => self.stage = RepairStage::Scanning(job),
+                Err(e) => self.table_failed(job.file, e),
+            },
             RepairStage::Rebuilding(mut job) => match job.step() {
-                Some(built) => self.rebuilt(&job, built),
-                None => self.stage = RepairStage::Rebuilding(job),
+                Ok(Some(built)) => self.rebuilt(job.number, built),
+                Ok(None) => self.stage = RepairStage::Rebuilding(job),
+                Err(e) => self.table_failed(FileId::Table(job.number), e),
             },
             other => self.stage = other,
         }
     }
 
-    fn rebuilt(&mut self, job: &RebuildJob, built: Result<Rebuilt>) {
-        let number = job.number;
-        let built = match built {
-            Ok(built) => built,
-            Err(e) => return self.table_failed(number, e),
-        };
+    fn rebuilt(&mut self, number: FileNum, built: Rebuilt) {
         let script = synced_script(FileId::Temp(number), built.bytes);
         self.write(
             RepairStage::WritingRebuild {
@@ -491,13 +576,13 @@ impl Repair {
             })
             .then(IoRequest::SyncDir);
         for number in std::mem::take(&mut self.plan.rebuilt) {
-            script =
-                script
-                    .then(IoRequest::Archive(FileId::Table(number)))
-                    .then(IoRequest::Rename {
-                        from: FileId::Temp(number),
-                        to: FileId::Table(number),
-                    });
+            for copy in self.plan.copies(FileId::Table(number)) {
+                script = script.then(IoRequest::Archive(copy));
+            }
+            script = script.then(IoRequest::Rename {
+                from: FileId::Temp(number),
+                to: FileId::Table(number),
+            });
         }
         self.write(RepairStage::WritingManifest(manifest), script);
     }

@@ -68,12 +68,6 @@ impl Comparator for Reverse {
     fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
         b.cmp(a)
     }
-    fn separator(&self, from: &[u8], _: &[u8]) -> Vec<u8> {
-        from.to_vec()
-    }
-    fn successor(&self, key: &[u8]) -> Vec<u8> {
-        key.to_vec()
-    }
     fn name(&self) -> &'static str {
         "reverse"
     }

@@ -9,10 +9,10 @@ use crate::snapshot::Snapshot;
 
 use leveldb::cursor::Bounds;
 use leveldb::engine::{FromResponse, Request};
-use leveldb::{Options, Property, ReadOptions, Result, WriteBatch, WriteOptions};
+use leveldb::{Error, Options, Property, ReadOptions, Result, WriteBatch, WriteOptions};
 use leveldb_files::db_label;
 
-use std::ops::RangeBounds;
+use std::ops::{Range, RangeBounds};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -79,6 +79,16 @@ impl Db {
 
     pub(crate) fn from_inner(inner: Arc<Inner>) -> Db {
         Db { inner }
+    }
+
+    /// The error that stopped the database, or `None` while it works or is closed.
+    ///
+    /// After a failed flush, compaction or log write, reads still work and every write fails with
+    /// this error until the database is opened again. After a panic in user code such as a
+    /// comparator, every request fails.
+    #[must_use]
+    pub fn error(&self) -> Option<Error> {
+        self.inner.error()
     }
 
     /// Applies `batch` atomically.
@@ -208,24 +218,36 @@ impl Db {
         self.inner.call(Request::Flush)
     }
 
-    /// Compacts the entries between `from` and `to` (the whole database for `None` bounds) down
-    /// to the deepest level they reach; completes when that is done.
+    /// Compacts the entries whose keys are in `range` down to the deepest level they reach;
+    /// completes when that is done. An excluded bound is compacted too.
     ///
     /// # Errors
     ///
     /// Fails with the error that stopped a flush or compaction.
-    pub fn compact_range(&self, from: Option<&[u8]>, to: Option<&[u8]>) -> Pending<()> {
-        self.inner.call(Request::compact_range(from, to))
+    pub fn compact_range<K: AsRef<[u8]>>(&self, range: impl RangeBounds<K>) -> Pending<()> {
+        self.inner.call(Request::compact_range(range))
     }
 
-    /// Reads the approximate number of bytes of file space the entries of each `(start, limit)`
-    /// range use. Memtable contents are not counted.
+    /// Like [`compact_range`](Db::compact_range), for the whole database.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`compact_range`](Db::compact_range) does.
+    pub fn compact_all(&self) -> Pending<()> {
+        self.inner.call(Request::compact_all())
+    }
+
+    /// Reads the approximate number of bytes of file space the entries of each range use, such as
+    /// `["a".."m", "m".."z"]`. Memtable contents are not counted.
     ///
     /// # Errors
     ///
     /// Fails if a table the estimate needs cannot be read, and with `InvalidArgument` for more
     /// than 1024 ranges.
-    pub fn approximate_sizes(&self, ranges: &[(&[u8], &[u8])]) -> Pending<Vec<u64>> {
+    pub fn approximate_sizes<K: AsRef<[u8]>>(
+        &self,
+        ranges: impl IntoIterator<Item = Range<K>>,
+    ) -> Pending<Vec<u64>> {
         self.inner.call(Request::approximate_sizes(ranges))
     }
 
@@ -291,7 +313,7 @@ impl Db {
     }
 
     /// Streams the entries whose keys are in `range`, in key order. Use [`rev`](Entries::rev) to
-    /// go backwards.
+    /// go backwards, and [`iter`](Db::iter) for every entry.
     ///
     /// The stream sees the data as of its first poll. A read error is its last item.
     pub fn range<K: AsRef<[u8]>>(&self, range: impl RangeBounds<K>) -> Entries {
@@ -321,7 +343,7 @@ impl Db {
     ///
     /// Fails if the database is closed.
     pub fn cursor(&self) -> Pending<Cursor> {
-        self.cursor_with(&Bounds::all(), ReadOptions::default())
+        self.cursor_with(Bounds::all(), ReadOptions::default())
     }
 
     /// Like [`cursor`](Db::cursor), for a cursor that only yields the keys in `bounds`, read with
@@ -330,7 +352,7 @@ impl Db {
     /// # Errors
     ///
     /// Fails if the database is closed.
-    pub fn cursor_with(&self, bounds: &Bounds, options: ReadOptions) -> Pending<Cursor> {
+    pub fn cursor_with(&self, bounds: Bounds, options: ReadOptions) -> Pending<Cursor> {
         self.reads().cursor(bounds, options)
     }
 }

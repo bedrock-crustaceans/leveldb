@@ -97,7 +97,7 @@ fn memtable_receives_every_record() {
         (b"c", Some(b"3")),
         (b"d", Some(b"4")),
     ]);
-    assert_eq!(batch.count(), 4);
+    assert_eq!(batch.len(), 4);
 
     let mut table = fresh_memtable();
     batch.insert_into_memtable(seq(10), &mut table).unwrap();
@@ -133,11 +133,11 @@ fn sequence_beyond_56_bits_is_rejected() {
 fn short_header_is_refused_and_batch_stays_usable() {
     let mut batch = batch_of(&[(b"first", Some(b"v"))]);
     assert_corrupt(batch.set_contents(&[0u8; HEADER_SIZE - 1]));
-    assert_eq!(batch.count(), 1);
+    assert_eq!(batch.len(), 1);
 
     batch.put(b"second", b"w");
     batch.delete(b"first");
-    assert_eq!(batch.count(), 3);
+    assert_eq!(batch.len(), 3);
 
     let mut table = fresh_memtable();
     batch.insert_into_memtable(seq(1), &mut table).unwrap();
@@ -250,7 +250,7 @@ fn clone_is_independent_and_debug_lists_ops() {
 fn render_of_empty_batch_is_blank() {
     let batch = WriteBatch::new();
     assert_eq!(render(&batch), "");
-    assert_eq!(batch.count(), 0);
+    assert_eq!(batch.len(), 0);
 }
 
 #[test]
@@ -263,7 +263,7 @@ fn sequences_are_assigned_per_record_and_sorted_by_key() {
     batch.set_sequence(seq(40));
 
     assert_eq!(batch.sequence().unwrap(), seq(40));
-    assert_eq!(batch.count(), 3);
+    assert_eq!(batch.len(), 3);
     assert_eq!(
         render(&batch),
         "del:fig#41 put:kiwi=green#40 put:plum=purple#42"

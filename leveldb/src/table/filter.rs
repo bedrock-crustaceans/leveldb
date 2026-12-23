@@ -2,11 +2,12 @@
 
 use std::sync::Arc;
 
-/// A filter algorithm that lets reads skip blocks that cannot hold a key.
+/// A filter algorithm that lets reads skip blocks that cannot hold a key. A policy chosen at run
+/// time can be passed as an `Arc<dyn FilterPolicy>` or `Box<dyn FilterPolicy>`.
 pub trait FilterPolicy: Send + Sync {
     /// The name of this policy. A table is only filtered by a policy with the name its filter
     /// block was built with, so change the name when the filter encoding changes incompatibly.
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &str;
     /// Appends a filter for `keys` to `dst`, leaving existing bytes untouched. `keys` may contain
     /// duplicates.
     fn build_filter(&self, keys: &[&[u8]], dst: &mut Vec<u8>);
@@ -15,6 +16,26 @@ pub trait FilterPolicy: Send + Sync {
     fn may_contain(&self, key: &[u8], filter: &[u8]) -> bool;
 }
 
+macro_rules! forward_filter_policy {
+    ($($pointer:ident),*) => {$(
+        impl<T: FilterPolicy + ?Sized> FilterPolicy for $pointer<T> {
+            fn name(&self) -> &str {
+                (**self).name()
+            }
+
+            fn build_filter(&self, keys: &[&[u8]], dst: &mut Vec<u8>) {
+                (**self).build_filter(keys, dst);
+            }
+
+            fn may_contain(&self, key: &[u8], filter: &[u8]) -> bool {
+                (**self).may_contain(key, filter)
+            }
+        }
+    )*};
+}
+
+forward_filter_policy!(Arc, Box);
+
 pub(crate) type SharedFilterPolicy = Arc<dyn FilterPolicy>;
 
 const BLOOM_SEED: u32 = 0xbc9f_1d34;
@@ -22,6 +43,7 @@ const BLOOM_MULTIPLIER: u32 = 0xc6a4_a793;
 const MAX_BLOOM_BITS: u32 = !7;
 const MIN_BLOOM_BITS: u32 = 64;
 const MAX_PROBES: u8 = 30;
+const MAX_BITS_PER_KEY: u32 = 100;
 
 /// A filter policy that uses a bloom filter.
 #[derive(Clone, Debug)]
@@ -39,9 +61,10 @@ fn probe_bits(hash: u32, probes: u8, bits: u32) -> impl Iterator<Item = usize> {
 }
 
 impl BloomPolicy {
-    /// Creates a policy with `bits_per_key` bits per key.
+    /// Creates a policy with `bits_per_key` bits per key, at most 100.
     #[must_use]
     pub fn new(bits_per_key: u32) -> BloomPolicy {
+        let bits_per_key = bits_per_key.min(MAX_BITS_PER_KEY);
         let wanted = bits_per_key.saturating_mul(69) / 100;
         let probes = u8::try_from(wanted.clamp(1, u32::from(MAX_PROBES))).unwrap_or(MAX_PROBES);
         BloomPolicy {
@@ -159,7 +182,7 @@ fn user_part(internal_key: &[u8]) -> Option<&[u8]> {
 }
 
 impl FilterPolicy for InternalFilterPolicy {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         self.user.name()
     }
 

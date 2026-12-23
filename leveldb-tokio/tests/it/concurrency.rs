@@ -150,7 +150,7 @@ async fn engine_panic_errors_out_callers_and_keeps_acked_writes() {
 
         assert!(db.put(b"after", b"panic").await.is_err());
         assert!(db.flush().await.is_err());
-        assert!(db.compact_range(Some(b"a"), Some(b"z")).await.is_err());
+        assert!(db.compact_range("a"..="z").await.is_err());
         drop(db);
 
         trip.lower();
@@ -293,10 +293,7 @@ async fn writers_readers_and_maintenance_run_together() {
                 tick += 1;
                 match tick % 3 {
                     0 => maint_db.flush().await.unwrap(),
-                    1 => maint_db
-                        .compact_range(Some(b"w"), Some(b"x"))
-                        .await
-                        .unwrap(),
+                    1 => maint_db.compact_range("w"..="x").await.unwrap(),
                     _ => maint_db.wait_idle().await.unwrap(),
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
@@ -394,10 +391,7 @@ async fn snapshots_observe_batches_atomically_and_writes_in_order() {
         let (churn_db, churn_done) = (db.clone(), done.clone());
         watchers.spawn(async move {
             while !churn_done.is_up() {
-                churn_db
-                    .compact_range(Some(b"a"), Some(b"z"))
-                    .await
-                    .unwrap();
+                churn_db.compact_range("a"..="z").await.unwrap();
                 churn_db.flush().await.unwrap();
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }

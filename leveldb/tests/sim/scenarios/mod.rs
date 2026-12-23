@@ -8,12 +8,14 @@ macro_rules! bad {
     ($c:expr, $($a:tt)*) => { return Err(($c.to_string(), format!($($a)*))) };
 }
 
+mod destroy;
 mod faults;
 mod harness;
 mod life;
 mod multi;
 mod repair;
 
+pub use destroy::*;
 pub use faults::*;
 pub use harness::*;
 pub use life::*;

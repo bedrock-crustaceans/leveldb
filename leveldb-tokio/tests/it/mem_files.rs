@@ -65,3 +65,20 @@ async fn databases_share_one_io_pool() {
     second.close().await.unwrap();
     assert_eq!(pool.threads(), 2);
 }
+
+#[tokio::test]
+async fn a_caller_keeps_a_share_of_the_files_it_opens() {
+    use leveldb_tokio::files::DynFiles;
+    use leveldb_tokio::{Files, StdFiles};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let files = Arc::new(DynFiles::new(Box::new(StdFiles::new(dir.path()))));
+    let options = Options::default().create_if_missing(true);
+    let db = Db::open_with(files.clone(), options).await.unwrap();
+    db.put("a", "1").await.unwrap();
+    assert!(files.list().unwrap().contains(&FileId::Current));
+    assert!(files.lock().is_err());
+    db.close().await.unwrap();
+    assert!(files.lock().is_ok());
+}

@@ -23,6 +23,7 @@ pub(crate) trait EntryCursor {
         Some(self.entry()?.1)
     }
 
+    #[cfg(test)]
     fn entry_to_vecs(&self) -> Option<(Vec<u8>, Vec<u8>)> {
         let (key, value) = self.entry()?;
         Some((key.into(), value.into()))
@@ -41,6 +42,7 @@ pub(crate) trait BlockingCursor: EntryCursor {
     /// Moves to the last entry.
     fn seek_last(&mut self);
 
+    #[cfg(test)]
     fn next_entry(&mut self) -> Option<(Vec<u8>, Vec<u8>)> {
         if self.step_forward() {
             self.entry_to_vecs()

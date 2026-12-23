@@ -1,4 +1,6 @@
 use crate::engine::core::Core;
+#[cfg(doc)]
+use crate::engine::machine::Status;
 use crate::engine::machine::{Engine, State};
 
 /// Why the database needs background work soon, from [`Engine::needs_progress`].
@@ -54,8 +56,10 @@ impl Engine {
     }
 
     /// Whether a [`Request::Write`](crate::engine::Request::Write) submitted now would be accepted
-    /// instead of failing with [`ErrorKind::Busy`](crate::ErrorKind::Busy). `true` while opening,
-    /// `false` once failed or closed.
+    /// instead of failing with [`ErrorKind::Busy`](crate::ErrorKind::Busy). `true` while opening.
+    ///
+    /// `false` passes once queued writes are applied, except on a [`Status::Degraded`] or
+    /// [`Status::Failed`] engine and a closed one, which never accept a write again.
     #[must_use]
     pub fn can_write(&self) -> bool {
         match &self.state {

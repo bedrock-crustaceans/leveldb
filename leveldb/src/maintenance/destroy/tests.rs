@@ -38,6 +38,14 @@ fn finish_unlocking(destroy: &mut Destroy) {
     answer(destroy, id, Ok(IoDone::Done));
 }
 
+fn sync_dir(destroy: &mut Destroy, times: usize) {
+    for _ in 0..times {
+        let (id, request) = next_io(destroy);
+        assert!(matches!(request, IoRequest::SyncDir));
+        answer(destroy, id, Ok(IoDone::Done));
+    }
+}
+
 #[test]
 fn a_failed_lock_ends_without_listing() {
     let mut destroy = Destroy::new();
@@ -64,18 +72,21 @@ fn a_listing_failure_is_reported_after_unlocking() {
 }
 
 #[test]
-fn an_empty_directory_goes_straight_to_unlocking() {
+fn an_empty_directory_only_needs_syncing() {
     let mut destroy = Destroy::new();
     locked_and_listed(&mut destroy, Ok(vec![FileId::Lock]));
+    sync_dir(&mut destroy, 3);
     finish_unlocking(&mut destroy);
     outcome(&mut destroy).unwrap();
 }
 
 #[test]
-fn removal_ignores_missing_files_and_keeps_the_first_real_error() {
+fn removal_ignores_missing_files_and_stops_after_the_first_real_error() {
     let mut destroy = Destroy::new();
-    let files = (1..=3).map(|n| FileId::Table(FileNum::of(n))).collect();
+    let mut files: Vec<FileId> = (1..=3).map(|n| FileId::Table(FileNum::of(n))).collect();
+    files.push(FileId::Current);
     locked_and_listed(&mut destroy, Ok(files));
+    sync_dir(&mut destroy, 1);
     let requests: Vec<_> = (0..3).map(|_| next_io(&mut destroy)).collect();
     assert!(
         requests
@@ -121,6 +132,7 @@ fn a_repeated_completion_is_ignored() {
 fn a_failed_unlock_is_the_result() {
     let mut destroy = Destroy::new();
     locked_and_listed(&mut destroy, Ok(Vec::new()));
+    sync_dir(&mut destroy, 3);
     let (id, _) = next_io(&mut destroy);
     answer(&mut destroy, id, Err(Error::new(ErrorKind::Io, "unlock")));
     assert_eq!(outcome(&mut destroy).unwrap_err().message(), "unlock");

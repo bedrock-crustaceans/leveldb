@@ -29,7 +29,7 @@ fn names_are_the_leveldb_property_names() {
 #[test]
 fn parse_inverts_display() {
     for property in ALL {
-        assert_eq!(Property::parse(&property.to_string()), Some(property));
+        assert_eq!(property.to_string().parse::<Property>().unwrap(), property);
     }
 }
 
@@ -45,6 +45,6 @@ fn parse_rejects_unknown_and_malformed_names() {
         "leveldb.num-files-at-level1x",
         "leveldb.stats ",
     ] {
-        assert_eq!(Property::parse(name), None, "{name:?}");
+        assert_eq!(name.parse::<Property>().ok(), None, "{name:?}");
     }
 }

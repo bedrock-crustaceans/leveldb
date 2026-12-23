@@ -133,17 +133,17 @@ fn exercise(host: &mut Host) {
     seek_around(host, None);
     seek_around(host, snapshot);
     point_reads(host, snapshot);
-    let _ = host.try_call(Request::compact_range(None, None));
-    let _ = host.try_call(Request::compact_range(Some(b"key00010"), Some(b"key00100")));
-    let _ = host.try_call(Request::compact_range(Some(b"key00100"), None));
-    let _ = host.try_call(Request::compact_range(None, Some(b"key00005")));
+    let _ = host.try_call(Request::compact_all());
+    let _ = host.try_call(Request::compact_range("key00010"..="key00100"));
+    let _ = host.try_call(Request::compact_range("key00100"..));
+    let _ = host.try_call(Request::compact_range(..="key00005"));
     point_reads(host, None);
     point_reads(host, snapshot);
     seek_around(host, snapshot);
-    let _ = host.try_call(Request::approximate_sizes(&[
-        (b"a", b"z"),
-        (b"key00010", b"key00100"),
-        (b"zzz", b"a"),
+    let _ = host.try_call(Request::approximate_sizes([
+        "a".."z",
+        "key00010".."key00100",
+        "zzz".."a",
     ]));
     for name in [
         "leveldb.stats",
@@ -159,7 +159,7 @@ fn exercise(host: &mut Host) {
     if let Some(snapshot) = snapshot {
         let _ = host.try_call(Request::ReleaseSnapshot(snapshot));
     }
-    let _ = host.try_call(Request::compact_range(None, None));
+    let _ = host.try_call(Request::compact_all());
     scan_all(host, false);
     scan_all(host, true);
 }
@@ -284,7 +284,7 @@ pub fn run_repair(data: &[u8]) {
     point_reads(&mut host, None);
     scan_all(&mut host, false);
     scan_all(&mut host, true);
-    let _ = host.try_call(Request::compact_range(None, None));
+    let _ = host.try_call(Request::compact_all());
     scan_all(&mut host, false);
     let _ = host.try_call(Request::Close { flush: false });
 }

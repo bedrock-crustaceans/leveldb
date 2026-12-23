@@ -12,6 +12,8 @@ pub enum ErrorKind {
     AlreadyExists,
     /// Stored data is malformed, such as a checksum mismatch.
     Corruption,
+    /// The database was created with a comparator of another name than the one in the options.
+    ComparatorMismatch,
     /// A file operation failed for a reason with no more specific kind.
     Io,
     /// An argument is not valid for the operation.
@@ -45,11 +47,20 @@ impl Display for ErrorKind {
 ///
 /// `Display` renders `"{kind}: {message}"`, or just the kind if the message is empty. Equality
 /// compares the kind and message, not the source.
+///
+/// An error made from an [`io::Error`] has its text as the message, so `source` skips it and
+/// returns what caused it. [`io_error`](Error::io_error) returns the `io::Error` itself.
 #[derive(Clone, Debug)]
 pub struct Error {
     kind: ErrorKind,
     message: String,
-    source: Option<Arc<dyn error::Error + Send + Sync>>,
+    cause: Option<Cause>,
+}
+
+#[derive(Clone, Debug)]
+enum Cause {
+    Described(Arc<io::Error>),
+    Source(Arc<dyn error::Error + Send + Sync>),
 }
 
 impl PartialEq for Error {
@@ -72,7 +83,10 @@ impl Display for Error {
 
 impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
-        self.source.as_deref().map(|e| e as _)
+        match self.cause.as_ref()? {
+            Cause::Described(e) => e.source(),
+            Cause::Source(e) => Some(e.as_ref()),
+        }
     }
 }
 
@@ -83,7 +97,7 @@ impl Error {
         Error {
             kind,
             message: msg.into(),
-            source: None,
+            cause: None,
         }
     }
 
@@ -96,7 +110,7 @@ impl Error {
         Error {
             kind,
             message: msg.into(),
-            source: Some(Arc::new(source)),
+            cause: Some(Cause::Source(Arc::new(source))),
         }
     }
 
@@ -122,6 +136,16 @@ impl Error {
     #[must_use]
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// The I/O error that directly caused this one, for example to read its
+    /// [`raw_os_error`](io::Error::raw_os_error).
+    #[must_use]
+    pub fn io_error(&self) -> Option<&io::Error> {
+        match self.cause.as_ref()? {
+            Cause::Described(e) => Some(e),
+            Cause::Source(e) => e.downcast_ref(),
+        }
     }
 
     /// Prepends `msg` to the message. The kind and source are kept.
@@ -166,8 +190,13 @@ pub(crate) fn mismatch() -> Error {
     )
 }
 
+/// An `io::Error` that wraps an [`Error`] is unwrapped.
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Error {
+        let e = match e.downcast::<Error>() {
+            Ok(wrapped) => return wrapped,
+            Err(e) => e,
+        };
         let kind = match e.kind() {
             io::ErrorKind::NotFound => ErrorKind::NotFound,
             io::ErrorKind::AlreadyExists => ErrorKind::AlreadyExists,
@@ -180,8 +209,28 @@ impl From<io::Error> for Error {
         Error {
             kind,
             message: e.to_string(),
-            source: Some(Arc::new(e)),
+            cause: Some(Cause::Described(Arc::new(e))),
         }
+    }
+}
+
+/// The result wraps the [`Error`] and has the closest kind.
+impl From<Error> for io::Error {
+    fn from(e: Error) -> io::Error {
+        let kind = match e.kind {
+            ErrorKind::NotFound => io::ErrorKind::NotFound,
+            ErrorKind::AlreadyExists => io::ErrorKind::AlreadyExists,
+            ErrorKind::Corruption => io::ErrorKind::InvalidData,
+            ErrorKind::InvalidArgument | ErrorKind::ComparatorMismatch => {
+                io::ErrorKind::InvalidInput
+            }
+            ErrorKind::PermissionDenied => io::ErrorKind::PermissionDenied,
+            ErrorKind::NotSupported => io::ErrorKind::Unsupported,
+            ErrorKind::Locked | ErrorKind::Busy => io::ErrorKind::ResourceBusy,
+            ErrorKind::Io => e.io_error().map_or(io::ErrorKind::Other, io::Error::kind),
+            ErrorKind::Closed | ErrorKind::Cancelled | ErrorKind::Internal => io::ErrorKind::Other,
+        };
+        io::Error::new(kind, e)
     }
 }
 

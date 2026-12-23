@@ -7,8 +7,8 @@ use crate::engine::manual::Manual;
 use crate::engine::memtable::LookupResult;
 use crate::engine::memtables::Memtables;
 use crate::engine::needs::Reads;
+use crate::engine::op_queue::OpQueue;
 use crate::engine::outbox::{Outbox, Waiting};
-use crate::engine::parked::{Parked, ParkedQueue};
 use crate::engine::snapshot::{Snapshot, SnapshotList};
 use crate::options::{Options, ReadOptions};
 use crate::table::table_options::TableOptions;
@@ -24,7 +24,12 @@ use std::sync::Arc;
 pub use crate::engine::protocol::{
     Input, IterId, IterStep, MAX_STEP_ENTRIES, OpId, Output, Request, Response,
 };
+use crate::engine::write::WRITE_SLOWDOWN;
 pub(super) use crate::engine::write::WriteState;
+
+/// Lengths and block offsets are 32-bit in the format. This leaves room for the rest of the block
+/// that the largest entry ends up in.
+const MAX_BATCH_BYTES: usize = 3 << 30;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct LevelStats {
@@ -49,8 +54,14 @@ pub(super) struct Background {
     pub(super) compaction: Option<Compact>,
     pub(super) manual: Option<Manual>,
     pub(super) manual_queue: VecDeque<ManualRequest>,
+    pub(super) automatic_turn: bool,
     pub(super) obsolete: BTreeSet<FileNum>,
     pub(super) removing: usize,
+}
+
+pub(super) struct Parked {
+    pub(super) request: Request,
+    after: u64,
 }
 
 pub(super) struct Core {
@@ -63,7 +74,7 @@ pub(super) struct Core {
     pub(super) write: WriteState,
     pub(super) flush: FlushState,
     pub(super) background: Background,
-    pub(super) parked: ParkedQueue,
+    pub(super) parked: OpQueue<Parked>,
     pub(super) failed: Option<Error>,
     pub(super) closing: Option<Closing>,
     pub(super) reads: Reads,
@@ -89,7 +100,7 @@ impl Core {
             write,
             flush: FlushState::default(),
             background: Background::default(),
-            parked: ParkedQueue::default(),
+            parked: OpQueue::default(),
             failed: None,
             closing: None,
             reads: Reads::new(opt, table_opt.clone()),
@@ -169,7 +180,11 @@ impl Core {
     }
 
     pub(super) fn tick(&mut self, ox: &mut Outbox) {
-        if self.write.delay_until.is_some_and(|at| ox.now() >= at) {
+        if self
+            .write
+            .delay_until
+            .is_some_and(|at| ox.now().ends_wait(at, WRITE_SLOWDOWN))
+        {
             self.write.delay_until = None;
         }
     }
@@ -238,11 +253,8 @@ impl Core {
             return;
         }
         if waits && self.write.accepted_writes > self.write.applied_writes {
-            self.parked.push(Parked {
-                op,
-                request,
-                after: self.write.accepted_writes,
-            });
+            let after = self.write.accepted_writes;
+            self.parked.push(op, Parked { request, after });
             return;
         }
         self.serve_now(ox, op, request);
@@ -271,7 +283,7 @@ impl Core {
 
     fn cancel(&mut self, ox: &mut Outbox, target: OpId) {
         let cancelled = Error::new(ErrorKind::Cancelled, "the operation was cancelled");
-        if self.parked.remove(target)
+        if self.parked.remove(target).is_some()
             || self.reads.gets.remove(&target).is_some()
             || self.reads.sizes.remove(&target).is_some()
         {
@@ -285,7 +297,7 @@ impl Core {
             if !all && parked.after > self.write.applied_writes {
                 return;
             }
-            let Some(Parked { op, request, .. }) = self.parked.pop() else {
+            let Some((op, Parked { request, .. })) = self.parked.pop() else {
                 return;
             };
             self.serve_now(ox, op, request);
@@ -365,9 +377,15 @@ impl Core {
                     ox.respond(op, Err(e));
                     return;
                 }
-                if batch.count() == u32::MAX {
-                    let e =
-                        Error::new(ErrorKind::InvalidArgument, "the batch has too many entries");
+                let refused = if batch.count() == u32::MAX {
+                    Some("the batch has too many entries")
+                } else if batch.approximate_size() > MAX_BATCH_BYTES {
+                    Some("the batch is larger than 3 GiB")
+                } else {
+                    None
+                };
+                if let Some(why) = refused {
+                    let e = Error::new(ErrorKind::InvalidArgument, why);
                     ox.respond(op, Err(e));
                     return;
                 }
@@ -403,10 +421,15 @@ impl Core {
     }
 
     pub(super) fn latch_failure(&mut self, ox: &mut Outbox, e: &Error) {
+        if self.failed.is_none() {
+            tracing::error!("The database refuses writes from now on: {e}");
+        }
         let e = self.failed.get_or_insert_with(|| e.clone()).clone();
         self.write.delay_until = None;
         self.abandon_flush_job(ox);
         self.background.abandon_compaction_job(ox);
+        self.flush.active = None;
+        self.background.compaction = None;
         let in_flight = self.write.group.as_ref().map_or(0, |group| group.ops.len());
         self.write.queued_bytes = self.write.group.as_ref().map_or(0, |group| {
             group

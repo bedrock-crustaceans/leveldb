@@ -11,6 +11,7 @@ mod db_api;
 mod db_test_admin;
 mod db_test_basic;
 mod db_test_faults;
+mod failure;
 mod fault_injection;
 mod get_many;
 mod handles;

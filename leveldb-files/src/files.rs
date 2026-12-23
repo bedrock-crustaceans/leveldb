@@ -22,6 +22,9 @@ use crate::lock::{StdLock, lock_dir};
 /// lives in the [`Handle`](Files::Handle)s, which the host keeps in a [`Handles`](crate::Handles)
 /// table. The host passes a file's handle to each read, append or sync, and drops it when the
 /// engine closes the file or releases the lock.
+///
+/// `Arc<F>` and `Box<F>` are [`Files`] too, so a caller can keep an `Arc` of the files it gives to a
+/// database.
 pub trait Files: Send + Sync + 'static {
     /// An open file.
     type Handle: Send + Sync + 'static;
@@ -34,7 +37,7 @@ pub trait Files: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Fails with [`ErrorKind::Locked`] if another process or handle holds it.
+    /// Fails with [`ErrorKind::Locked`](leveldb::ErrorKind::Locked) if another process or handle holds it.
     fn lock(&self) -> Result<Self::Lock>;
 
     /// Lists the database files present.
@@ -136,7 +139,7 @@ pub fn db_label(path: impl AsRef<Path>) -> String {
 /// Files in a directory of the file system. The directory is created when the lock is taken.
 ///
 /// [`StdFiles::new`] reads table files with a system call per block. With the `mmap` feature,
-/// [`StdFiles::new_mapped`] memory-maps them and serves reads as slices of the mapping.
+/// `StdFiles::new_mapped` memory-maps them and serves reads as slices of the mapping.
 #[derive(Clone, Debug)]
 pub struct StdFiles {
     dir: PathBuf,

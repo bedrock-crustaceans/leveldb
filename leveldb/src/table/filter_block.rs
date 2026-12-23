@@ -50,7 +50,7 @@ impl FilterBlockBuilder {
             .saturating_add(TRAILER_LEN)
     }
 
-    pub fn filter_name(&self) -> &'static str {
+    pub fn filter_name(&self) -> &str {
         self.policy.name()
     }
 

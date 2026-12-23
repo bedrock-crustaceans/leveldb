@@ -14,12 +14,12 @@ use std::sync::Arc;
 /// The number of a new database's first MANIFEST.
 pub const FIRST_MANIFEST: FileNum = FileNum::new(1).unwrap();
 
-/// Scores the levels of `v` and records the one most in need of a size compaction. Level 0 is
+/// The level down to `deepest` most in need of a size compaction, with its score. Level 0 is
 /// scored by file count and the others by bytes against their target size.
 #[allow(clippy::cast_precision_loss)]
-pub(crate) fn finalize(v: &mut Version, opt: &LevelOptions) {
+pub(crate) fn most_loaded(v: &Version, opt: &LevelOptions, deepest: Level) -> Option<(Level, f64)> {
     let scored = Level::all()
-        .filter(|level| level.next().is_some())
+        .filter(|level| *level <= deepest && level.next().is_some())
         .map(|level| {
             let files = &v.files[level];
             let score = if level == Level::ZERO {
@@ -29,10 +29,10 @@ pub(crate) fn finalize(v: &mut Version, opt: &LevelOptions) {
             };
             (level, score)
         });
-    v.size_compaction = scored.fold(None, |best: Option<(Level, f64)>, candidate| match best {
+    scored.fold(None, |best: Option<(Level, f64)>, candidate| match best {
         Some((_, score)) if score >= candidate.1 => best,
         _ => Some(candidate),
-    });
+    })
 }
 
 /// Accumulates the edits applied to a version, then builds the next version from a base version.
@@ -86,7 +86,7 @@ impl Builder {
                 }
             }
         }
-        finalize(&mut version, opt);
+        version.size_compaction = most_loaded(&version, opt, Level::LAST);
         Ok(version)
     }
 }

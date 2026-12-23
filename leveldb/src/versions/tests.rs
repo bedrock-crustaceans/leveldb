@@ -124,7 +124,7 @@ fn recovery_rejects_a_different_comparator() {
     edit.set_comparator_name("some.other.comparator");
     assert_eq!(
         recovery.feed(&edit.encode()).err().map(|e| e.kind()),
-        Some(ErrorKind::InvalidArgument)
+        Some(ErrorKind::ComparatorMismatch)
     );
 }
 
@@ -297,4 +297,16 @@ fn a_file_may_be_sought_once_per_16_kib_but_never_fewer_than_100_times() {
         .into();
         assert_eq!(meta.allowed_seeks, expected, "size {size}");
     }
+}
+
+#[test]
+fn regression_installing_versions_forgets_the_released_ones() {
+    let mut versions = versions_with_log(1);
+    for number in 10..60 {
+        install_files(&mut versions, &[(Level::ZERO, file(number, b"a", b"b"))]);
+    }
+    assert!(versions.live.len() <= 2);
+    assert!(versions.has_released());
+    assert_eq!(versions.live_files().len(), 50);
+    assert!(!versions.has_released());
 }

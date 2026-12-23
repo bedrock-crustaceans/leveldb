@@ -1,5 +1,6 @@
 use bevy_leveldb::{
     BytewiseComparator, Comparator, ErrorKind, FilterPolicy, Lending, LevelDb, MemFiles, Options,
+    repair_with,
 };
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -125,4 +126,22 @@ fn a_panicking_comparator_fails_the_database_and_releases_the_lock() {
         drop(db);
         reopened(files);
     });
+}
+
+#[test]
+fn a_panicking_comparator_fails_a_repair() {
+    let bomb = Bomb::default();
+    let files = MemFiles::new();
+    let options = create().comparator(bomb.clone());
+    let mut db = LevelDb::open_with(files.clone(), options.clone()).unwrap();
+    for key in [b"a", b"b"] {
+        let put = db.put(key, b"1");
+        db.wait(put).unwrap();
+    }
+    drop(db);
+    bomb.arm();
+    let error = repair_with(files.clone(), options).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Internal, "{error}");
+    repair_with(files.clone(), create()).unwrap();
+    reopened(files);
 }

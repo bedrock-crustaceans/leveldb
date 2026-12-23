@@ -60,6 +60,15 @@ impl FileScript {
         }
     }
 
+    pub(crate) fn sync_existing(file: FileId) -> FileScript {
+        FileScript {
+            sync_due: true,
+            ..FileScript::new(file, Vec::new())
+        }
+        .appending()
+        .closing()
+    }
+
     pub(crate) fn table(number: FileNum, bytes: impl Into<Chunks>, opt: &Options) -> FileScript {
         FileScript::new(FileId::Table(number), bytes)
             .creating()

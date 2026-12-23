@@ -101,9 +101,9 @@ async fn appended_batch_writes_both_batches_in_order() {
     let header_only = WriteBatch::new().approximate_size();
     let merged_size = head.approximate_size() + tail.approximate_size() - header_only;
     head.append(&tail);
-    assert_eq!(head.count(), 5);
+    assert_eq!(head.len(), 5);
     assert_eq!(head.approximate_size(), merged_size);
-    assert_eq!(tail.count(), 3, "append must not consume its argument");
+    assert_eq!(tail.len(), 3, "append must not consume its argument");
 
     let store = Db::open_with(MemFiles::new(), create()).await.unwrap();
     store.write(head).await.unwrap();
@@ -223,7 +223,7 @@ async fn failed_write_still_consumes_its_sequence_numbers() {
     let before = store.snapshot().await.unwrap().sequence();
 
     let mut batch = WriteBatch::default();
-    batch.put(b"big", &vec![b'v'; 20_000]);
+    batch.put(b"big", vec![b'v'; 20_000]);
     batch.put(b"b", b"2");
     faults.fail_data_sync.store(true, Ordering::SeqCst);
     assert!(
@@ -258,7 +258,7 @@ async fn failed_wal_append_latches_the_store_and_keeps_the_log_recoverable() {
     store.put(b"a", b"1").await.unwrap();
 
     let mut batch = WriteBatch::default();
-    batch.put(b"big", &vec![b'v'; 20_000]);
+    batch.put(b"big", vec![b'v'; 20_000]);
     faults.log_write_error.store(true, Ordering::SeqCst);
     assert!(store.write(batch).await.is_err());
     faults.log_write_error.store(false, Ordering::SeqCst);

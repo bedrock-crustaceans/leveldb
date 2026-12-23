@@ -20,6 +20,8 @@ use std::sync::Arc;
 
 use super::{Merged, Pace, Product, Source, Stepped, TableFile};
 
+const TABLES_BETWEEN_WAITS: usize = 2;
+
 pub(super) fn input_iterator(opt: &Options, compaction: &Compaction) -> MergingIter {
     let mut children: Vec<Box<dyn PollCursor + Send + Sync>> = Vec::new();
     let inputs = [
@@ -32,7 +34,7 @@ pub(super) fn input_iterator(opt: &Options, compaction: &Compaction) -> MergingI
         }
         let make = |files| {
             let iter = LevelCursor::over_files(files, opt.cmp.clone());
-            if opt.paranoid_checks {
+            if opt.compactions_verify() {
                 iter.verifying_checksums()
             } else {
                 iter
@@ -145,12 +147,16 @@ pub(super) struct CompactJob {
     pub(super) passing: Option<Passing>,
     pub(super) resume: Resume,
     pub(super) produced: usize,
+    pub(super) streamed: usize,
     pub(super) cursor: OutputSplitter,
     pub(super) out: Outputs,
 }
 
 impl CompactJob {
     pub(super) fn step(&mut self, pace: &mut Pace) -> Option<Stepped> {
+        if self.streamed >= TABLES_BETWEEN_WAITS && self.resume != Resume::Merged {
+            return Some(Stepped::Wait);
+        }
         self.source.prefetch = pace.reads_ahead();
         if self.resume != Resume::Merged {
             match self.merge(pace) {
@@ -165,6 +171,7 @@ impl CompactJob {
         }
         if let Some(table) = self.out.done.pop_front() {
             self.produced += 1;
+            self.streamed += 1;
             return Some(Stepped::Output(table));
         }
         (self.resume == Resume::Merged).then(|| {

@@ -2,6 +2,7 @@
 
 use std::any::Any;
 use std::num::NonZeroU8;
+use std::sync::Arc;
 
 pub(crate) const NO_COMPRESSION: u8 = 0;
 
@@ -31,7 +32,8 @@ pub(crate) const NO_COMPRESSION: u8 = 0;
 /// ```
 ///
 /// Register one with [`Options::register_compressor`](crate::Options::register_compressor) or
-/// select it with [`Options::compressor`](crate::Options::compressor).
+/// select it with [`Options::compressor`](crate::Options::compressor). One chosen at run time can be
+/// passed as an `Arc<dyn Compressor>` or `Box<dyn Compressor>`.
 pub trait Compressor: Send + Sync {
     /// The compression type stored with every block this compressor writes. Id 0 marks
     /// uncompressed blocks, so it is not available.
@@ -61,8 +63,9 @@ pub trait Compressor: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns an error if `block` is not valid compressed data or would decompress to more than
-    /// `limit` bytes. The built-in compressors return `ErrorKind::Corruption`.
+    /// Return an `ErrorKind::Corruption` error if `block` is not valid compressed data or would
+    /// decompress to more than `limit` bytes. A repair steps over such blocks, while an error of
+    /// any other kind stops it.
     fn decode(&self, block: &[u8], limit: usize) -> crate::Result<Vec<u8>>;
 
     /// Like [`decode`](Compressor::decode), with state kept between the blocks one owner decodes.
@@ -91,6 +94,43 @@ pub trait Compressor: Send + Sync {
         DEFAULT_DECODE_WEIGHT
     }
 }
+
+macro_rules! forward_compressor {
+    ($($pointer:ident),*) => {$(
+        impl<T: Compressor + ?Sized> Compressor for $pointer<T> {
+            fn id(&self) -> NonZeroU8 {
+                (**self).id()
+            }
+
+            fn encode(&self, block: &[u8]) -> crate::Result<Vec<u8>> {
+                (**self).encode(block)
+            }
+
+            fn encode_with(&self, block: &[u8], scratch: &mut Scratch) -> crate::Result<Vec<u8>> {
+                (**self).encode_with(block, scratch)
+            }
+
+            fn decode(&self, block: &[u8], limit: usize) -> crate::Result<Vec<u8>> {
+                (**self).decode(block, limit)
+            }
+
+            fn decode_with(
+                &self,
+                block: &[u8],
+                limit: usize,
+                scratch: &mut Scratch,
+            ) -> crate::Result<Vec<u8>> {
+                (**self).decode_with(block, limit, scratch)
+            }
+
+            fn decode_weight(&self) -> usize {
+                (**self).decode_weight()
+            }
+        }
+    )*};
+}
+
+forward_compressor!(Arc, Box);
 
 /// The default decode weight, also used for blocks whose compressor is not registered.
 pub const DEFAULT_DECODE_WEIGHT: usize = 8;
@@ -155,19 +195,13 @@ impl Compressor for SnappyCompressor {
     }
 
     fn decode(&self, block: &[u8], limit: usize) -> crate::Result<Vec<u8>> {
-        let corrupt = |detail: &str| {
-            crate::Error::new(
-                crate::ErrorKind::Corruption,
-                format!("corrupted compressed block contents: {detail}"),
-            )
-        };
-        let declared = snap::raw::decompress_len(block).map_err(|e| corrupt(&e.to_string()))?;
+        let declared = snap::raw::decompress_len(block).map_err(|e| corrupted("snappy", e))?;
         if declared > limit {
-            return Err(corrupt("declared length is too large"));
+            return Err(too_large("snappy"));
         }
         snap::raw::Decoder::new()
             .decompress_vec(block)
-            .map_err(|e| corrupt(&e.to_string()))
+            .map_err(|e| corrupted("snappy", e))
     }
 }
 
@@ -219,8 +253,7 @@ impl Compressor for ZstdCompressor {
         limit: usize,
         scratch: &mut Scratch,
     ) -> crate::Result<Vec<u8>> {
-        let fail =
-            |e: std::io::Error| crate::Error::new(crate::ErrorKind::Corruption, e.to_string());
+        let fail = |e: std::io::Error| corrupted("zstd", e);
         if zstd::bulk::Decompressor::upper_bound(block).is_none() {
             return zstd_stream_decode(block, limit).map_err(fail);
         }
@@ -441,7 +474,10 @@ fn deflate_into(
                 &mut out,
                 FlushCompress::Finish,
             )
-            .map_err(|e| codec_error(codec, "compress", &e))?;
+            .map_err(|e| {
+                let message = format!("{codec} encode failed");
+                crate::Error::with_source(crate::ErrorKind::Io, message, e)
+            })?;
         if status == Status::StreamEnd {
             return Ok(out);
         }
@@ -480,7 +516,7 @@ fn inflate_into(
         let rest = block.get(consumed..).unwrap_or_default();
         let status = decompress
             .decompress_vec(rest, &mut out, FlushDecompress::Finish)
-            .map_err(|e| codec_error(codec, "corrupted", &e))?;
+            .map_err(|e| corrupted(codec, e))?;
         if status == Status::StreamEnd {
             if out.len() > limit {
                 return Err(too_large(codec));
@@ -500,7 +536,6 @@ fn inflate_into(
     }
 }
 
-#[cfg(feature = "zlib")]
 fn too_large(codec: &str) -> crate::Error {
     crate::Error::new(
         crate::ErrorKind::Corruption,
@@ -508,11 +543,14 @@ fn too_large(codec: &str) -> crate::Error {
     )
 }
 
-#[cfg(feature = "zlib")]
-fn codec_error(codec: &str, what: &str, error: &dyn std::fmt::Display) -> crate::Error {
-    crate::Error::new(
+fn corrupted<E>(codec: &str, error: E) -> crate::Error
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    crate::Error::with_source(
         crate::ErrorKind::Corruption,
-        format!("{what} {codec} block contents: {error}"),
+        format!("corrupted {codec} block contents"),
+        error,
     )
 }
 

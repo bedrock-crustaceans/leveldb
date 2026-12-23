@@ -5,18 +5,18 @@ use crate::log::{LogDecoder, Next};
 use crate::options::Options;
 use crate::table::table_builder::TableBuilder;
 use crate::table::table_options::TableOptions;
-use crate::table::table_reader::{Table, TableCursor};
 use crate::util::cmp::KeyOrder;
-use crate::util::entry_cursor::{BlockingCursor, EntryCursor};
 use crate::util::error::{Error, ErrorKind, Result, err};
 use crate::util::key_types::{InternalKey, InternalKeyBuf};
 use crate::util::types::{FileNum, SequenceNumber};
+use crate::versions::edit::VersionEdit;
 use crate::versions::files::NewFile;
 
 use std::cmp::Ordering;
 use std::sync::Arc;
 
 use super::STEP_ENTRIES;
+use super::block_walk::{BlockWalk, Codecs, Step};
 
 /// A fully read table: its manifest entry and highest sequence number.
 pub(super) struct Recovered {
@@ -36,13 +36,44 @@ pub(super) struct LogJob {
     pub(super) decoder: LogDecoder,
     pub(super) mem: MemTable,
     pub(super) batch: WriteBatch,
-    pub(super) builder: Option<TableBuilder<ChunkSink>>,
-    pub(super) last: Option<Vec<u8>>,
+    fill: Option<TableFill>,
+}
+
+/// Writes the entries of a memtable to a table, a bounded number at a time.
+struct TableFill {
+    builder: TableBuilder<ChunkSink>,
+    last: Option<Vec<u8>>,
+}
+
+impl TableFill {
+    fn new(opt: &Arc<TableOptions>) -> TableFill {
+        TableFill {
+            builder: TableBuilder::new(opt.clone(), ChunkSink::new(IO_CHUNK)),
+            last: None,
+        }
+    }
+
+    fn step(&mut self, mem: &MemTable) -> Result<bool> {
+        let mut added = 0usize;
+        let mut last = None;
+        for (key, value) in mem.entries_after(self.last.as_deref()).take(STEP_ENTRIES) {
+            self.builder.add(key, value)?;
+            added = added.saturating_add(1);
+            last = Some(key);
+        }
+        self.last = last.map(<[u8]>::to_vec);
+        Ok(added < STEP_ENTRIES)
+    }
+
+    fn finish(self) -> Result<(usize, Chunks)> {
+        let (size, sink) = self.builder.finish_with_dst()?;
+        Ok((size, sink.into_chunks()))
+    }
 }
 
 impl LogJob {
     pub(super) fn new(opt: &Options, number: FileNum, data: &[u8]) -> LogJob {
-        let mut decoder = LogDecoder::new(true);
+        let mut decoder = LogDecoder::salvaging();
         decoder.feed(data);
         decoder.finish();
         LogJob {
@@ -50,14 +81,20 @@ impl LogJob {
             decoder,
             mem: MemTable::new(opt.cmp.clone()),
             batch: WriteBatch::new(),
-            builder: None,
-            last: None,
+            fill: None,
         }
     }
 
     pub(super) fn step(&mut self, tables: &Arc<TableOptions>) -> Option<Result<Option<Chunks>>> {
-        if self.builder.is_some() {
-            return self.build();
+        if let Some(mut fill) = self.fill.take() {
+            return match fill.step(&self.mem) {
+                Ok(true) => Some(fill.finish().map(|(_, bytes)| Some(bytes))),
+                Ok(false) => {
+                    self.fill = Some(fill);
+                    None
+                }
+                Err(e) => Some(Err(e)),
+            };
         }
         for _ in 0..STEP_ENTRIES {
             let Next::Record(record) = self.decoder.next_record() else {
@@ -69,7 +106,10 @@ impl LogJob {
                         dropped.reason
                     );
                 }
-                self.builder = Some(TableBuilder::new(tables.clone(), ChunkSink::new(IO_CHUNK)));
+                if self.mem.len() == 0 {
+                    return Some(Ok(None));
+                }
+                self.fill = Some(TableFill::new(tables));
                 return None;
             };
             if let Err(e) = self.batch.set_contents(record) {
@@ -87,62 +127,36 @@ impl LogJob {
         }
         None
     }
-
-    pub(super) fn build(&mut self) -> Option<Result<Option<Chunks>>> {
-        let builder = self.builder.as_mut()?;
-        let mut added = 0usize;
-        let mut last = None;
-        for (key, value) in self
-            .mem
-            .entries_after(self.last.as_deref())
-            .take(STEP_ENTRIES)
-        {
-            if let Err(e) = builder.add(key, value) {
-                return Some(Err(e));
-            }
-            added = added.saturating_add(1);
-            last = Some(key);
-        }
-        if added == STEP_ENTRIES {
-            self.last = last.map(<[u8]>::to_vec);
-            return None;
-        }
-        let builder = self.builder.take()?;
-        if builder.entries() == 0 {
-            return Some(Ok(None));
-        }
-        Some(
-            builder
-                .finish_with_dst()
-                .map(|(_, sink)| Some(sink.into_chunks())),
-        )
-    }
 }
 
+/// Reads a whole table to learn its key range and whether it is damaged.
 pub(super) struct ScanJob {
+    pub(super) file: FileId,
     pub(super) number: FileNum,
-    pub(super) size: usize,
-    pub(super) table: Arc<Table>,
-    pub(super) iter: TableCursor,
-    pub(super) entries: usize,
-    pub(super) smallest: Option<InternalKeyBuf>,
-    pub(super) largest: Option<InternalKeyBuf>,
-    pub(super) max_sequence: SequenceNumber,
+    walk: BlockWalk,
+    order: KeyOrder,
+    disordered: bool,
+    entries: usize,
+    smallest: Option<InternalKeyBuf>,
+    largest: Option<InternalKeyBuf>,
+    max_sequence: SequenceNumber,
 }
 
 pub(super) enum TableScan {
     Whole(Recovered),
-    Damaged(Arc<Table>),
+    Damaged,
+    /// The keys are not in the order of the comparator.
+    Disordered,
 }
 
 impl ScanJob {
-    pub(super) fn new(number: FileNum, size: usize, table: Arc<Table>) -> ScanJob {
-        let iter = table.salvage_iter();
+    pub(super) fn new(file: FileId, number: FileNum, walk: BlockWalk, order: KeyOrder) -> ScanJob {
         ScanJob {
+            file,
             number,
-            size,
-            table,
-            iter,
+            walk,
+            order,
+            disordered: false,
             entries: 0,
             smallest: None,
             largest: None,
@@ -150,70 +164,82 @@ impl ScanJob {
         }
     }
 
-    pub(super) fn step(&mut self) -> bool {
+    pub(super) fn step(&mut self) -> Result<bool> {
         for _ in 0..STEP_ENTRIES {
-            if !self.iter.step_forward() {
-                return true;
+            match self.walk.step()? {
+                Step::Entry => {}
+                Step::Working => return Ok(false),
+                Step::End => return Ok(true),
             }
-            let Some((key, _)) = self.iter.entry_to_vecs() else {
+            let Some((key, _)) = self.walk.entry() else {
                 continue;
             };
-            let key = InternalKeyBuf::from_vec(key);
-            let seq = match key.as_key().parse() {
+            let key = InternalKey::from_bytes(key);
+            let seq = match key.parse() {
                 Ok(parsed) => parsed.seq,
                 Err(e) => {
-                    tracing::warn!("Table #{}: unparsable key {:?}: {}", self.number, key, e);
+                    tracing::warn!("{:?}: unparsable key {:?}: {}", self.file, key, e);
                     continue;
                 }
             };
             self.entries = self.entries.saturating_add(1);
-            if self.smallest.is_none() {
-                self.smallest = Some(key.clone());
-            }
-            self.largest = Some(key);
             self.max_sequence = self.max_sequence.max(seq);
+            if let Some(last) = &mut self.largest {
+                self.disordered |= self.order.compare(last.as_key().as_bytes(), key.as_bytes())
+                    == Ordering::Greater;
+                last.assign(key);
+            } else {
+                self.smallest = Some(key.to_owned());
+                self.largest = Some(key.to_owned());
+            }
         }
-        false
+        Ok(false)
+    }
+
+    pub(super) fn take_codecs(&mut self) -> Codecs {
+        self.walk.take_codecs()
     }
 
     pub(super) fn finish(self) -> Result<TableScan> {
+        let damage = self.walk.damage();
         let (Some(smallest), Some(largest)) = (self.smallest, self.largest) else {
-            return Err(self
-                .iter
-                .failure()
-                .err()
+            return Err(damage
+                .cloned()
                 .unwrap_or_else(|| Error::new(ErrorKind::Corruption, "table is empty")));
         };
-        let recovered = Recovered {
+        if self.disordered {
+            return Ok(TableScan::Disordered);
+        }
+        if let Some(e) = damage {
+            tracing::warn!(
+                "{:?}: {} entries readable, rebuilding: {}",
+                self.file,
+                self.entries,
+                e
+            );
+            return Ok(TableScan::Damaged);
+        }
+        Ok(TableScan::Whole(Recovered {
             meta: NewFile {
                 num: self.number,
-                size: self.size,
+                size: self.walk.size(),
                 smallest,
                 largest,
             },
             max_sequence: self.max_sequence,
-        };
-        if let Err(e) = self.iter.failure() {
-            tracing::warn!(
-                "Table #{}: {} entries readable, rebuilding: {}",
-                self.number,
-                self.entries,
-                e
-            );
-            return Ok(TableScan::Damaged(self.table));
-        }
-        Ok(TableScan::Whole(recovered))
+        }))
     }
 }
 
+/// Builds a new table from the readable entries of a damaged one. A memtable sorts them, because
+/// damage can leave keys out of order.
 pub(super) struct RebuildJob {
     pub(super) number: FileNum,
-    pub(super) builder: Option<TableBuilder<ChunkSink>>,
-    pub(super) iter: TableCursor,
-    pub(super) cmp: KeyOrder,
-    pub(super) smallest: Option<InternalKeyBuf>,
-    pub(super) largest: Option<InternalKeyBuf>,
-    pub(super) max_sequence: SequenceNumber,
+    walk: BlockWalk,
+    opt: Arc<TableOptions>,
+    mem: MemTable,
+    max_sequence: SequenceNumber,
+    fill: Option<TableFill>,
 }
 
 pub(super) struct Rebuilt {
@@ -222,89 +248,94 @@ pub(super) struct Rebuilt {
     pub(super) entries: usize,
 }
 
-pub(super) fn unusable(e: &Error) -> Error {
-    tracing::warn!("Rebuilding failed: {}", e);
-    Error::new(ErrorKind::Corruption, "the table could not be rebuilt")
-}
-
 impl RebuildJob {
-    pub(super) fn new(number: FileNum, table: &Arc<Table>, opt: &Arc<TableOptions>) -> RebuildJob {
+    pub(super) fn new(
+        number: FileNum,
+        walk: BlockWalk,
+        opt: &Arc<TableOptions>,
+        user_order: KeyOrder,
+    ) -> RebuildJob {
         RebuildJob {
             number,
-            builder: Some(TableBuilder::new(opt.clone(), ChunkSink::new(IO_CHUNK))),
-            iter: table.salvage_iter(),
-            cmp: opt.cmp.clone(),
-            smallest: None,
-            largest: None,
+            walk,
+            opt: opt.clone(),
+            mem: MemTable::new(user_order),
             max_sequence: SequenceNumber::ZERO,
+            fill: None,
         }
     }
 
-    pub(super) fn step(&mut self) -> Option<Result<Rebuilt>> {
+    pub(super) fn step(&mut self) -> Result<Option<Rebuilt>> {
+        if let Some(mut fill) = self.fill.take() {
+            if fill.step(&self.mem)? {
+                return self.finish(fill).map(Some);
+            }
+            self.fill = Some(fill);
+            return Ok(None);
+        }
         for _ in 0..STEP_ENTRIES {
-            let Some((k, v)) = self.iter.next_entry() else {
-                return Some(self.finish().map_err(|e| unusable(&e)));
-            };
-            if let Err(e) = self.add(&k, &v) {
-                return Some(Err(unusable(&e)));
+            match self.walk.step()? {
+                Step::Entry => self.add(),
+                Step::Working => break,
+                Step::End => {
+                    self.fill = Some(TableFill::new(&self.opt));
+                    break;
+                }
             }
         }
-        None
+        Ok(None)
     }
 
-    pub(super) fn add(&mut self, k: &[u8], v: &[u8]) -> Result<()> {
-        let Some(builder) = self.builder.as_mut() else {
-            return err(ErrorKind::Corruption, "the table was already rebuilt");
+    fn add(&mut self) {
+        let Some((key, value)) = self.walk.entry() else {
+            return;
         };
-        let key = InternalKey::from_bytes(k);
-        let seq = match key.parse() {
-            Ok(parsed) => parsed.seq,
-            Err(e) => {
-                tracing::warn!("Table #{}: skipping unparsable key: {}", self.number, e);
-                return Ok(());
+        match InternalKey::from_bytes(key).parse() {
+            Ok(key) => {
+                self.max_sequence = self.max_sequence.max(key.seq);
+                if !self.mem.add(key.seq, key.value_type, key.user_key, value) {
+                    tracing::warn!("Table #{}: skipping a repeated key", self.number);
+                }
             }
-        };
-        if let Some(last) = &self.largest
-            && self.cmp.compare(last.as_key().as_bytes(), k) != Ordering::Less
-        {
-            tracing::warn!("Table #{}: skipping an out-of-order key", self.number);
-            return Ok(());
+            Err(e) => tracing::warn!("Table #{}: skipping unparsable key: {}", self.number, e),
         }
-        builder.add(k, v)?;
-        if self.smallest.is_none() {
-            self.smallest = Some(key.to_owned());
-        }
-        match &mut self.largest {
-            Some(largest) => largest.assign(key),
-            None => self.largest = Some(key.to_owned()),
-        }
-        self.max_sequence = self.max_sequence.max(seq);
-        Ok(())
     }
 
-    pub(super) fn finish(&mut self) -> Result<Rebuilt> {
-        let Some(builder) = self.builder.take() else {
-            return err(ErrorKind::Corruption, "the table was already rebuilt");
-        };
-        let entries = builder.entries();
-        let (Some(smallest), Some(largest)) = (self.smallest.take(), self.largest.take()) else {
+    fn finish(&mut self, fill: TableFill) -> Result<Rebuilt> {
+        let (Some((smallest, _)), Some((largest, _))) = (self.mem.first(), self.mem.last()) else {
             return err(ErrorKind::Corruption, "no entries could be salvaged");
         };
-        let (size, sink) = builder.finish_with_dst()?;
+        let entries = fill.builder.entries();
+        let (size, bytes) = fill.finish()?;
         Ok(Rebuilt {
             recovered: Recovered {
                 meta: NewFile {
                     num: self.number,
                     size,
-                    smallest,
-                    largest,
+                    smallest: InternalKeyBuf::from_vec(smallest.to_vec()),
+                    largest: InternalKeyBuf::from_vec(largest.to_vec()),
                 },
                 max_sequence: self.max_sequence,
             },
-            bytes: sink.into_chunks(),
+            bytes,
             entries,
         })
     }
+}
+
+/// The comparator named by the first intact record of a MANIFEST that names one.
+pub(super) fn recorded_comparator(manifest: &[u8]) -> Option<String> {
+    let mut decoder = LogDecoder::new(true);
+    decoder.feed(manifest);
+    decoder.finish();
+    while let Next::Record(record) = decoder.next_record() {
+        if let Ok(edit) = VersionEdit::decode_from(record)
+            && let Some(name) = edit.comparator_name()
+        {
+            return Some(name.to_owned());
+        }
+    }
+    None
 }
 
 #[cfg(test)]

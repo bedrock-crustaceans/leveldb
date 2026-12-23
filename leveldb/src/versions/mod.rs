@@ -14,10 +14,12 @@ pub(crate) mod version;
 
 use crate::util::cmp::InternalKeyComparator;
 use crate::util::error::{Error, ErrorKind, Result, err};
-use crate::util::key_types::{InternalKey, InternalKeyBuf};
+use crate::util::key_types::InternalKeyBuf;
 use crate::util::types::{FileNum, SequenceNumber};
-use crate::versions::builder::{Builder, FIRST_MANIFEST};
-use crate::versions::compaction::{Compaction, compact_range_in, pick_compaction_in};
+use crate::versions::builder::{Builder, FIRST_MANIFEST, most_loaded};
+use crate::versions::compaction::{
+    Compaction, Stretch, compact_range_in, pick_compaction_in, pick_size_compaction_in,
+};
 use crate::versions::edit::VersionEdit;
 use crate::versions::files::FileMetaHandle;
 use crate::versions::level::{Level, PerLevel};
@@ -42,6 +44,7 @@ pub struct Versions {
     log_number: Option<FileNum>,
     prev_log_number: Option<FileNum>,
     live: Vec<Weak<Version>>,
+    released: bool,
     seek_candidate: Option<(FileMetaHandle, Level)>,
     seeks_charged: FxHashMap<FileNum, (FileMetaHandle, usize)>,
 }
@@ -70,6 +73,7 @@ impl Versions {
             cmp: InternalKeyComparator(opt.cmp.clone()),
             opt,
             live: vec![Arc::downgrade(&current)],
+            released: false,
             seek_candidate: None,
             seeks_charged: FxHashMap::default(),
             current,
@@ -169,6 +173,21 @@ impl Versions {
         )
     }
 
+    /// The most needed size compaction out of the levels down to `deepest`. One out of `deepest`
+    /// itself rewrites its input even where the file could move down as it is.
+    pub fn pick_compaction_down_to(&mut self, deepest: Level) -> Option<Compaction> {
+        let (level, _) =
+            most_loaded(&self.current, &self.opt, deepest).filter(|&(_, score)| score >= 1.0)?;
+        pick_size_compaction_in(
+            &self.opt,
+            &self.cmp,
+            &self.current,
+            &mut self.compaction_ptrs,
+            level,
+            level == deepest,
+        )
+    }
+
     pub fn charge_seek(&mut self, file: &FileMetaHandle, level: Level) -> bool {
         if !self.current.files[level]
             .iter()
@@ -188,29 +207,24 @@ impl Versions {
         false
     }
 
-    pub fn compact_range(
-        &mut self,
-        level: Level,
-        from: Option<InternalKey<'_>>,
-        to: Option<InternalKey<'_>>,
-    ) -> Option<Compaction> {
+    pub fn compact_range(&mut self, level: Level, stretch: Stretch<'_>) -> Option<Compaction> {
         compact_range_in(
             &self.opt,
             &self.cmp,
             &self.current,
             &mut self.compaction_ptrs,
             level,
-            from,
-            to,
+            stretch,
         )
     }
 
     /// Whether a version was dropped since the last call to [`live_files`](Versions::live_files).
     pub fn has_released(&self) -> bool {
-        self.live.iter().any(|version| version.strong_count() == 0)
+        self.released || self.live.iter().any(is_released)
     }
 
     pub fn live_files(&mut self) -> FxHashSet<FileNum> {
+        self.released = false;
         let mut files = FxHashSet::default();
         self.live.retain(|weak| match weak.upgrade() {
             Some(version) => {
@@ -290,11 +304,18 @@ impl Versions {
                 .iter()
                 .any(|files| files.iter().any(|f| Arc::ptr_eq(f, file)))
         });
+        let known = self.live.len();
+        self.live.retain(|version| !is_released(version));
+        self.released |= self.live.len() < known;
         self.live.push(Arc::downgrade(&version));
         self.current = version;
         self.log_number = staged.log_number;
         self.prev_log_number = staged.prev_log_number;
     }
+}
+
+fn is_released(version: &Weak<Version>) -> bool {
+    version.strong_count() == 0
 }
 
 enum Recorded {
@@ -332,9 +353,9 @@ impl Recovery {
             && name != self.opt.cmp.name()
         {
             return err(
-                ErrorKind::InvalidArgument,
+                ErrorKind::ComparatorMismatch,
                 format!(
-                    "comparator '{}' from MANIFEST does not match existing comparator '{}'",
+                    "the database uses comparator '{}' but was opened with '{}'",
                     name,
                     self.opt.cmp.name()
                 ),

@@ -1,12 +1,11 @@
 use crate::db::Db;
 use crate::files::Files;
-use crate::inner::Inner;
+use crate::inner::{Inner, Shared};
 use crate::pool::IoPool;
 use crate::task::{closed, spawn};
 use leveldb::{Options, Result};
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug, Clone, Default)]
@@ -71,9 +70,9 @@ impl HostOptions {
         };
         let (commands, received) = mpsc::unbounded_channel();
         let (opened, open_result) = oneshot::channel();
-        let ids = Arc::new(AtomicU64::new(0));
-        spawn(files, options, received, opened, pool, ids.clone())?;
-        let inner = Arc::new(Inner::new(commands, ids));
+        let shared = Arc::new(Shared::default());
+        spawn(files, options, received, opened, pool, shared.clone())?;
+        let inner = Arc::new(Inner::new(commands, shared));
         open_result.await.map_err(|_| closed())??;
         Ok(Db::from_inner(inner))
     }

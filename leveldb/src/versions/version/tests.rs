@@ -23,7 +23,7 @@ fn bytewise() -> InternalKeyComparator {
 }
 
 fn ukey(bytes: &[u8]) -> UserKey<'_> {
-    UserKey::from_bytes(bytes)
+    UserKey::from(bytes)
 }
 
 fn bound(bytes: &[u8]) -> Option<UserKey<'_>> {

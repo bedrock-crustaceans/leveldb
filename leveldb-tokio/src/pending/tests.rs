@@ -35,3 +35,13 @@ fn an_iterator_answered_before_the_drop_is_closed_by_the_answer() {
     ));
     assert!(submitted.try_recv().is_err());
 }
+
+#[test]
+fn the_public_types_are_send_and_sync() {
+    fn shareable<T: Send + Sync>() {}
+    shareable::<crate::Db>();
+    shareable::<crate::Snapshot>();
+    shareable::<crate::Cursor>();
+    shareable::<crate::Entries>();
+    shareable::<Pending<Vec<u8>>>();
+}

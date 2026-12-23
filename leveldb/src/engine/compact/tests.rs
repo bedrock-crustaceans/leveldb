@@ -39,11 +39,11 @@ fn churn(
         let i = usize::try_from((state >> 8) % u32::try_from(space).unwrap()).unwrap();
         let mut batch = WriteBatch::new();
         if (state >> 4).is_multiple_of(6) {
-            batch.delete(&key(i));
+            batch.delete(key(i));
             model.remove(&key(i));
         } else {
             let value = format!("v{round}-{}", "p".repeat(40)).into_bytes();
-            batch.put(&key(i), &value);
+            batch.put(key(i), &value);
             model.insert(key(i), value);
         }
         call(host, engine, round, Request::Write { batch, sync: false }).unwrap();
@@ -472,7 +472,7 @@ fn a_snapshot_keeps_overwritten_values_readable_through_compaction() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     let mut batch = WriteBatch::new();
-    batch.put(&key(7), b"original");
+    batch.put(key(7), b"original");
     call(
         &mut host,
         &mut engine,
@@ -495,7 +495,7 @@ fn a_snapshot_keeps_overwritten_values_readable_through_compaction() {
     };
     churn(&mut host, &mut engine, 3000, 300);
     let mut batch = WriteBatch::new();
-    batch.put(&key(7), b"replacement");
+    batch.put(key(7), b"replacement");
     call(
         &mut host,
         &mut engine,
@@ -520,7 +520,7 @@ fn a_snapshot_pins_old_versions_until_it_is_released() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, small_buffer());
     let mut batch = WriteBatch::new();
-    batch.put(&key(7), b"original");
+    batch.put(key(7), b"original");
     call(
         &mut host,
         &mut engine,
@@ -540,7 +540,7 @@ fn a_snapshot_pins_old_versions_until_it_is_released() {
         panic!("a snapshot was asked for");
     };
     let mut batch = WriteBatch::new();
-    batch.put(&key(7), b"replacement");
+    batch.put(key(7), b"replacement");
     call(
         &mut host,
         &mut engine,
@@ -606,7 +606,7 @@ fn trivial_moves_are_not_counted_as_compaction_reads() {
         batch.put(b"zzz", b"anchor");
         if flush > 0 {
             for i in 0..40 {
-                batch.put(&key(i * 10 + flush), &value);
+                batch.put(key(i * 10 + flush), &value);
             }
         }
         call(
@@ -633,7 +633,7 @@ fn with_a_short_key_in_a_table(paranoid: bool) -> Result<Response> {
     let mut engine = open(&mut host, opt.clone());
     for round in 0..2 {
         let mut batch = WriteBatch::new();
-        batch.put(b"key", &[b'v'; 300]);
+        batch.put(b"key", [b'v'; 300]);
         let op = 2 * round;
         call(
             &mut host,
@@ -1023,4 +1023,95 @@ fn a_compaction_split_into_parts_runs_them_as_separate_jobs_and_keeps_every_entr
         scan(&mut host, &mut engine),
         model.into_iter().collect::<Entries>()
     );
+}
+
+#[test]
+fn regression_a_compaction_waits_for_the_disk_instead_of_piling_up_tables() {
+    for (slices, parts) in [(true, 1), (false, 1), (true, 3), (false, 3)] {
+        let mut opt = opts();
+        opt.max_file_size = 2048;
+        opt.compaction_parts = parts;
+        let mut host = MemHost::new();
+        let mut engine = open(&mut host, opt);
+        for round in 0..3_u64 {
+            let mut batch = WriteBatch::new();
+            for i in 0..1000 {
+                batch.put(key(i), format!("{round} {}", "v".repeat(100)).as_bytes());
+            }
+            call(
+                &mut host,
+                &mut engine,
+                1,
+                Request::Write { batch, sync: false },
+            )
+            .unwrap();
+            call(&mut host, &mut engine, 1, Request::Flush).unwrap();
+        }
+        let request = Request::CompactRange {
+            from: None,
+            to: None,
+        };
+        engine.handle(Time::ZERO, Input::Request(OpId(2), request));
+        let mut finished = false;
+        let mut streamed = 0;
+        let mut held_writes = Vec::new();
+        let mut disk_stuck = true;
+        while !finished {
+            let Some(output) = engine.poll() else {
+                assert!(!held_writes.is_empty(), "the compaction is stuck");
+                if disk_stuck {
+                    assert!(
+                        (2..=4 + 3 * parts).contains(&streamed),
+                        "slices {slices}, {parts} parts: {streamed} tables wait for the disk"
+                    );
+                    disk_stuck = false;
+                }
+                for (id, request) in std::mem::take(&mut held_writes) {
+                    let result = host.execute_for_test(request);
+                    engine.handle(Time::ZERO, Input::Completed(id, result));
+                }
+                continue;
+            };
+            match output {
+                Output::Io(id, request @ IoRequest::Append(FileId::Table(_), _), _) => {
+                    held_writes.push((id, request));
+                }
+                Output::Io(id, request, _) => {
+                    let result = host.execute_for_test(request);
+                    engine.handle(Time::ZERO, Input::Completed(id, result));
+                }
+                Output::Work(id, mut job) if slices => loop {
+                    match job.step() {
+                        JobStep::More => {}
+                        JobStep::Wait => {
+                            engine.handle(Time::ZERO, Input::Work(id, JobReport::Wait(job)));
+                            break;
+                        }
+                        JobStep::Report(report) => {
+                            streamed += usize::from(matches!(report, JobReport::Output(_)));
+                            let done = report.is_done();
+                            engine.handle(Time::ZERO, Input::Work(id, report));
+                            if done {
+                                break;
+                            }
+                        }
+                    }
+                },
+                Output::Work(id, job) => {
+                    let report = job.run();
+                    if let JobReport::Wait(job) = &report {
+                        streamed += job.held_tables();
+                    }
+                    engine.handle(Time::ZERO, Input::Work(id, report));
+                }
+                Output::Done(OpId(2), result) => {
+                    result.unwrap();
+                    finished = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(streamed > 40, "only {streamed} tables");
+        assert_eq!(scan(&mut host, &mut engine).len(), 1000);
+    }
 }

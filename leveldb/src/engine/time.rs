@@ -43,6 +43,12 @@ impl Time {
     pub fn saturating_since(self, earlier: Time) -> Duration {
         Duration::from_nanos(self.0.saturating_sub(earlier.0))
     }
+
+    /// Whether a wait of `delay` that ends at `end` is over. It also is when `end` is further away
+    /// than `delay`, because then the clock was set back.
+    pub(crate) fn ends_wait(self, end: Time, delay: Duration) -> bool {
+        self >= end || end.saturating_since(self) > delay
+    }
 }
 
 #[cfg(test)]

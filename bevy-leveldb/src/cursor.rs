@@ -30,33 +30,33 @@ impl Cursor {
     /// Moves the iterator by `step` and returns the engine's answer: an entry for a seek, a page for
     /// [`IterStep::Next`] and [`IterStep::Prev`].
     pub fn step(&self, db: &mut LevelDb, step: IterStep) -> Ticket<IterReply> {
-        self.request(db, Request::step(self.id, step))
+        self.call(db, step)
     }
 
     /// Moves to the first entry and returns it.
     pub fn seek_to_first(&self, db: &mut LevelDb) -> Ticket<Option<Entry>> {
-        self.request(db, Request::step(self.id, IterStep::SeekFirst))
+        self.call(db, IterStep::SeekFirst)
     }
 
     /// Moves to the last entry and returns it.
     pub fn seek_to_last(&self, db: &mut LevelDb) -> Ticket<Option<Entry>> {
-        self.request(db, Request::step(self.id, IterStep::SeekLast))
+        self.call(db, IterStep::SeekLast)
     }
 
     /// Moves to the first entry at or after `key` and returns it.
     pub fn seek(&self, db: &mut LevelDb, key: impl AsRef<[u8]>) -> Ticket<Option<Entry>> {
-        self.request(db, Request::seek(self.id, key))
+        self.call(db, IterStep::Seek(key.as_ref().to_vec()))
     }
 
     /// Moves to the next entry and returns it, or `None` past the last. Steps one entry at a time,
     /// where a [`Entries`](crate::Entries) fetches pages.
     pub fn advance(&self, db: &mut LevelDb) -> Ticket<Option<Entry>> {
-        self.request(db, Request::step(self.id, IterStep::Next1))
+        self.call(db, IterStep::Next1)
     }
 
     /// Moves to the previous entry and returns it; `None` once before the first.
     pub fn prev(&self, db: &mut LevelDb) -> Ticket<Option<Entry>> {
-        self.request(db, Request::step(self.id, IterStep::Prev1))
+        self.call(db, IterStep::Prev1)
     }
 
     /// Moves forward over up to `max_entries` entries, or until their keys and values total
@@ -67,15 +67,12 @@ impl Cursor {
         max_entries: usize,
         max_bytes: usize,
     ) -> Ticket<Page> {
-        self.request(
+        self.call(
             db,
-            Request::step(
-                self.id,
-                IterStep::Next {
-                    max_entries,
-                    max_bytes,
-                },
-            ),
+            IterStep::Next {
+                max_entries,
+                max_bytes,
+            },
         )
     }
 
@@ -87,21 +84,18 @@ impl Cursor {
         max_entries: usize,
         max_bytes: usize,
     ) -> Ticket<Page> {
-        self.request(
+        self.call(
             db,
-            Request::step(
-                self.id,
-                IterStep::Prev {
-                    max_entries,
-                    max_bytes,
-                },
-            ),
+            IterStep::Prev {
+                max_entries,
+                max_bytes,
+            },
         )
     }
 
-    fn request<T>(&self, db: &mut LevelDb, request: Request) -> Ticket<T> {
+    fn call<T>(&self, db: &mut LevelDb, step: IterStep) -> Ticket<T> {
         if self.is_from(db.releases()) {
-            db.request(request)
+            db.request(Request::step(self.id, step))
         } else {
             db.refuse("the cursor belongs to another database")
         }

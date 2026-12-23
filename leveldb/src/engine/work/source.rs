@@ -170,7 +170,7 @@ impl Source {
             .as_ref()
             .map_or(NO_COMPRESSION, |c| c.id().get());
         let reusable = kind == configured
-            && (self.opt.paranoid_checks || block_io::stored_checksum_matches(&stored));
+            && (self.opt.compactions_verify() || block_io::stored_checksum_matches(&stored));
         reusable.then_some(StoredBlock {
             contents: start.contents,
             stored,

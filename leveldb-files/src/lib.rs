@@ -7,8 +7,8 @@
 //! [`repair_files`], [`destroy_files`] and their `_dir` variants run a repair or destroy to the end on
 //! the calling thread. [`run_maintenance`] drives any such machine.
 //!
-//! Features: `mmap` adds the unsafe [`StdFiles::new_mapped`], `zip` adds [`MemFiles::from_zip`]
-//! and `log-file` adds [`log_file`], a `tracing-subscriber` layer that writes a database's `LOG`.
+//! Features: `mmap` adds the unsafe `StdFiles::new_mapped`, `zip` adds `MemFiles::from_zip`
+//! and `log-file` adds `log_file`, a `tracing-subscriber` layer that writes a database's `LOG`.
 
 #![deny(unsafe_code)]
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
@@ -49,13 +49,14 @@ mod lock;
 mod log_file;
 mod maintenance;
 mod mem;
+mod pointer;
 #[cfg(feature = "zip")]
 mod zip;
 
 pub use clock::Clock;
 pub use dynamic::{DynFiles, DynHandle, DynLock};
 pub use files::{Files, StdFiles, StdHandle, db_label};
-pub use handles::{Dispatched, Gained, Handles, Prepared, Work};
+pub use handles::{Gained, Handles, Prepared, Work};
 pub use leveldb::engine::{Bytes, FileId, IoDone, IoRequest, IoResult};
 pub use lock::StdLock;
 #[cfg(feature = "log-file")]

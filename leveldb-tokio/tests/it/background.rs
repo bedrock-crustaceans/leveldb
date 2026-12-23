@@ -146,7 +146,7 @@ async fn close_and_drop_with_jobs_in_flight_neither_hang_nor_lose_answered_write
             busy.put(key(i % 5000), value(i)).await.unwrap();
         }
         let compaction = busy.clone();
-        let task = tokio::spawn(async move { compaction.compact_range(None, None).await });
+        let task = tokio::spawn(async move { compaction.compact_all().await });
         drop(busy);
         task.abort();
     })

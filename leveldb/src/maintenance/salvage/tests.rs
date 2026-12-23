@@ -21,11 +21,8 @@ fn log_of(records: &[&[u8]]) -> Vec<u8> {
 }
 
 fn salvaged_table(job: &mut LogJob, tables: &Arc<TableOptions>) -> Option<Chunks> {
-    while job.builder.is_none() {
-        assert!(job.step(tables).is_none());
-    }
     loop {
-        if let Some(done) = job.build() {
+        if let Some(done) = job.step(tables) {
             return done.unwrap();
         }
     }
@@ -68,17 +65,16 @@ fn log_job_with_no_usable_record_produces_no_table() {
     assert_eq!(job.mem.len(), 0);
 }
 
-fn table_of(entries: &[(Vec<u8>, &[u8])]) -> Arc<Table> {
+fn table_of(entries: &[(Vec<u8>, &[u8])]) -> BlockWalk {
     let opt = options::for_test();
     let table_opts = Arc::new(opt.table_options());
     let mut out = Vec::new();
-    let mut builder = TableBuilder::new(table_opts.clone(), &mut out);
+    let mut builder = TableBuilder::new(table_opts, &mut out);
     for (key, value) in entries {
         builder.add(key, value).unwrap();
     }
     builder.finish().unwrap();
-    let len = out.len();
-    Table::new(FileNum::of(9), table_opts, bytes::Bytes::from(out), len).unwrap()
+    BlockWalk::open(bytes::Bytes::from(out), opt.internal_table_options()).unwrap()
 }
 
 fn internal(user: &[u8], seq: u64) -> Vec<u8> {
@@ -92,11 +88,16 @@ fn internal(user: &[u8], seq: u64) -> Vec<u8> {
     .to_vec()
 }
 
+fn scan_job(table: BlockWalk) -> ScanJob {
+    let order = options::for_test().internal_table_options().cmp.clone();
+    ScanJob::new(FileId::Table(FileNum::of(9)), FileNum::of(9), table, order)
+}
+
 #[test]
 fn scan_job_of_a_table_without_parsable_keys_is_corrupt() {
     let table = table_of(&[(b"short".to_vec(), b"v"), (b"tiny".to_vec(), b"w")]);
-    let mut job = ScanJob::new(FileNum::of(9), 100, table);
-    while !job.step() {}
+    let mut job = scan_job(table);
+    while !job.step().unwrap() {}
     assert_eq!(job.entries, 0);
     let e = job.finish().err().unwrap();
     assert_eq!(e.kind(), ErrorKind::Corruption);
@@ -109,71 +110,53 @@ fn scan_job_counts_parsable_keys_and_tracks_the_highest_sequence() {
         (internal(b"b", 9), b"2"),
         (b"short".to_vec(), b"v"),
     ]);
-    let mut job = ScanJob::new(FileNum::of(9), 100, table);
-    while !job.step() {}
+    let mut job = scan_job(table);
+    while !job.step().unwrap() {}
     assert_eq!(job.entries, 2);
     match job.finish().unwrap() {
         TableScan::Whole(recovered) => {
             assert_eq!(recovered.max_sequence, SequenceNumber::of(9));
-            assert_eq!(recovered.meta.size, 100);
+            assert_eq!(recovered.meta.num, FileNum::of(9));
         }
-        TableScan::Damaged(_) => panic!("an undamaged table was marked damaged"),
+        _ => panic!("an undamaged table was marked damaged"),
     }
 }
 
-fn rebuild_job(table: &Arc<Table>) -> RebuildJob {
-    let opt = options::for_test().internal_table_options();
-    RebuildJob::new(FileNum::of(9), table, &opt)
+fn rebuild(entries: &[(Vec<u8>, &[u8])]) -> Result<Rebuilt> {
+    let opt = options::for_test();
+    let table = table_of(entries);
+    let mut job = RebuildJob::new(
+        FileNum::of(9),
+        table,
+        &opt.internal_table_options(),
+        opt.cmp.clone(),
+    );
+    loop {
+        if let Some(done) = job.step()? {
+            return Ok(done);
+        }
+    }
 }
 
 #[test]
-fn rebuild_skips_unparsable_and_out_of_order_keys() {
-    let table = table_of(&[(internal(b"a", 1), b"v")]);
-    let mut job = rebuild_job(&table);
-    job.add(&internal(b"b", 3), b"1").unwrap();
-    job.add(b"short", b"x").unwrap();
-    job.add(&internal(b"a", 2), b"2").unwrap();
-    job.add(&internal(b"b", 3), b"dup").unwrap();
-    job.add(&internal(b"c", 8), b"3").unwrap();
-
-    let rebuilt = job.finish().unwrap();
-    assert_eq!(rebuilt.entries, 2);
-    assert_eq!(rebuilt.recovered.max_sequence, SequenceNumber::of(8));
-    assert_eq!(rebuilt.recovered.meta.num, FileNum::of(9));
+fn rebuild_sorts_entries_and_skips_unparsable_keys() {
+    let rebuilt = rebuild(&[
+        (internal(b"a", 2), b"1"),
+        (internal(b"a", 9), b"2"),
+        (b"b".to_vec(), b"x"),
+        (internal(b"c", 8), b"3"),
+    ])
+    .unwrap();
+    assert_eq!(rebuilt.entries, 3);
+    let Recovered { meta, max_sequence } = rebuilt.recovered;
+    assert_eq!(max_sequence, SequenceNumber::of(9));
+    assert_eq!(meta.num, FileNum::of(9));
+    assert_eq!(meta.smallest.as_key().as_bytes(), internal(b"a", 9));
+    assert_eq!(meta.largest.as_key().as_bytes(), internal(b"c", 8));
 }
 
 #[test]
 fn rebuild_without_salvageable_entries_is_corruption() {
-    let table = table_of(&[(internal(b"a", 1), b"v")]);
-    let mut job = rebuild_job(&table);
-    job.add(b"short", b"x").unwrap();
-    let e = job.finish().err().unwrap();
+    let e = rebuild(&[(b"short".to_vec(), b"v")]).err().unwrap();
     assert_eq!(e.kind(), ErrorKind::Corruption);
-}
-
-#[test]
-fn rebuild_cannot_be_finished_or_extended_twice() {
-    let table = table_of(&[(internal(b"a", 1), b"v")]);
-    let mut job = rebuild_job(&table);
-    job.add(&internal(b"a", 1), b"v").unwrap();
-    job.finish().unwrap();
-    assert_eq!(job.finish().err().unwrap().kind(), ErrorKind::Corruption);
-    assert_eq!(
-        job.add(&internal(b"b", 2), b"v").err().unwrap().kind(),
-        ErrorKind::Corruption
-    );
-}
-
-#[test]
-fn rebuild_step_reports_an_unusable_table_when_nothing_is_salvageable() {
-    let table = table_of(&[(b"short".to_vec(), b"v")]);
-    let mut job = rebuild_job(&table);
-    let outcome = loop {
-        if let Some(done) = job.step() {
-            break done;
-        }
-    };
-    let e = outcome.err().unwrap();
-    assert_eq!(e.kind(), ErrorKind::Corruption);
-    assert!(e.message().contains("could not be rebuilt"), "{e}");
 }

@@ -32,7 +32,8 @@ fn regression_host20_zip_bomb_is_rejected_instead_of_inflated() {
 fn regression_host20_zip_limits_count_inflated_bytes_and_skip_other_names() {
     let tight = ZipLimits::new(1 << 20, 4 << 20);
     assert!(MemFiles::from_zip_with(&bomb("db/000005.ldb", 2), "db/", tight).is_err());
-    assert!(MemFiles::from_zip_with(&bomb("db/notes.txt", 8), "db/", tight).is_ok());
+    let skipped = MemFiles::from_zip_with(&bomb("db/notes.txt", 8), "db/", tight).unwrap_err();
+    assert_eq!(skipped.kind(), ErrorKind::NotFound);
     assert!(MemFiles::from_zip_with(&bomb("db/000005.ldb", 1), "db/", tight).is_ok());
     let total = ZipLimits::new(1 << 20, 1 << 19);
     assert!(MemFiles::from_zip_with(&bomb("db/000005.ldb", 1), "db/", total).is_err());
@@ -101,9 +102,24 @@ fn from_zip_reads_a_database_with_and_without_a_prefix() {
         ("000005.ldb", b"t".to_vec()),
     ])
     .unwrap();
-    for prefix in ["", "db/"] {
-        let loaded = MemFiles::from_zip(&zip_of(&files, prefix), prefix).unwrap();
-        assert_eq!(loaded.files(), files.files());
+    for (stored, asked) in [
+        ("", ""),
+        ("db/", "db/"),
+        ("db/", "db"),
+        ("db/", "/db/"),
+        ("worlds/db/", "worlds/db"),
+    ] {
+        let loaded = MemFiles::from_zip(&zip_of(&files, stored), asked).unwrap();
+        assert_eq!(loaded.files(), files.files(), "{asked:?}");
+    }
+}
+
+#[test]
+fn from_zip_without_a_database_under_the_prefix_is_not_found() {
+    let files = MemFiles::from_named([("CURRENT", b"MANIFEST-000002\n".to_vec())]).unwrap();
+    for prefix in ["", "d", "typo", "worlds/db"] {
+        let error = MemFiles::from_zip(&zip_of(&files, "db/"), prefix).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{prefix:?}");
     }
 }
 

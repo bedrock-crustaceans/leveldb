@@ -50,6 +50,16 @@ fn load_skips_the_lock_and_foreign_files() {
 }
 
 #[test]
+fn load_without_a_database_is_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), b"foreign").unwrap();
+    for path in [dir.path().to_path_buf(), dir.path().join("missing")] {
+        let error = MemFiles::load(path).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+    }
+}
+
+#[test]
 fn save_then_load_round_trips() {
     let source = tempfile::tempdir().unwrap();
     let target = tempfile::tempdir().unwrap();

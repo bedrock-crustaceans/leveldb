@@ -23,14 +23,19 @@ const WRITE_BUFFER_SIZE: usize = 4 * MB;
 
 /// Whether the database syncs its files to disk. See [`Options::durability`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Durability {
     /// Tables, the MANIFEST and `CURRENT` are synced before use, and the write-ahead log is synced
-    /// for writes that ask for it.
+    /// for writes that ask for it. This covers the files written by this session only.
     #[default]
     Full,
     /// Never syncs, and ignores the `sync` flag of writes. Data survives a process crash but not
     /// an operating system crash or power loss. After one, recent writes can be lost and the
     /// database may need `repair`.
+    ///
+    /// This outlives the session. A later one with [`Durability::Full`] does not sync the tables
+    /// this one left behind, so first sync the files of the directory or compact the whole
+    /// database.
     None,
 }
 
@@ -53,6 +58,7 @@ pub struct Options {
     pub(crate) error_if_exists: bool,
     pub(crate) paranoid_checks: bool,
     pub(crate) verify_checksums: bool,
+    pub(crate) verify_compactions: bool,
     pub(crate) inline_reads: bool,
     pub(crate) write_buffer_size: usize,
     pub(crate) max_open_files: usize,
@@ -93,6 +99,7 @@ impl Options {
             restart_interval: self.block_restart_interval,
             inline_decode_limit: self.inline_decode_limit,
             verify_checksums: self.verify_checksums,
+            verify_index: self.verify_checksums || self.paranoid_checks,
         }
     }
 
@@ -121,6 +128,7 @@ impl Default for Options {
             error_if_exists: false,
             paranoid_checks: false,
             verify_checksums: false,
+            verify_compactions: true,
             inline_reads: false,
             write_buffer_size: WRITE_BUFFER_SIZE,
             max_open_files: 1000,
@@ -153,7 +161,8 @@ impl Default for Options {
 
 impl Options {
     /// Sets the comparator that orders keys. A database must always be opened with the
-    /// comparator it was created with.
+    /// comparator it was created with. One with another name fails the open with
+    /// [`ErrorKind::ComparatorMismatch`].
     #[must_use]
     pub fn comparator(mut self, comparator: impl Comparator + 'static) -> Options {
         self.cmp = KeyOrder::new(comparator);
@@ -180,18 +189,38 @@ impl Options {
     }
 
     /// Fails on corruption found while replaying the log at open or reading tables during
-    /// compaction, instead of skipping it.
+    /// compaction, instead of skipping it. Also verifies the CRC of the index block of every
+    /// table opened, so a damaged index is an error rather than missing keys. Blocks that reads
+    /// load are covered by [`verify_checksums`](Options::verify_checksums). Defaults to `false`.
     #[must_use]
     pub fn paranoid_checks(mut self, paranoid_checks: bool) -> Options {
         self.paranoid_checks = paranoid_checks;
         self
     }
 
-    /// Verifies the CRC of every block read from a table. Defaults to `false`.
+    /// Verifies the CRC of every index and data block read from a table. Filter blocks are
+    /// always verified, and a damaged one is ignored. Defaults to `false`.
     #[must_use]
     pub fn verify_checksums(mut self, verify_checksums: bool) -> Options {
         self.verify_checksums = verify_checksums;
         self
+    }
+
+    /// Verifies the CRC of every block a compaction reads. Defaults to `true`.
+    ///
+    /// A damaged block then fails the compaction, and the database refuses writes until it is
+    /// repaired. If this is off, writes go on, but the compaction can copy the damaged data into a
+    /// new table with a valid CRC, after which nothing can detect it. Compactions also verify
+    /// if [`verify_checksums`](Options::verify_checksums) or
+    /// [`paranoid_checks`](Options::paranoid_checks) is on.
+    #[must_use]
+    pub fn verify_compactions(mut self, verify_compactions: bool) -> Options {
+        self.verify_compactions = verify_compactions;
+        self
+    }
+
+    pub(crate) fn compactions_verify(&self) -> bool {
+        self.verify_compactions || self.verify_checksums || self.paranoid_checks
     }
 
     /// Sets how many bytes the memtable holds before it is flushed to a table. Clamped to 512
@@ -207,18 +236,6 @@ impl Options {
     pub fn max_open_files(mut self, max_open_files: usize) -> Options {
         self.max_open_files = max_open_files;
         self
-    }
-
-    /// The limit set by [`max_queued_write_bytes`](Options::max_queued_write_bytes).
-    #[must_use]
-    pub fn max_queued_write_bytes_limit(&self) -> usize {
-        self.max_queued_write_bytes
-    }
-
-    /// The budget as set, before clamping.
-    #[must_use]
-    pub fn max_open_files_limit(&self) -> usize {
-        self.max_open_files
     }
 
     /// Sets the size in bytes at which compaction starts a new table. Clamped to 512 bytes
@@ -294,6 +311,10 @@ impl Options {
 
     /// Appends to the last write-ahead log at open instead of starting a new one, if it replayed
     /// cleanly.
+    ///
+    /// Leave this off for the open that follows an I/O error. After a failed sync, the operating
+    /// system can keep returning bytes that never reached the disk, so the log replays cleanly and
+    /// synced writes appended to it can be lost at a power loss.
     #[must_use]
     pub fn reuse_logs(mut self, reuse_logs: bool) -> Options {
         self.reuse_logs = reuse_logs;
@@ -302,6 +323,9 @@ impl Options {
 
     /// Appends to the existing MANIFEST at open instead of writing a new one, if it is smaller
     /// than `max_file_size`.
+    ///
+    /// Leave this off for the open that follows an I/O error, for the same reason as with
+    /// [`reuse_logs`](Options::reuse_logs).
     #[must_use]
     pub fn reuse_manifest(mut self, reuse_manifest: bool) -> Options {
         self.reuse_manifest = reuse_manifest;
@@ -412,7 +436,7 @@ impl Options {
     }
 
     /// Uses a [`BloomPolicy`] with `bits_per_key` bits per key as the filter policy. 10 is a
-    /// common choice.
+    /// common choice, and more than 100 counts as 100.
     #[must_use]
     pub fn bloom_filter(self, bits_per_key: u32) -> Options {
         self.filter_policy(BloomPolicy::new(bits_per_key))
@@ -426,7 +450,8 @@ impl Options {
     }
 
     /// Registers `compressor` for reading blocks stored under its id, without using it for
-    /// writing. Replaces any compressor already registered under that id.
+    /// writing. Replaces any compressor already registered under that id. Reading a block whose
+    /// id has no compressor fails with [`ErrorKind::NotSupported`].
     #[must_use]
     pub fn register_compressor(mut self, compressor: impl Compressor + 'static) -> Options {
         Arc::make_mut(&mut self.compressor_list).set(compressor);
@@ -536,6 +561,7 @@ impl fmt::Debug for Options {
             .field("error_if_exists", &self.error_if_exists)
             .field("paranoid_checks", &self.paranoid_checks)
             .field("verify_checksums", &self.verify_checksums)
+            .field("verify_compactions", &self.verify_compactions)
             .field("inline_reads", &self.inline_reads)
             .field("write_buffer_size", &self.write_buffer_size)
             .field("max_open_files", &self.max_open_files)
@@ -548,12 +574,12 @@ impl fmt::Debug for Options {
             .field("block_restart_interval", &self.block_restart_interval)
             .field(
                 "write_compressor",
-                &self.write_compressor.as_ref().map(|c| c.id()),
+                &self.write_compressor.as_ref().map(Compressor::id),
             )
             .field("compressor_list", &self.compressor_list)
             .field(
                 "filter_policy",
-                &self.filter_policy.as_ref().map(|policy| policy.name()),
+                &self.filter_policy.as_ref().map(FilterPolicy::name),
             )
             .field("durability", &self.durability)
             .field("sync_each_chunk", &self.sync_each_chunk)
@@ -569,6 +595,8 @@ impl fmt::Debug for Options {
             .field("l0_stop_writes_trigger", &self.l0_stop_writes_trigger)
             .field("level_base_bytes", &self.level_base_bytes)
             .field("level_size_multiplier", &self.level_size_multiplier)
+            .field("reuse_logs", &self.reuse_logs)
+            .field("reuse_manifest", &self.reuse_manifest)
             .finish_non_exhaustive()
     }
 }
@@ -715,7 +743,10 @@ impl CompressorList {
             .ok_or_else(|| {
                 Error::new(
                     ErrorKind::NotSupported,
-                    format!("invalid compression id `{id}`"),
+                    format!(
+                        "no compressor is registered for id {id}, add it with \
+                         Options::register_compressor"
+                    ),
                 )
             })
     }

@@ -46,6 +46,7 @@ pub struct LogDecoder {
     block_offset: usize,
     pub(super) block_size: usize,
     checksums: bool,
+    salvaging: bool,
     offset_in_file: usize,
     dropped: Vec<Dropped>,
     last_record_end: usize,
@@ -64,6 +65,7 @@ impl LogDecoder {
             block_offset: 0,
             block_size: BLOCK_SIZE,
             checksums,
+            salvaging: false,
             offset_in_file: 0,
             dropped: Vec::new(),
             last_record_end: 0,
@@ -71,6 +73,15 @@ impl LogDecoder {
             in_fragmented_record: false,
             delivered: false,
             resync: None,
+        }
+    }
+
+    /// A decoder for a complete damaged log, which must be fed whole. It skips only the record
+    /// with a wrong checksum, not the rest of its block, if an intact record follows it.
+    pub fn salvaging() -> LogDecoder {
+        LogDecoder {
+            salvaging: true,
+            ..LogDecoder::new(true)
         }
     }
 
@@ -281,6 +292,10 @@ impl LogDecoder {
         if self.checksums
             && !check_integrity(typ, payload(&self.buf, payload_start, length), checksum)
         {
+            if self.salvaging && self.intact_record_follows() {
+                self.report(HEADER_SIZE.saturating_add(length), "checksum mismatch");
+                return Physical::Bad;
+            }
             self.start_resync(ResyncReason::Checksum { record_len: length });
             return self.next_physical();
         }
@@ -292,6 +307,22 @@ impl LogDecoder {
                 Physical::Bad
             }
         }
+    }
+
+    fn intact_record_follows(&self) -> bool {
+        let end = self
+            .pos
+            .saturating_add(self.block_left())
+            .min(self.buf.len());
+        let block = self.buf.get(self.pos..end).unwrap_or_default();
+        let Some((&[c0, c1, c2, c3, l0, l1, typ], rest)) = block.split_first_chunk() else {
+            return false;
+        };
+        let length = usize::from(u16::from_le_bytes([l0, l1]));
+        RecordType::try_from(typ).is_ok()
+            && rest.get(..length).is_some_and(|data| {
+                check_integrity(typ, data, u32::from_le_bytes([c0, c1, c2, c3]))
+            })
     }
 
     fn consume_header(&mut self) {

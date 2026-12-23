@@ -10,7 +10,7 @@ fn key(i: usize) -> Vec<u8> {
 fn fill(host: &mut MemHost, engine: &mut Engine, keys: std::ops::Range<usize>) {
     let mut batch = WriteBatch::new();
     for i in keys {
-        batch.put(&key(i), &[b'v'; 200]);
+        batch.put(key(i), [b'v'; 200]);
     }
     call(host, engine, 1, Request::Write { batch, sync: false }).unwrap();
     call(host, engine, 2, Request::Flush).unwrap();
@@ -37,7 +37,7 @@ fn memtable_contents_are_not_counted() {
     let mut host = MemHost::new();
     let mut engine = open(&mut host, opts());
     let mut batch = WriteBatch::new();
-    batch.put(&key(1), &[b'v'; 500]);
+    batch.put(key(1), [b'v'; 500]);
     let write = Request::Write { batch, sync: false };
     call(&mut host, &mut engine, 1, write).unwrap();
     assert_eq!(sizes(&mut host, &mut engine, &[(key(0), key(9))]), [0]);

@@ -20,8 +20,8 @@ async fn write_range(db: &Db, count: usize, keys: fn(usize) -> Vec<u8>, value: O
     let mut wb = WriteBatch::default();
     for n in 0..count {
         match value {
-            Some(v) => wb.put(&keys(n), v),
-            None => wb.delete(&keys(n)),
+            Some(v) => wb.put(keys(n), v),
+            None => wb.delete(keys(n)),
         }
     }
     db.write(wb).await.unwrap();
@@ -49,7 +49,7 @@ async fn manual_compaction_does_not_resurrect_or_drop_keys() {
 
     let lo = primary_key(0);
     let hi = primary_key(TOTAL - 1);
-    db.compact_range(Some(&lo), Some(&hi)).await.unwrap();
+    db.compact_range(&lo[..]..=&hi[..]).await.unwrap();
 
     assert_eq!(count_entries(&db).await, TOTAL, "wrong live key count");
 }

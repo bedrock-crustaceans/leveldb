@@ -125,12 +125,12 @@ impl<'a> SnapshotView<'a> {
 
     /// Opens a cursor over the snapshot, as [`LevelDb::cursor`] does.
     pub fn cursor(&mut self) -> Ticket<Cursor> {
-        self.cursor_with(&Bounds::all(), ReadOptions::default())
+        self.cursor_with(Bounds::all(), ReadOptions::default())
     }
 
     /// Like [`cursor`](SnapshotView::cursor), for a cursor that only yields the keys in `bounds`, read with
     /// `options`.
-    pub fn cursor_with(&mut self, bounds: &Bounds, options: ReadOptions) -> Ticket<Cursor> {
+    pub fn cursor_with(&mut self, bounds: Bounds, options: ReadOptions) -> Ticket<Cursor> {
         self.db.open_iterator(Some(self.snapshot), bounds, options)
     }
 }

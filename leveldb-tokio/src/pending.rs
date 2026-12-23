@@ -64,7 +64,7 @@ impl Drop for Answer {
     }
 }
 
-type Convert<T> = Box<dyn FnOnce(Vec<Result<Response>>) -> Result<T> + Send>;
+type Convert<T> = Box<dyn FnOnce(Vec<Result<Response>>) -> Result<T> + Send + Sync>;
 
 struct Slot {
     answer: Answer,
@@ -99,7 +99,7 @@ impl<T> std::fmt::Debug for Pending<T> {
 impl<T> Pending<T> {
     pub(crate) fn single(
         answer: Answer,
-        convert: impl FnOnce(Response) -> Result<T> + Send + 'static,
+        convert: impl FnOnce(Response) -> Result<T> + Send + Sync + 'static,
     ) -> Pending<T> {
         Pending::many(vec![answer], move |mut results| {
             convert(results.pop().ok_or_else(closed)??)
@@ -108,7 +108,7 @@ impl<T> Pending<T> {
 
     pub(crate) fn many(
         answers: Vec<Answer>,
-        convert: impl FnOnce(Vec<Result<Response>>) -> Result<T> + Send + 'static,
+        convert: impl FnOnce(Vec<Result<Response>>) -> Result<T> + Send + Sync + 'static,
     ) -> Pending<T> {
         let slots = answers
             .into_iter()

@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 
 /// Which jobs a host is willing to run now, passed to [`JobQueue::next`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum JobLane {
     /// Only what requests wait for: block decodes, and the flush while
     /// [`Engine::flush_urgent`](crate::engine::Engine::flush_urgent) says writers are stalled.

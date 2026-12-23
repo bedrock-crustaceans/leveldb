@@ -532,3 +532,22 @@ fn flushes_built_in_parts_keep_every_write_across_a_reopen() {
         }
     }
 }
+
+#[test]
+fn a_flush_job_reported_as_waiting_is_handed_out_again() {
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opts());
+    call(&mut host, &mut engine, 1, put(b"a", b"1")).unwrap();
+    host.hold = Some(JobKind::Flush);
+    engine.handle(Time::ZERO, Input::Request(OpId(2), Request::Flush));
+    host.run(&mut engine);
+    let (id, job) = host.held.pop().unwrap();
+    host.hold = None;
+    engine.handle(Time::ZERO, Input::Work(id, JobReport::Wait(job)));
+    let outputs = host.run(&mut engine);
+    assert!(
+        outputs
+            .iter()
+            .any(|output| matches!(output, Output::Done(OpId(2), Ok(Response::Flushed))))
+    );
+}

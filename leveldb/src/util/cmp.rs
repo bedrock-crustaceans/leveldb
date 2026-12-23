@@ -5,22 +5,29 @@ use std::cmp::Ordering;
 use std::ops::Bound;
 use std::sync::Arc;
 
-/// A shared, thread-safe comparator.
-pub type SharedComparator = Arc<dyn Comparator>;
-
-/// A total order over keys. Implementations can wrap an inner comparator.
+/// A total order over keys. Implementations can wrap an inner comparator, and a comparator chosen
+/// at run time can be passed as an `Arc<dyn Comparator>` or `Box<dyn Comparator>`.
 pub trait Comparator: Send + Sync {
     /// Compares two byte strings.
     fn compare(&self, a: &[u8], b: &[u8]) -> Ordering;
 
-    /// Returns a short byte string that compares greater than `from` and less than `to`.
-    fn separator(&self, from: &[u8], to: &[u8]) -> Vec<u8>;
-    /// Returns a short byte string that compares greater than `key`.
-    fn successor(&self, key: &[u8]) -> Vec<u8>;
+    /// Returns a byte string `s` with `from <= s < to` in this order, given that `from < to`. It
+    /// is stored in the index of a table, so a short one saves space. Defaults to `from`, which
+    /// is always correct.
+    fn separator(&self, from: &[u8], to: &[u8]) -> Vec<u8> {
+        let _ = to;
+        from.to_vec()
+    }
+
+    /// Returns a byte string `s` with `s >= key` in this order. It is stored in the index of a
+    /// table, so a short one saves space. Defaults to `key`, which is always correct.
+    fn successor(&self, key: &[u8]) -> Vec<u8> {
+        key.to_vec()
+    }
 
     /// The comparator's name, recorded in the MANIFEST and checked when a database is reopened.
-    /// A wrapper may return its inner comparator's name.
-    fn name(&self) -> &'static str;
+    /// It must not change for the same order. A wrapper may return its inner comparator's name.
+    fn name(&self) -> &str;
 
     /// The bound that every key starting with `prefix` is below, if the order keeps those keys
     /// together right after `prefix`. `None`, the default, means it does not, and an iterator
@@ -31,8 +38,36 @@ pub trait Comparator: Send + Sync {
     }
 }
 
+macro_rules! forward_comparator {
+    ($($pointer:ident),*) => {$(
+        impl<T: Comparator + ?Sized> Comparator for $pointer<T> {
+            fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
+                (**self).compare(a, b)
+            }
+
+            fn separator(&self, from: &[u8], to: &[u8]) -> Vec<u8> {
+                (**self).separator(from, to)
+            }
+
+            fn successor(&self, key: &[u8]) -> Vec<u8> {
+                (**self).successor(key)
+            }
+
+            fn name(&self) -> &str {
+                (**self).name()
+            }
+
+            fn prefix_bound(&self, prefix: &[u8]) -> Option<Bound<Vec<u8>>> {
+                (**self).prefix_bound(prefix)
+            }
+        }
+    )*};
+}
+
+forward_comparator!(Arc, Box);
+
 /// The default bytewise comparator.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct BytewiseComparator;
 
 impl Comparator for BytewiseComparator {
@@ -86,7 +121,7 @@ static INTERNAL_BYTEWISE: InternalKeyComparator = InternalKeyComparator(KeyOrder
 #[derive(Clone)]
 pub(crate) enum KeyOrder {
     Bytewise,
-    Custom(SharedComparator),
+    Custom(Arc<dyn Comparator>),
     InternalBytewise,
     Internal(Arc<InternalKeyComparator>),
 }
@@ -134,7 +169,7 @@ impl KeyOrder {
         self.as_dyn().successor(key)
     }
 
-    pub(crate) fn name(&self) -> &'static str {
+    pub(crate) fn name(&self) -> &str {
         self.as_dyn().name()
     }
 
@@ -157,7 +192,7 @@ impl Comparator for KeyOrder {
         KeyOrder::successor(self, key)
     }
 
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         KeyOrder::name(self)
     }
 

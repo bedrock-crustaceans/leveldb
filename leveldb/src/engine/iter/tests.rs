@@ -70,8 +70,8 @@ fn write(host: &mut MemHost, engine: &mut Engine, id: u64, ops: &[(usize, Option
     let mut batch = WriteBatch::new();
     for (i, value) in ops {
         match value {
-            Some(byte) => batch.put(&key(*i), &[*byte; 40]),
-            None => batch.delete(&key(*i)),
+            Some(byte) => batch.put(key(*i), [*byte; 40]),
+            None => batch.delete(key(*i)),
         }
     }
     call(host, engine, id, Request::Write { batch, sync: false }).unwrap();
@@ -910,14 +910,14 @@ fn a_failed_next_is_not_reported_as_the_end() {
 fn tombstones(host: &mut MemHost, engine: &mut Engine, count: usize) {
     let mut batch = WriteBatch::new();
     for i in 0..count {
-        batch.put(&key(i), b"v");
+        batch.put(key(i), b"v");
     }
     call(host, engine, 1, Request::Write { batch, sync: false }).unwrap();
     let mut batch = WriteBatch::new();
     for i in 0..count {
-        batch.delete(&key(i));
+        batch.delete(key(i));
     }
-    batch.put(&key(count), b"live");
+    batch.put(key(count), b"live");
     call(host, engine, 2, Request::Write { batch, sync: false }).unwrap();
 }
 
@@ -967,7 +967,7 @@ fn a_write_between_slices_does_not_change_the_step() {
         }
         if !wrote {
             let mut batch = WriteBatch::new();
-            batch.put(&key(0), b"late");
+            batch.put(key(0), b"late");
             engine.handle(
                 now,
                 Input::Request(OpId(11), Request::Write { batch, sync: false }),

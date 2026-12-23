@@ -156,11 +156,10 @@ pub use files::{Files, MemFiles, StdFiles, StdHandle};
 pub use leveldb;
 pub use leveldb::compressor;
 pub use leveldb::cursor::{Bounds, Entry, IterReply, Page};
-pub use leveldb::engine::{IterStep, JobKind, Urgency};
+pub use leveldb::engine::{Bytes, IterStep, JobKind, Urgency};
 #[cfg(feature = "log-file")]
 pub use leveldb_files::{LogFile, log_file};
-pub use leveldb_files::{destroy_dir as destroy, repair_dir as repair};
-pub use maintenance::{destroy_with, repair_with};
+pub use maintenance::{destroy, destroy_with, repair, repair_with};
 pub use plugin::{DEFAULT_BUDGET, LevelDbBudget, LevelDbPlugin, LevelDbSet, Offload};
 pub use runner::JobRunner;
 pub use scan::Entries;
@@ -169,6 +168,6 @@ pub use ticket::{Ticket, TicketValue};
 
 pub use leveldb::{
     BatchOp, BloomPolicy, BytewiseComparator, Comparator, Compressor, Durability, Error, ErrorKind,
-    FileNum, FilterPolicy, Options, Property, ReadOptions, Result, SequenceNumber,
-    SharedComparator, WriteBatch, WriteOptions,
+    FileNum, FilterPolicy, Options, Property, ReadOptions, Result, SequenceNumber, WriteBatch,
+    WriteOptions,
 };

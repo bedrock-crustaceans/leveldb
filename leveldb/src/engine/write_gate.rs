@@ -1,7 +1,8 @@
 use crate::engine::core::{OpId, Request};
+use crate::engine::op_queue::OpQueue;
+use crate::options::Options;
 
 use rustc_hash::FxHashMap;
-use std::collections::VecDeque;
 
 /// A request let through a [`WriteGate`], with the payload it was submitted with.
 pub type Admitted<T> = (OpId, Request, T);
@@ -19,27 +20,30 @@ pub type Admitted<T> = (OpId, Request, T);
 #[derive(Debug)]
 pub struct WriteGate<T> {
     limit: usize,
+    enabled: bool,
     bytes: usize,
     writes: FxHashMap<OpId, usize>,
-    held: VecDeque<Admitted<T>>,
+    held: OpQueue<(Request, T)>,
 }
 
 impl<T> WriteGate<T> {
-    /// A gate that admits writes while at most `limit` bytes of them are in flight. Pass
-    /// [`Options::max_queued_write_bytes_limit`](crate::Options::max_queued_write_bytes_limit).
+    /// A gate with the limit of a database opened with `options`, set by
+    /// [`Options::max_queued_write_bytes`].
     #[must_use]
-    pub fn new(limit: usize) -> WriteGate<T> {
+    pub fn new(options: &Options) -> WriteGate<T> {
         WriteGate {
-            limit,
+            limit: options.max_queued_write_bytes,
+            enabled: true,
             bytes: 0,
             writes: FxHashMap::default(),
-            held: VecDeque::new(),
+            held: OpQueue::default(),
         }
     }
 
-    /// Changes the limit. Call [`release`](WriteGate::release) afterwards if it was raised.
-    pub fn set_limit(&mut self, limit: usize) {
-        self.limit = limit;
+    /// Turns the limit on or off. While it is off every write is admitted. Call
+    /// [`release`](WriteGate::release) after turning it off.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
     }
 
     /// Offers a request. Returns it if the host may feed it to the engine now, or keeps it until a
@@ -47,7 +51,7 @@ impl<T> WriteGate<T> {
     pub fn submit(&mut self, op: OpId, request: Request, payload: T) -> Option<Admitted<T>> {
         let over = matches!(request, Request::Write { .. }) && !self.admissible();
         if !self.held.is_empty() || over {
-            self.held.push_back((op, request, payload));
+            self.held.push(op, (request, payload));
             return None;
         }
         Some(self.admit(op, request, payload))
@@ -63,19 +67,17 @@ impl<T> WriteGate<T> {
     /// Takes the next held request that may go now, if any. Call it until it returns `None` after
     /// every [`complete`](WriteGate::complete).
     pub fn release(&mut self) -> Option<Admitted<T>> {
-        let front = self.held.front()?;
-        if matches!(front.1, Request::Write { .. }) && !self.admissible() {
+        let (front, _) = self.held.front()?;
+        if matches!(front, Request::Write { .. }) && !self.admissible() {
             return None;
         }
-        let (op, request, payload) = self.held.pop_front()?;
+        let (op, (request, payload)) = self.held.pop()?;
         Some(self.admit(op, request, payload))
     }
 
     /// Drops the held request `op`, if it is held. Returns whether it was.
     pub fn cancel(&mut self, op: OpId) -> bool {
-        let before = self.held.len();
-        self.held.retain(|(held, _, _)| *held != op);
-        self.held.len() != before
+        self.held.remove(op).is_some()
     }
 
     /// Whether nothing is held.
@@ -85,7 +87,7 @@ impl<T> WriteGate<T> {
     }
 
     fn admissible(&self) -> bool {
-        self.bytes <= self.limit
+        !self.enabled || self.bytes <= self.limit
     }
 
     fn admit(&mut self, op: OpId, request: Request, payload: T) -> Admitted<T> {

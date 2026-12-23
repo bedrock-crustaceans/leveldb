@@ -41,6 +41,14 @@ fn key(user: &[u8]) -> InternalKeyBuf {
     InternalKeyBuf::new(user, SequenceNumber::of(7), ValueType::Value)
 }
 
+fn stretch<'a>(from: Option<InternalKey<'a>>, to: Option<InternalKey<'a>>) -> Stretch<'a> {
+    Stretch {
+        from,
+        to,
+        pieces: usize::MAX,
+    }
+}
+
 #[test]
 fn nothing_is_picked_for_a_database_under_every_limit() {
     let mut versions = database(
@@ -206,7 +214,9 @@ fn a_single_file_without_overlap_is_a_trivial_move_unless_grandparents_are_large
 #[test]
 fn a_manual_compaction_is_never_a_trivial_move() {
     let mut versions = database(&options::for_test(), &[(1, sized(3, b"a", b"c", 100))]);
-    let picked = versions.compact_range(Level::of(1), None, None).unwrap();
+    let picked = versions
+        .compact_range(Level::of(1), stretch(None, None))
+        .unwrap();
     assert!(!picked.is_trivial_move());
 }
 
@@ -217,7 +227,10 @@ fn compacting_a_range_with_no_overlap_picks_nothing() {
     let to = key(b"z");
     assert!(
         versions
-            .compact_range(Level::of(1), Some(from.as_key()), Some(to.as_key()))
+            .compact_range(
+                Level::of(1),
+                stretch(Some(from.as_key()), Some(to.as_key()))
+            )
             .is_none()
     );
 }
@@ -232,12 +245,16 @@ fn compacting_a_range_below_level_zero_stops_at_one_output_file_of_input() {
     ];
     let below: Vec<_> = files.iter().cloned().map(|f| (1, f)).collect();
     let mut versions = database(&opt, &below);
-    let picked = versions.compact_range(Level::of(1), None, None).unwrap();
+    let picked = versions
+        .compact_range(Level::of(1), stretch(None, None))
+        .unwrap();
     assert_eq!(numbers(&picked.inputs().level), [3, 4]);
 
     let zero: Vec<_> = files.iter().cloned().map(|f| (0, f)).collect();
     let mut versions = database(&opt, &zero);
-    let picked = versions.compact_range(Level::ZERO, None, None).unwrap();
+    let picked = versions
+        .compact_range(Level::ZERO, stretch(None, None))
+        .unwrap();
     assert_eq!(numbers(&picked.inputs().level), [3, 4, 5]);
 }
 
@@ -284,7 +301,7 @@ fn a_key_is_in_the_base_level_unless_a_deeper_file_may_hold_it() {
     );
     let picked = versions.pick_compaction().unwrap();
     let mut cursor = OutputSplitter::default();
-    let mut base = |user: &[u8]| cursor.is_base_level_for(&picked, UserKey::from_bytes(user));
+    let mut base = |user: &[u8]| cursor.is_base_level_for(&picked, UserKey::from(user));
     assert!(base(b"a"));
     assert!(!base(b"g"));
     assert!(base(b"m"));
@@ -301,7 +318,7 @@ fn a_compaction_into_the_last_level_has_no_grandparents_and_every_key_is_base() 
     let picked = versions.pick_compaction().unwrap();
     assert_eq!(picked.output_level(), Level::of(6));
     let mut cursor = OutputSplitter::default();
-    assert!(cursor.is_base_level_for(&picked, UserKey::from_bytes(b"m")));
+    assert!(cursor.is_base_level_for(&picked, UserKey::from(b"m")));
 }
 
 fn inputs_after_widening(next_size: usize) -> Vec<u64> {
@@ -313,7 +330,9 @@ fn inputs_after_widening(next_size: usize) -> Vec<u64> {
             (2, sized(5, b"b", b"e", next_size)),
         ],
     );
-    let picked = versions.compact_range(Level::of(1), None, None).unwrap();
+    let picked = versions
+        .compact_range(Level::of(1), stretch(None, None))
+        .unwrap();
     numbers(&picked.inputs().level)
 }
 

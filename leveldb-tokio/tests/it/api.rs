@@ -130,7 +130,7 @@ async fn store_flush_compact_range_and_properties() {
     );
     store.flush().await.unwrap();
     assert_eq!(total_files(&store).await, 1);
-    store.compact_range(None, None).await.unwrap();
+    store.compact_all().await.unwrap();
     let level0 = store
         .property(Property::NumFilesAtLevel(0))
         .await
@@ -191,7 +191,7 @@ async fn store_flush_of_an_empty_memtable_returns() {
     store.put(b"a", b"1").await.unwrap();
     store.flush().await.unwrap();
     store.flush().await.unwrap();
-    store.compact_range(Some(b"a"), Some(b"b")).await.unwrap();
+    store.compact_range("a"..="b").await.unwrap();
     assert_eq!(store.get(b"a").await.unwrap(), Some(b"1".to_vec()));
 }
 
@@ -260,17 +260,17 @@ async fn store_approximate_sizes_track_the_data_under_a_range() {
             store.put(key(i), [b's'; 1000]).await.unwrap();
         }
         store.flush().await.unwrap();
-        store.compact_range(None, None).await.unwrap();
+        store.compact_all().await.unwrap();
         store.close().await.unwrap();
     }
     let store = open_dir(dir.path(), options(1 << 20).no_compression()).await;
     let sizes = store
-        .approximate_sizes(&[
-            (&key(0), &key(2000)),
-            (&key(0), &key(1000)),
-            (&key(1000), &key(2000)),
-            (&key(500), &key(500)),
-            (b"zzz", b"zzzz"),
+        .approximate_sizes([
+            key(0)..key(2000),
+            key(0)..key(1000),
+            key(1000)..key(2000),
+            key(500)..key(500),
+            "zzz".into().."zzzz".into(),
         ])
         .await
         .unwrap();
@@ -316,7 +316,7 @@ async fn store_reads_legacy_sst_tables() {
             store.put(key(i), [b'x'; 50]).await.unwrap();
         }
         store.flush().await.unwrap();
-        store.compact_range(None, None).await.unwrap();
+        store.compact_all().await.unwrap();
         store.close().await.unwrap();
     }
     let mut renamed = 0;

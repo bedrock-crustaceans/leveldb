@@ -3,16 +3,26 @@ use crate::handles::Handles;
 use leveldb::maintenance::{Destroy, Maintenance, MaintenanceInput, MaintenanceOutput, Repair};
 use leveldb::{Error, ErrorKind, Options, Result};
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
+fn caught(maintain: impl FnOnce() -> Result<()>) -> Result<()> {
+    catch_unwind(AssertUnwindSafe(maintain))
+        .unwrap_or_else(|_| Err(Error::new(ErrorKind::Internal, "the maintenance panicked")))
+}
+
 /// Drives a [`Repair`](leveldb::maintenance::Repair) or [`Destroy`](leveldb::maintenance::Destroy) machine to the end on the
-/// calling thread, running its file requests on `files`. A panic in `files` fails the request
-/// with [`ErrorKind::Internal`].
+/// calling thread, running its file requests on `files`.
 ///
 /// # Errors
 ///
-/// Fails with the machine's own error, and with `Corruption` if it stops without finishing.
-pub fn run_maintenance<F: Files>(files: &F, mut machine: impl Maintenance) -> Result<()> {
+/// Fails with the machine's own error, with `Corruption` if it stops without finishing, and with
+/// `Internal` if `files` or user code such as a comparator panics.
+pub fn run_maintenance<F: Files>(files: &F, machine: impl Maintenance) -> Result<()> {
+    caught(|| drive(files, machine))
+}
+
+fn drive<F: Files>(files: &F, mut machine: impl Maintenance) -> Result<()> {
     let mut handles = Handles::new();
     loop {
         match machine.poll() {
@@ -30,17 +40,23 @@ pub fn run_maintenance<F: Files>(files: &F, mut machine: impl Maintenance) -> Re
 /// Repairs the database on `files`, recovering as much data as possible, and blocks until done.
 /// Rebuilds the MANIFEST from the tables and logs that are still readable and archives the rest.
 ///
+/// If the repair is interrupted or fails, repair again before opening the database.
+///
 /// # Errors
 ///
-/// Fails with `InvalidArgument` if `options` names a compressor missing from its
-/// `compressor_list`, or with the error of listing, reading or archiving files or of writing and
-/// installing the new MANIFEST. Logs and tables that fail with `Corruption` are skipped or
-/// archived, not fatal.
+/// Fails before any file is changed with `ComparatorMismatch` if the database was created with
+/// another comparator, and with `NotSupported` if a table needs a compressor that is not registered
+/// or that differs from the one registered for its id.
+///
+/// Also fails with `InvalidArgument` if `options` names a compressor that is not registered, or with the
+/// error of listing, reading or archiving files or of writing and installing the new MANIFEST. Logs
+/// and tables that fail with `Corruption` are skipped or archived, not fatal.
 pub fn repair_files<F: Files>(files: &F, options: Options) -> Result<()> {
-    run_maintenance(files, Repair::new(options)?)
+    caught(|| drive(files, Repair::new(options)?))
 }
 
-/// Deletes the database on `files` and blocks until done.
+/// Deletes the database on `files` and blocks until done. If it is interrupted or fails, the
+/// database is whole, fails to open or is gone, and destroying it again finishes the job.
 ///
 /// # Errors
 ///

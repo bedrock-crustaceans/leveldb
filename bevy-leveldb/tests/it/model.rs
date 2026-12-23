@@ -84,7 +84,7 @@ fn run_model(ops: &[Op]) -> Result<(), TestCaseError> {
                 wait(&mut db, ticket).unwrap();
             }
             Op::CompactRange => {
-                let ticket = db.compact_range(None, None);
+                let ticket = db.compact_all();
                 wait(&mut db, ticket).unwrap();
             }
             Op::Snapshot => {

@@ -35,11 +35,11 @@ impl Core {
         });
         self.write.delay_until = None;
         let mut ops: Vec<OpId> = std::mem::take(&mut self.idle_waiters);
-        for parked in self.parked.take() {
+        for (op, parked) in self.parked.take() {
             if flush && self.failed.is_none() && matches!(parked.request, Request::Flush) {
-                self.flush.flush_waiters.push((parked.op, u64::MAX));
+                self.flush.flush_waiters.push((op, u64::MAX));
             } else {
-                ops.push(parked.op);
+                ops.push(op);
             }
         }
         if let Some(manual) = self.background.manual.take() {

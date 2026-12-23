@@ -19,6 +19,7 @@ name = "leveldb_tokio"
 [dependencies]
 leveldb.workspace = true
 leveldb-files.workspace = true
+arc-swap.workspace = true
 crossbeam-channel.workspace = true
 rustc-hash.workspace = true
 futures-core.workspace = true
@@ -49,6 +50,9 @@ criterion = { version = "0.8", features = ["async_tokio"] }
 [[bench]]
 name = "db_bench"
 harness = false
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true

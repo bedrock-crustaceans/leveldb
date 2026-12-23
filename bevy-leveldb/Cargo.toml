@@ -42,5 +42,8 @@ bevy_tasks = { version = "0.20.0", features = ["multi_threaded"] }
 zip-writer.workspace = true
 proptest.workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+
 [lints]
 workspace = true

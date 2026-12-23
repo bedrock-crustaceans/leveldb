@@ -28,6 +28,8 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+const MAX_PENDING_TABLES: usize = 4;
+
 #[derive(Clone, Copy)]
 enum Stage {
     Merging,
@@ -115,6 +117,10 @@ impl Compact {
 
     fn part(&mut self, id: WorkId) -> Option<&mut Part> {
         self.parts.iter_mut().find(|part| part.work == Some(id))
+    }
+
+    fn output_backed_up(&self) -> bool {
+        self.pending.len() >= MAX_PENDING_TABLES
     }
 
     fn merged(&self) -> bool {
@@ -293,10 +299,17 @@ impl Core {
         self.write_next_output(ox);
     }
 
+    /// Whether a compaction may be chosen now. One that runs shows a flush which levels to stay
+    /// off, and a flush that is being committed is not in the current version yet, so choosing a
+    /// compaction waits for it. Either way the later choice sees the earlier one.
+    pub(super) fn may_choose_compaction(&self) -> bool {
+        self.background.compaction.is_none() && !self.commit.is_committing(Committer::Flush)
+    }
+
     pub(super) fn maybe_compact(&mut self, ox: &mut Outbox) {
         if self.failed.is_some()
             || self.closing.is_some()
-            || self.background.compaction.is_some()
+            || !self.may_choose_compaction()
             || !self.versions.needs_compaction()
         {
             return;
@@ -346,6 +359,15 @@ impl Core {
         for file in job.take_held() {
             self.accept_output(ox, id, file);
         }
+        if self.background.runs_work(id) {
+            self.park_work(ox, id, job);
+        } else {
+            tracing::warn!("Handed {id:?} out again, because it waits for nothing");
+            ox.out.push_back(Output::Work(id, job));
+        }
+    }
+
+    fn park_work(&mut self, ox: &mut Outbox, id: WorkId, mut job: Job) {
         let wants = job.wants();
         let Some(c) = self.running_work(id) else {
             return;
@@ -354,6 +376,11 @@ impl Core {
         c.blocking = wants.blocking;
         for read in wants.reads {
             self.work_start(ox, id, read);
+        }
+        if let Some(blocking) = wants.blocking
+            && self.running_work(id).is_some_and(|c| c.parked.is_some())
+        {
+            self.work_start(ox, id, blocking);
         }
         self.work_resume(ox, id);
     }
@@ -450,7 +477,29 @@ impl Core {
         self.work_resume(ox, id);
     }
 
+    fn resume_held_back(&mut self, ox: &mut Outbox) {
+        let held_back: Vec<WorkId> = self
+            .background
+            .compaction
+            .iter()
+            .flat_map(|c| &c.parts)
+            .filter(|part| part.parked.is_some())
+            .filter_map(|part| part.work)
+            .collect();
+        for id in held_back {
+            self.work_resume(ox, id);
+        }
+    }
+
     fn work_resume(&mut self, ox: &mut Outbox, id: WorkId) {
+        if self
+            .background
+            .compaction
+            .as_ref()
+            .is_some_and(Compact::output_backed_up)
+        {
+            return;
+        }
         let Some(c) = self.running_work(id) else {
             return;
         };
@@ -524,6 +573,7 @@ impl Core {
         });
         c.writing = Some(FileScript::table(number, table.bytes, &self.opt));
         self.output_write_done(ox);
+        self.resume_held_back(ox);
     }
 
     pub(super) fn compact_io_done(&mut self, ox: &mut Outbox, result: IoResult) {
@@ -628,9 +678,9 @@ impl Core {
             .collect();
         let removed = c.inputs.into_iter().filter(|number| !live.contains(number));
         self.background.obsolete.extend(removed);
-        self.start_manifest(ox);
         self.advance_manual(ox);
         self.maybe_compact(ox);
+        self.start_manifest(ox);
         self.pump_writes(ox);
     }
 

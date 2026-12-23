@@ -18,7 +18,7 @@ async fn random_overwrites_survive_background_compactions() {
     for _ in 0..KEYSPACE / FILL_BATCH {
         let mut wb = WriteBatch::default();
         for _ in 0..FILL_BATCH {
-            wb.put(&name(rng.below(KEYSPACE)), &payload);
+            wb.put(name(rng.below(KEYSPACE)), payload);
         }
         db.write(wb).await.unwrap();
     }
@@ -60,7 +60,7 @@ async fn flushed_memtable_overlapping_older_level0_file_reads_newest() {
     db.put(b"j", newest).await.unwrap();
     assert_eq!(db.get(b"j").await.unwrap().as_deref(), Some(&newest[..]));
 
-    db.compact_range(Some(b"\x00"), Some(b"\xff"))
+    db.compact_range(b"\x00".as_slice()..=b"\xff")
         .await
         .unwrap();
     assert_eq!(db.get(b"j").await.unwrap().as_deref(), Some(&newest[..]));
@@ -91,7 +91,7 @@ async fn open_cursor_keeps_its_snapshot_through_repeated_compaction() {
         db.put(name(n), original).await.unwrap();
     }
     let (first, last) = (name(0), name(COUNT));
-    db.compact_range(Some(&first), Some(&last)).await.unwrap();
+    db.compact_range(&first[..]..=&last[..]).await.unwrap();
 
     let expected: BTreeMap<Vec<u8>, Vec<u8>> =
         (0..COUNT).map(|n| (name(n), original.to_vec())).collect();
@@ -111,7 +111,7 @@ async fn open_cursor_keeps_its_snapshot_through_repeated_compaction() {
         for n in 0..COUNT {
             db.put(name(n), replacement).await.unwrap();
         }
-        db.compact_range(Some(&first), Some(&last))
+        db.compact_range(&first[..]..=&last[..])
             .await
             .unwrap_or_else(|e| panic!("compaction round {round}: {e}"));
     }

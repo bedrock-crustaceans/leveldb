@@ -122,7 +122,8 @@ impl LevelDb {
         Entries::new(Bounds::all(), None, self.releases())
     }
 
-    /// A scan over the entries whose keys are in `range`; see [`Entries`].
+    /// A scan over the entries whose keys are in `range`; see [`Entries`]. Use
+    /// [`iter`](LevelDb::iter) for every entry.
     pub fn range<K: AsRef<[u8]>>(&self, range: impl RangeBounds<K>) -> Entries {
         Entries::new(Bounds::range(range), None, self.releases())
     }

@@ -265,7 +265,7 @@ fn lent_workload_with(lending: &mut Lending, policy: Policy) -> Vec<(Vec<u8>, Op
         let ticket = db.write(batch);
         lending.settle(&mut db, ticket, policy);
     }
-    let compact = db.compact_range(None, None);
+    let compact = db.compact_all();
     lending.settle(&mut db, compact, policy);
     let idle = db.wait_idle();
     lending.settle(&mut db, idle, policy);

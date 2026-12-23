@@ -1,4 +1,6 @@
 use super::*;
+use crate::util::cmp::BytewiseComparator;
+use crate::util::compressor::Scratch;
 
 #[test]
 fn defaults_and_debug() {
@@ -67,13 +69,16 @@ fn register_and_select_compressor() {
     let registered = Options::default().register_compressor(Id9);
     assert!(registered.compressor_list.get(id.get()).is_ok());
     assert_eq!(
-        registered.write_compressor.as_ref().map(|c| c.id()),
+        registered.write_compressor.as_ref().map(Compressor::id),
         Some(compressor::SnappyCompressor::ID)
     );
 
     let selected = Options::default().compressor(Id9);
     assert!(selected.compressor_list.get(id.get()).is_ok());
-    assert_eq!(selected.write_compressor.as_ref().map(|c| c.id()), Some(id));
+    assert_eq!(
+        selected.write_compressor.as_ref().map(Compressor::id),
+        Some(id)
+    );
     assert!(selected.no_compression().write_compressor.is_none());
 }
 
@@ -92,4 +97,52 @@ fn decode_weight_defaults_and_overrides() {
         .decode_weight(id, 3)
         .register_compressor(Id9);
     assert_eq!(late.compressor_list.decode_weight(id.get()), 3);
+}
+
+struct Stateful;
+
+impl Compressor for Stateful {
+    fn id(&self) -> NonZeroU8 {
+        NonZeroU8::new(9).unwrap()
+    }
+
+    fn encode(&self, _block: &[u8]) -> Result<Vec<u8>> {
+        Ok(b"encode".to_vec())
+    }
+
+    fn encode_with(&self, _block: &[u8], _scratch: &mut Scratch) -> Result<Vec<u8>> {
+        Ok(b"encode_with".to_vec())
+    }
+
+    fn decode(&self, _block: &[u8], _limit: usize) -> Result<Vec<u8>> {
+        Ok(b"decode".to_vec())
+    }
+
+    fn decode_with(&self, _: &[u8], _: usize, _: &mut Scratch) -> Result<Vec<u8>> {
+        Ok(b"decode_with".to_vec())
+    }
+
+    fn decode_weight(&self) -> usize {
+        5
+    }
+}
+
+#[test]
+fn parts_chosen_at_run_time_keep_their_overridden_methods() {
+    let comparator: Arc<dyn Comparator> = Arc::new(BytewiseComparator);
+    let filter: Arc<dyn FilterPolicy> = Arc::new(BloomPolicy::new(10));
+    let compressor: Box<dyn Compressor> = Box::new(Stateful);
+    let opt = Options::default()
+        .comparator(comparator)
+        .filter_policy(filter)
+        .compressor(compressor);
+
+    assert!(opt.cmp.prefix_bound(b"a").is_some());
+    let policy = opt.filter_policy.unwrap();
+    assert_eq!(policy.name(), BloomPolicy::new(10).name());
+    let scratch = &mut Scratch::default();
+    let codec = opt.write_compressor.unwrap();
+    assert_eq!(codec.encode_with(b"", scratch).unwrap(), b"encode_with");
+    assert_eq!(codec.decode_with(b"", 0, scratch).unwrap(), b"decode_with");
+    assert_eq!(opt.compressor_list.decode_weight(9), 5);
 }

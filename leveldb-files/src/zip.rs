@@ -26,18 +26,19 @@ impl Default for ZipLimits {
 }
 
 impl MemFiles {
-    /// Reads the database stored under `prefix` in the zip archive `bytes`, such as `"db/"`;
-    /// an empty prefix means the archive root. Only files directly in that directory whose
+    /// Reads the database stored in the directory `prefix` of the zip archive `bytes`, such as
+    /// `"db"` or `"worlds/db/"`; an empty prefix means the archive root. Only files directly in that directory whose
     /// names are database files are read, within [`ZipLimits::default`].
     ///
     /// ```ignore
-    /// let files = MemFiles::from_zip(include_bytes!("archive.zip"), "db/")?;
+    /// let files = MemFiles::from_zip(include_bytes!("archive.zip"), "db")?;
     /// ```
     ///
     /// # Errors
     ///
-    /// Fails with `Corruption` if `bytes` is not a readable zip archive, and with
-    /// `InvalidArgument` if the files inflate past the limits.
+    /// Fails with `Corruption` if `bytes` is not a readable zip archive, with `NotFound` if there
+    /// is no database file under `prefix`, and with `InvalidArgument` if the files inflate past
+    /// the limits.
     pub fn from_zip(bytes: &[u8], prefix: &str) -> Result<MemFiles> {
         MemFiles::from_zip_with(bytes, prefix, ZipLimits::default())
     }
@@ -46,12 +47,12 @@ impl MemFiles {
     ///
     /// # Errors
     ///
-    /// Fails with `Corruption` if `bytes` is not a readable zip archive, and with
-    /// `InvalidArgument` if the files inflate past `limits`.
+    /// Fails as [`from_zip`](MemFiles::from_zip) does, with `limits` as the limits.
     pub fn from_zip_with(bytes: &[u8], prefix: &str, limits: ZipLimits) -> Result<MemFiles> {
         use std::io::Read;
         let corrupt =
             |e: rawzip::Error| Error::new(ErrorKind::Corruption, format!("bad zip archive: {e}"));
+        let prefix = prefix.trim_matches('/');
         let archive = rawzip::ZipArchive::from_slice(bytes).map_err(corrupt)?;
         let mut listing = archive.entries();
         let mut entries = Vec::new();
@@ -64,10 +65,8 @@ impl MemFiles {
                 continue;
             };
             let full = path.as_ref().to_owned();
-            let Some(name) = full.strip_prefix(prefix) else {
-                continue;
-            };
-            if name.contains('/') || database_file(name).is_none() {
+            let (directory, name) = full.rsplit_once('/').unwrap_or(("", &full));
+            if directory != prefix || database_file(name).is_none() {
                 continue;
             }
             let budget = limits.max_entry.min(limits.max_total.saturating_sub(total));
@@ -99,6 +98,6 @@ impl MemFiles {
             total += contents.len();
             entries.push((name.to_owned(), contents));
         }
-        MemFiles::from_named(entries)
+        MemFiles::from_found(entries, || format!("{prefix:?} in the zip archive"))
     }
 }

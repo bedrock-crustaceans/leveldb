@@ -114,7 +114,7 @@ fn write_batch(c: &mut Criterion) {
                 for start in (0..ROWS).step_by(BATCH_LEN) {
                     let mut batch = WriteBatch::new();
                     for i in start..(start + BATCH_LEN).min(ROWS) {
-                        batch.put(&bench_key(i), &random_value(&mut rng, VALUE_LEN));
+                        batch.put(bench_key(i), random_value(&mut rng, VALUE_LEN));
                     }
                     store.write(batch).await.expect("write batch");
                 }

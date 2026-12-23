@@ -1,5 +1,5 @@
 use leveldb::engine::{IoClass, IoId, IoRequest, IoResult};
-use leveldb_files::{Dispatched, DynFiles, DynHandle, DynLock, Gained, Handles};
+use leveldb_files::{DynFiles, DynHandle, DynLock, Gained, Handles, Prepared};
 
 use crate::waker::SharedWaker;
 use crossbeam_channel::{Receiver, Select, Sender, bounded, unbounded};
@@ -100,15 +100,19 @@ impl Executor {
 
 impl Executor {
     pub(crate) fn submit(&mut self, id: IoId, request: IoRequest, class: IoClass, lend: bool) {
-        let inline = !(lend && class == IoClass::Pooled);
-        match self.handles.dispatch(&self.files, request, inline) {
-            Dispatched::Done(result) => self.ready.push_back((id, result)),
-            Dispatched::Deferred(work) => {
+        let prepared = if lend && class == IoClass::Pooled {
+            self.handles.prepare(request)
+        } else {
+            Prepared::Answered(self.handles.execute(&self.files, request))
+        };
+        match prepared {
+            Prepared::Answered(result) => self.ready.push_back((id, result)),
+            Prepared::Run(work) => {
                 let files = self.files.clone();
                 let sink = self.sink.clone();
                 let waker = self.waker.clone();
                 let task: Task = Box::new(move || {
-                    let (result, gained) = work.run_caught(&files);
+                    let (result, gained) = work.run(&files);
                     let _ = sink.send((id, result, gained));
                     waker.wake();
                 });

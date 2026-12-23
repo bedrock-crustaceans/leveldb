@@ -21,7 +21,7 @@ use std::sync::Arc;
 pub(super) const MAX_RANGES: usize = 1024;
 
 pub(super) struct SizesOp {
-    id: ReadId,
+    pub(super) id: ReadId,
     ranges: Vec<(Vec<u8>, Vec<u8>)>,
     version: Arc<Version>,
     missing: FxHashSet<FileNum>,

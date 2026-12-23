@@ -21,6 +21,9 @@ impl Level {
     /// The first level, whose files may overlap.
     pub const ZERO: Level = LEVELS[0];
 
+    /// The deepest level.
+    pub const LAST: Level = LEVELS[NUM_LEVELS - 1];
+
     /// Returns `index` as a level if it is below `NUM_LEVELS`.
     #[allow(clippy::cast_possible_truncation)]
     pub const fn new(index: usize) -> Option<Level> {

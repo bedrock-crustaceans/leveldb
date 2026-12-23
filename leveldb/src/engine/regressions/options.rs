@@ -27,13 +27,7 @@ fn regression_sem5_max_file_size_zero_does_not_make_a_table_per_key() {
             &format!("{round}{}", "p".repeat(60)),
         );
     }
-    call(
-        &mut host,
-        &mut engine,
-        9_000,
-        Request::compact_range(None, None),
-    )
-    .unwrap();
+    call(&mut host, &mut engine, 9_000, Request::compact_all()).unwrap();
     let n = table_count(&host);
     assert!(n <= 100, "tables {n}");
 }
@@ -63,7 +57,7 @@ fn extreme_options_survive(tweak: Tweak) -> bool {
         }
         engine.handle(
             Time::ZERO,
-            Input::Request(OpId(9000), Request::compact_range(None, None)),
+            Input::Request(OpId(9000), Request::compact_all()),
         );
         host.run(&mut engine);
     }))
@@ -113,7 +107,7 @@ fn regression_eng14_a_slowed_write_is_released_by_any_input_past_the_deadline() 
         round += 1;
     }
     let mut batch = crate::engine::write_batch::WriteBatch::new();
-    batch.put(b"slowed", &[b'v'; 100]);
+    batch.put(b"slowed", [b'v'; 100]);
     engine.handle(
         Time::ZERO,
         Input::Request(OpId(5_000_000), Request::Write { batch, sync: false }),

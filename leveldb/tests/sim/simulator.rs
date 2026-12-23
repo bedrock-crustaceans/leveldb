@@ -226,6 +226,8 @@ pub struct IterSlot {
 pub struct EpochCarry {
     pub states: Vec<Rc<KvMap>>,
     pub lo: usize,
+    pub durable: usize,
+    pub settled: bool,
     pub label: String,
 }
 
@@ -454,6 +456,7 @@ impl Simulator {
             JobKind::Flush => "job.flush",
             JobKind::Compaction => "job.compaction",
             JobKind::Decode => "job.decode",
+            _ => "job.other",
         });
         self.trace(|| format!("WORK {id:?} {kind:?}"));
         if let Some(slot) = self.jobs.iter_mut().find(|s| s.id == id && s.job.is_none()) {
@@ -1256,7 +1259,7 @@ impl Simulator {
             }
         }
         let sync = self.rng.chance(300);
-        let count = batch.count() as u64;
+        let count = batch.len() as u64;
         let idx = self.writes.len();
         self.writes.push(WriteRecord {
             ops,
@@ -2131,33 +2134,54 @@ impl Simulator {
         }
     }
 
-    pub fn make_carry(&mut self, power: bool, closed_ok_flush: bool, label: String) -> EpochCarry {
-        let base = self.states[0].clone();
-        let seq: Vec<usize> = (0..self.writes.len())
-            .filter(|&i| {
-                !matches!(
-                    self.writes[i].status,
-                    WriteStatus::Failed(ErrorKind::Busy) | WriteStatus::Failed(ErrorKind::Closed)
-                )
-            })
-            .collect();
-        let mut states = vec![base.clone()];
-        let mut lo = 0;
-        for (pos, &i) in seq.iter().enumerate() {
-            let w = &self.writes[i];
-            let next = apply_ops(states.last().unwrap(), &w.ops);
-            let acked = matches!(w.status, WriteStatus::Acked);
-            let must = acked
-                && (!power
-                    || closed_ok_flush
-                    || (w.sync && self.durability == Durability::Full)
-                    || i < self.flush_must);
-            if must {
-                lo = pos + 1;
-            }
-            states.push(Rc::new(next));
+    pub fn make_carry(
+        &mut self,
+        opened: EpochCarry,
+        power: bool,
+        flushed: bool,
+        label: String,
+    ) -> EpochCarry {
+        let mut states = opened.states;
+        let (mut acked, mut durable) = (opened.lo, opened.durable);
+        if flushed {
+            durable = acked;
         }
-        EpochCarry { states, lo, label }
+        for (i, w) in self.writes.iter().enumerate() {
+            if matches!(
+                w.status,
+                WriteStatus::Failed(ErrorKind::Busy) | WriteStatus::Failed(ErrorKind::Closed)
+            ) {
+                continue;
+            }
+            states.push(Rc::new(apply_ops(states.last().unwrap(), &w.ops)));
+            if matches!(w.status, WriteStatus::Acked) {
+                acked = states.len() - 1;
+                if flushed || (w.sync && self.durability == Durability::Full) || i < self.flush_must
+                {
+                    durable = acked;
+                }
+            }
+        }
+        EpochCarry {
+            states,
+            lo: if power { durable } else { acked },
+            durable,
+            settled: power,
+            label,
+        }
+    }
+
+    pub fn reopened(&self, mut carry: EpochCarry, got: &KvMap) -> EpochCarry {
+        let at = (carry.lo..carry.states.len())
+            .rev()
+            .find(|&p| *carry.states[p] == *got)
+            .unwrap_or(carry.lo);
+        carry.states.truncate(at + 1);
+        carry.lo = at;
+        if carry.settled || !format!("{:?}", self.opts).contains("reuse_logs: true") {
+            carry.durable = at;
+        }
+        carry
     }
 
     pub fn check_recovered(&mut self, carry: &EpochCarry, got: &KvMap) {
@@ -2226,13 +2250,15 @@ pub fn run_inner(seed: u64, cfg: SimConfig, out: &mut Outcome) {
     let mut carry = EpochCarry {
         states: vec![Rc::new(KvMap::new())],
         lo: 0,
+        durable: 0,
+        settled: true,
         label: "initial".into(),
     };
     let result = (|| {
         for e in 0..=epochs {
             out.epochs = e + 1;
             let last = e == epochs;
-            sim.begin_epoch(e, carry.states[0].clone());
+            sim.begin_epoch(e, carry.states[carry.lo].clone());
             let early = e > 0 && !last && cfg.early_close && sim.rng.chance(40);
             if early {
                 let flush = sim.rng.chance(500);
@@ -2258,6 +2284,10 @@ pub fn run_inner(seed: u64, cfg: SimConfig, out: &mut Outcome) {
                 let power = sim.durability == Durability::Full && sim.rng.chance(700);
                 sim.engine = None;
                 sim.fs.crash(power, !sim.opts_paranoid, &mut sim.rng);
+                if power {
+                    carry.lo = carry.durable;
+                    carry.settled = true;
+                }
                 continue;
             }
             if e == 0 {
@@ -2335,6 +2365,7 @@ pub fn run_inner(seed: u64, cfg: SimConfig, out: &mut Outcome) {
             if sim.viol.is_some() {
                 return;
             }
+            let opened = sim.reopened(carry, &got);
             sim.states[0] = Rc::new(got);
             sim.fault_rate = sim.fault_rate_cfg;
             if last {
@@ -2417,7 +2448,7 @@ pub fn run_inner(seed: u64, cfg: SimConfig, out: &mut Outcome) {
                 sim.writes.len(),
                 sim.durability
             );
-            carry = sim.make_carry(power, closed_flush && power, label);
+            carry = sim.make_carry(opened, power, closed_flush, label);
             sim.engine = None;
             if sim.rng.chance(500) {
                 let d = sim.durability;

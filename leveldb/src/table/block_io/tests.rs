@@ -85,7 +85,7 @@ fn read_table_block_huge_size_errors() {
 }
 
 #[test]
-fn read_table_block_unknown_type_is_corruption() {
+fn an_unregistered_compressor_is_not_supported_unless_the_block_is_damaged() {
     let data = b"block contents";
     let block_type = 42;
     let mut digest = crc::digest();
@@ -97,8 +97,21 @@ fn read_table_block_unknown_type_is_corruption() {
 
     let handle = BlockHandle::new(0, data.len() as u64);
     let opt = options::for_test().table_options();
-    let res = read_table_block(&opt, true, &file, &handle, file.len());
-    assert_eq!(res.err().map(|e| e.kind()), Some(ErrorKind::Corruption));
+    let read = |file: &[u8], verify| {
+        read_table_block(&opt, verify, file, &handle, file.len())
+            .err()
+            .unwrap()
+    };
+    for verify in [true, false] {
+        let e = read(&file, verify);
+        assert_eq!(e.kind(), ErrorKind::NotSupported);
+        assert!(e.message().contains("id 42"), "{e}");
+        assert!(e.message().contains("register_compressor"), "{e}");
+    }
+    file[data.len()] = 43;
+    for verify in [true, false] {
+        assert_eq!(read(&file, verify).kind(), ErrorKind::Corruption);
+    }
 }
 
 #[test]

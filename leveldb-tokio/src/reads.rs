@@ -44,7 +44,7 @@ impl Reads<'_> {
         Entries::new(self.inner.clone(), scan, self.lease.cloned())
     }
 
-    pub(crate) fn cursor(&self, bounds: &Bounds, options: ReadOptions) -> Pending<Cursor> {
+    pub(crate) fn cursor(&self, bounds: Bounds, options: ReadOptions) -> Pending<Cursor> {
         open_cursor(
             self.inner,
             Request::new_bounded_iterator(self.at(), bounds, options),

@@ -18,8 +18,7 @@ async fn open_small_files() -> Db {
 }
 
 async fn span_bytes(db: &Db, from: usize, to: usize) -> u64 {
-    let (lo, hi) = (name(from), name(to));
-    db.approximate_sizes(&[(&lo[..], &hi[..])]).await.unwrap()[0]
+    db.approximate_sizes([name(from)..name(to)]).await.unwrap()[0]
 }
 
 async fn settle(db: &Db) {

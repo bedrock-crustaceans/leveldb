@@ -18,6 +18,7 @@ pub struct TableOptions {
     pub(crate) restart_interval: usize,
     pub(crate) inline_decode_limit: usize,
     pub(crate) verify_checksums: bool,
+    pub(crate) verify_index: bool,
 }
 
 impl TableOptions {

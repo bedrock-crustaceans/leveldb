@@ -52,15 +52,13 @@ async fn main() -> Result<()> {
 
     let started = Instant::now();
     db.flush().await?;
-    db.compact_range(None, None).await?;
+    db.compact_all().await?;
     db.wait_idle().await?;
     println!("flushed and compacted in {:.2?}", started.elapsed());
     println!("layout after compaction");
     layout(&db).await?;
 
-    let size = db
-        .approximate_sizes(&[(b"".as_slice(), b"\xff\xff\xff\xff".as_slice())])
-        .await?;
+    let size = db.approximate_sizes(["".into()..vec![0xff; 4]]).await?;
     println!(
         "approximate size on disk: {}",
         mib(size.first().copied().unwrap_or(0))

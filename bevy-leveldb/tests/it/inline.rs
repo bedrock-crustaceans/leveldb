@@ -133,14 +133,14 @@ fn flush_and_compact_range_are_driven_to_completion() {
     }
     let flush = db.flush();
     wait(&mut db, flush).unwrap();
-    let compact = db.compact_range(None, None);
+    let compact = db.compact_all();
     wait(&mut db, compact).unwrap();
     let idle = db.wait_idle();
     wait(&mut db, idle).unwrap();
 
     let level0 = db.property(Property::NumFilesAtLevel(0));
     assert_eq!(wait(&mut db, level0).unwrap().as_deref(), Some("0"));
-    let sizes = db.approximate_sizes(&[(&key(0), &key(300))]);
+    let sizes = db.approximate_sizes([key(0)..key(300)]);
     assert!(wait(&mut db, sizes).unwrap()[0] > 0);
     for i in 0..300 {
         assert_eq!(get(&mut db, &key(i)), Some(value(i + 3)));
@@ -199,7 +199,7 @@ fn open_error_resolves_every_request_to_it() {
     let get = db.get(b"a");
     assert!(wait(&mut db, get).is_err());
     assert!(!db.is_ready());
-    assert!(db.open_error().is_some());
+    assert!(db.error().is_some());
 }
 
 #[test]
@@ -246,7 +246,7 @@ fn two_databases_on_one_directory_conflict_on_the_lock() {
         second.wait(get).unwrap_err().kind(),
         bevy_leveldb::ErrorKind::Locked
     );
-    assert!(second.open_error().is_some());
+    assert!(second.error().is_some());
     drop(first);
 }
 

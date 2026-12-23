@@ -3,7 +3,9 @@ use crate::table::block_io;
 use crate::table::blockhandle::BlockHandle;
 use crate::table::filter_block::FilterBlockReader;
 use crate::table::format::Footer;
-use crate::table::table_open::{Opening, TableMeta, TableOpen};
+use crate::table::table_open::TableMeta;
+#[cfg(any(test, fuzzing))]
+use crate::table::table_open::{Opening, TableOpen};
 #[cfg(test)]
 use crate::table::table_open::{parse_footer, plan_footer_read};
 use crate::table::table_options::TableOptions;
@@ -30,9 +32,6 @@ fn read_footer(src: &[u8], size: usize) -> Result<Footer> {
 pub struct TableReadOptions {
     /// Verify the checksum of every data block read from the file.
     pub verify_checksums: bool,
-    /// Steps over data blocks that cannot be read instead of stopping at the first one.
-    /// `failure()` still reports the first error. Meant for salvaging a damaged table.
-    pub skip_unreadable_blocks: bool,
 }
 
 /// A table reader, shared by the table cache and every iterator over it.
@@ -50,6 +49,7 @@ pub struct Table {
 
 impl Table {
     /// Opens the table in `file` of `size` bytes, whose keys `opt` orders.
+    #[cfg(any(test, fuzzing))]
     pub fn new(
         file_num: FileNum,
         opt: Arc<TableOptions>,
@@ -186,31 +186,18 @@ impl Table {
         }
     }
 
-    fn iter_checking(
-        self: &Arc<Self>,
-        verify_checksums: bool,
-        skip_unreadable_blocks: bool,
-    ) -> TableCursor {
-        self.iter_with(TableReadOptions {
-            verify_checksums,
-            skip_unreadable_blocks,
-        })
-    }
-
     /// An iterator that verifies checksums as `Options::verify_checksums` says.
     pub fn iter(self: &Arc<Self>) -> TableCursor {
-        self.iter_checking(self.opt.verify_checksums, false)
+        self.iter_with(TableReadOptions {
+            verify_checksums: self.opt.verify_checksums,
+        })
     }
 
     /// Like `iter`, but always verifies checksums.
     pub fn verifying_iter(self: &Arc<Self>) -> TableCursor {
-        self.iter_checking(true, false)
-    }
-
-    /// Like `iter`, but steps over data blocks that cannot be read (see
-    /// [`TableReadOptions::skip_unreadable_blocks`]).
-    pub fn salvage_iter(self: &Arc<Self>) -> TableCursor {
-        self.iter_checking(self.opt.verify_checksums, true)
+        self.iter_with(TableReadOptions {
+            verify_checksums: true,
+        })
     }
 
     /// Finds the data block that may hold `key`, or `None` if the index places `key` after every
@@ -344,7 +331,7 @@ impl TableCursor {
     }
 
     fn stopped(&self) -> bool {
-        self.err.is_some() && !self.read_opts.skip_unreadable_blocks
+        self.err.is_some()
     }
 
     fn release_block(&mut self) {

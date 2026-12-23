@@ -1,5 +1,4 @@
 use super::*;
-use crate::util::types::FileNum;
 
 fn next_io(repair: &mut Repair) -> (IoId, IoRequest) {
     match repair.poll() {
@@ -16,7 +15,7 @@ fn repair_closes_its_writer_when_an_append_fails() {
     repair.handle(MaintenanceInput::Completed(id, Ok(IoDone::Done)));
     let (id, request) = next_io(&mut repair);
     assert!(matches!(request, IoRequest::List));
-    let listing = vec![FileId::Manifest(FileNum::of(1))];
+    let listing = vec![FileId::Current];
     repair.handle(MaintenanceInput::Completed(
         id,
         Ok(IoDone::Listing(listing)),
@@ -48,7 +47,7 @@ fn repair_does_not_close_a_file_it_failed_to_create() {
     let (id, _) = next_io(&mut repair);
     repair.handle(MaintenanceInput::Completed(id, Ok(IoDone::Done)));
     let (id, _) = next_io(&mut repair);
-    let listing = vec![FileId::Manifest(FileNum::of(1))];
+    let listing = vec![FileId::Current];
     repair.handle(MaintenanceInput::Completed(
         id,
         Ok(IoDone::Listing(listing)),

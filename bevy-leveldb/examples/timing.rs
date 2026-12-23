@@ -42,7 +42,7 @@ fn main() {
     for chunk in 0..KEYS / 100 {
         let mut batch = WriteBatch::new();
         for i in chunk * 100..(chunk + 1) * 100 {
-            batch.put(&key(i), &value);
+            batch.put(key(i), &value);
         }
         let ticket = db.write(batch);
         finish(&mut db, ticket);
@@ -110,7 +110,7 @@ fn main() {
     }
     lap("put single", &mut t, KEYS);
 
-    let ticket = db.compact_range(None, None);
+    let ticket = db.compact_all();
     finish(&mut db, ticket);
     lap("compact", &mut t, 1);
 }

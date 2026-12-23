@@ -17,7 +17,7 @@ fn tables(mem: &Mem) -> usize {
 
 fn write(i: usize) -> Request {
     let mut batch = WriteBatch::new();
-    batch.put(&key(i), &value(i));
+    batch.put(key(i), value(i));
     Request::Write { batch, sync: true }
 }
 

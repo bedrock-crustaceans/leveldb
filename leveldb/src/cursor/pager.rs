@@ -34,6 +34,8 @@ pub enum Move {
 }
 
 /// What a [`Pager`] needs to answer a movement.
+///
+/// This enum is exhaustive on purpose: a host has to handle every variant.
 #[derive(Debug)]
 pub enum Plan {
     /// The movement is done: whether the cursor points at an entry, which
@@ -219,6 +221,8 @@ pub enum ScanInput {
 }
 
 /// What a [`Scan`] needs to produce its next item.
+///
+/// This enum is exhaustive on purpose: a host has to handle every variant.
 #[derive(Debug)]
 pub enum Scanned {
     /// Submit this request to the engine and hand its answer to [`Scan::poll`] as a
@@ -325,7 +329,7 @@ impl Scan {
                 self.opening = Opening::Asked;
                 return Scanned::Send(Request::new_bounded_iterator(
                     self.snapshot,
-                    &self.bounds,
+                    std::mem::take(&mut self.bounds),
                     self.options,
                 ));
             }

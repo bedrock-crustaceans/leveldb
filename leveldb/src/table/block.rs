@@ -180,6 +180,16 @@ impl Block {
         }
     }
 
+    /// The values of the entries that restarts point to, leaving out those that do not parse. A
+    /// damaged entry does not affect the others.
+    pub fn restart_values(&self) -> impl Iterator<Item = &[u8]> {
+        (0..self.restarts.count).filter_map(|index| {
+            let at = self.restarts.offset(&self.contents, index)?;
+            let entry = ParsedEntry::parse(self.contents.get(at..self.restarts.start)?)?;
+            Some(entry.value)
+        })
+    }
+
     /// Finds the first entry at or after `key` and returns what `found` makes of its key and
     /// value, or `None` if there is no such entry.
     pub fn seek_with<R>(

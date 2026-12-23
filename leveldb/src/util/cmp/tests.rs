@@ -113,7 +113,7 @@ fn internal_order_is_user_key_then_newest_first() {
     assert_eq!(cmp.compare(&old, &new), Ordering::Greater);
     assert_eq!(cmp.compare(&new, &new), Ordering::Equal);
     assert_eq!(cmp.compare(&new, &next), Ordering::Less);
-    let (low, high) = (UserKey::from_bytes(b"xyy"), UserKey::from_bytes(b"xyz"));
+    let (low, high) = (UserKey::from(b"xyy"), UserKey::from(b"xyz"));
     assert_eq!(cmp.compare_user_keys(low, high), Ordering::Less);
     assert_eq!(cmp.compare_user_keys(high, low), Ordering::Greater);
     assert_eq!(cmp.name(), "leveldb.InternalKeyComparator");
@@ -165,12 +165,6 @@ fn comparator_dispatch_matches_the_wrapped_order() {
     impl Comparator for Reverse {
         fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
             b.cmp(a)
-        }
-        fn separator(&self, from: &[u8], _to: &[u8]) -> Vec<u8> {
-            from.to_vec()
-        }
-        fn successor(&self, key: &[u8]) -> Vec<u8> {
-            key.to_vec()
         }
         fn name(&self) -> &'static str {
             "test.Reverse"

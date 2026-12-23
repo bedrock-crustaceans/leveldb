@@ -161,3 +161,8 @@ fn bloom_probe_count_is_stored_in_last_byte() {
         );
     }
 }
+
+#[test]
+fn a_huge_number_of_bits_per_key_is_limited() {
+    assert_eq!(bloom_filter(u32::MAX, &[b"a".as_slice(); 8]).len(), 101);
+}

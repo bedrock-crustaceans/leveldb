@@ -389,12 +389,6 @@ impl Comparator for IgnoreCase {
     fn name(&self) -> &'static str {
         "memtable-tests.IgnoreCase"
     }
-    fn separator(&self, from: &[u8], _to: &[u8]) -> Vec<u8> {
-        from.to_vec()
-    }
-    fn successor(&self, key: &[u8]) -> Vec<u8> {
-        key.to_vec()
-    }
 }
 
 #[test]

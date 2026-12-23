@@ -6,6 +6,8 @@ use leveldb::cursor::Bounds;
 use leveldb::engine::{FromResponse, Request};
 use leveldb::{Property, ReadOptions, WriteBatch, WriteOptions};
 
+use std::ops::{Range, RangeBounds};
+
 impl LevelDb {
     /// Applies `batch` atomically.
     ///
@@ -98,15 +100,24 @@ impl LevelDb {
         self.request(Request::Flush)
     }
 
-    /// Compacts the entries between `from` and `to` (the whole database for `None` bounds) down to
-    /// the deepest level they reach. The ticket resolves when done.
-    pub fn compact_range(&mut self, from: Option<&[u8]>, to: Option<&[u8]>) -> Ticket<()> {
-        self.request(Request::compact_range(from, to))
+    /// Compacts the entries whose keys are in `range` down to the deepest level they reach. An
+    /// excluded bound is compacted too. The ticket resolves when done.
+    pub fn compact_range<K: AsRef<[u8]>>(&mut self, range: impl RangeBounds<K>) -> Ticket<()> {
+        self.request(Request::compact_range(range))
     }
 
-    /// Reads the approximate number of bytes of file space the entries of each `(start, limit)`
-    /// range use. Memtable contents are not counted.
-    pub fn approximate_sizes(&mut self, ranges: &[(&[u8], &[u8])]) -> Ticket<Vec<u64>> {
+    /// Like [`compact_range`](LevelDb::compact_range), for the whole database.
+    pub fn compact_all(&mut self) -> Ticket<()> {
+        self.request(Request::compact_all())
+    }
+
+    /// Reads the approximate number of bytes of file space the entries of each range use, such as
+    /// `["a".."m", "m".."z"]`. Memtable contents are not counted. The ticket fails with
+    /// [`ErrorKind::InvalidArgument`](crate::ErrorKind::InvalidArgument) for more than 1024 ranges.
+    pub fn approximate_sizes<K: AsRef<[u8]>>(
+        &mut self,
+        ranges: impl IntoIterator<Item = Range<K>>,
+    ) -> Ticket<Vec<u64>> {
         self.request(Request::approximate_sizes(ranges))
     }
 
@@ -146,12 +157,12 @@ impl LevelDb {
     /// Opens a cursor over the current state, to step the engine iterator yourself with the methods
     /// of its [`Cursor`]. It points at no entry until moved.
     pub fn cursor(&mut self) -> Ticket<Cursor> {
-        self.cursor_with(&Bounds::all(), ReadOptions::default())
+        self.cursor_with(Bounds::all(), ReadOptions::default())
     }
 
     /// Like [`cursor`](LevelDb::cursor), for a cursor that only yields the keys in `bounds`, read
     /// with `options`.
-    pub fn cursor_with(&mut self, bounds: &Bounds, options: ReadOptions) -> Ticket<Cursor> {
+    pub fn cursor_with(&mut self, bounds: Bounds, options: ReadOptions) -> Ticket<Cursor> {
         self.request(Request::new_bounded_iterator(None, bounds, options))
     }
 
@@ -169,7 +180,7 @@ impl LevelDb {
     pub(crate) fn open_iterator(
         &mut self,
         snapshot: Option<&Snapshot>,
-        bounds: &Bounds,
+        bounds: Bounds,
         options: ReadOptions,
     ) -> Ticket<Cursor> {
         let snapshot = snapshot.map(Snapshot::engine);

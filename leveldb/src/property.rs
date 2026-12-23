@@ -1,9 +1,12 @@
+use crate::{Error, Result};
+
 use std::fmt;
+use std::str::FromStr;
 
 /// A readable property of a database, such as through `Request::property`.
 ///
 /// Each property answers with text. Its name is `leveldb.` followed by the name shown on the
-/// variant. An unknown name is answered with `None`.
+/// variant, and it parses from that name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Property {
@@ -27,9 +30,7 @@ pub enum Property {
 }
 
 impl Property {
-    /// Parses a property name such as `leveldb.stats`, or `None` if there is no such property.
-    #[must_use]
-    pub fn parse(name: &str) -> Option<Property> {
+    fn named(name: &str) -> Option<Property> {
         let name = name.strip_prefix("leveldb.")?;
         if let Some(level) = name.strip_prefix("num-files-at-level") {
             if level.is_empty() || !level.bytes().all(|b| b.is_ascii_digit()) {
@@ -47,6 +48,17 @@ impl Property {
             "memtable-pins" => Some(Property::MemtablePins),
             _ => None,
         }
+    }
+}
+
+impl FromStr for Property {
+    type Err = Error;
+
+    /// Parses a property name such as `leveldb.stats`, and fails with `InvalidArgument` if there is
+    /// no such property.
+    fn from_str(name: &str) -> Result<Property> {
+        Property::named(name)
+            .ok_or_else(|| Error::invalid_argument(format!("there is no property {name:?}")))
     }
 }
 

@@ -218,7 +218,14 @@ pub fn run_repair(mem: &mut Mem, options: Options) -> Run {
 }
 
 pub fn crash_repair(mem: &mut Mem, options: Options, after: usize) -> bool {
-    let mut machine = Repair::new(options).unwrap();
+    crash(mem, Repair::new(options).unwrap(), after)
+}
+
+pub fn crash_destroy(mem: &mut Mem, after: usize) -> bool {
+    crash(mem, Destroy::new(), after)
+}
+
+fn crash(mem: &mut Mem, mut machine: impl Maintenance, after: usize) -> bool {
     let mut done = 0;
     loop {
         match machine.poll().expect("the machine stalled") {

@@ -5,6 +5,7 @@ pub struct Params {
     pub ck: CmpKind,
     pub opts: Options,
     pub paranoid: bool,
+    pub reuse_logs: bool,
 }
 
 pub fn gen_params(rng: &mut Rng, ck: CmpKind) -> Params {
@@ -46,6 +47,7 @@ pub fn gen_params(rng: &mut Rng, ck: CmpKind) -> Params {
         ck,
         opts: with_cmp(o, ck),
         paranoid,
+        reuse_logs: false,
     }
 }
 
@@ -131,7 +133,9 @@ impl Life {
     pub fn new(seed: u64) -> Life {
         let mut rng = Rng::new(seed ^ 0x51_11_77);
         let ck = pick_ck(&mut rng);
-        let p = gen_params(&mut rng, ck);
+        let mut p = gen_params(&mut rng, ck);
+        p.reuse_logs = Rng::new(seed ^ 0x5E05).chance(400);
+        p.opts = p.opts.reuse_logs(p.reuse_logs);
         let pool = gen_pool(&mut rng, ck);
         Life {
             p,
@@ -264,7 +268,7 @@ impl Life {
                 Some(Ok(())) => {}
                 Some(Err(e)) => {
                     let msg = e.to_string();
-                    if h.strict_dir
+                    if h.fs.strict_dir
                         && matches!(self.prev_end, EndMode::Power | EndMode::ClosePower)
                         && (msg.contains("missing files")
                             || msg.contains("not found")
@@ -305,7 +309,9 @@ impl Life {
                             self.states.truncate(j + 1);
                             self.lo = j;
                             self.acked = j;
-                            self.acked_sync = j;
+                            if self.prev_end == EndMode::Power || !self.p.reuse_logs {
+                                self.acked_sync = j;
+                            }
                         }
                         None => {
                             bad!(
@@ -327,6 +333,7 @@ impl Life {
         }
         let mut snaps: Vec<(Snapshot, Model)> = Vec::new();
         let ops_n = self.rng.range(8, 60);
+        let mut flush_rate = 900;
         for _ in 0..ops_n {
             if h.crashed {
                 break;
@@ -336,6 +343,8 @@ impl Life {
                 0..=44 => {
                     let n = self.rng.range(1, 3);
                     let mut ids = Vec::new();
+                    let flush = (self.p.reuse_logs && h.rng.chance(flush_rate))
+                        .then(|| h.submit(Request::Flush));
                     for _ in 0..n {
                         let (ops, b) = self.gen_batch();
                         let mut next = self.states.last().unwrap().clone();
@@ -357,6 +366,10 @@ impl Life {
                         ids.push((id, self.states.len() - 1, sync));
                     }
                     h.pump();
+                    if let Some(id) = flush {
+                        h.take(id);
+                    }
+                    flush_rate = 100;
                     for (id, idx, sync) in ids {
                         match h.take(id) {
                             Some(Ok(Response::Written)) => {
@@ -409,7 +422,9 @@ impl Life {
                     }
                 }
                 83..=88 => {
-                    h.call(Request::Flush);
+                    if matches!(h.call(Request::Flush), Some(Ok(_))) {
+                        self.acked_sync = self.acked;
+                    }
                 }
                 89..=94 => {
                     let from = if self.rng.chance(500) {
@@ -483,11 +498,9 @@ impl Life {
                 if !matches!(r, Some(Ok(Response::Closed))) {
                     h.note("CLOSE-FAILED", format!("{r:?}"));
                 }
-                if !flush && end == EndMode::CleanClose {
-                    self.lo = self.lo.max(self.acked);
-                }
+                self.lo = self.lo.max(self.acked);
                 if flush {
-                    self.lo = self.lo.max(self.acked);
+                    self.acked_sync = self.lo;
                 }
                 if end == EndMode::ClosePower {
                     h.power_loss(garbage);
@@ -500,7 +513,7 @@ impl Life {
                 h.fs.crash(false, false, &mut h.rng);
             }
             EndMode::Power => {
-                self.lo = self.lo.max(self.acked_sync);
+                self.lo = self.acked_sync;
                 h.power_loss(garbage);
             }
             EndMode::Fresh => {}
@@ -510,7 +523,6 @@ impl Life {
         }
         trace_line(format!("end mode {end:?} lo now {}", self.lo));
         self.acked = self.lo;
-        self.acked_sync = self.lo;
         self.fs = h.into_fs();
         end
     }

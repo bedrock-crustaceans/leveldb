@@ -1,5 +1,6 @@
 use crate::exec::Executor;
 use crate::files::Files;
+use crate::inner::Shared;
 use leveldb::engine::{
     Engine, Input, Job, JobReport, JobStep, OpId, Ops, Output, Request, Response, Routed, Status,
     Time, WorkId, WriteGate,
@@ -10,7 +11,7 @@ use crate::pool::IoPool;
 use leveldb_files::Clock;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant as TokioInstant, sleep_until};
@@ -46,7 +47,7 @@ struct Task<F: Files> {
     reports: mpsc::Receiver<JobEvent>,
     report_sender: mpsc::Sender<JobEvent>,
     ops: Ops<Reply>,
-    ids: Arc<AtomicU64>,
+    shared: Arc<Shared>,
     opened: Option<oneshot::Sender<Result<()>>>,
     jobs: FxHashMap<WorkId, Arc<AtomicBool>>,
     disconnected: bool,
@@ -61,7 +62,7 @@ pub(crate) fn spawn<F: Files>(
     commands: mpsc::UnboundedReceiver<Command>,
     opened: oneshot::Sender<Result<()>>,
     pool: Arc<IoPool>,
-    ids: Arc<AtomicU64>,
+    shared: Arc<Shared>,
 ) -> Result<()> {
     let runtime = Handle::try_current().map_err(|_| {
         Error::new(
@@ -69,7 +70,7 @@ pub(crate) fn spawn<F: Files>(
             "a database must be opened within a tokio runtime",
         )
     })?;
-    let task = Task::new(files, options, commands, opened, pool, ids)?;
+    let task = Task::new(files, options, commands, opened, pool, shared)?;
     drop(runtime.spawn(task.run()));
     Ok(())
 }
@@ -89,9 +90,9 @@ impl<F: Files> Task<F> {
         commands: mpsc::UnboundedReceiver<Command>,
         opened: oneshot::Sender<Result<()>>,
         pool: Arc<IoPool>,
-        ids: Arc<AtomicU64>,
+        shared: Arc<Shared>,
     ) -> Result<Task<F>> {
-        let gate = WriteGate::new(options.max_queued_write_bytes_limit());
+        let gate = WriteGate::new(&options);
         let engine = Engine::open(options, Time::ZERO)?;
         let (report_sender, reports) = mpsc::channel(JOB_REPORTS_IN_FLIGHT);
         Ok(Task {
@@ -101,7 +102,7 @@ impl<F: Files> Task<F> {
             reports,
             report_sender,
             ops: Ops::new(),
-            ids,
+            shared,
             opened: Some(opened),
             jobs: FxHashMap::default(),
             disconnected: false,
@@ -163,6 +164,7 @@ impl<F: Files> Task<F> {
 
     fn handle(&mut self, input: Input) {
         self.engine.handle_caught(self.clock.now(), input);
+        self.shared.publish_error(self.engine.status().error());
     }
 
     fn pump(&mut self) {
@@ -200,12 +202,8 @@ impl<F: Files> Task<F> {
         }
     }
 
-    fn next_op(&self) -> OpId {
-        OpId(self.ids.fetch_add(1, Ordering::Relaxed))
-    }
-
     fn submit(&mut self, request: Request) {
-        let op = self.next_op();
+        let op = self.shared.next_op();
         self.submit_as(op, request, None);
     }
 
@@ -239,7 +237,7 @@ impl<F: Files> Task<F> {
     fn cancel(&mut self, op: OpId) {
         self.gate.cancel(op);
         if let (_, Some(cancel)) = self.ops.abandon(op) {
-            let cancel_op = self.next_op();
+            let cancel_op = self.shared.next_op();
             self.start(cancel_op, cancel, None);
         }
     }

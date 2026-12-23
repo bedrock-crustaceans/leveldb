@@ -70,8 +70,14 @@ impl Outbox {
     }
 
     pub(super) fn next_cont(&mut self) -> Option<Cont> {
-        self.continuing = false;
+        if !std::mem::take(&mut self.continuing) {
+            return None;
+        }
         self.conts.pop_front()
+    }
+
+    pub(super) fn drop_conts(&mut self) {
+        self.conts.clear();
     }
 
     pub(super) fn respond(&mut self, op: OpId, result: Result<Response>) {

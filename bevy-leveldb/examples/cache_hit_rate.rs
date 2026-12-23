@@ -97,7 +97,7 @@ fn main() {
             for byte in &mut value {
                 *byte = rng.next() as u8;
             }
-            batch.put(&key(i), &value);
+            batch.put(key(i), &value);
         }
         let ticket = db.write(batch);
         finish(&mut db, ticket);
@@ -140,7 +140,7 @@ fn main() {
                 let ticket = db.put(key(rng.below(KEYS)), &value);
                 finish(&mut db, ticket);
             }
-            let ticket = db.compact_range(None, None);
+            let ticket = db.compact_all();
             finish(&mut db, ticket);
         }
     }

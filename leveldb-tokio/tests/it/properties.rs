@@ -125,7 +125,7 @@ async fn file_counts_follow_flushes_then_compaction() {
     p.db.wait_idle().await.unwrap();
     assert!(p.files_at(0).await < 4, "{}", p.shape().await);
 
-    p.db.compact_range(None, None).await.unwrap();
+    p.db.compact_all().await.unwrap();
     assert_eq!(p.shape().await, "0,0,1");
 }
 
@@ -209,7 +209,7 @@ async fn stats_attribute_compaction_reads_to_output_level() {
     let p = Probe::new().await;
     p.bulk_load(1200, 0).await;
     p.bulk_load(1200, 1200).await;
-    p.db.compact_range(None, None).await.unwrap();
+    p.db.compact_all().await.unwrap();
     p.db.wait_idle().await.unwrap();
 
     let rows = p.stats().await;

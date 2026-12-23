@@ -39,7 +39,7 @@ use std::time::Instant;
 /// [`ReadOptions::wait_for_pending_writes`](leveldb::ReadOptions::wait_for_pending_writes).
 ///
 /// Requests made before the open finishes wait in the engine. If the open fails, they all resolve to
-/// the open error. See [`is_ready`](LevelDb::is_ready) and [`open_error`](LevelDb::open_error).
+/// the open error. See [`is_ready`](LevelDb::is_ready) and [`error`](LevelDb::error).
 ///
 /// Dropping the database closes it without flushing and returns once the lock is released.
 /// Unflushed writes stay in the log and are recovered on the next open. Use
@@ -59,7 +59,6 @@ pub struct LevelDb {
     results: FxHashMap<OpId, Result<Response>>,
     releases: Releases,
     gate: WriteGate<()>,
-    queue_limit: usize,
 }
 
 impl fmt::Debug for LevelDb {
@@ -99,7 +98,7 @@ impl LevelDb {
     /// # Errors
     ///
     /// Fails if `options` are rejected, for instance by naming an unregistered compressor. Errors
-    /// from the directory itself surface through [`open_error`](LevelDb::open_error).
+    /// from the directory itself surface through [`error`](LevelDb::error).
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<LevelDb> {
         let options = options.default_label(db_label(path.as_ref()));
         LevelDb::open_with(StdFiles::new(path.as_ref()), options)
@@ -120,7 +119,8 @@ impl LevelDb {
     ///
     /// Fails if `options` are rejected.
     pub fn open_with(files: impl Files, options: Options) -> Result<LevelDb> {
-        let queue_limit = options.max_queued_write_bytes_limit();
+        let mut gate = WriteGate::new(&options);
+        gate.set_enabled(false);
         let engine = Engine::open(options, Time::ZERO)?;
         let waker = SharedWaker::default();
         let mut db = LevelDb {
@@ -136,28 +136,37 @@ impl LevelDb {
             ops: Ops::new(),
             results: FxHashMap::default(),
             releases: Releases::default(),
-            gate: WriteGate::new(usize::MAX),
-            queue_limit,
+            gate,
         };
         db.accept_outputs();
         Ok(db)
     }
 
-    /// Whether the database has finished opening and serves requests.
+    /// Whether the database has finished opening and is healthy: not closed, and with no
+    /// [`error`](LevelDb::error).
     #[must_use]
     pub fn is_ready(&self) -> bool {
         matches!(self.engine.status(), Status::Ready)
     }
 
-    /// The error that stopped the open, if it failed, or [`ErrorKind::Internal`] if user code such as
-    /// a comparator panicked since.
+    /// The error that stopped the database, or `None` while it opens, works or is closed.
+    ///
+    /// After a failed flush, compaction or log write, reads still work and every write fails with
+    /// this error until the database is opened again. After a failed open, or a panic in user code
+    /// such as a comparator, every request fails.
     #[must_use]
-    pub fn open_error(&self) -> Option<&Error> {
+    pub fn error(&self) -> Option<&Error> {
         self.engine.status().error()
     }
 
     /// Whether a write submitted now would be accepted instead of failing with [`ErrorKind::Busy`].
-    /// See [`Engine::can_write`]. Meaningful unless [`set_queue_writes`](LevelDb::set_queue_writes) is on.
+    /// See [`Engine::can_write`].
+    ///
+    /// `false` usually means that the write queue is full, which passes. It is also `false` for good
+    /// once the database has an [`error`](LevelDb::error) or is closed, so check
+    /// [`error`](LevelDb::error) before skipping a write. With
+    /// [`set_queue_writes`](LevelDb::set_queue_writes) on, a write past the limit waits instead of
+    /// failing.
     #[must_use]
     pub fn can_write(&self) -> bool {
         self.engine.can_write()
@@ -251,8 +260,7 @@ impl LevelDb {
     /// the default, it fails with [`ErrorKind::Busy`]. With `true` it is held here, in order with
     /// every request behind it, until earlier writes are answered, as the tokio host does.
     pub fn set_queue_writes(&mut self, queue: bool) {
-        self.gate
-            .set_limit(if queue { self.queue_limit } else { usize::MAX });
+        self.gate.set_enabled(queue);
         self.admit_held();
     }
 

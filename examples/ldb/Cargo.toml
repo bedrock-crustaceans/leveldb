@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-leveldb-tokio.workspace = true
+leveldb-tokio = { workspace = true, features = ["zlib", "zstd"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]

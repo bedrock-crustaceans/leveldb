@@ -71,7 +71,7 @@ fn read(mut db: ResMut<LevelDb>, mut scan: Local<Option<Entries>>) {
 }
 ```
 
-Both hosts have the same methods under the same names, with the same argument types. Keys and values are anything `AsRef<[u8]>`. Only the driver differs: Bevy methods also take the database where tokio ones are called on the handle.
+Both hosts have the methods below, under the same names and with the same argument types. Keys and values are anything `AsRef<[u8]>`. Only the driver differs: Bevy methods also take the database where tokio ones are called on the handle.
 
 | Method | |
 | --- | --- |
@@ -81,7 +81,10 @@ Both hosts have the same methods under the same names, with the same argument ty
 | `snapshot` | A read-only view, released on drop. Tokio reads on the `Snapshot`, Bevy through `db.at(&snapshot)`, which returns a `SnapshotView` with the same read methods. |
 | `cursor`, `cursor_with(bounds, options)` | A `Cursor` that seeks and moves both ways: `seek`, `seek_to_first`, `seek_to_last`, `advance`, `prev`, `next_page`, `prev_page`, raw `step`. |
 | `property`, `property_raw` | Statistics. |
-| `flush`, `compact_range`, `wait_idle`, `close` | Maintenance. |
+| `error` | Why the database refuses writes, without attempting one. Set by a failed flush, compaction or log write; reads still work. |
+| `flush`, `compact_range`, `compact_all`, `wait_idle`, `close` | Maintenance. |
+
+Some methods exist only in Bevy: the ones that drive the database or lend its work, `can_write` and `set_queue_writes` (tokio always queues writes), `close_iter` and `Entries::is_done`.
 
 On tokio a method returns a `Pending<T>` future and scans are `Stream`s. In Bevy a method returns a `Ticket<T>` you `take` after driving the database, or `wait` on.
 

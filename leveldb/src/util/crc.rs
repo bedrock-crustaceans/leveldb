@@ -9,6 +9,10 @@ impl Digest {
         self.0 = crc32c::crc32c_append(self.0, data);
     }
 
+    pub fn value(&self) -> u32 {
+        self.0
+    }
+
     pub fn finalize(self) -> u32 {
         self.0
     }

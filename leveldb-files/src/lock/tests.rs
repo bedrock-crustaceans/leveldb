@@ -34,3 +34,13 @@ fn a_symlinked_path_to_a_locked_directory_is_refused_too() {
     let _ = fs::remove_file(&link);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_path_that_is_a_file_is_an_invalid_argument() {
+    let path = scratch_dir("file");
+    fs::write(&path, b"").unwrap();
+    let refused = lock_dir(&path).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::InvalidArgument);
+    assert!(refused.message().contains(&path.display().to_string()));
+    let _ = fs::remove_file(&path);
+}

@@ -20,12 +20,28 @@ const HEADER_SIZE: usize = COUNT_OFFSET + COUNT_WIDTH;
 /// A 12-byte header holds the sequence number (8 bytes) and the record count (4 bytes). Each record
 /// is a 1-byte tag, a varint key length and the key, then for puts a varint value length and the
 /// value.
+///
+/// A batch can be collected from [`BatchOp`]s, or from key and value pairs to put:
+///
+/// ```
+/// use leveldb::{BatchOp, WriteBatch};
+///
+/// let mut batch: WriteBatch = [("a", "1"), ("b", "2")].into_iter().collect();
+/// batch.delete("c");
+/// assert_eq!(batch.len(), 3);
+///
+/// let puts = batch.iter().filter(|op| matches!(op, BatchOp::Put { .. }));
+/// assert_eq!(puts.collect::<WriteBatch>().len(), 2);
+/// ```
 #[derive(Clone)]
 pub struct WriteBatch {
     entries: Vec<u8>,
 }
 
 /// One operation of a [`WriteBatch`], as yielded by [`WriteBatch::iter`].
+///
+/// This enum is exhaustive on purpose: the LevelDB format has no other
+/// operations, and code that replays a batch must not skip one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchOp<'a> {
     /// Sets `key` to `value`.
@@ -82,19 +98,19 @@ impl WriteBatch {
         Ok(())
     }
 
-    /// Adds a put of `key` with `value`. A write of a batch with `u32::MAX` or more entries fails with
-    /// `InvalidArgument`.
-    pub fn put(&mut self, key: &[u8], value: &[u8]) {
+    /// Adds a put of `key` with `value`. A write of a batch with `u32::MAX` or more entries, or of
+    /// more than 3 GiB, fails with `InvalidArgument`.
+    pub fn put(&mut self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) {
         self.entries.push(ValueType::Value as u8);
-        push_length_prefixed(&mut self.entries, key);
-        push_length_prefixed(&mut self.entries, value);
+        push_length_prefixed(&mut self.entries, key.as_ref());
+        push_length_prefixed(&mut self.entries, value.as_ref());
         self.set_count(self.count().saturating_add(1));
     }
 
     /// Adds a delete of `key`.
-    pub fn delete(&mut self, key: &[u8]) {
+    pub fn delete(&mut self, key: impl AsRef<[u8]>) {
         self.entries.push(ValueType::Deletion as u8);
-        push_length_prefixed(&mut self.entries, key);
+        push_length_prefixed(&mut self.entries, key.as_ref());
         self.set_count(self.count().saturating_add(1));
     }
 
@@ -121,9 +137,19 @@ impl WriteBatch {
         }
     }
 
-    /// Returns how many operations are in a batch.
+    /// Returns how many operations are in the batch.
     #[must_use]
-    pub fn count(&self) -> u32 {
+    pub fn len(&self) -> usize {
+        self.count() as usize
+    }
+
+    /// Whether the batch holds no operations.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.count() == 0
+    }
+
+    pub(crate) fn count(&self) -> u32 {
         self.entries
             .get(COUNT_OFFSET..HEADER_SIZE)
             .and_then(u32::decode_fixed)
@@ -158,17 +184,13 @@ impl WriteBatch {
     }
 
     /// Returns the batch's operations in the order they were added.
-    pub fn iter(&self) -> impl Iterator<Item = BatchOp<'_>> {
-        self.records()
-            .map_while(Result::ok)
-            .map(|(key, value)| match value {
-                Some(value) => BatchOp::Put { key, value },
-                None => BatchOp::Delete { key },
-            })
+    #[must_use]
+    pub fn iter(&self) -> BatchIter<'_> {
+        BatchIter(self.records())
     }
 
-    pub(crate) fn records(&self) -> WriteBatchIter<'_> {
-        WriteBatchIter {
+    pub(crate) fn records(&self) -> Records<'_> {
+        Records {
             rest: self.entries.get(HEADER_SIZE..).unwrap_or_default(),
         }
     }
@@ -250,11 +272,67 @@ impl fmt::Debug for WriteBatch {
     }
 }
 
-pub(crate) struct WriteBatchIter<'a> {
+impl<'a> Extend<BatchOp<'a>> for WriteBatch {
+    fn extend<I: IntoIterator<Item = BatchOp<'a>>>(&mut self, ops: I) {
+        for op in ops {
+            match op {
+                BatchOp::Put { key, value } => self.put(key, value),
+                BatchOp::Delete { key } => self.delete(key),
+            }
+        }
+    }
+}
+
+impl<K: AsRef<[u8]>, V: AsRef<[u8]>> Extend<(K, V)> for WriteBatch {
+    fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, puts: I) {
+        for (key, value) in puts {
+            self.put(key, value);
+        }
+    }
+}
+
+impl<T> FromIterator<T> for WriteBatch
+where
+    WriteBatch: Extend<T>,
+{
+    fn from_iter<I: IntoIterator<Item = T>>(items: I) -> WriteBatch {
+        let mut batch = WriteBatch::new();
+        batch.extend(items);
+        batch
+    }
+}
+
+impl<'a> IntoIterator for &'a WriteBatch {
+    type Item = BatchOp<'a>;
+    type IntoIter = BatchIter<'a>;
+
+    fn into_iter(self) -> BatchIter<'a> {
+        self.iter()
+    }
+}
+
+/// The operations of a [`WriteBatch`], from [`WriteBatch::iter`].
+#[derive(Clone, Debug)]
+pub struct BatchIter<'a>(Records<'a>);
+
+impl<'a> Iterator for BatchIter<'a> {
+    type Item = BatchOp<'a>;
+
+    fn next(&mut self) -> Option<BatchOp<'a>> {
+        let (key, value) = self.0.next()?.ok()?;
+        Some(match value {
+            Some(value) => BatchOp::Put { key, value },
+            None => BatchOp::Delete { key },
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Records<'a> {
     rest: &'a [u8],
 }
 
-impl<'a> WriteBatchIter<'a> {
+impl<'a> Records<'a> {
     fn take_prefixed(&mut self) -> Result<&'a [u8]> {
         let Some((len, width)) = usize::decode_var(self.rest) else {
             return err(ErrorKind::Corruption, "bad WriteBatch length prefix");
@@ -282,7 +360,7 @@ impl<'a> WriteBatchIter<'a> {
     }
 }
 
-impl<'a> Iterator for WriteBatchIter<'a> {
+impl<'a> Iterator for Records<'a> {
     type Item = Result<(&'a [u8], Option<&'a [u8]>)>;
 
     fn next(&mut self) -> Option<Self::Item> {

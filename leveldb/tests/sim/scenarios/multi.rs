@@ -29,7 +29,7 @@ pub fn multi_inner(seed: u64, stats: &mut BTreeMap<String, u64>) -> Verdict {
             Err(e) => bad!("OPEN-REJECTED", "{e}"),
         };
         return match h.ready.take() {
-            Some(Err(e)) if e.kind() == ErrorKind::InvalidArgument => {
+            Some(Err(e)) if e.kind() == ErrorKind::ComparatorMismatch => {
                 bump("cmp-mismatch.rejected");
                 Ok(())
             }

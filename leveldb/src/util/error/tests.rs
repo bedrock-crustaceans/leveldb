@@ -18,11 +18,33 @@ fn from_io_error_maps_kind() {
 }
 
 #[test]
-fn from_io_error_keeps_the_source() {
-    let e = Error::from(io::Error::new(io::ErrorKind::TimedOut, "slow"));
-    let source = e.source().unwrap().downcast_ref::<io::Error>().unwrap();
-    assert_eq!(io::ErrorKind::TimedOut, source.kind());
-    assert!(Error::new(ErrorKind::Io, "x").source().is_none());
+fn io_errors_are_described_once_and_stay_reachable() {
+    let e = Error::from(io::Error::from_raw_os_error(2)).annotate("LOCK");
+    assert!(e.source().is_none());
+    assert_eq!(e.io_error().and_then(io::Error::raw_os_error), Some(2));
+
+    let wrapped = Error::with_source(ErrorKind::Io, "x", io::Error::other("cause"));
+    assert_eq!(wrapped.source().unwrap().to_string(), "cause");
+    assert!(wrapped.io_error().is_some());
+}
+
+#[test]
+fn converting_to_an_io_error_and_back_keeps_the_kind_and_message() {
+    for (error, io_kind) in [
+        (
+            Error::new(ErrorKind::Locked, "m"),
+            io::ErrorKind::ResourceBusy,
+        ),
+        (
+            Error::from(io::Error::new(io::ErrorKind::TimedOut, "m")).annotate("a"),
+            io::ErrorKind::TimedOut,
+        ),
+    ] {
+        let converted = io::Error::from(error.clone());
+        assert_eq!(converted.kind(), io_kind);
+        assert_eq!(converted.to_string(), error.to_string());
+        assert_eq!(Error::from(converted), error);
+    }
 }
 
 #[test]

@@ -42,7 +42,7 @@ async fn create_if_missing_defaults_to_false_except_in_memory() {
     let Err(e) = Db::open_with(MemFiles::new(), Options::default()).await else {
         panic!("opening a missing database must fail by default");
     };
-    assert_eq!(e.kind(), ErrorKind::InvalidArgument, "{e:?}");
+    assert_eq!(e.kind(), ErrorKind::NotFound, "{e:?}");
     let store = Db::open_in_memory(Options::default()).await.unwrap();
     store.put(b"key", b"value").await.unwrap();
 }

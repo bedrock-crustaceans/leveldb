@@ -3,6 +3,7 @@ use crate::engine::close::closed_status;
 use crate::engine::core::Core;
 use crate::engine::io::{IoGate, IoId, IoRequest, IoResult};
 use crate::engine::memtable::MemTable;
+use crate::engine::op_queue::OpQueue;
 use crate::engine::open::Open;
 use crate::engine::outbox::{Cont, Outbox, Waiting};
 use crate::engine::protocol::{Input, OpId, Output, Request, Response};
@@ -15,7 +16,6 @@ use crate::util::error::{Error, ErrorKind, Result};
 use crate::util::types::FileNum;
 #[cfg(test)]
 use std::collections::BTreeSet;
-use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -32,9 +32,13 @@ pub(super) enum State {
 pub enum Status<'a> {
     /// Recovery is still running. Requests wait until it ends.
     Opening,
-    /// The database is open, from a successful open until a close or failure ends it. A close
-    /// still under way counts as open but refuses requests.
+    /// The database is open and healthy. A close still under way counts as open but refuses
+    /// requests.
     Ready,
+    /// The database is open, but a flush, a compaction or a log write failed with this error.
+    /// Reads still work. Writes, flushes and compactions fail with it until the database is
+    /// opened again.
+    Degraded(&'a Error),
     /// The open failed with this error, a close ended it early, or the engine panicked under
     /// [`Engine::handle_caught`]. Every request fails with it.
     Failed(&'a Error),
@@ -43,11 +47,11 @@ pub enum Status<'a> {
 }
 
 impl<'a> Status<'a> {
-    /// The error of a [`Status::Failed`] engine.
+    /// The error of a [`Status::Degraded`] or [`Status::Failed`] engine.
     #[must_use]
     pub fn error(self) -> Option<&'a Error> {
         match self {
-            Status::Failed(e) => Some(e),
+            Status::Degraded(e) | Status::Failed(e) => Some(e),
             _ => None,
         }
     }
@@ -62,7 +66,7 @@ pub struct Engine {
     pub(super) table_opt: Arc<TableOptions>,
     pub(super) state: State,
     pub(super) ox: Outbox,
-    pub(super) backlog: VecDeque<(OpId, Request)>,
+    pub(super) backlog: OpQueue<Request>,
     pub(super) backlog_bytes: usize,
     pub(super) close_requested: bool,
     pub(super) span: tracing::Span,
@@ -104,7 +108,7 @@ impl Engine {
             opt,
             state: State::Opening(Box::new(Open::new(mem, now))),
             ox: Outbox::new(now, gate),
-            backlog: VecDeque::new(),
+            backlog: OpQueue::default(),
             backlog_bytes: 0,
             close_requested: false,
             span,
@@ -159,6 +163,7 @@ impl Engine {
             self.ox.out.push_back(Output::Ready(Err(e.clone())));
         }
         self.state = State::Failed(e);
+        self.ox.drop_conts();
         self.ox.close_open_handles();
         self.ox.issue(Waiting::Ignore, IoRequest::Unlock);
         self.fail_stranded_backlog();
@@ -248,6 +253,7 @@ impl Engine {
             _ => None,
         };
         self.state = State::Closed;
+        self.ox.drop_conts();
         let response = match (result, flush_error) {
             (Err(e), _) | (Ok(_), Some(e)) => Err(e),
             (Ok(_), None) => Ok(Response::Closed),
@@ -347,20 +353,9 @@ impl Engine {
     pub fn status(&self) -> Status<'_> {
         match &self.state {
             State::Opening(_) => Status::Opening,
-            State::Ready(_) => Status::Ready,
+            State::Ready(core) => core.failed.as_ref().map_or(Status::Ready, Status::Degraded),
             State::Failed(e) => Status::Failed(e),
             State::Closed => Status::Closed,
-        }
-    }
-
-    /// The error that failed the running database, if any. Later writes and background tasks fail
-    /// with it. Reads still work.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn failure(&self) -> Option<&Error> {
-        match &self.state {
-            State::Ready(core) => core.failed.as_ref(),
-            _ => None,
         }
     }
 

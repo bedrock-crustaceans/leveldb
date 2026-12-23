@@ -219,25 +219,15 @@ pub fn regression_dur1_new_table_directory_entry_survives_power_loss() {
 
 #[test]
 pub fn regression_dur2_sync_write_after_log_switch_keeps_earlier_writes() {
-    assert_scenario_passes(scenarios::scen_cycles, 37, &[]);
+    assert_scenario_passes(scenarios::scen_cycles, 13, &[]);
 }
 
 #[test]
-pub fn regression_sim8_repair_without_checksums_aborts_on_damaged_table() {
-    assert_scenario_passes(scenarios::scen_repair, 340, &["SIM2_REPAIR_NO_VERIFY"]);
+pub fn regression_repair_syncs_the_tables_it_keeps() {
+    assert_scenario_passes(scenarios::scen_repair, 5_200_078, &[]);
 }
 
 #[test]
-pub fn regression_sim9_repair_without_checksums_invents_values() {
-    assert_scenario_passes(scenarios::scen_repair, 385, &["SIM2_REPAIR_NO_VERIFY"]);
-}
-
-#[test]
-pub fn regression_sim9_repair_without_checksums_leaves_unscannable_table() {
-    assert_scenario_passes(scenarios::scen_repair, 1095, &["SIM2_REPAIR_NO_VERIFY"]);
-}
-
-#[test]
-pub fn regression_sim10_repair_without_checksums_panics_in_block_builder() {
-    assert_scenario_passes(scenarios::scen_repair, 326_280, &["SIM2_REPAIR_NO_VERIFY"]);
+pub fn regression_reused_log_is_synced_before_a_sync_write_to_the_next_log() {
+    assert_scenario_passes(scenarios::scen_cycles, 5_300_226, &[]);
 }

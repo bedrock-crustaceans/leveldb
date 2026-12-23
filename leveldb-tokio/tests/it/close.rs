@@ -51,7 +51,7 @@ async fn close_with_work_pending_answers_everything_and_keeps_acknowledged_write
         });
         let compact = tokio::spawn({
             let db = db.clone();
-            async move { db.compact_range(None, None).await }
+            async move { db.compact_all().await }
         });
         tokio::task::yield_now().await;
         db.close().await.unwrap();

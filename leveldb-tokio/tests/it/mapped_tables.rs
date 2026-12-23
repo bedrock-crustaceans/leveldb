@@ -51,7 +51,7 @@ async fn a_database_on_mapped_tables_compacts_removes_and_reopens() {
             db.put(key(i), value(i, round)).await.unwrap();
         }
         db.flush().await.unwrap();
-        db.compact_range(None, None).await.unwrap();
+        db.compact_all().await.unwrap();
         db.wait_idle().await.unwrap();
         for i in (0..3000).step_by(7) {
             assert_eq!(db.get(key(i)).await.unwrap(), Some(value(i, round)), "{i}");

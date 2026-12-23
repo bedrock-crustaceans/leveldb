@@ -284,7 +284,7 @@ fn table_without_filter_block_and_filterless_reader() {
 #[test]
 fn every_iterator_flavour_holds_a_table_reference() {
     let table = open(encode_zoo());
-    let held = [table.iter(), table.verifying_iter(), table.salvage_iter()];
+    let held = [table.iter(), table.verifying_iter()];
     assert_eq!(Arc::strong_count(&table), held.len() + 1);
 }
 
@@ -444,24 +444,6 @@ fn verifying_iterator_reports_checksum_mismatch_even_when_table_does_not_verify(
     while cur.step_forward() {}
     let e = cur.failure().unwrap_err();
     assert!(e.message().contains("checksum"), "{e}");
-}
-
-#[test]
-fn salvage_iterator_steps_over_flipped_block() {
-    let table = open(zoo_with_flipped_block(1));
-
-    let mut cur = table.salvage_iter();
-    assert_eq!(keys_of(&mut cur), byte_keys(&["ant", "ape", "bee", "yak"]));
-    assert_halted_on_corruption(&cur);
-
-    let mut cur = table.salvage_iter();
-    cur.seek_last();
-    let mut seen = vec![cur.entry_to_vecs().unwrap().0];
-    while cur.step_back() {
-        seen.push(cur.entry_to_vecs().unwrap().0);
-    }
-    assert_eq!(seen, byte_keys(&["yak", "bee", "ape", "ant"]));
-    assert_halted_on_corruption(&cur);
 }
 
 #[test]
@@ -652,20 +634,41 @@ fn read_table_block_honours_the_verify_flag() {
 }
 
 #[test]
-fn damaged_filter_block_is_dropped_when_verifying() {
+fn a_damaged_filter_block_is_always_ignored() {
     let mut bytes = encode_zoo();
     let meta = read_footer(&bytes, bytes.len()).unwrap().meta_index;
     let base_lg = offset_of(&meta) - TABLE_BLOCK_COMPRESS_LEN - TABLE_BLOCK_CKSUM_LEN - 1;
-    bytes[base_lg] = 0xff;
+    bytes[base_lg - 5] ^= 0xff;
 
-    for verify in [true, false] {
-        let mut cfg = options::for_test();
-        cfg.verify_checksums = verify;
-        let table = open_with(bytes.clone(), cfg);
-        if verify {
-            assert_unfiltered(&table);
-        }
-        assert!(fetch(&table, b"ant").unwrap().is_some());
+    let table = open_with(bytes, options::for_test().verify_checksums(false));
+    assert_unfiltered(&table);
+    expect_all_present(&table, &zoo_pairs());
+}
+
+#[test]
+fn a_damaged_index_block_fails_the_open_with_either_checking_option() {
+    let mut bytes = encode_zoo();
+    let index = read_footer(&bytes, bytes.len()).unwrap().index;
+    let crc_at =
+        offset_of(&index) + usize::try_from(index.size()).unwrap() + TABLE_BLOCK_COMPRESS_LEN;
+    bytes[crc_at] ^= 1;
+
+    let open = |cfg: Options| {
+        let len = bytes.len();
+        Table::new(
+            FileNum::of(7),
+            Arc::new(cfg.table_options()),
+            Bytes::from(bytes.clone()),
+            len,
+        )
+    };
+    let unchecked = options::for_test().verify_checksums(false);
+    assert!(open(unchecked.clone()).is_ok());
+    for cfg in [
+        unchecked.clone().paranoid_checks(true),
+        unchecked.verify_checksums(true),
+    ] {
+        assert_eq!(open(cfg).err().unwrap().kind(), ErrorKind::Corruption);
     }
 }
 

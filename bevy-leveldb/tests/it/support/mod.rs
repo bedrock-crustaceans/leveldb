@@ -18,7 +18,7 @@ pub fn wait<T: TicketValue>(db: &mut LevelDb, ticket: Ticket<T>) -> Result<T> {
 pub fn open_ready(mut db: LevelDb) -> LevelDb {
     let started = Instant::now();
     while !db.is_ready() {
-        assert!(db.open_error().is_none(), "{:?}", db.open_error());
+        assert!(db.error().is_none(), "{:?}", db.error());
         pump(&mut db);
         assert!(started.elapsed() < Duration::from_secs(60));
     }

@@ -225,7 +225,8 @@ impl MemFiles {
     /// Creates files from `(name, contents)` pairs, where each name is a database file name such
     /// as `CURRENT` or `000005.ldb`.
     ///
-    /// `LOCK`, the informational `LOG` files and names that are not database files are skipped.
+    /// `LOCK`, the informational `LOG` files and names that are not database files are skipped, so
+    /// the result is empty if no name is a database file.
     ///
     /// # Errors
     ///
@@ -249,21 +250,36 @@ impl MemFiles {
         Ok(MemFiles::from_files(files))
     }
 
+    pub(crate) fn from_found<N: AsRef<Path>>(
+        entries: Vec<(N, Vec<u8>)>,
+        place: impl FnOnce() -> String,
+    ) -> Result<MemFiles> {
+        if entries.is_empty() {
+            return Err(Error::new(
+                ErrorKind::NotFound,
+                format!("there is no database in {}", place()),
+            ));
+        }
+        MemFiles::from_named(entries)
+    }
+
     /// Reads the database in directory `dir` into memory, ignoring other files and
     /// subdirectories.
     ///
     /// # Errors
     ///
-    /// Fails if the directory or one of its files cannot be read.
+    /// Fails with `NotFound` if the directory does not exist or holds no database file, and with an
+    /// I/O error if it or one of its files cannot be read.
     pub fn load(dir: impl AsRef<Path>) -> Result<MemFiles> {
+        let dir = dir.as_ref();
         let mut entries = Vec::new();
-        for entry in std::fs::read_dir(dir.as_ref())? {
+        for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             if database_file(entry.file_name()).is_some() && entry.file_type()?.is_file() {
                 entries.push((entry.file_name(), std::fs::read(entry.path())?));
             }
         }
-        MemFiles::from_named(entries)
+        MemFiles::from_found(entries, || dir.display().to_string())
     }
 
     /// Writes the files into directory `dir`, creating it if needed. A crash leaves either no

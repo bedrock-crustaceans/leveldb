@@ -1,4 +1,5 @@
 use arc_swap::ArcSwapOption;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::task::Waker;
 
@@ -15,8 +16,10 @@ impl SharedWaker {
     }
 
     pub(crate) fn wake(&self) {
-        if let Some(waker) = &*self.0.load() {
-            waker.wake_by_ref();
+        if let Some(waker) = &*self.0.load()
+            && catch_unwind(AssertUnwindSafe(|| waker.wake_by_ref())).is_err()
+        {
+            tracing::error!("The waker given to set_waker panicked");
         }
     }
 }

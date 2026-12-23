@@ -58,17 +58,3 @@ fn a_panicking_files_fails_the_request_instead_of_unwinding() {
     let error = handles.execute(&Panicking, IoRequest::List).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Internal);
 }
-
-#[test]
-fn dispatch_defers_file_operations_unless_inline() {
-    let files = MemFiles::new();
-    let mut handles = Handles::new();
-    assert!(matches!(
-        handles.dispatch(&files, IoRequest::List, false),
-        Dispatched::Deferred(_)
-    ));
-    assert!(matches!(
-        handles.dispatch(&files, IoRequest::List, true),
-        Dispatched::Done(Ok(_))
-    ));
-}

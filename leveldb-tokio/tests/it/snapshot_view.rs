@@ -38,11 +38,11 @@ async fn db_snapshot_leaves_the_database_writable_and_releases_on_drop() {
         db.put("k", format!("{i}")).await.unwrap();
     }
     db.flush().await.unwrap();
-    db.compact_range(None, None).await.unwrap();
+    db.compact_all().await.unwrap();
     assert_eq!(snapshot.get("k").await.unwrap(), Some(b"1".to_vec()));
     assert!(db.snapshot().await.unwrap().sequence() > sequence);
     drop(snapshot);
-    db.compact_range(None, None).await.unwrap();
+    db.compact_all().await.unwrap();
     assert_eq!(db.get("k").await.unwrap(), Some(b"199".to_vec()));
 }
 

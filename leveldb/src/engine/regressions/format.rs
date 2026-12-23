@@ -54,12 +54,6 @@ impl Comparator for LenFirst {
     fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
         a.len().cmp(&b.len()).then_with(|| a.cmp(b))
     }
-    fn separator(&self, from: &[u8], _to: &[u8]) -> Vec<u8> {
-        from.to_vec()
-    }
-    fn successor(&self, key: &[u8]) -> Vec<u8> {
-        key.to_vec()
-    }
     fn name(&self) -> &'static str {
         "regressions.LenFirst"
     }
@@ -70,7 +64,8 @@ fn scan_keys(
     engine: &mut crate::engine::Engine,
     bounds: &crate::cursor::Bounds,
 ) -> Vec<String> {
-    let request = Request::new_bounded_iterator(None, bounds, crate::ReadOptions::default());
+    let request =
+        Request::new_bounded_iterator(None, bounds.clone(), crate::ReadOptions::default());
     let Response::Iterator(id) = call(host, engine, 7_000_000, request).unwrap() else {
         panic!()
     };
@@ -134,7 +129,7 @@ fn regression_eng12_bounds_follow_the_user_comparator() {
     assert_eq!(backward, vec!["ab", "aa", "d", "c", "b"]);
     let prefix = Request::new_bounded_iterator(
         None,
-        &crate::cursor::Bounds::prefix(b"a"),
+        crate::cursor::Bounds::prefix(b"a"),
         crate::ReadOptions::default(),
     );
     let refused = call(&mut host, &mut engine, 7_100_000, prefix).unwrap_err();
@@ -149,7 +144,8 @@ fn scan_keys_back(
     engine: &mut crate::engine::Engine,
     bounds: &crate::cursor::Bounds,
 ) -> Vec<String> {
-    let request = Request::new_bounded_iterator(None, bounds, crate::ReadOptions::default());
+    let request =
+        Request::new_bounded_iterator(None, bounds.clone(), crate::ReadOptions::default());
     let Response::Iterator(id) = call(host, engine, 7_200_000, request).unwrap() else {
         panic!()
     };

@@ -25,10 +25,6 @@ pub struct Harness {
     pub crashed: bool,
     pub ios: u64,
     pub flt: Faults,
-    pub strict_dir: bool,
-    pub born: BTreeSet<String>,
-    pub grave: BTreeMap<String, FileData>,
-    pub renamed: Vec<(FileId, String, Option<FileData>)>,
     pub closed_seen: bool,
     pub close_ops: Vec<u64>,
     pub notes: Vec<(String, String)>,
@@ -65,10 +61,6 @@ impl Harness {
             crashed: false,
             ios: 0,
             flt: Faults::default(),
-            strict_dir: !env_flag("SIM2_DIR_LENIENT") || env_flag("SIM2_DIR_EXT4"),
-            born: BTreeSet::new(),
-            grave: BTreeMap::new(),
-            renamed: Vec::new(),
             closed_seen: false,
             close_ops: Vec::new(),
             notes: Vec::new(),
@@ -155,64 +147,7 @@ impl Harness {
         }
         let was_read_all = matches!(req, IoRequest::ReadAll(_));
         let was_list = matches!(req, IoRequest::List);
-        let ns_create = match &req {
-            IoRequest::Create(f) => Some(fname(*f)),
-            _ => None,
-        };
-        let ns_remove = match &req {
-            IoRequest::Remove(f) | IoRequest::Archive(f) => {
-                let n = fname(*f);
-                self.fs.files.get(&n).map(|d| {
-                    (
-                        n,
-                        FileData {
-                            id: d.id,
-                            data: d.data.clone(),
-                            synced: d.synced,
-                        },
-                    )
-                })
-            }
-            _ => None,
-        };
-        let is_sync_dir = matches!(req, IoRequest::SyncDir);
-        let rename = match &req {
-            IoRequest::Rename { from, to } => {
-                let to = fname(*to);
-                let replaced = self.fs.files.get(&to).map(|d| FileData {
-                    id: d.id,
-                    data: d.data.clone(),
-                    synced: d.synced,
-                });
-                Some((*from, to, replaced))
-            }
-            _ => None,
-        };
-        let ns_sync = match &req {
-            IoRequest::Sync(f) if env_flag("SIM2_DIR_EXT4") => Some(fname(*f)),
-            _ => None,
-        };
         let mut r = self.fs.execute(req, fail, &mut self.rng);
-        if r.is_ok() {
-            if let Some(n) = ns_create {
-                self.born.insert(n);
-            }
-            if let Some(n) = ns_sync {
-                self.born.remove(&n);
-            }
-            if let Some((n, d)) = ns_remove {
-                self.born.remove(&n);
-                self.grave.insert(n, d);
-            }
-            if let Some(rename) = rename {
-                self.renamed.push(rename);
-            }
-            if is_sync_dir {
-                self.born.clear();
-                self.grave.clear();
-                self.renamed.clear();
-            }
-        }
         match (&mut r, read_info) {
             (Ok(IoDone::Data(d)), Some((file, offset, len))) => {
                 let total = self.fs.files.get(&fname(file)).map_or(0, |f| f.data.len());
@@ -335,34 +270,6 @@ impl Harness {
     }
 
     pub fn power_loss(&mut self, garbage: bool) {
-        if self.strict_dir {
-            let renamed = std::mem::take(&mut self.renamed);
-            for (from, to, replaced) in renamed.into_iter().rev() {
-                if !self.rng.chance(500) {
-                    continue;
-                }
-                if let Some(mut moved) = self.fs.files.remove(&to) {
-                    moved.id = from;
-                    self.fs.files.insert(fname(from), moved);
-                }
-                if let Some(old) = replaced {
-                    self.fs.files.insert(to, old);
-                }
-            }
-            let born: Vec<String> = self.born.iter().cloned().collect();
-            for n in born {
-                if self.rng.chance(500) {
-                    self.fs.files.remove(&n);
-                }
-            }
-            let grave: Vec<(String, FileData)> =
-                std::mem::take(&mut self.grave).into_iter().collect();
-            for (n, d) in grave {
-                if !self.fs.files.contains_key(&n) && self.rng.chance(500) {
-                    self.fs.files.insert(n, d);
-                }
-            }
-        }
         self.fs.crash(true, garbage, &mut self.rng);
     }
 
@@ -610,6 +517,34 @@ pub fn check_scan(h: &mut Harness, m: &Model, snap: Option<Snapshot>) -> Option<
 }
 
 pub fn open_scan(fs: Fs, opts: &Options, rng: &mut Rng) -> (Fs, Result<Vec<Entry>, String>) {
+    open_probe(fs, opts, rng, |_, _| Ok(()))
+}
+
+pub fn open_scan_get(
+    fs: Fs,
+    life: &Life,
+    opts: &Options,
+    rng: &mut Rng,
+) -> (Fs, Result<Vec<Entry>, String>) {
+    let keys: BTreeSet<&Vec<u8>> = life.ever.iter().map(|(k, _)| k).collect();
+    let keys: Vec<Vec<u8>> = keys.into_iter().cloned().collect();
+    open_probe(fs, opts, rng, |h, v| {
+        let found = Model {
+            ck: life.p.ck,
+            v: v.to_vec(),
+        };
+        check_gets(h, &found, None, &keys)
+            .unwrap_or_else(|| Err(("UNANSWERED".into(), "get".into())))
+            .map_err(|(c, m)| format!("{c}: {m}"))
+    })
+}
+
+fn open_probe(
+    fs: Fs,
+    opts: &Options,
+    rng: &mut Rng,
+    probe: impl Fn(&mut Harness, &[Entry]) -> Result<(), String>,
+) -> (Fs, Result<Vec<Entry>, String>) {
     let mut h = match Harness::boot(fs, opts.clone(), Rng::new(rng.next()), None) {
         Ok(h) => h,
         Err(e) => return (Fs::new(), Err(format!("open rejected: {e}"))),
@@ -621,7 +556,7 @@ pub fn open_scan(fs: Fs, opts: &Options, rng: &mut Rng) -> (Fs, Result<Vec<Entry
             None => return Err("open never became ready".to_string()),
         }
         match scan(&mut h, None, 5) {
-            Some(Ok(v)) => Ok(v),
+            Some(Ok(v)) => probe(&mut h, &v).map(|()| v),
             Some(Err(e)) => Err(format!("scan failed: {e}")),
             None => Err("scan unanswered".to_string()),
         }

@@ -2,18 +2,19 @@ use super::*;
 
 #[test]
 fn one_scratch_serves_many_blocks_and_compressors() {
-    let mut compressors: Vec<Box<dyn Compressor>> = vec![Box::new(SnappyCompressor)];
-    #[cfg(feature = "zlib")]
-    {
-        compressors.push(Box::new(ZlibCompressor::default()));
-        compressors.push(Box::new(RawDeflateCompressor::default()));
-    }
-    #[cfg(feature = "zstd")]
-    compressors.push(Box::new(ZstdCompressor));
+    let compressors: &[&dyn Compressor] = &[
+        &SnappyCompressor,
+        #[cfg(feature = "zlib")]
+        &ZlibCompressor::default(),
+        #[cfg(feature = "zlib")]
+        &RawDeflateCompressor::default(),
+        #[cfg(feature = "zstd")]
+        &ZstdCompressor,
+    ];
     let mut encode_scratch = Scratch::default();
     let mut decode_scratch = Scratch::default();
     for round in 0..3u8 {
-        for compressor in &compressors {
+        for compressor in compressors {
             let data: Vec<u8> = (0..5000u32)
                 .map(|i| u8::try_from(i % 13).unwrap_or(0).wrapping_add(round))
                 .collect();

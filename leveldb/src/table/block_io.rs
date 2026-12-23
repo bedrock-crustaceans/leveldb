@@ -95,26 +95,18 @@ impl TableOptions {
             let expected_cksum = unmask_crc(stored_cksum);
 
             if !verify_table_block(payload, compress_type, expected_cksum) {
-                return err(
-                    ErrorKind::Corruption,
-                    format!(
-                        "checksum verification failed for block at {}",
-                        request.offset
-                    ),
-                );
+                return Err(checksum_mismatch(request));
             }
         }
         if compress_type == NO_COMPRESSION {
             return Ok(Decoded::Stored(data_size));
         }
-        let Ok(compressor) = self.compressors.get(compress_type) else {
-            return err(
-                ErrorKind::Corruption,
-                format!(
-                    "bad block type {} for block at {}",
-                    compress_type, request.offset
-                ),
-            );
+        let compressor = match self.compressors.get(compress_type) {
+            Ok(compressor) => compressor,
+            Err(unregistered) if verify || stored_checksum_matches(combined) => {
+                return Err(unregistered.annotate(format!("block at {}", request.offset)));
+            }
+            Err(_) => return Err(checksum_mismatch(request)),
         };
         compressor
             .decode_with(payload, self.compressors.max_block_size(), scratch)
@@ -123,6 +115,16 @@ impl TableOptions {
                     inflated.shrink_to_fit();
                 }
                 Decoded::Inflated(inflated)
+            })
+            .map_err(|e| {
+                if !stored_checksum_matches(combined) {
+                    return e;
+                }
+                e.annotate(format!(
+                    "block at {} is intact, but the compressor registered for id {compress_type} \
+                     cannot decode it, perhaps because another compressor wrote it",
+                    request.offset
+                ))
             })
     }
 
@@ -201,6 +203,16 @@ impl TableOptions {
         };
         Block::new(self.cmp.clone(), contents)
     }
+}
+
+fn checksum_mismatch(request: ReadRequest) -> Error {
+    Error::new(
+        ErrorKind::Corruption,
+        format!(
+            "checksum verification failed for block at {}",
+            request.offset
+        ),
+    )
 }
 
 /// The part of `src` that `request` names, clamped to its end.

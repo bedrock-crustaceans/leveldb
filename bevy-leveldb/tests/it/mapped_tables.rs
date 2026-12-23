@@ -16,7 +16,7 @@ fn a_database_on_mapped_tables_compacts_removes_and_reopens() {
             }
             put(&mut db, &key, &[round; 64]);
         }
-        let ticket = db.compact_range(None, None);
+        let ticket = db.compact_all();
         wait(&mut db, ticket).unwrap();
         let ticket = db.wait_idle();
         wait(&mut db, ticket).unwrap();

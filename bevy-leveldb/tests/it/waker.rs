@@ -32,3 +32,36 @@ fn regression_io_submitted_before_set_waker_still_wakes() {
         "an IoRunner lent after set_waker finished without waking it"
     );
 }
+
+struct Panics;
+impl Wake for Panics {
+    fn wake(self: Arc<Self>) {
+        panic!("the waker panics");
+    }
+}
+
+#[test]
+fn a_panicking_waker_does_not_lose_a_lent_job() {
+    let options = Options::default().max_file_size(64 << 10);
+    let mut db = LevelDb::open_in_memory(options).unwrap();
+    db.set_lending(Lending::Jobs);
+    db.set_waker(Waker::from(Arc::new(Panics)));
+    for round in 0..2 {
+        for key in 0..500u32 {
+            let put = db.put(key.to_be_bytes(), [round; 1000]);
+            db.wait(put).unwrap();
+        }
+        let flush = db.flush();
+        db.wait(flush).unwrap();
+    }
+    let compact = db.compact_all();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !db.is_done(&compact) {
+        assert!(Instant::now() < deadline, "the compaction was lost");
+        db.drive(Instant::now() + Duration::from_millis(1));
+        if let Some(runner) = db.lend_job() {
+            let _ = std::thread::spawn(move || runner.run()).join();
+        }
+    }
+    db.wait(compact).unwrap();
+}

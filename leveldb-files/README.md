@@ -6,12 +6,12 @@ The engine asks for file operations as `IoRequest`s. A host carries them out thr
 
 - `StdFiles` works on a directory.
 - `MemFiles` keeps a database in memory.
-- Your own `Files` implementation can add a backend.
+- Your own `Files` implementation can add a backend. `Arc<F>` and `Box<F>` are `Files` too, and `DynFiles` hides which one is used.
 - `repair_files`, `destroy_files` and their `_dir` variants run a repair or destroy to the end on the calling thread; `run_maintenance` drives any such machine.
 
 ## In-memory databases
 
-`MemFiles::load(dir)` reads a database from disk and `save(dir)` writes it back safely. `MemFiles::from_named` builds one from `(name, bytes)` pairs. Clones share the same files, and `crash()` returns what a power loss would leave, without unsynced data, creations and renames, so a test can check what survives.
+`MemFiles::load(dir)` reads a database from disk, failing with `NotFound` if there is none, and `save(dir)` writes it back safely. `MemFiles::from_named` builds one from `(name, bytes)` pairs. Clones share the same files, and `crash()` returns what a power loss would leave, without unsynced data, creations and renames, so a test can check what survives.
 
 With the `zip` feature, `MemFiles::from_zip` reads a database out of a zip archive, and `from_zip_with` does so within `ZipLimits` on how much is inflated:
 
@@ -20,7 +20,7 @@ With the `zip` feature, `MemFiles::from_zip` reads a database out of a zip archi
 use leveldb_files::MemFiles;
 
 let archive: &[u8] = &[];
-let files = MemFiles::from_zip(archive, "db/")?;
+let files = MemFiles::from_zip(archive, "db")?;
 # Ok(())
 # }
 ```

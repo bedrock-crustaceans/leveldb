@@ -42,6 +42,7 @@ pub struct WorkId(pub u64);
 
 /// What a [`Job`] does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum JobKind {
     /// Builds a table from a frozen memtable. Writers wait for it once the next memtable is full.
     Flush,
@@ -53,13 +54,17 @@ pub enum JobKind {
 }
 
 /// What a slice of a [`Job`] found.
+///
+/// This enum is exhaustive on purpose: a host has to handle every variant.
 #[derive(Debug)]
 pub enum JobStep {
     /// The job has more to do; call [`Job::step`] again.
     More,
-    /// A compaction needs part of an input table. Forward the job as [`JobReport::Wait`] under its
-    /// id and stop stepping it. The engine reads the data and hands the job out again under the
-    /// same id with [`Output::Work`](crate::engine::Output::Work).
+    /// A compaction needs part of an input table, or gives the engine a chance to write the tables
+    /// it streamed. Forward the job as [`JobReport::Wait`] under its id and stop stepping it. The
+    /// engine hands the job out again under the same id with
+    /// [`Output::Work`](crate::engine::Output::Work) once the data is in and few enough tables wait
+    /// to be written.
     Wait,
     /// Forward the report to the engine under the job's id, in production order, and keep stepping
     /// unless it is [`JobReport::Done`]. It is never [`JobReport::Wait`].
@@ -73,7 +78,7 @@ pub enum JobStep {
 pub enum JobReport {
     /// A finished compaction table. The job keeps merging.
     Output(TableOutput),
-    /// The job waits for data from storage, see [`JobStep::Wait`].
+    /// The job waits for the engine, see [`JobStep::Wait`].
     Wait(Job),
     /// Input ranges a compaction wants soon. The engine reads them and gives them to the job the
     /// next time it waits. The job keeps merging.
@@ -162,7 +167,8 @@ impl fmt::Debug for TableOutput {
 ///
 /// A compaction job streams its output tables as [`JobReport::Output`] and reads its input a range
 /// at a time. When it needs more it returns [`JobStep::Wait`] and goes back to the engine until
-/// the data is in. After using about half of a range it asks for the next with
+/// the data is in. It also does so after streaming two tables, so tables are not merged much faster
+/// than they are written. After using about half of a range it asks for the next with
 /// [`JobReport::ReadAhead`] without stopping. A job holds or has requested at most 8 MiB of input
 /// ranges at a time.
 ///
@@ -332,6 +338,7 @@ impl Job {
                 passing: None,
                 resume: Resume::Fresh,
                 produced: 0,
+                streamed: 0,
                 cursor: OutputSplitter::default(),
                 out: Outputs {
                     max_file_size,
@@ -355,10 +362,13 @@ impl Job {
 
     pub(crate) fn wants(&mut self) -> Wants {
         match &mut self.kind {
-            Kind::Compact(job) => Wants {
-                blocking: job.source.demand,
-                reads: std::mem::take(&mut job.source.outgoing),
-            },
+            Kind::Compact(job) => {
+                job.streamed = 0;
+                Wants {
+                    blocking: job.source.demand,
+                    reads: std::mem::take(&mut job.source.outgoing),
+                }
+            }
             Kind::Flush(_)
             | Kind::FlushPart(_)
             | Kind::Assemble(_)

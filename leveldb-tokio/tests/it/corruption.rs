@@ -158,7 +158,7 @@ impl Lab {
     async fn load(&self, count: u64) {
         for n in 0..count {
             let mut wb = WriteBatch::default();
-            wb.put(&numeric_key(n), &payload(n));
+            wb.put(numeric_key(n), payload(n));
             let opts = WriteOptions::default().sync(n + 1 == count);
             self.db().write_with(wb, opts).await.unwrap();
         }
@@ -171,7 +171,7 @@ impl Lab {
 
     async fn settle_everything(&self) {
         self.settle_memtable().await;
-        self.db().compact_range(None, None).await.unwrap();
+        self.db().compact_all().await.unwrap();
     }
 
     async fn audit(&self) -> Audit {
@@ -272,7 +272,7 @@ async fn write_path_reports_file_creation_failures() {
     let mut outcome = Ok(());
     for _ in 0..attempts {
         let mut wb = WriteBatch::default();
-        wb.put(b"a", &payload(100));
+        wb.put(b"a", payload(100));
         outcome = lab.db().write(wb).await;
         if outcome.is_err() {
             break;
@@ -407,7 +407,7 @@ async fn scans_never_surface_shadowed_values() {
         }
         lab.db().flush().await.unwrap();
         if generation == b'o' {
-            lab.db().compact_range(None, None).await.unwrap();
+            lab.db().compact_all().await.unwrap();
         }
     }
     lab.db().wait_idle().await.unwrap();
@@ -502,6 +502,35 @@ async fn compaction_tolerates_unchecked_corrupt_input() {
     lab.expect_intact(10_000..=10_000).await;
 }
 
+async fn compact_a_damaged_table(change: impl FnOnce(Options) -> Options) -> (Lab, Result<()>) {
+    let mut lab = Lab::new().await;
+    lab.set_opts(|o| change(o.verify_checksums(false).no_compression()));
+    lab.reopen().await;
+    for _ in 0..2 {
+        lab.load(10).await;
+        lab.settle_memtable().await;
+        lab.shut().await;
+        lab.damage(Kind::Table, 100, 1);
+        lab.reopen().await;
+    }
+    let result = lab.db().compact_all().await;
+    (lab, result)
+}
+
+#[tokio::test]
+async fn compactions_verify_checksums_by_default() {
+    let (lab, result) = compact_a_damaged_table(|o| o).await;
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::Corruption);
+    assert!(lab.db().put(numeric_key(5), payload(5)).await.is_err());
+}
+
+#[tokio::test]
+async fn compactions_that_do_not_verify_keep_the_database_writable() {
+    let (lab, result) = compact_a_damaged_table(|o| o.verify_compactions(false)).await;
+    result.unwrap();
+    lab.db().put(numeric_key(5), payload(5)).await.unwrap();
+}
+
 async fn paranoid_compaction_poisons_db(verify: bool) {
     let mut lab = Lab::new().await;
     lab.set_opts(|o| {
@@ -520,7 +549,7 @@ async fn paranoid_compaction_poisons_db(verify: bool) {
     }
     let err = lab
         .db()
-        .compact_range(None, None)
+        .compact_all()
         .await
         .expect_err("corrupt compaction input must fail");
     assert_eq!(err.kind(), ErrorKind::Corruption, "{err}");
@@ -549,7 +578,7 @@ async fn failed_compaction_leaves_input_tables_in_place() {
 
     let err = lab
         .db()
-        .compact_range(None, None)
+        .compact_all()
         .await
         .expect_err("corrupt compaction input must fail");
     assert_eq!(err.kind(), ErrorKind::Corruption, "{err}");

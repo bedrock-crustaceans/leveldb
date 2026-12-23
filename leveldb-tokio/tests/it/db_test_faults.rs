@@ -32,7 +32,7 @@ async fn manifest_failures_leave_data_readable_and_recoverable() {
             &faults.fail_manifest_append
         };
         arm(flag);
-        let outcome = h.store().compact_range(Some(b"a"), Some(b"z")).await;
+        let outcome = h.store().compact_range("a"..="z").await;
         assert!(outcome.is_err(), "sync failure: {failing_sync}");
         assert_eq!(h.get(b"foo").await, "bar");
         h.close().await;
@@ -160,14 +160,6 @@ impl Comparator for BracketedNumbers {
         Self::decode(left).cmp(&Self::decode(right))
     }
 
-    fn separator(&self, lo: &[u8], _hi: &[u8]) -> Vec<u8> {
-        lo.to_vec()
-    }
-
-    fn successor(&self, k: &[u8]) -> Vec<u8> {
-        k.to_vec()
-    }
-
     fn name(&self) -> &'static str {
         "test.BracketedNumbers"
     }
@@ -209,9 +201,7 @@ async fn custom_comparator_orders_by_numeric_value() {
         for (k, expected) in probes {
             assert_eq!(db.get(k).await.unwrap().as_deref(), expected);
         }
-        db.compact_range(Some(b"[0]"), Some(b"[9999]"))
-            .await
-            .unwrap();
+        db.compact_range("[0]"..="[9999]").await.unwrap();
     }
 
     for _ in 0..2 {
@@ -219,9 +209,7 @@ async fn custom_comparator_orders_by_numeric_value() {
             let k = format!("[{}]", n * 10).into_bytes();
             db.put(&k, &k).await.unwrap();
         }
-        db.compact_range(Some(b"[0]"), Some(b"[1000000]"))
-            .await
-            .unwrap();
+        db.compact_range("[0]"..="[1000000]").await.unwrap();
     }
 }
 
@@ -230,14 +218,6 @@ struct Reversed;
 impl Comparator for Reversed {
     fn compare(&self, left: &[u8], right: &[u8]) -> Ordering {
         right.cmp(left)
-    }
-
-    fn separator(&self, lo: &[u8], _hi: &[u8]) -> Vec<u8> {
-        lo.to_vec()
-    }
-
-    fn successor(&self, k: &[u8]) -> Vec<u8> {
-        k.to_vec()
     }
 
     fn name(&self) -> &'static str {
@@ -257,5 +237,5 @@ async fn reopening_with_a_different_comparator_is_rejected() {
     let failure = until_unlocked(|| Db::open_with(files.clone(), swapped.clone()))
         .await
         .expect_err("comparator mismatch must fail the open");
-    assert_ne!(failure.kind(), ErrorKind::Locked);
+    assert_eq!(failure.kind(), ErrorKind::ComparatorMismatch);
 }

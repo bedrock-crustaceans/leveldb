@@ -92,7 +92,7 @@ async fn no_table_write_handle_stays_open_after_flushes_and_compaction() {
         db.put(key(i), [b'v'; 64]).await.unwrap();
     }
     db.flush().await.unwrap();
-    db.compact_range(None, None).await.unwrap();
+    db.compact_all().await.unwrap();
     assert_eq!(live.writers.load(Ordering::SeqCst), 2);
     assert_eq!(db.get(key(7)).await.unwrap(), Some(vec![b'v'; 64]));
     db.close().await.unwrap();

@@ -106,7 +106,7 @@ impl Bench {
         for i in 0..ops {
             let k = if random { rng.below(NUM) } else { i };
             let mut batch = WriteBatch::new();
-            batch.put(&key(k), values.take(len));
+            batch.put(key(k), values.take(len));
             let db = self.db();
             let ticket = db.write_with(batch, options);
             db.wait(ticket).unwrap();
@@ -179,7 +179,7 @@ impl Bench {
     fn compact(&mut self) {
         let started = Instant::now();
         let db = self.db();
-        let ticket = db.compact_range(None, None);
+        let ticket = db.compact_all();
         db.wait(ticket).unwrap();
         self.report("compact", started, 1, 0);
     }

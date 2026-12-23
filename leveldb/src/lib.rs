@@ -5,7 +5,8 @@
 //! time, and it says which file operations to carry out, which jobs to run and what to answer.
 //! `leveldb-tokio` and `bevy-leveldb` are ready-made hosts.
 //!
-//! Opening a database that does not exist fails unless [`Options::create_if_missing`] is set.
+//! Opening a database that does not exist fails with [`ErrorKind::NotFound`] unless
+//! [`Options::create_if_missing`] is set.
 //!
 //! ```no_run
 //! use leveldb::engine::{Engine, Input, IoRequest, IoResult, OpId, Output, Request, Time};
@@ -82,13 +83,13 @@ mod versions;
 
 pub use util::compressor;
 
-pub use engine::write_batch::{BatchOp, WriteBatch};
+pub use engine::write_batch::{BatchIter, BatchOp, WriteBatch};
 pub use util::compressor::Compressor;
 
 pub use options::{Durability, Options, ReadOptions, WriteOptions};
 pub use property::Property;
 
 pub use table::filter::{BloomPolicy, FilterPolicy};
-pub use util::cmp::{BytewiseComparator, Comparator, SharedComparator};
+pub use util::cmp::{BytewiseComparator, Comparator};
 pub use util::error::{Error, ErrorKind, Result};
 pub use util::types::{FileNum, SequenceNumber};

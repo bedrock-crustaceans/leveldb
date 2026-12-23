@@ -149,7 +149,7 @@ async fn repair_rebuilds_a_table_with_a_damaged_block() {
                 .unwrap();
         }
         store.flush().await.unwrap();
-        store.compact_range(None, None).await.unwrap();
+        store.compact_all().await.unwrap();
     }
     let table = *io
         .files()

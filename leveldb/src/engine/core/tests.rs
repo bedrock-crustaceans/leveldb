@@ -472,7 +472,7 @@ fn engine_batches_queued_writes_into_one_append() {
 
 fn write_of(key: &[u8], len: usize, sync: bool) -> Request {
     let mut batch = WriteBatch::new();
-    batch.put(key, &vec![b'v'; len]);
+    batch.put(key, vec![b'v'; len]);
     Request::Write { batch, sync }
 }
 
@@ -646,7 +646,9 @@ fn engine_open_honours_create_if_missing_and_error_if_exists() {
     opt.create_if_missing = false;
     let mut engine = Engine::open(opt, Time::ZERO).unwrap();
     let outputs = host.run(&mut engine);
-    assert!(matches!(outputs.first(), Some(Output::Ready(Err(_)))));
+    assert!(
+        matches!(outputs.first(), Some(Output::Ready(Err(e))) if e.kind() == ErrorKind::NotFound)
+    );
 
     let mut host = MemHost::new();
     let engine = open(&mut host, opts());
@@ -995,4 +997,38 @@ fn regression_reusing_the_previous_log_never_moves_the_log_number_back() {
         call(&mut host, &mut engine, 2, get(b"k")).unwrap(),
         Response::Value(Some(b"v".to_vec()))
     );
+}
+
+#[test]
+fn regression_a_clock_set_back_does_not_prolong_a_slowed_write_or_a_lock_retry() {
+    let late = Time::from_nanos(1 << 50);
+    let early = Time::from_nanos(1 << 40);
+
+    let mut opt = opts();
+    opt.l0_compaction_trigger = 1;
+    opt.l0_slowdown_writes_trigger = 1;
+    let mut host = MemHost::new();
+    let mut engine = open(&mut host, opt);
+    for id in [1, 3, 7] {
+        host.hold = (id == 7).then_some(JobKind::Compaction);
+        call(&mut host, &mut engine, id, put(b"a", b"1")).unwrap();
+        call(&mut host, &mut engine, id + 1, Request::Flush).unwrap();
+    }
+    host.ticks = false;
+    engine.handle(late, Input::Request(OpId(5), put(b"b", b"2")));
+    assert!(engine.deadline().is_some_and(|at| at > late));
+    engine.handle(early, Input::Tick);
+    let outputs = host.run(&mut engine);
+    assert!(is_written(find_done(&outputs, 5)));
+
+    let mut host = MemHost::new();
+    host.locked = true;
+    let mut engine = Engine::open(opts().lock_retry(Duration::from_millis(50)), late).unwrap();
+    refuse_lock(&mut host, &mut engine, late);
+    engine.handle(early, Input::Tick);
+    refuse_lock(&mut host, &mut engine, early);
+    let after_window = early.saturating_add(Duration::from_millis(50));
+    engine.handle(after_window, Input::Tick);
+    refuse_lock(&mut host, &mut engine, after_window);
+    assert!(engine.status().error().is_some());
 }

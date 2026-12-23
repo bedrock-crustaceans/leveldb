@@ -3,6 +3,15 @@ use crate::cursor::Bounds;
 use crate::engine::Snapshot;
 use crate::{Property, ReadOptions, WriteBatch, WriteOptions};
 
+use std::ops::{Bound, Range, RangeBounds};
+
+fn owned_key(bound: Bound<&impl AsRef<[u8]>>) -> Option<Vec<u8>> {
+    match bound {
+        Bound::Included(key) | Bound::Excluded(key) => Some(key.as_ref().to_vec()),
+        Bound::Unbounded => None,
+    }
+}
+
 impl Request {
     /// Applies `batch` atomically.
     #[must_use]
@@ -49,19 +58,19 @@ impl Request {
     /// options.
     #[must_use]
     pub fn new_iterator(snapshot: Option<Snapshot>) -> Request {
-        Request::new_bounded_iterator(snapshot, &Bounds::all(), ReadOptions::default())
+        Request::new_bounded_iterator(snapshot, Bounds::all(), ReadOptions::default())
     }
 
     /// Opens an iterator that only yields the keys in `bounds`, as of `snapshot` if there is one.
     #[must_use]
     pub fn new_bounded_iterator(
         snapshot: Option<Snapshot>,
-        bounds: &Bounds,
+        bounds: Bounds,
         options: ReadOptions,
     ) -> Request {
         Request::NewIterator {
             snapshot,
-            bounds: bounds.clone(),
+            bounds,
             options,
         }
     }
@@ -100,22 +109,33 @@ impl Request {
         Request::step(id, IterStep::Seek(key.as_ref().to_vec()))
     }
 
-    /// Compacts the entries between `from` and `to`, the whole database for `None` bounds.
+    /// Compacts the entries whose keys are in `range`. An excluded bound is compacted too.
     #[must_use]
-    pub fn compact_range(from: Option<&[u8]>, to: Option<&[u8]>) -> Request {
+    pub fn compact_range<K: AsRef<[u8]>>(range: impl RangeBounds<K>) -> Request {
         Request::CompactRange {
-            from: from.map(<[u8]>::to_vec),
-            to: to.map(<[u8]>::to_vec),
+            from: owned_key(range.start_bound()),
+            to: owned_key(range.end_bound()),
         }
     }
 
-    /// Estimates the file space used by the entries of each `(start, limit)` range.
+    /// Compacts every entry.
     #[must_use]
-    pub fn approximate_sizes(ranges: &[(&[u8], &[u8])]) -> Request {
+    pub fn compact_all() -> Request {
+        Request::CompactRange {
+            from: None,
+            to: None,
+        }
+    }
+
+    /// Estimates the file space used by the entries of each range.
+    #[must_use]
+    pub fn approximate_sizes<K: AsRef<[u8]>>(
+        ranges: impl IntoIterator<Item = Range<K>>,
+    ) -> Request {
         Request::ApproximateSizes(
             ranges
-                .iter()
-                .map(|(start, limit)| (start.to_vec(), limit.to_vec()))
+                .into_iter()
+                .map(|range| (range.start.as_ref().to_vec(), range.end.as_ref().to_vec()))
                 .collect(),
         )
     }
@@ -130,6 +150,6 @@ impl Request {
     /// property.
     #[must_use]
     pub fn property_raw(name: &str) -> Request {
-        Request::Property(Property::parse(name))
+        Request::Property(name.parse().ok())
     }
 }

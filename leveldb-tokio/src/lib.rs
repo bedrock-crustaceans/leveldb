@@ -95,15 +95,15 @@ pub use host::HostOptions;
 pub use leveldb_files::{LogFile, log_file};
 pub use maintenance::{destroy, destroy_with, repair, repair_with};
 pub use pending::Pending;
-pub use pool::{Completed, IoPool};
+pub use pool::IoPool;
 pub use snapshot::Snapshot;
 
 pub use leveldb;
 pub use leveldb::compressor;
 pub use leveldb::cursor::{Bounds, Entry, IterReply, Page};
-pub use leveldb::engine::IterStep;
+pub use leveldb::engine::{Bytes, IterStep};
 pub use leveldb::{
     BatchOp, BloomPolicy, BytewiseComparator, Comparator, Compressor, Durability, Error, ErrorKind,
-    FileNum, FilterPolicy, Options, Property, ReadOptions, Result, SequenceNumber,
-    SharedComparator, WriteBatch, WriteOptions,
+    FileNum, FilterPolicy, Options, Property, ReadOptions, Result, SequenceNumber, WriteBatch,
+    WriteOptions,
 };

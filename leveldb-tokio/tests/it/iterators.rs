@@ -176,7 +176,7 @@ async fn cursors_and_snapshots_are_immune_to_compaction() {
             }
         }
         db.flush().await.expect("flush");
-        db.compact_range(None, None).await.unwrap();
+        db.compact_all().await.unwrap();
     }
 
     assert_eq!(scan_up(&up).await, expected);
@@ -201,7 +201,7 @@ async fn snapshots_sharing_a_sequence_keep_their_versions() {
 
     drop(twin_a);
     db.flush().await.expect("flush");
-    db.compact_range(None, None).await.unwrap();
+    db.compact_all().await.unwrap();
 
     assert_eq!(twin_b.get(b"a").await.unwrap(), Some(b"1".to_vec()));
     assert_eq!(before_any_write.get(b"a").await.unwrap(), None);

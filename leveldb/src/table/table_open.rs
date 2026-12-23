@@ -150,7 +150,7 @@ impl TableOpen {
         let index = self.opt.decode(
             self.request,
             data,
-            self.opt.verify_checksums,
+            self.opt.verify_index,
             &mut Scratch::default(),
         )?;
         if self.opt.filter_policy.is_none() {
@@ -171,12 +171,8 @@ impl TableOpen {
             return Ok(Self::done(footer, index, None));
         };
         let decoded = data.and_then(|data| {
-            self.opt.decode_meta(
-                self.request,
-                data,
-                self.opt.verify_checksums,
-                &mut Scratch::default(),
-            )
+            self.opt
+                .decode_meta(self.request, data, true, &mut Scratch::default())
         });
         let meta_block = match decoded {
             Ok(block) => block,
@@ -234,12 +230,8 @@ impl TableOpen {
         data: Result<Bytes>,
     ) -> Opening {
         let contents = data.and_then(|data| {
-            self.opt.decode_contents(
-                self.request,
-                data,
-                self.opt.verify_checksums,
-                &mut Scratch::default(),
-            )
+            self.opt
+                .decode_contents(self.request, data, true, &mut Scratch::default())
         });
         match contents {
             Ok(contents) => {

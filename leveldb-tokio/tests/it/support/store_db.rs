@@ -222,7 +222,7 @@ impl Harness {
     /// C++ `TEST_CompactMemTable`: flush the memtable and let compactions settle.
     pub async fn size(&self, start: &[u8], limit: &[u8]) -> u64 {
         self.store()
-            .approximate_sizes(&[(start, limit)])
+            .approximate_sizes([start..limit])
             .await
             .unwrap()
             .remove(0)
@@ -234,15 +234,12 @@ impl Harness {
     }
 
     pub async fn compact(&self, start: &[u8], limit: &[u8]) {
-        self.store()
-            .compact_range(Some(start), Some(limit))
-            .await
-            .unwrap();
+        self.store().compact_range(start..=limit).await.unwrap();
     }
 
     /// C++ `CompactRange(nullptr, nullptr)`.
     pub async fn compact_all(&self) {
-        self.store().compact_range(None, None).await.unwrap();
+        self.store().compact_all().await.unwrap();
     }
 
     pub async fn num_files_at_level(&self, level: usize) -> usize {

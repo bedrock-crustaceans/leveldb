@@ -35,6 +35,9 @@ mmap = ["dep:memmap2"]
 zip = ["dep:rawzip", "dep:flate2"]
 log-file = ["dep:tracing", "dep:tracing-subscriber"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [lints]
 workspace = true
 

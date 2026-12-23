@@ -2,6 +2,8 @@ use crate::engine::io::{FileId, IoDone, IoId, IoRequest, IoResult};
 use crate::util::error::{Error, ErrorKind, Result};
 use rustc_hash::FxHashSet;
 
+use std::collections::VecDeque;
+
 use super::{Maintenance, MaintenanceInput, MaintenanceOutput, SerialIo};
 
 enum DestroyStage {
@@ -11,6 +13,7 @@ enum DestroyStage {
         pending: FxHashSet<IoId>,
         first_error: Option<Error>,
     },
+    Syncing(IoId),
     Unlocking(IoId, Result<()>),
     RemovingLock(IoId, Result<()>),
     Done,
@@ -18,11 +21,17 @@ enum DestroyStage {
 
 /// Deletes every file of a database and leaves other files alone.
 ///
+/// The MANIFESTs go first, `CURRENT` goes last, and the directory is synced after each step. A
+/// destroy cut short by an error, a crash or power loss leaves the old database whole, a
+/// `CURRENT` without its MANIFEST that fails to open, or nothing. Destroying again finishes it.
+///
 /// Take messages with [`poll`](Maintenance::poll), report results with
 /// [`handle`](Maintenance::handle), and stop at [`MaintenanceOutput::Finished`]. Its result is
-/// the lock error if the database is open, otherwise the first error from deleting a file.
+/// the lock error if the database is open, otherwise the first error from deleting a file or
+/// syncing the directory.
 pub struct Destroy {
     io: SerialIo,
+    steps: VecDeque<Vec<FileId>>,
     stage: DestroyStage,
 }
 
@@ -46,6 +55,7 @@ impl Destroy {
         let lock = io.issue(IoRequest::Lock);
         Destroy {
             io,
+            steps: VecDeque::new(),
             stage: DestroyStage::Locking(lock),
         }
     }
@@ -73,7 +83,10 @@ impl Maintenance for Destroy {
             },
             DestroyStage::Listing(list) if list == id => {
                 match result.and_then(IoDone::into_listing) {
-                    Ok(files) => self.remove_all(files),
+                    Ok(files) => {
+                        self.plan(files);
+                        self.next_step()
+                    }
                     Err(e) if e.kind() == ErrorKind::NotFound => self.unlock(Ok(())),
                     Err(e) => self.unlock(Err(e)),
                 }
@@ -82,6 +95,10 @@ impl Maintenance for Destroy {
                 pending,
                 first_error,
             } => self.removed(id, result, pending, first_error),
+            DestroyStage::Syncing(sync) if sync == id => match result {
+                Ok(_) => self.next_step(),
+                Err(e) => self.unlock(Err(e)),
+            },
             DestroyStage::Unlocking(unlock, outcome) if unlock == id => match result {
                 Ok(_) => DestroyStage::RemovingLock(
                     self.io.issue(IoRequest::Remove(FileId::Lock)),
@@ -120,30 +137,48 @@ impl Destroy {
         {
             first_error.get_or_insert(e);
         }
-        if pending.is_empty() {
-            self.unlock(first_error.map_or(Ok(()), Err))
-        } else {
-            DestroyStage::Removing {
+        match first_error {
+            Some(e) if pending.is_empty() => self.unlock(Err(e)),
+            None if pending.is_empty() => self.sync(),
+            first_error => DestroyStage::Removing {
                 pending,
                 first_error,
-            }
+            },
         }
     }
 
-    fn remove_all(&mut self, files: Vec<FileId>) -> DestroyStage {
-        let mut pending = FxHashSet::default();
+    fn plan(&mut self, files: Vec<FileId>) {
+        let (mut manifests, mut current, mut others) = (Vec::new(), Vec::new(), Vec::new());
         for file in files {
-            if file != FileId::Lock {
-                pending.insert(self.io.issue(IoRequest::Remove(file)));
+            match file {
+                FileId::Lock => {}
+                FileId::Manifest(_) => manifests.push(file),
+                FileId::Current => current.push(file),
+                _ => others.push(file),
             }
         }
-        if pending.is_empty() {
+        self.steps = [manifests, others, current].into();
+    }
+
+    fn next_step(&mut self) -> DestroyStage {
+        let Some(files) = self.steps.pop_front() else {
             return self.unlock(Ok(()));
+        };
+        if files.is_empty() {
+            return self.sync();
         }
+        let pending = files
+            .into_iter()
+            .map(|file| self.io.issue(IoRequest::Remove(file)))
+            .collect();
         DestroyStage::Removing {
             pending,
             first_error: None,
         }
+    }
+
+    fn sync(&mut self) -> DestroyStage {
+        DestroyStage::Syncing(self.io.issue(IoRequest::SyncDir))
     }
 
     fn unlock(&mut self, outcome: Result<()>) -> DestroyStage {

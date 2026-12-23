@@ -284,12 +284,15 @@ pub enum Input {
 }
 
 /// A message from the engine, taken with [`Engine::poll`].
+///
+/// This enum is exhaustive on purpose: a host has to handle every variant.
 #[derive(Debug)]
 pub enum Output {
     /// Asks the caller to carry out a file operation and report it with [`Input::Completed`]. The
     /// [`IoClass`] says where to run it.
     Io(IoId, IoRequest, IoClass),
-    /// The open finished, with the error that stopped it if it failed.
+    /// The open finished, with the error that stopped it if it failed. After an error of the open
+    /// itself the lock is already released.
     Ready(Result<()>),
     /// The result of the [`Request`] submitted under the given id.
     Done(OpId, Result<Response>),

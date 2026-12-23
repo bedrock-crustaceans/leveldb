@@ -50,11 +50,11 @@ async fn fill(dir: &Path) {
     for start in (0..KEYS).step_by(1000) {
         let mut batch = WriteBatch::new();
         for i in start..start + 1000 {
-            batch.put(&key(i), &value);
+            batch.put(key(i), value);
         }
         db.write(batch).await.unwrap();
     }
-    db.compact_range(None, None).await.unwrap();
+    db.compact_all().await.unwrap();
     db.close().await.unwrap();
 }
 

@@ -62,6 +62,7 @@ enum OpenStep {
         remaining: usize,
     },
     Ready(Box<Core>),
+    Unlocking(Error),
 }
 
 struct Cx<'a> {
@@ -153,7 +154,8 @@ impl OpenStep {
             }
             waiting @ (OpenStep::Spilling { .. }
             | OpenStep::Cleaning { .. }
-            | OpenStep::Ready(_)) => Ok(waiting),
+            | OpenStep::Ready(_)
+            | OpenStep::Unlocking(_)) => Ok(waiting),
         }
     }
 
@@ -209,7 +211,7 @@ impl Engine {
                 *slot = Open { shared, step: next };
                 self.state = State::Opening(slot);
             }
-            Err(e) => self.fail_open(shared.locked, &e),
+            Err(e) => self.fail_open(shared, e),
         }
     }
 
@@ -254,14 +256,24 @@ impl Engine {
         }
     }
 
-    fn fail_open(&mut self, locked: bool, e: &Error) {
-        self.state = State::Failed(e.clone());
-        if locked {
-            self.ox.close_open_handles();
-            self.ox.issue(Waiting::Ignore, IoRequest::Unlock);
+    fn fail_open(&mut self, shared: Shared, e: Error) {
+        if !shared.locked {
+            self.open_failed(shared.closing, e);
+            return;
         }
+        self.ox.close_open_handles();
+        self.ox.issue(Waiting::Open, IoRequest::Unlock);
+        let step = OpenStep::Unlocking(e);
+        self.state = State::Opening(Box::new(Open { shared, step }));
+    }
+
+    fn open_failed(&mut self, closing: Option<OpId>, e: Error) {
         self.ox.out.push_back(Output::Ready(Err(e.clone())));
-        self.fail_backlog(e);
+        self.fail_backlog(&e);
+        if let Some(op) = closing {
+            self.ox.respond(op, Err(e.clone()));
+        }
+        self.state = State::Failed(e);
     }
 
     pub(super) fn retry_lock(&mut self) {
@@ -271,9 +283,10 @@ impl Engine {
         if open
             .shared
             .lock_retry_at
-            .is_some_and(|at| self.ox.now() >= at)
+            .is_some_and(|at| self.ox.now().ends_wait(at, LOCK_RETRY_INTERVAL))
         {
             open.shared.lock_retry_at = None;
+            open.shared.lock_started = open.shared.lock_started.min(self.ox.now());
             self.ox.issue(Waiting::Open, IoRequest::Lock);
         }
     }
@@ -282,6 +295,13 @@ impl Engine {
         let Some(mut open) = self.take_open() else {
             return;
         };
+        if let OpenStep::Unlocking(e) = open.step {
+            if let Err(unlock) = result {
+                tracing::warn!("Could not release the lock after a failed open: {}", unlock);
+            }
+            self.open_failed(open.shared.closing, e);
+            return;
+        }
         if open.shared.closing.is_some() {
             open.shared.locked |= matches!(open.step, OpenStep::Lock) && result.is_ok();
             self.abort_open(open, true);
@@ -306,7 +326,7 @@ impl Engine {
                     }
                     _ => e,
                 };
-                self.fail_open(open.shared.locked, &e);
+                self.fail_open(open.shared, e);
                 return;
             }
         };

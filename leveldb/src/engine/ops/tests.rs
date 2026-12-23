@@ -53,7 +53,7 @@ fn ops_abandon_cancels_once_and_releases_the_late_answer() {
     let mut ops = Ops::new();
     let waiting = ReadOptions::default().wait_for_pending_writes(true);
     let read = ops.track(
-        &Request::new_bounded_iterator(None, &Bounds::all(), waiting),
+        &Request::new_bounded_iterator(None, Bounds::all(), waiting),
         1,
     );
     let write = ops.track(&Request::put(b"k", b"v", WriteOptions::default()), 2);
