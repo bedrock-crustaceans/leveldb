@@ -26,6 +26,21 @@ pub(super) struct Installing {
     reuse_log: Option<(FileNum, usize)>,
 }
 
+pub(super) fn open_manifest(
+    rec: Recovered,
+    log: FileNum,
+    sh: &mut Shared,
+    cx: &mut Cx<'_>,
+) -> Result<OpenStep> {
+    match rec.manifest {
+        ManifestPlan::Reuse { number, .. } => {
+            cx.issue(IoRequest::OpenAppend(FileId::Manifest(number)));
+            Ok(OpenStep::OpenAppendManifest(rec, log))
+        }
+        ManifestPlan::Fresh => begin_manifest(rec, log, sh, cx),
+    }
+}
+
 pub(super) fn begin_manifest(
     rec: Recovered,
     log: FileNum,
@@ -67,7 +82,7 @@ pub(super) fn begin_manifest(
     let script =
         FileScript::new(FileId::Manifest(manifest_number), bytes).syncing(Syncs::at_end(durable));
     let script = if reuse_size.is_some() {
-        script.appending().syncing_dir_first(durable)
+        script.syncing_dir_first(durable)
     } else {
         script.creating()
     };

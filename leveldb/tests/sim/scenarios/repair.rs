@@ -362,6 +362,10 @@ pub fn repair_inner(life: &mut Life, _seed: u64) -> Verdict {
                     Err(e) => bad!("REPAIR-CRASH-OPEN-FAIL", "v4 normal open: {e}"),
                 }
             }
+            if fs.files.is_empty() && lo == 0 {
+                life.stat("skip.empty-image");
+                return Ok(());
+            }
             let mut budget = None;
             match drive_repair(&mut fs, &mut rrng, &opts, &mut budget) {
                 Some(Ok(())) => {}

@@ -403,6 +403,51 @@ fn reused_logs_and_manifests_are_opened_for_appending_and_closed() {
 }
 
 #[test]
+fn an_open_starts_a_new_file_when_an_old_one_cannot_be_appended_to() {
+    let refusals: [fn(&FileId) -> bool; 3] = [
+        |file| matches!(file, FileId::Log(_)),
+        |file| matches!(file, FileId::Manifest(_)),
+        |_| true,
+    ];
+    let read =
+        |host: &mut MemHost, engine: &mut Engine, key: &[u8]| match call(host, engine, 9, get(key))
+        {
+            Ok(Response::Value(Some(value))) => value,
+            other => panic!("{other:?}"),
+        };
+    for refuse in refusals {
+        let mut opt = opts();
+        opt.reuse_logs = true;
+        opt.reuse_manifest = true;
+        let mut host = MemHost::new();
+        let mut engine = open(&mut host, opt.clone());
+        call(&mut host, &mut engine, 1, put(b"a", b"1")).unwrap();
+        call(&mut host, &mut engine, 2, Request::Close { flush: false }).unwrap();
+        let replaced: Vec<FileId> = host
+            .files
+            .keys()
+            .copied()
+            .filter(|file| matches!(file, FileId::Log(_) | FileId::Manifest(_)) && refuse(file))
+            .collect();
+        assert_ne!(replaced, []);
+
+        host.fail_open_append = Some(refuse);
+        let mut engine = open(&mut host, opt.clone());
+        assert_eq!(read(&mut host, &mut engine, b"a"), b"1");
+        call(&mut host, &mut engine, 3, put(b"b", b"2")).unwrap();
+        call(&mut host, &mut engine, 4, Request::Close { flush: false }).unwrap();
+        assert!(replaced.iter().all(|old| !host.files.contains_key(old)));
+
+        host.fail_open_append = None;
+        let mut engine = open(&mut host, opt);
+        assert_eq!(read(&mut host, &mut engine, b"a"), b"1");
+        assert_eq!(read(&mut host, &mut engine, b"b"), b"2");
+        call(&mut host, &mut engine, 5, Request::Close { flush: false }).unwrap();
+        assert_eq!(host.opens, host.closes);
+    }
+}
+
+#[test]
 fn gate_counts_only_reading_handles_against_the_budget() {
     let mut gate = IoGate::<()>::new(1, false);
     let mut out = VecDeque::new();

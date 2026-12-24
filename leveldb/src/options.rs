@@ -319,8 +319,8 @@ impl Options {
     /// system can keep returning bytes that never reached the disk, so the log replays cleanly and
     /// synced writes appended to it can be lost at a power loss.
     ///
-    /// The open fails if the log cannot be opened for appending, for example because it is
-    /// read-only.
+    /// The open starts a new log if this one cannot be opened for appending, for example because it
+    /// is read-only.
     #[must_use]
     pub fn reuse_logs(mut self, reuse_logs: bool) -> Options {
         self.reuse_logs = reuse_logs;
@@ -331,8 +331,8 @@ impl Options {
     /// than `max_file_size`.
     ///
     /// Leave this off for the open that follows an I/O error, for the same reason as with
-    /// [`reuse_logs`](Options::reuse_logs). The open fails if the MANIFEST cannot be opened for
-    /// appending.
+    /// [`reuse_logs`](Options::reuse_logs). The open writes a new MANIFEST if this one cannot be
+    /// opened for appending.
     #[must_use]
     pub fn reuse_manifest(mut self, reuse_manifest: bool) -> Options {
         self.reuse_manifest = reuse_manifest;

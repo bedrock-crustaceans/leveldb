@@ -55,6 +55,7 @@ enum OpenStep {
     WriteTable(Recovered, FileScript),
     CreateLog(Recovered, FileNum),
     OpenAppendLog(Recovered, FileNum),
+    OpenAppendManifest(Recovered, FileNum),
     WriteManifest(Box<Installing>, FileScript),
     WriteCurrent(Box<Installing>, FileScript),
     Cleaning {
@@ -125,6 +126,27 @@ impl OpenStep {
         }
     }
 
+    fn reuses_a_file(&self) -> bool {
+        matches!(
+            self,
+            OpenStep::OpenAppendLog(..) | OpenStep::OpenAppendManifest(..)
+        )
+    }
+
+    fn start_a_new_file(self, sh: &mut Shared, cx: &mut Cx<'_>) -> Result<OpenStep> {
+        match self {
+            OpenStep::OpenAppendLog(mut rec, _) => {
+                rec.reuse_log = None;
+                recover::next_log(rec, sh, cx)
+            }
+            OpenStep::OpenAppendManifest(mut rec, log) => {
+                rec.manifest = recover::ManifestPlan::Fresh;
+                install::begin_manifest(rec, log, sh, cx)
+            }
+            other => Ok(other),
+        }
+    }
+
     fn advance(self, sh: &mut Shared, cx: &mut Cx<'_>, done: IoDone) -> Result<OpenStep> {
         match self {
             OpenStep::Lock => {
@@ -144,8 +166,9 @@ impl OpenStep {
             OpenStep::CloseLog(rec, log) => recover::log_closed(rec, log, sh, cx),
             OpenStep::WriteTable(rec, script) => recover::write_table(rec, script, sh, cx),
             OpenStep::CreateLog(rec, log) | OpenStep::OpenAppendLog(rec, log) => {
-                install::begin_manifest(rec, log, sh, cx)
+                install::open_manifest(rec, log, sh, cx)
             }
+            OpenStep::OpenAppendManifest(rec, log) => install::begin_manifest(rec, log, sh, cx),
             OpenStep::WriteManifest(inst, script) => {
                 Ok(install::write_manifest(inst, script, sh, cx))
             }
@@ -317,6 +340,11 @@ impl Engine {
             {
                 open.shared.lock_retry_at = Some(self.ox.now().saturating_add(LOCK_RETRY_INTERVAL));
                 self.state = State::Opening(open);
+                return;
+            }
+            Err(e) if open.step.reuses_a_file() => {
+                tracing::warn!("Could not reuse a file, so a new one is started: {}", e);
+                self.run(open, OpenStep::start_a_new_file);
                 return;
             }
             Err(e) => {

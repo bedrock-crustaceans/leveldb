@@ -18,6 +18,7 @@ pub struct MemHost {
     pub fail_dir_syncs: bool,
     pub continues: usize,
     pub fail_appends_to: Option<FileId>,
+    pub fail_open_append: Option<fn(&FileId) -> bool>,
     pub fail_appends_matching: Option<fn(&FileId) -> bool>,
     pub vanish_on_read_all: Option<FileId>,
     pub hold: Option<JobKind>,
@@ -53,6 +54,7 @@ impl MemHost {
             fail_dir_syncs: false,
             continues: 0,
             fail_appends_to: None,
+            fail_open_append: None,
             fail_appends_matching: None,
             vanish_on_read_all: None,
             hold: None,
@@ -169,6 +171,9 @@ impl MemHost {
                 Ok(IoDone::Done)
             }
             IoRequest::Open(file) => self.open_handle(file, true),
+            IoRequest::OpenAppend(file) if self.fail_open_append.is_some_and(|f| f(&file)) => {
+                err(ErrorKind::PermissionDenied, "the file is read-only")
+            }
             IoRequest::OpenAppend(file) => self.open_handle(file, false),
             IoRequest::Close(file) => self.close_handle(file),
             IoRequest::List => Ok(IoDone::Listing(self.files.keys().copied().collect())),
