@@ -150,7 +150,7 @@ fn flush_of_large_values(count: usize) -> Job {
 fn a_step_stops_after_a_bounded_amount_of_bytes() {
     let mut job = flush_of_large_values(120);
     let mut steps = 0;
-    while !matches!(job.step(), JobStep::Report(JobReport::Done(_))) {
+    while !matches!(job.step(), Some(JobReport::Done(_))) {
         steps += 1;
         assert!(steps < 1000);
     }
@@ -169,12 +169,9 @@ fn stepping_a_spent_job_fails_with_its_own_kind() {
     let opt = Options::default();
     let mem = Arc::new(MemTable::new(opt.cmp.clone()));
     let mut job = Job::flush(opt.internal_table_options(), mem);
-    assert!(matches!(
-        job.step_entries(1),
-        JobStep::Report(JobReport::Done(_))
-    ));
+    assert!(matches!(job.step_entries(1), Some(JobReport::Done(_))));
     assert_eq!(job.kind(), JobKind::Flush);
-    let JobStep::Report(JobReport::Done(again)) = job.step_entries(1) else {
+    let Some(JobReport::Done(again)) = job.step_entries(1) else {
         panic!("a spent job must answer");
     };
     let Err(status) = again.into_flush() else {

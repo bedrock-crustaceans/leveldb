@@ -1,4 +1,4 @@
-use leveldb::engine::{Job, JobKind, JobReport, JobStep, WorkId};
+use leveldb::engine::{Job, JobKind, JobReport, WorkId};
 
 use crate::waker::SharedWaker;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
@@ -48,26 +48,15 @@ impl JobRunner {
         if self.stop.load(Ordering::Acquire) {
             return false;
         }
-        match job.step() {
-            JobStep::More => {}
-            JobStep::Wait => {
-                self.report(JobReport::Wait(job));
+        if let Some(report) = job.step() {
+            let last = report.is_last();
+            let _ = self.sink.send(Report::Job(self.id, report));
+            self.notify();
+            if last {
                 return false;
-            }
-            JobStep::Report(report) => {
-                let done = report.is_done();
-                self.report(report);
-                if done {
-                    return false;
-                }
             }
         }
         self.put.send(job).is_ok()
-    }
-
-    fn report(&self, report: JobReport) {
-        let _ = self.sink.send(Report::Job(self.id, report));
-        self.notify();
     }
 
     fn notify(&self) {
@@ -176,7 +165,7 @@ impl Lent {
                     if !self.slots.contains_key(&id) {
                         continue;
                     }
-                    if matches!(report, JobReport::Wait(_) | JobReport::Done(_)) {
+                    if report.is_last() {
                         self.slots.remove(&id);
                     }
                     return Some((id, Ok(report)));

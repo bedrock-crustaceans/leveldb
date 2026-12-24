@@ -1033,24 +1033,18 @@ impl Simulator {
         if step_mode {
             let mut job = job;
             self.stat("job.step");
-            match job.step() {
-                JobStep::More => self.jobs[i].job = Some(job),
-                JobStep::Wait => {
-                    self.stat("job.wait");
-                    self.jobs[i].outq.push_back(JobReport::Wait(job));
+            let report = job.step();
+            if !report.as_ref().is_some_and(JobReport::is_last) {
+                self.jobs[i].job = Some(job);
+            }
+            if let Some(report) = report {
+                match report {
+                    JobReport::Wait(_) => self.stat("job.wait"),
+                    JobReport::ReadAhead(_) => self.stat("job.readahead"),
+                    JobReport::Output(_) => self.stat("job.output"),
+                    JobReport::Done(_) => {}
                 }
-                JobStep::Report(report) => {
-                    match report {
-                        JobReport::ReadAhead(_) => self.stat("job.readahead"),
-                        JobReport::Output(_) => self.stat("job.output"),
-                        JobReport::Wait(_) | JobReport::Done(_) => {}
-                    }
-                    let done = report.is_done();
-                    self.jobs[i].outq.push_back(report);
-                    if !done {
-                        self.jobs[i].job = Some(job);
-                    }
-                }
+                self.jobs[i].outq.push_back(report);
             }
         } else {
             self.stat("job.run");

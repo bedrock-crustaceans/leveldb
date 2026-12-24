@@ -53,24 +53,6 @@ pub enum JobKind {
     Decode,
 }
 
-/// What a slice of a [`Job`] found.
-///
-/// This enum is exhaustive on purpose: a host has to handle every variant.
-#[derive(Debug)]
-pub enum JobStep {
-    /// The job has more to do; call [`Job::step`] again.
-    More,
-    /// A compaction needs part of an input table, or gives the engine a chance to write the tables
-    /// it streamed. Forward the job as [`JobReport::Wait`] under its id and stop stepping it. The
-    /// engine hands the job out again under the same id with
-    /// [`Output::Work`](crate::engine::Output::Work) once the data is in and few enough tables wait
-    /// to be written.
-    Wait,
-    /// Forward the report to the engine under the job's id, in production order, and keep stepping
-    /// unless it is [`JobReport::Done`]. It is never [`JobReport::Wait`].
-    Report(JobReport),
-}
-
 /// What a [`Job`] hands to the engine, passed as [`Input::Work`](crate::engine::Input::Work). It is
 /// a streamed table, a request for data or the final output. Runners that move results across
 /// threads carry it together with the job's [`WorkId`].
@@ -78,7 +60,10 @@ pub enum JobStep {
 pub enum JobReport {
     /// A finished compaction table. The job keeps merging.
     Output(TableOutput),
-    /// The job waits for the engine, see [`JobStep::Wait`].
+    /// The job goes back to the engine: a compaction needs part of an input table, or gives the
+    /// engine a chance to write the tables it streamed. The engine hands the job out again under
+    /// the same id with [`Output::Work`](crate::engine::Output::Work) once the data is in and few
+    /// enough tables wait to be written.
     Wait(Job),
     /// Input ranges a compaction wants soon. The engine reads them and gives them to the job the
     /// next time it waits. The job keeps merging.
@@ -88,10 +73,11 @@ pub enum JobReport {
 }
 
 impl JobReport {
-    /// Whether this report ends the job.
+    /// Whether to stop stepping the job after this report, because it is done or goes back to the
+    /// engine.
     #[must_use]
-    pub fn is_done(&self) -> bool {
-        matches!(self, JobReport::Done(_))
+    pub fn is_last(&self) -> bool {
+        matches!(self, JobReport::Wait(_) | JobReport::Done(_))
     }
 }
 
@@ -166,7 +152,7 @@ impl fmt::Debug for TableOutput {
 /// Feed the result back as [`Input::Work`](crate::engine::Input::Work) under the job's id.
 ///
 /// A compaction job streams its output tables as [`JobReport::Output`] and reads its input a range
-/// at a time. When it needs more it returns [`JobStep::Wait`] and goes back to the engine until
+/// at a time. When it needs more it reports [`JobReport::Wait`] and goes back to the engine until
 /// the data is in. It also does so after streaming two tables, so tables are not merged much faster
 /// than they are written. After using about half of a range it asks for the next with
 /// [`JobReport::ReadAhead`] without stopping. A job holds or has requested at most 8 MiB of input
@@ -222,7 +208,6 @@ impl fmt::Debug for Job {
 }
 
 impl Job {
-    #[cfg(test)]
     pub(crate) fn spent(kind: JobKind) -> Job {
         Job {
             kind: Kind::Spent(kind),
@@ -411,22 +396,23 @@ impl Job {
 
     /// Does one bounded unit of work, at most 64 entries or 64 KiB of keys and values.
     ///
-    /// Returns [`JobStep::More`] if the job is not done, [`JobStep::Wait`] if it needs data, or
-    /// [`JobStep::Report`] with something for the engine. A host that wants a time budget loops over
-    /// it with its own clock.
+    /// Returns what the unit has for the engine, if anything. Pass every report to
+    /// [`Input::Work`](crate::engine::Input::Work) under the job's id, in production order, and
+    /// keep stepping until one is the [last](JobReport::is_last). A host that wants a time budget
+    /// loops over it with its own clock.
     ///
-    /// Do not step a job after it reported [`JobReport::Done`]. A spent job answers it again with an
+    /// Do not step a job after its last report. What is left of it answers with an
     /// `InvalidArgument` failure.
-    pub fn step(&mut self) -> JobStep {
+    pub fn step(&mut self) -> Option<JobReport> {
         self.step_paced(Pace::bounded())
     }
 
     #[cfg(test)]
-    pub(crate) fn step_entries(&mut self, entries: u64) -> JobStep {
+    pub(crate) fn step_entries(&mut self, entries: u64) -> Option<JobReport> {
         self.step_paced(Pace::entries(entries))
     }
 
-    fn step_paced(&mut self, mut pace: Pace) -> JobStep {
+    fn step_paced(&mut self, mut pace: Pace) -> Option<JobReport> {
         let stepped = catch_unwind(AssertUnwindSafe(|| match &mut self.kind {
             Kind::Flush(job) => job
                 .step(&mut pace)
@@ -450,20 +436,20 @@ impl Job {
                 "the job panicked",
             ))))
         });
-        match stepped {
-            None => JobStep::More,
-            Some(Stepped::Output(file)) => JobStep::Report(JobReport::Output(TableOutput { file })),
-            Some(Stepped::Wait) => JobStep::Wait,
-            Some(Stepped::Ahead(reads)) => {
-                JobStep::Report(JobReport::ReadAhead(ReadAhead { reads }))
+        Some(match stepped? {
+            Stepped::Output(file) => JobReport::Output(TableOutput { file }),
+            Stepped::Wait => {
+                let spent = Job::spent(self.kind());
+                JobReport::Wait(std::mem::replace(self, spent))
             }
-            Some(Stepped::Done(result)) => {
+            Stepped::Ahead(reads) => JobReport::ReadAhead(ReadAhead { reads }),
+            Stepped::Done(result) => {
                 self.kind = Kind::Spent(self.kind());
-                JobStep::Report(JobReport::Done(JobOutput {
+                JobReport::Done(JobOutput {
                     result: Box::new(result),
-                }))
+                })
             }
-        }
+        })
     }
 
     /// Runs the job until it is done, needs data or has produced a compaction output table.
@@ -475,15 +461,13 @@ impl Job {
     pub fn run(mut self) -> JobReport {
         loop {
             match self.step_paced(Pace::never()) {
-                JobStep::More | JobStep::Report(JobReport::ReadAhead(_)) => {}
-                JobStep::Report(JobReport::Output(table)) => {
+                None | Some(JobReport::ReadAhead(_)) => {}
+                Some(JobReport::Output(table)) => {
                     self.held.push(table.into_file());
                     return JobReport::Wait(self);
                 }
-                JobStep::Wait | JobStep::Report(JobReport::Wait(_)) => {
-                    return JobReport::Wait(self);
-                }
-                JobStep::Report(JobReport::Done(output)) => {
+                Some(JobReport::Wait(job)) => return JobReport::Wait(job),
+                Some(JobReport::Done(output)) => {
                     return JobReport::Done(output.with_tables(std::mem::take(&mut self.held)));
                 }
             }

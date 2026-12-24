@@ -88,19 +88,11 @@ impl Direct {
                         } else {
                             let mut job = job;
                             loop {
-                                match job.step() {
-                                    JobStep::More => {}
-                                    JobStep::Wait => {
-                                        self.feed(Input::Work(id, JobReport::Wait(job)));
-                                        break;
-                                    }
-                                    JobStep::Report(report) => {
-                                        let done = report.is_done();
-                                        self.feed(Input::Work(id, report));
-                                        if done {
-                                            break;
-                                        }
-                                    }
+                                let Some(report) = job.step() else { continue };
+                                let last = report.is_last();
+                                self.feed(Input::Work(id, report));
+                                if last {
+                                    break;
                                 }
                             }
                         }

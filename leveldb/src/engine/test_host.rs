@@ -2,7 +2,7 @@ use crate::engine::Time;
 use crate::engine::core::{Input, OpId, Output, Request, Response};
 use crate::engine::io::{FileId, IoDone, IoId, IoRequest, IoResult};
 use crate::engine::machine::Engine;
-use crate::engine::work::{Job, JobKind, JobReport, JobStep, WorkId};
+use crate::engine::work::{Job, JobKind, JobReport, WorkId};
 use crate::engine::write_batch::WriteBatch;
 use crate::options::{self, Options};
 use crate::util::error::{Error, ErrorKind, Result, err};
@@ -86,23 +86,14 @@ impl MemHost {
         loop {
             let step = job.step_entries(self.slice);
             self.max_input_ranges = self.max_input_ranges.max(job.input_ranges());
-            match step {
-                JobStep::More => {}
-                JobStep::Wait => {
-                    let report = JobReport::Wait(job);
-                    engine.handle(Time::ZERO, Input::Work(id, report));
-                    return;
-                }
-                JobStep::Report(report) => {
-                    if matches!(report, JobReport::ReadAhead(_)) {
-                        self.ahead_reports += 1;
-                    }
-                    let done = report.is_done();
-                    engine.handle(Time::ZERO, Input::Work(id, report));
-                    if done {
-                        return;
-                    }
-                }
+            let Some(report) = step else { continue };
+            if matches!(report, JobReport::ReadAhead(_)) {
+                self.ahead_reports += 1;
+            }
+            let last = report.is_last();
+            engine.handle(Time::ZERO, Input::Work(id, report));
+            if last {
+                return;
             }
         }
     }
@@ -114,6 +105,9 @@ impl MemHost {
     fn open_handle(&mut self, file: FileId, reading: bool) -> IoResult {
         if !self.files.contains_key(&file) {
             return err(ErrorKind::NotFound, format!("{file:?} does not exist"));
+        }
+        if !reading && self.fail_open_append.is_some_and(|fails| fails(&file)) {
+            return err(ErrorKind::PermissionDenied, "the file is read-only");
         }
         assert!(self.open.insert(file), "{file:?} is opened twice");
         if reading {
@@ -171,9 +165,6 @@ impl MemHost {
                 Ok(IoDone::Done)
             }
             IoRequest::Open(file) => self.open_handle(file, true),
-            IoRequest::OpenAppend(file) if self.fail_open_append.is_some_and(|f| f(&file)) => {
-                err(ErrorKind::PermissionDenied, "the file is read-only")
-            }
             IoRequest::OpenAppend(file) => self.open_handle(file, false),
             IoRequest::Close(file) => self.close_handle(file),
             IoRequest::List => Ok(IoDone::Listing(self.files.keys().copied().collect())),

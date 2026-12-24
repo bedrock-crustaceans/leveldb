@@ -10,10 +10,10 @@
 //!   any thread, in slices with [`Job::step`] or all at once with [`Job::run`], and feed every
 //!   result back as [`Input::Work`] with the same id and a [`JobReport`]. A report is a streamed
 //!   table, a request for data or the final output.
-//! - A compaction reads its input a range at a time. When it needs data it returns
-//!   [`JobStep::Wait`]. Forward it as [`JobReport::Wait`] and the engine hands the job out again
-//!   with the data. A [`JobStep::Report`] carries a streamed table or read-ahead request, which
-//!   you forward as it is while you keep stepping, or the final output, which ends the job.
+//! - A compaction reads its input a range at a time. When it needs data it goes back to
+//!   the engine as [`JobReport::Wait`], and the engine hands the job out again with the data.
+//!   Forward every report as it is and keep stepping until one is the
+//!   [last](JobReport::is_last).
 //! - `Input::Work(id, job.run())` handles all of this. `run` also waits after each output table, so
 //!   the engine writes tables while the job keeps merging. You may switch between `run` and `step`
 //!   on one job. A [`Job`] is `Send`.
@@ -85,7 +85,7 @@ pub use self::reply::FromResponse;
 pub use self::snapshot::Snapshot;
 pub use self::time::Time;
 pub use self::urgency::Urgency;
-pub use self::work::{Job, JobKind, JobOutput, JobReport, JobStep, ReadAhead, TableOutput, WorkId};
+pub use self::work::{Job, JobKind, JobOutput, JobReport, ReadAhead, TableOutput, WorkId};
 pub use self::write_gate::{Admitted, WriteGate};
 pub use bytes::Bytes;
 

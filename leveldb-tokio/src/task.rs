@@ -2,8 +2,8 @@ use crate::exec::Executor;
 use crate::files::Files;
 use crate::inner::Shared;
 use leveldb::engine::{
-    Engine, Input, Job, JobReport, JobStep, OpId, Ops, Output, Request, Response, Routed, Status,
-    Time, WorkId, WriteGate,
+    Engine, Input, Job, JobReport, OpId, Ops, Output, Request, Response, Routed, Status, Time,
+    WorkId, WriteGate,
 };
 use leveldb::{Error, ErrorKind, Options, Result};
 
@@ -175,7 +175,7 @@ impl<F: Files> Task<F> {
                     self.handle(Input::Completed(id, result));
                 }
                 Some(event) = self.reports.recv() => {
-                    if event.report.is_done() {
+                    if matches!(event.report, JobReport::Done(_)) {
                         self.jobs.remove(&event.id);
                     }
                     self.handle(Input::Work(event.id, event.report));
@@ -323,19 +323,9 @@ fn answer<T>(waiter: oneshot::Sender<T>, value: T) -> std::result::Result<(), T>
 
 fn run_job(id: WorkId, mut job: Job, stop: &AtomicBool, reports: &mpsc::Sender<JobEvent>) {
     while !stop.load(Ordering::Acquire) {
-        let report = match job.step() {
-            JobStep::More => continue,
-            JobStep::Wait => {
-                let _ = reports.blocking_send(JobEvent {
-                    id,
-                    report: JobReport::Wait(job),
-                });
-                return;
-            }
-            JobStep::Report(report) => report,
-        };
-        let done = report.is_done();
-        if reports.blocking_send(JobEvent { id, report }).is_err() || done {
+        let Some(report) = job.step() else { continue };
+        let last = report.is_last();
+        if reports.blocking_send(JobEvent { id, report }).is_err() || last {
             return;
         }
     }

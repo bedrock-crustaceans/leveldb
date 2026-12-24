@@ -1,7 +1,7 @@
 use super::LevelDb;
 use crate::exec::IoRunner;
 use crate::runner::JobRunner;
-use leveldb::engine::{Input, Job, JobLane, JobReport, JobStep, WorkId};
+use leveldb::engine::{Input, Job, JobLane, JobReport, WorkId};
 
 use crossbeam_channel::Select;
 use std::task::Waker;
@@ -214,15 +214,12 @@ impl LevelDb {
     }
 
     pub(super) fn step_taken(&mut self, id: WorkId, mut job: Job, now: Instant) {
-        match job.step() {
-            JobStep::Wait => self.handle(now, Input::Work(id, JobReport::Wait(job))),
-            JobStep::More => self.jobs.resume(id, job),
-            JobStep::Report(report) => {
-                if !report.is_done() {
-                    self.jobs.resume(id, job);
-                }
-                self.handle(now, Input::Work(id, report));
-            }
+        let report = job.step();
+        if !report.as_ref().is_some_and(JobReport::is_last) {
+            self.jobs.resume(id, job);
+        }
+        if let Some(report) = report {
+            self.handle(now, Input::Work(id, report));
         }
     }
 

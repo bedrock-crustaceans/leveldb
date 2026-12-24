@@ -4,7 +4,7 @@ use crate::engine::io::FileId;
 use crate::engine::io::IoRequest;
 use crate::engine::machine::Engine;
 use crate::engine::test_host::{MemHost, call, get, open, opts, put};
-use crate::engine::work::{JobKind, JobReport, JobStep};
+use crate::engine::work::{JobKind, JobReport};
 use crate::engine::write_batch::WriteBatch;
 use crate::options::Options;
 use crate::table::table_builder::TableBuilder;
@@ -295,9 +295,9 @@ fn stream_held_compaction(
     loop {
         let mut running = job.take().expect("the job is with the test");
         match running.step_entries(8) {
-            JobStep::More => job = Some(running),
-            JobStep::Wait => {
-                engine.handle(Time::ZERO, Input::Work(id, JobReport::Wait(running)));
+            None => job = Some(running),
+            Some(JobReport::Wait(waiting)) => {
+                engine.handle(Time::ZERO, Input::Work(id, JobReport::Wait(waiting)));
                 while job.is_none() {
                     match engine.poll().expect("the engine reads for the job") {
                         Output::Io(io, request, _) => {
@@ -309,7 +309,7 @@ fn stream_held_compaction(
                     }
                 }
             }
-            JobStep::Report(JobReport::ReadAhead(ahead)) => {
+            Some(JobReport::ReadAhead(ahead)) => {
                 job = Some(running);
                 engine.handle(Time::ZERO, Input::Work(id, JobReport::ReadAhead(ahead)));
                 while let Some(output) = engine.poll() {
@@ -319,7 +319,7 @@ fn stream_held_compaction(
                     }
                 }
             }
-            JobStep::Report(JobReport::Output(table)) => {
+            Some(JobReport::Output(table)) => {
                 job = Some(running);
                 engine.handle(Time::ZERO, Input::Work(id, JobReport::Output(table)));
                 streamed.outputs += 1;
@@ -336,12 +336,11 @@ fn stream_held_compaction(
                 }
                 streamed.files_before_done = engine.version_files();
             }
-            JobStep::Report(JobReport::Done(output)) => {
+            Some(JobReport::Done(output)) => {
                 engine.handle(Time::ZERO, Input::Work(id, JobReport::Done(output)));
                 host.run(engine);
                 return streamed;
             }
-            JobStep::Report(JobReport::Wait(_)) => panic!("a step never reports a wait"),
         }
     }
 }
@@ -1081,20 +1080,12 @@ fn regression_a_compaction_waits_for_the_disk_instead_of_piling_up_tables() {
                     engine.handle(Time::ZERO, Input::Completed(id, result));
                 }
                 Output::Work(id, mut job) if slices => loop {
-                    match job.step() {
-                        JobStep::More => {}
-                        JobStep::Wait => {
-                            engine.handle(Time::ZERO, Input::Work(id, JobReport::Wait(job)));
-                            break;
-                        }
-                        JobStep::Report(report) => {
-                            streamed += usize::from(matches!(report, JobReport::Output(_)));
-                            let done = report.is_done();
-                            engine.handle(Time::ZERO, Input::Work(id, report));
-                            if done {
-                                break;
-                            }
-                        }
+                    let Some(report) = job.step() else { continue };
+                    streamed += usize::from(matches!(report, JobReport::Output(_)));
+                    let last = report.is_last();
+                    engine.handle(Time::ZERO, Input::Work(id, report));
+                    if last {
+                        break;
                     }
                 },
                 Output::Work(id, job) => {

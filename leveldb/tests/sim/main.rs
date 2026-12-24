@@ -16,7 +16,7 @@ use leveldb::Comparator;
 use leveldb::cursor::Bounds;
 use leveldb::engine::{
     Engine, FileId, Input, IoDone, IoId, IoRequest, IoResult, IterId, IterStep, Job, JobKind,
-    JobReport, JobStep, OpId, Output, Request, Response, Snapshot, Status, Time, WorkId,
+    JobReport, OpId, Output, Request, Response, Snapshot, Status, Time, WorkId,
 };
 use leveldb::maintenance::{Destroy, Maintenance, MaintenanceInput, MaintenanceOutput, Repair};
 use leveldb::{Durability, Error, ErrorKind, Options, Property, ReadOptions, WriteBatch};
