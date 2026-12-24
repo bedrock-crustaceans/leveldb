@@ -17,11 +17,15 @@ fn main() {
             fs::write(format!("{out}/table/c{c}_m{j}_{i}"), &t).unwrap();
         }
     }
-    let mut log = leveldb::fuzzing::seed_log();
-    log.insert(0, 1);
-    fs::write(format!("{out}/log/s1"), &log).unwrap();
-    log[0] = 0;
-    fs::write(format!("{out}/log/s0"), &log).unwrap();
+    let small: &[usize] = &[0, 1, 20, 300];
+    let two_blocks: &[usize] = &[100, 40_000, 0, 300];
+    for (name, records, chunk) in [("small", small, 0u8), ("two_blocks", two_blocks, 4)] {
+        for checked in [0, 1] {
+            let mut log = leveldb::fuzzing::seed_log(records);
+            log.insert(0, chunk | checked);
+            fs::write(format!("{out}/log/{name}_{checked}"), &log).unwrap();
+        }
+    }
     let mut e = leveldb::fuzzing::seed_edit();
     e.insert(0, 0);
     fs::write(format!("{out}/edit_batch/edit"), &e).unwrap();

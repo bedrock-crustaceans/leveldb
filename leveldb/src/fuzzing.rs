@@ -168,10 +168,10 @@ pub fn batch(data: &[u8]) {
     }
 }
 
-pub fn seed_log() -> Vec<u8> {
+pub fn seed_log(records: &[usize]) -> Vec<u8> {
     let mut w = LogWriter::new();
-    for i in 0..40usize {
-        w.add_record(&vec![i as u8; i * 997]);
+    for (i, &len) in records.iter().enumerate() {
+        w.add_record(&vec![i as u8; len]);
     }
     w.take_buffered()
 }

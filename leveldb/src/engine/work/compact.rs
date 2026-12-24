@@ -182,25 +182,27 @@ impl CompactJob {
         })
     }
 
-    pub(super) fn merge(&mut self, pace: &mut Pace) -> Result<Merge> {
+    fn position(&mut self) -> bool {
         if self.source.demand.is_some() {
-            return Ok(Merge::Waiting);
+            return false;
         }
-        let ready = if self.resume == Resume::Fresh {
-            self.resume = Resume::Merging;
-            self.input.rewind();
-            let poll = match &self.range.start {
-                Some(start) => {
-                    let seek = LookupKey::new(start.as_slice(), SequenceNumber::MAX);
-                    self.input.poll_seek_ge(seek.internal_key().as_bytes())
-                }
-                None => self.input.poll_step_forward(),
-            };
-            self.source.drive(&mut self.input, poll)
-        } else {
-            self.source.resume(&mut self.input)
+        if self.resume != Resume::Fresh {
+            return self.source.resume(&mut self.input);
+        }
+        self.resume = Resume::Merging;
+        self.input.rewind();
+        let poll = match &self.range.start {
+            Some(start) => {
+                let seek = LookupKey::new(start.as_slice(), SequenceNumber::MAX);
+                self.input.poll_seek_ge(seek.internal_key().as_bytes())
+            }
+            None => self.input.poll_step_forward(),
         };
-        if !ready {
+        self.source.drive(&mut self.input, poll)
+    }
+
+    pub(super) fn merge(&mut self, pace: &mut Pace) -> Result<Merge> {
+        if !self.position() {
             return Ok(Merge::Waiting);
         }
         loop {
