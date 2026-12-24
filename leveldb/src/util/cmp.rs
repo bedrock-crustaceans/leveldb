@@ -219,6 +219,9 @@ impl Comparator for InternalKeyComparator {
     fn separator(&self, a: &[u8], b: &[u8]) -> Vec<u8> {
         let from = InternalKey::from_bytes(a).user_key().as_bytes();
         let to = InternalKey::from_bytes(b).user_key().as_bytes();
+        if self.0.compare(from, to) != Ordering::Less {
+            return a.to_vec();
+        }
         let sep = self.0.separator(from, to);
         if sep.len() < from.len() && self.0.compare(from, &sep) == Ordering::Less {
             with_max_tag(sep)

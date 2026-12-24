@@ -92,8 +92,11 @@ fn work_loop(receiver: &Receiver<Task>) {
 impl Drop for IoPool {
     fn drop(&mut self) {
         self.sender = None;
+        let current = std::thread::current().id();
         for thread in self.threads.drain(..) {
-            let _ = thread.join();
+            if thread.thread().id() != current {
+                let _ = thread.join();
+            }
         }
     }
 }

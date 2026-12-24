@@ -118,3 +118,18 @@ fn a_repeated_entry_is_dropped_even_if_a_snapshot_needs_the_first_one() {
     assert!(decide(&mut filter, b"a", 50, PUT, false));
     assert!(!decide(&mut filter, b"a", 40, PUT, false));
 }
+
+#[test]
+fn a_repeated_entry_of_an_unknown_type_is_dropped() {
+    let cmp = options::for_test().cmp;
+    let mut filter = DropFilter::new(seq(100), false);
+    let mut unknown = InternalKeyBuf::new(&b"a"[..], seq(50), PUT)
+        .as_key()
+        .as_bytes()
+        .to_vec();
+    unknown[1] = 0x7f;
+    let key = InternalKey::from_bytes(&unknown);
+    assert!(key.parse().is_err());
+    assert!(!filter.should_drop(&cmp, key, |_| false).unwrap());
+    assert!(filter.should_drop(&cmp, key, |_| false).unwrap());
+}

@@ -192,6 +192,9 @@ impl Options {
     /// compaction, instead of skipping it. Also verifies the CRC of the index block of every
     /// table opened, so a damaged index is an error rather than missing keys. Blocks that reads
     /// load are covered by [`verify_checksums`](Options::verify_checksums). Defaults to `false`.
+    ///
+    /// A log or MANIFEST whose end is zeroed or cut off looks the same as after a crash in the
+    /// middle of a write, so the open succeeds without the records from there on.
     #[must_use]
     pub fn paranoid_checks(mut self, paranoid_checks: bool) -> Options {
         self.paranoid_checks = paranoid_checks;
@@ -315,6 +318,9 @@ impl Options {
     /// Leave this off for the open that follows an I/O error. After a failed sync, the operating
     /// system can keep returning bytes that never reached the disk, so the log replays cleanly and
     /// synced writes appended to it can be lost at a power loss.
+    ///
+    /// The open fails if the log cannot be opened for appending, for example because it is
+    /// read-only.
     #[must_use]
     pub fn reuse_logs(mut self, reuse_logs: bool) -> Options {
         self.reuse_logs = reuse_logs;
@@ -325,7 +331,8 @@ impl Options {
     /// than `max_file_size`.
     ///
     /// Leave this off for the open that follows an I/O error, for the same reason as with
-    /// [`reuse_logs`](Options::reuse_logs).
+    /// [`reuse_logs`](Options::reuse_logs). The open fails if the MANIFEST cannot be opened for
+    /// appending.
     #[must_use]
     pub fn reuse_manifest(mut self, reuse_manifest: bool) -> Options {
         self.reuse_manifest = reuse_manifest;
@@ -429,6 +436,9 @@ impl Options {
 
     /// Sets the filter policy used to build a filter block for each table. Reads use it to skip
     /// blocks that cannot hold a key. There is none by default.
+    ///
+    /// If the comparator treats different bytes as the same key, the filter must too, or reads miss
+    /// entries.
     #[must_use]
     pub fn filter_policy(mut self, policy: impl FilterPolicy + 'static) -> Options {
         self.filter_policy = Some(Arc::new(policy));
@@ -437,6 +447,9 @@ impl Options {
 
     /// Uses a [`BloomPolicy`] with `bits_per_key` bits per key as the filter policy. 10 is a
     /// common choice, and more than 100 counts as 100.
+    ///
+    /// The filter compares bytes, so do not use it with a comparator that treats different bytes as
+    /// the same key: reads would miss entries.
     #[must_use]
     pub fn bloom_filter(self, bits_per_key: u32) -> Options {
         self.filter_policy(BloomPolicy::new(bits_per_key))

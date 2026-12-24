@@ -101,6 +101,10 @@ impl RepairPlan {
 /// the newest. Then the MANIFEST is installed as CURRENT, and the logs, unreadable tables and old
 /// MANIFESTs are moved aside.
 ///
+/// If C++ LevelDB will read the database, compact all of it after the repair. A lookup of C++
+/// LevelDB can otherwise return an older value of a key, because it does not compare the entries of
+/// all level 0 tables.
+///
 /// Damaged files are moved aside, never deleted. A crash before CURRENT is installed leaves the
 /// old database as it was, except that damaged tables may be moved aside or replaced already. A
 /// second repair picks up from any crash. Data in irrecoverably damaged files is lost.

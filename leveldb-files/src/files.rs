@@ -215,6 +215,11 @@ fn read_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         let read = file.read_at(rest, offset + filled as u64);
         #[cfg(windows)]
         let read = file.seek_read(rest, offset + filled as u64);
+        #[cfg(not(any(unix, windows)))]
+        let read: io::Result<usize> = {
+            let _ = (file, rest, offset);
+            Err(io::ErrorKind::Unsupported.into())
+        };
         match read {
             Ok(0) => break,
             Ok(n) => filled += n,

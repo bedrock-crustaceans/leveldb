@@ -56,7 +56,7 @@ impl HostOptions {
 
     /// Opens the database on `files`, such as [`MemFiles`](crate::MemFiles).
     ///
-    /// Must be called within a tokio runtime.
+    /// Must be called within a tokio runtime that has time enabled.
     ///
     /// # Errors
     ///

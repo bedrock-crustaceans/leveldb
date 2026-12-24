@@ -59,3 +59,25 @@ fn a_panicking_sink_does_not_kill_the_thread() {
     );
     receiver.recv().unwrap();
 }
+
+#[test]
+fn a_pool_dropped_by_its_own_thread_does_not_wait_for_itself() {
+    let pool = Arc::new(IoPool::new(2).unwrap());
+    let (release, released) = mpsc::channel();
+    let (sender, dropped) = mpsc::channel();
+    let last = pool.clone();
+    pool.run(
+        Arc::new(MemFiles::new()),
+        work(IoRequest::List),
+        move |_, _| {
+            released.recv().unwrap();
+            drop(last);
+            sender.send(()).unwrap();
+        },
+    );
+    drop(pool);
+    release.send(()).unwrap();
+    dropped
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+}

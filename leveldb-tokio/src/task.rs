@@ -11,10 +11,13 @@ use crate::pool::IoPool;
 use leveldb_files::Clock;
 use rustc_hash::FxHashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Waker};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::unconstrained;
 use tokio::time::{Instant as TokioInstant, sleep_until};
 
 pub(crate) type Reply = oneshot::Sender<Result<Response>>;
@@ -81,10 +84,48 @@ impl<F: Files> Drop for Task<F> {
         for stop in self.jobs.values() {
             stop.store(true, Ordering::Release);
         }
+        self.refuse_commands();
+        self.refuse_accepted();
     }
 }
 
 impl<F: Files> Task<F> {
+    /// Answers every command left in the channel. A sender can have counted its command without
+    /// having stored it yet, and dropping the receiver would leave that one behind for good.
+    fn refuse_commands(&mut self) {
+        self.commands.close();
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            let next = pin!(unconstrained(self.commands.recv()));
+            match next.poll(&mut cx) {
+                Poll::Ready(Some(Command::Submit {
+                    reply: Some(reply), ..
+                })) => {
+                    let _ = answer(reply, Err(closed()));
+                }
+                Poll::Ready(Some(_)) => {}
+                Poll::Ready(None) => return,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+
+    /// Answers every request the task has taken on, one by one, so that a waker that panics harms no
+    /// other caller.
+    fn refuse_accepted(&mut self) {
+        self.ready(Err(closed()));
+        while let Some((_, _, reply)) = self.gate.take_held() {
+            if let Some(reply) = reply {
+                let _ = answer(reply, Err(closed()));
+            }
+        }
+        for op in self.ops.unanswered() {
+            if let Routed::Deliver(reply, result) = self.ops.route(op, Err(closed())) {
+                let _ = answer(reply, result);
+            }
+        }
+    }
+
     fn new(
         files: F,
         options: Options,

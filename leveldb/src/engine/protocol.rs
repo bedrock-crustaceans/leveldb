@@ -69,7 +69,8 @@ pub enum IterStep {
 /// An operation submitted with [`Input::Request`].
 ///
 /// Requests that arrive before the open finishes wait for [`Output::Ready`]. They all fail with the
-/// open error if it failed.
+/// open error if it failed. While 65,536 requests are waiting, further ones other than writes fail
+/// with [`ErrorKind::Busy`](crate::ErrorKind::Busy).
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Request {

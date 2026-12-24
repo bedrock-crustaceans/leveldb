@@ -132,6 +132,21 @@ fn zlib_compressors_are_not_registered_by_default() {
 }
 
 #[test]
+fn snappy_decodes_the_most_compressible_data_but_no_impossible_length() {
+    let zeros = vec![0; 1 << 20];
+    let block = SnappyCompressor.encode(&zeros).unwrap();
+    assert!(zeros.len() / block.len() >= 20);
+    assert_eq!(SnappyCompressor.decode(&block, zeros.len()).unwrap(), zeros);
+
+    let mut declares_100_mb = vec![0x80, 0xc2, 0xd7, 0x2f];
+    declares_100_mb.extend([0; 60]);
+    let e = SnappyCompressor
+        .decode(&declares_100_mb, usize::MAX)
+        .unwrap_err();
+    assert!(e.to_string().contains("more bytes than it can hold"), "{e}");
+}
+
+#[test]
 fn snappy_decode_rejects_malformed_input() {
     let cases: [(&str, &[u8]); 2] = [
         (

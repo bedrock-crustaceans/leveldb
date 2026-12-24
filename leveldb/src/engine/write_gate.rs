@@ -74,6 +74,13 @@ impl<T> WriteGate<T> {
         Some(self.admit(op, request, payload))
     }
 
+    /// Takes the next held request without admitting it, for a host that stops and has to answer
+    /// the held requests itself.
+    pub fn take_held(&mut self) -> Option<Admitted<T>> {
+        let (op, (request, payload)) = self.held.pop()?;
+        Some((op, request, payload))
+    }
+
     /// Whether [`release`](WriteGate::release) would hand a request back.
     #[must_use]
     pub fn can_release(&self) -> bool {

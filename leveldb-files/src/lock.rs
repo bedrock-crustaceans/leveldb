@@ -6,7 +6,11 @@ use std::path::Path;
 /// The lock on a directory of [`StdFiles`](crate::StdFiles). Dropping it releases the lock.
 #[derive(Debug)]
 pub struct StdLock {
-    _file: File,
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android")),
+        expect(dead_code, reason = "closing it releases the lock")
+    )]
+    file: File,
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     _entry: ProcessEntry,
 }
@@ -41,6 +45,16 @@ impl Drop for ProcessEntry {
     }
 }
 
+/// Closing the file is not enough to unlock it: a process started by another thread holds a copy of
+/// the descriptor until it runs its program.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl Drop for StdLock {
+    fn drop(&mut self) {
+        let _ = fcntl_lock(&self.file, libc::F_OFD_SETLK, libc::F_UNLCK as _);
+        let _ = self.file.unlock();
+    }
+}
+
 fn locked() -> Error {
     Error::new(
         ErrorKind::Locked,
@@ -50,11 +64,11 @@ fn locked() -> Error {
 
 #[cfg(unix)]
 #[allow(unsafe_code, clippy::cast_possible_truncation)]
-fn fcntl_lock(file: &File, command: libc::c_int) -> std::io::Result<()> {
+fn fcntl_lock(file: &File, command: libc::c_int, kind: libc::c_int) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
 
     let mut request: libc::flock = unsafe { std::mem::zeroed() };
-    request.l_type = libc::F_WRLCK as _;
+    request.l_type = kind as _;
     request.l_whence = libc::SEEK_SET as _;
     loop {
         if unsafe { libc::fcntl(file.as_raw_fd(), command, &raw const request) } != -1 {
@@ -88,13 +102,20 @@ fn lock_file(file: &File) -> Result<()> {
     let command = libc::F_OFD_SETLK;
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let command = libc::F_SETLK;
-    fcntl_lock(file, command).map_err(|e| {
+    fcntl_lock(file, command, libc::F_WRLCK as _).map_err(|e| {
         if contended(&e) {
             locked()
         } else {
             Error::from(e)
         }
     })
+}
+
+/// Whether another process holds the file open and shares it for reading only, as C++ LevelDB does
+/// with the LOCK file on Windows.
+fn held_open(error: &std::io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    cfg!(windows) && error.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
 }
 
 #[cfg(not(unix))]
@@ -118,10 +139,17 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<StdLock> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join("LOCK"))?;
+        .open(dir.join("LOCK"))
+        .map_err(|e| {
+            if held_open(&e) {
+                locked()
+            } else {
+                Error::from(e)
+            }
+        })?;
     lock_file(&file)?;
     Ok(StdLock {
-        _file: file,
+        file,
         #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
         _entry: entry,
     })

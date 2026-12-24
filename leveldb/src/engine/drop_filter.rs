@@ -9,6 +9,7 @@ pub(super) struct DropFilter {
     paranoid: bool,
     current_ukey: Option<Vec<u8>>,
     last_seq_for_key: SequenceNumber,
+    last_unknown: Option<Vec<u8>>,
 }
 
 impl DropFilter {
@@ -18,6 +19,7 @@ impl DropFilter {
             paranoid,
             current_ukey: None,
             last_seq_for_key: SequenceNumber::MAX,
+            last_unknown: None,
         }
     }
 
@@ -41,7 +43,16 @@ impl DropFilter {
             }
             self.last_seq_for_key = SequenceNumber::MAX;
             self.current_ukey = None;
-            return Ok(key.tag().is_none());
+            let repeated = self.last_unknown.as_deref().is_some_and(|last| {
+                let last = InternalKey::from_bytes(last);
+                last.tag() == key.tag()
+                    && cmp.compare(last.user_key().as_bytes(), key.user_key().as_bytes())
+                        == Ordering::Equal
+            });
+            if !repeated {
+                self.last_unknown = Some(key.as_bytes().to_vec());
+            }
+            return Ok(repeated || key.tag().is_none());
         };
         let same = self
             .current_ukey

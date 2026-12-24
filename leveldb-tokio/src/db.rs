@@ -46,7 +46,7 @@ impl std::fmt::Debug for Db {
 impl Db {
     /// Opens the database in the directory `path`, creating it if `options` allow it.
     ///
-    /// Must be called within a tokio runtime.
+    /// Must be called within a tokio runtime that has time enabled.
     ///
     /// # Errors
     ///
@@ -184,7 +184,9 @@ impl Db {
         self.reads().get(key, options)
     }
 
-    /// Reads the values of `keys`, returned in the same order.
+    /// Reads the values of `keys`, returned in the same order. Each key is read on its own, so a
+    /// concurrent batch can be seen in part. Read from a [`Snapshot`](crate::Snapshot) to avoid
+    /// that.
     ///
     /// # Errors
     ///

@@ -30,6 +30,7 @@ pub enum ErrorKind {
     Closed,
     /// A write was refused because too many writes are queued. See
     /// [`Options::max_queued_write_bytes`](crate::Options::max_queued_write_bytes). Retry later.
+    /// Other requests are only refused if too many wait for the database to open.
     Busy,
     /// The operation was cancelled with [`Request::Cancel`](crate::engine::Request::Cancel).
     Cancelled,

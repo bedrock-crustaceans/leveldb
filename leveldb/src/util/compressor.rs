@@ -173,6 +173,9 @@ impl SnappyCompressor {
     pub(crate) const ID: NonZeroU8 = NonZeroU8::MIN;
 }
 
+/// The densest element of the format is a copy of 64 bytes stored in 3.
+const SNAPPY_MAX_RATIO: usize = 22;
+
 impl Compressor for SnappyCompressor {
     fn id(&self) -> NonZeroU8 {
         Self::ID
@@ -198,6 +201,12 @@ impl Compressor for SnappyCompressor {
         let declared = snap::raw::decompress_len(block).map_err(|e| corrupted("snappy", e))?;
         if declared > limit {
             return Err(too_large("snappy"));
+        }
+        if declared > block.len().saturating_mul(SNAPPY_MAX_RATIO) {
+            return Err(crate::Error::new(
+                crate::ErrorKind::Corruption,
+                "snappy block declares more bytes than it can hold",
+            ));
         }
         snap::raw::Decoder::new()
             .decompress_vec(block)

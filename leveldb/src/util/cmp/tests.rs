@@ -195,3 +195,25 @@ fn comparator_dispatch_matches_the_wrapped_order() {
         Ordering::Less
     );
 }
+
+#[test]
+fn a_user_separator_is_only_asked_about_keys_in_order() {
+    struct Descending;
+    impl Comparator for Descending {
+        fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
+            b.cmp(a)
+        }
+
+        fn separator(&self, from: &[u8], to: &[u8]) -> Vec<u8> {
+            assert_eq!(self.compare(from, to), Ordering::Less);
+            from.to_vec()
+        }
+
+        fn name(&self) -> &'static str {
+            "descending"
+        }
+    }
+    let cmp = InternalKeyComparator(KeyOrder::new(Descending));
+    let newer = value_key("k", 2);
+    assert_eq!(cmp.separator(&newer, &value_key("k", 1)), newer);
+}

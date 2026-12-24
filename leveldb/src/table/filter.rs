@@ -4,6 +4,9 @@ use std::sync::Arc;
 
 /// A filter algorithm that lets reads skip blocks that cannot hold a key. A policy chosen at run
 /// time can be passed as an `Arc<dyn FilterPolicy>` or `Box<dyn FilterPolicy>`.
+///
+/// If the comparator treats different bytes as the same key, the policy must too, or reads miss
+/// entries.
 pub trait FilterPolicy: Send + Sync {
     /// The name of this policy. A table is only filtered by a policy with the name its filter
     /// block was built with, so change the name when the filter encoding changes incompatibly.
