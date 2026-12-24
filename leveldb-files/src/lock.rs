@@ -50,7 +50,7 @@ impl Drop for ProcessEntry {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 impl Drop for StdLock {
     fn drop(&mut self) {
-        let _ = fcntl_lock(&self.file, libc::F_OFD_SETLK, libc::F_UNLCK as _);
+        let _ = fcntl_lock(&self.file, libc::F_OFD_SETLK, libc::F_UNLCK);
         let _ = self.file.unlock();
     }
 }
@@ -64,11 +64,15 @@ fn locked() -> Error {
 
 #[cfg(unix)]
 #[allow(unsafe_code, clippy::cast_possible_truncation)]
-fn fcntl_lock(file: &File, command: libc::c_int, kind: libc::c_int) -> std::io::Result<()> {
+fn fcntl_lock(
+    file: &File,
+    command: libc::c_int,
+    kind: impl Into<libc::c_int>,
+) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
 
     let mut request: libc::flock = unsafe { std::mem::zeroed() };
-    request.l_type = kind as _;
+    request.l_type = kind.into() as _;
     request.l_whence = libc::SEEK_SET as _;
     loop {
         if unsafe { libc::fcntl(file.as_raw_fd(), command, &raw const request) } != -1 {
@@ -102,7 +106,7 @@ fn lock_file(file: &File) -> Result<()> {
     let command = libc::F_OFD_SETLK;
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let command = libc::F_SETLK;
-    fcntl_lock(file, command, libc::F_WRLCK as _).map_err(|e| {
+    fcntl_lock(file, command, libc::F_WRLCK).map_err(|e| {
         if contended(&e) {
             locked()
         } else {
