@@ -1,0 +1,3 @@
+# Keep line endings as committed (LF) on every platform; golden-byte tests and
+# rustfmt both depend on it.
+* text=auto eol=lf

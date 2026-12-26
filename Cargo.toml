@@ -1,0 +1,77 @@
+[package]
+name = "leveldb"
+version = "4.0.1"
+authors = ["bedrock-crustaceans", "Lewin Bormann <lbo@spheniscida.de>"]
+description = "A LevelDB implementation in pure Rust, built for Minecraft Bedrock worlds"
+homepage = "https://github.com/bedrock-crustaceans/leveldb"
+repository = "https://github.com/bedrock-crustaceans/leveldb"
+readme = "README.md"
+keywords = ["LevelDB", "key-value", "database", "minecraft", "bedrock"]
+license = "MIT"
+publish = true
+edition = "2024"
+# `std::fs::File::try_lock` (used by `PosixDiskEnv`) was stabilised in 1.89.
+rust-version = "1.89"
+include = ["src/**/*", "src/*", "Cargo.toml", "LICENSE", "README.md"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+crc32c = "0.6.8"
+integer-encoding = "4.1"
+parking_lot = "0.12"
+rand = "0.10"
+snap = "1.1"
+
+zstd = { optional = true, version = "0.14" }
+
+tokio = { optional = true, features = ["rt"], version = "1.53" }
+async-std = { optional = true, version = "1.13" }
+async-channel = { optional = true, version = "2.5" }
+
+[features]
+default = ["fs"]
+# The asyncdb-* backends are mutually exclusive: enable at most one.
+async = ["asyncdb-tokio"]
+asyncdb-tokio = ["tokio"]
+# async-std is discontinued upstream (1.13 is its final release; its maintainers recommend `smol`).
+# The backend is kept for existing users; new code should prefer `asyncdb-agnostic` (which works
+# with smol) or `asyncdb-tokio`.
+asyncdb-async-std = ["async-std"]
+asyncdb-agnostic = ["async-channel"]
+# Enables `PosixDiskEnv` (on-disk storage, locked with std's `File::try_lock`) and makes it the
+# default env; without it `Options::default()` uses `MemEnv`.
+fs = []
+zstd = ["dep:zstd"]
+
+[dev-dependencies]
+time-test = "0.3"
+futures-lite = "2.6"
+proptest = "1.11"
+criterion = "0.8"
+
+[[bench]]
+name = "maps_bench"
+harness = false
+
+[[bench]]
+name = "db_bench"
+harness = false
+
+[workspace]
+members = [
+  "examples/write-a-lot",
+  "examples/leveldb-tool",
+  "examples/word-analyze",
+  "examples/stresstest",
+  "examples/mcpe",
+  "examples/kvserver",
+]
+# examples/asyncdb-tokio and examples/asyncdb-async-std are not members: Cargo unifies features
+# across a workspace, and the two enable different, mutually exclusive async backends. Each is its
+# own workspace; build it with e.g. `cargo build --manifest-path examples/asyncdb-tokio/Cargo.toml`.
+
+[lints.clippy]
+# Pedantic is the baseline; a lint may be allowed per item only with a comment saying why.
+pedantic = { level = "warn", priority = -1 }
